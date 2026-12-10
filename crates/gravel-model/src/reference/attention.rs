@@ -38,9 +38,9 @@ struct DeltaStep<'a> {
 #[derive(Debug, Clone)]
 pub struct GdnState {
     /// `S`, `[value_heads, key_dim, value_dim]`.
-    recurrent: Vec<f32>,
+    pub recurrent: Vec<f32>,
     /// The convolution's past inputs.
-    history: VecDeque<Vec<f32>>,
+    pub history: VecDeque<Vec<f32>>,
 }
 
 /// A `GatedDeltaNet`.
@@ -279,17 +279,17 @@ fn top_groups((scores, budget): (&[f32], usize)) -> Vec<usize> {
 #[derive(Debug, Clone, Default)]
 pub struct QsaState {
     /// Cached keys, `[tokens, kv_heads, head_dim]`.
-    keys: Vec<f32>,
+    pub keys: Vec<f32>,
     /// Cached values, `[tokens, kv_heads, head_dim]`.
-    values: Vec<f32>,
+    pub values: Vec<f32>,
     /// Tokens seen.
-    count: usize,
+    pub count: usize,
     /// Compressed indexer keys, `[groups, indexer_dim]`.
-    compressed: Vec<f32>,
+    pub compressed: Vec<f32>,
     /// Raw indexer keys of the incomplete group.
-    pending: Vec<f32>,
+    pub pending: Vec<f32>,
     /// The first pending token's rotation.
-    pending_rotation: Option<Rotation>,
+    pub pending_rotation: Option<Rotation>,
 }
 
 /// A QSA `Attention` block with its indexer.
