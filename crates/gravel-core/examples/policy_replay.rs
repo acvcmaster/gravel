@@ -29,13 +29,41 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
 
-/// Copy limits compared.
-const LIMITS: [usize; 5] = [8, 16, 32, 64, 128];
 /// Tokens of a text that count as its start, when most experts are used for the first time.
 const START: usize = 256;
 
-/// A card: its name, its slots and the copies its link lands per window of 8 ms.
-const CARDS: [(&str, usize, usize); 2] = [("5070", 3400, 114), ("5060 Ti", 6000, 31)];
+/// A card.
+#[derive(Clone, Copy)]
+struct Card {
+    /// Its name.
+    name: &'static str,
+    /// Its slots.
+    slots: usize,
+    /// The copies its link lands per window of 8 ms.
+    link: usize,
+    /// The copy limits compared.
+    limits: [usize; 4],
+    /// The limit used when placements are compared.
+    usual_limit: usize,
+}
+
+/// The two cards, each as the only one.
+const CARDS: [Card; 2] = [
+    Card {
+        name: "5070",
+        slots: 3400,
+        link: 114,
+        limits: [32, 64, 96, 128],
+        usual_limit: 64,
+    },
+    Card {
+        name: "5060 Ti",
+        slots: 6000,
+        link: 31,
+        limits: [16, 24, 32, 64],
+        usual_limit: 32,
+    },
+];
 
 /// Writes one line to stdout.
 macro_rules! say {
@@ -197,11 +225,11 @@ fn compare_policies(texts: &[Vec<Token>]) {
     let decayed = |half_life| Policy::Decayed { half_life };
     let policies = [
         ("lru", Policy::Lru),
+        ("decayed 16", decayed(16.0)),
+        ("decayed 32", decayed(32.0)),
         ("decayed 64", decayed(64.0)),
         ("decayed 128", decayed(128.0)),
         ("decayed 256", decayed(256.0)),
-        ("decayed 512", decayed(512.0)),
-        ("decayed 1024", decayed(1024.0)),
         (
             "mixed 16+256 w0.25",
             Policy::Mixed {
@@ -212,22 +240,28 @@ fn compare_policies(texts: &[Vec<Token>]) {
         ),
     ];
     let order = ExpertId::interleaved();
-    for ((name, slots, link), rows, limit) in CARDS.into_iter().flat_map(|card| {
-        [1, 8]
-            .into_iter()
-            .flat_map(move |rows| LIMITS.map(|limit| (card, rows, limit)))
-    }) {
-        say!("-- {name}: {slots} slots, {link} copies land per window, {rows} rows, limit {limit}");
-        for (policy_name, policy) in policies {
-            let setting = Setting {
-                slots,
-                link,
-                rows,
-                limit,
-                policy,
-                order: &order,
-            };
-            say!("{policy_name:<20}{}", describe(replay((texts, setting))));
+    for (card, rows) in CARDS
+        .iter()
+        .flat_map(|card| [1, 8].map(|rows| (card, rows)))
+    {
+        for limit in card.limits {
+            let Card {
+                name, slots, link, ..
+            } = *card;
+            say!(
+                "-- {name}: {slots} slots, {link} copies land per window, {rows} rows, limit {limit}"
+            );
+            for (policy_name, policy) in policies {
+                let setting = Setting {
+                    slots,
+                    link,
+                    rows,
+                    limit,
+                    policy,
+                    order: &order,
+                };
+                say!("{policy_name:<20}{}", describe(replay((texts, setting))));
+            }
         }
     }
 }
@@ -240,11 +274,17 @@ fn compare_placements((texts, learning): (&[Vec<Token>], &[Vec<Token>])) {
         // Not possible in practice: it shows the most that a static placement could give.
         ("learned on the test", learned_order(texts)),
     ];
-    for ((name, slots, link), rows, limit) in CARDS.into_iter().flat_map(|card| {
-        [1, 8]
-            .into_iter()
-            .flat_map(move |rows| [32, 64].map(|limit| (card, rows, limit)))
-    }) {
+    for (card, rows) in CARDS
+        .iter()
+        .flat_map(|card| [1, 8].map(|rows| (card, rows)))
+    {
+        let Card {
+            name,
+            slots,
+            link,
+            usual_limit: limit,
+            ..
+        } = *card;
         say!("-- {name}: {slots} slots, {link} copies land per window, {rows} rows, limit {limit}");
         for (order_name, order) in &orders {
             let setting = Setting {
