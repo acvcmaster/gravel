@@ -18,7 +18,7 @@ The repository starts empty. AGENTS.md comes first.
 | Other v1 features | Continuous batching, images, tool calling |
 | Later | Video (interfaces reserved), full-fit mode |
 | APIs | OpenAI, Anthropic, Prometheus `/metrics`, detailed console metrics |
-| Reasoning effort | **`xhigh` by default** when a request doesn't set one, on both APIs. A request's own value always wins. This is our choice: the official encoder defaults to `high`. |
+| Reasoning effort | `high` by default when a request doesn't set one, matching the official encoder. A request's own value always wins. |
 | `unsafe` | Forbidden except in `gravel-sys` and `gravel-cpu`, with a `// SAFETY:` comment on every block |
 | Licence | **MIT**. No personal name: the notice reads `Copyright (c) 2026 The Gravel Engine contributors`. |
 | Toolchain | Pinned to the latest stable, **Rust 1.100.1** |
