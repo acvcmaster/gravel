@@ -13,8 +13,9 @@
 /// Groups from which collecting candidates pays off. With 8 rows it took the 5070 from 16 to 12.5 us at
 /// 16,384 groups and from 31 to 21 us at 65,536. At 2,048 it would only add a pass.
 #define SELECT_LONG 8192u
-/// One in this many words is sampled to find them.
-#define SELECT_SAMPLE 16u
+/// One in this many words is sampled to find them. Odd, so that a text that repeats every power of 2
+/// tokens is not sampled at the same places each time.
+#define SELECT_SAMPLE 17u
 /// Bins of one histogram pass.
 #define SELECT_BINS (1u << SELECT_BITS)
 
