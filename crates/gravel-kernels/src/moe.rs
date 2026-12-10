@@ -1,8 +1,33 @@
 //! The kernels of the expert block. See `docs/spec/decode-contract.md`.
+//!
+//! A layer is five launches on grids fixed at load: route, plan, gate+up, down and combine. The plan
+//! groups the window's selections by expert on the device and posts the misses to the layer's
+//! [`mailbox`], the two expert kernels run every resident expert and the shared expert together, and
+//! the combine waits for the host only for rows with misses. Nothing is read back, so a window can be
+//! captured as a graph.
+//!
+//! # Rounding
+//!
+//! Router logits and weights, the gated hidden value, the shared expert's switch and the block output
+//! are rounded to BF16 where the reference rounds them. Differences from the table in
+//! `docs/spec/text-decoder.md`: an expert's output, its product with the router weight and the sums
+//! stay FP32 until the one rounding of the block output, as the contract asks.
 
 pub mod mailbox;
 
 use crate::expert::TILED_STEP_BYTES;
+use crate::params::moe::{MoeJob, MoeParams, MoePlan, MoeRun, MoeTileParams};
+use crate::params::{EXPERT_HIDDEN, EXPERT_INPUT};
+use crate::{KernelError, Result};
+use gravel_sys::cuda::{
+    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream,
+};
+use mailbox::MailboxLayout;
+
+/// The kernels of the expert block.
+const MOE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe.cubin"));
+/// The slot kernels.
+const MOE_SLOTS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_slots.cubin"));
 
 /// Bytes of one tile-major matrix of an expert.
 pub const MATRIX_BYTES: usize = 4096 * TILED_STEP_BYTES;
@@ -13,10 +38,471 @@ pub const SLOT_SCALARS: usize = 3 * MATRIX_BYTES;
 pub const SLOT_STRIDE: usize = 433 * 4096;
 /// The residency table's value for an expert without a slot.
 pub const NOT_RESIDENT: u32 = u32::MAX;
+/// Rows a window may have.
+pub const MAX_ROWS: usize = 1024;
+/// Routed experts in a layer.
+const EXPERTS: usize = 256;
+/// Routed experts selected per row.
+const PER_ROW: usize = 8;
+/// Units of one job, as in `kernels/moe.cuh`.
+const JOB_UNITS: u32 = 32;
+/// Blocks of an expert kernel per SM: what fits at 128 threads each, so every block can be resident.
+const BLOCKS_PER_SM: u32 = 16;
+
+/// One layer's dense weights as the checkpoint has them: little-endian BF16, row-major.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeWeights<'a> {
+    /// `gate.weight`, `[256, 2048]`.
+    pub router: &'a [u8],
+    /// `shared_expert.gate_proj.weight`, `[512, 2048]`.
+    pub shared_gate: &'a [u8],
+    /// `shared_expert.up_proj.weight`, `[512, 2048]`.
+    pub shared_up: &'a [u8],
+    /// `shared_expert.down_proj.weight`, `[2048, 512]`.
+    pub shared_down: &'a [u8],
+    /// `shared_expert_gate.weight`, `[1, 2048]`.
+    pub shared_switch: &'a [u8],
+}
+
+/// Rewrites a row-major BF16 matrix into the tile-major layout of the shared expert: for each tile of
+/// 16 rows and step of 16 columns, 16 contiguous bytes for each of the 32 threads of a warp.
+#[must_use]
+pub fn tile_bf16((weights, cols): (&[u8], usize)) -> Vec<u8> {
+    let steps = cols / 16;
+    let row_bytes = cols * 2;
+    let mut out = vec![0u8; weights.len()];
+    for (index, share) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let (thread, step, tile) = (index % 32, index / 32 % steps, index / 32 / steps);
+        let row = tile * 16 + thread / 4 * 2;
+        let column = step * 32 + thread % 4 * 8;
+        let low = &weights[row * row_bytes + column..][..8];
+        let high = &weights[(row + 1) * row_bytes + column..][..8];
+        share[..4].copy_from_slice(&low[..4]);
+        share[4..8].copy_from_slice(&high[..4]);
+        share[8..12].copy_from_slice(&low[4..]);
+        share[12..].copy_from_slice(&high[4..]);
+    }
+
+    out
+}
+
+/// One layer's dense weights on the card.
+#[derive(Debug)]
+pub struct MoeLayer {
+    /// Router, shared gate, up, down and switch, in this order.
+    buffer: DeviceBuffer,
+    /// The layer's index.
+    layer: u32,
+}
+
+impl MoeLayer {
+    /// Uploads a layer's weights.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a tensor has the wrong size, or the card has no room.
+    pub fn upload((context, layer, weights): (&Context, u32, &MoeWeights<'_>)) -> Result<Self> {
+        let router_bytes = EXPERTS * EXPERT_INPUT * 2;
+        let matrix_bytes = EXPERT_HIDDEN * EXPERT_INPUT * 2;
+        let sizes = [
+            (weights.router.len(), router_bytes),
+            (weights.shared_gate.len(), matrix_bytes),
+            (weights.shared_up.len(), matrix_bytes),
+            (weights.shared_down.len(), matrix_bytes),
+            (weights.shared_switch.len(), EXPERT_INPUT * 2),
+        ];
+        if let Some((actual, expected)) = sizes.iter().find(|(actual, expected)| actual != expected)
+        {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("a dense tensor has {actual} B instead of {expected} B"),
+            });
+        }
+
+        let buffer = context.alloc(sizes.iter().map(|(_, expected)| expected).sum())?;
+        buffer.write((0, weights.router))?;
+        let gate = tile_bf16((weights.shared_gate, EXPERT_INPUT));
+        buffer.write((router_bytes, gate.as_slice()))?;
+        let up = tile_bf16((weights.shared_up, EXPERT_INPUT));
+        buffer.write((router_bytes + matrix_bytes, up.as_slice()))?;
+        let down = tile_bf16((weights.shared_down, EXPERT_HIDDEN));
+        buffer.write((router_bytes + 2 * matrix_bytes, down.as_slice()))?;
+        buffer.write((router_bytes + 3 * matrix_bytes, weights.shared_switch))?;
+        Ok(Self { buffer, layer })
+    }
+}
+
+/// The device memory a window's expert blocks share. Layers run one after the other, so one is enough.
+#[derive(Debug)]
+pub struct MoeScratch {
+    /// Every array, one after the other.
+    buffer: DeviceBuffer,
+    /// Rows it has room for.
+    rows: usize,
+}
+
+impl MoeScratch {
+    /// The size of each array for a number of rows, in the order of [`Self::addresses`].
+    fn sizes(rows: usize) -> [usize; 10] {
+        [
+            rows * PER_ROW * 2,
+            rows * PER_ROW * 4,
+            rows * 4,
+            size_of::<MoePlan>(),
+            (rows * PER_ROW) * size_of::<MoeJob>(),
+            rows * PER_ROW * size_of::<MoeRun>(),
+            rows * PER_ROW * EXPERT_HIDDEN * 2,
+            rows * PER_ROW * EXPERT_INPUT * 4,
+            rows * EXPERT_HIDDEN * 2,
+            rows * EXPERT_INPUT * 4,
+        ]
+    }
+
+    /// Allocates scratch for windows of up to `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rows` is 0 or above [`MAX_ROWS`], or the card has no room.
+    pub fn new(context: &Context, rows: usize) -> Result<Self> {
+        if rows == 0 || rows > MAX_ROWS {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("{rows} rows is not between 1 and {MAX_ROWS}"),
+            });
+        }
+
+        let bytes = Self::sizes(rows)
+            .iter()
+            .map(|size| size.next_multiple_of(128))
+            .sum();
+        Ok(Self {
+            buffer: context.alloc(bytes)?,
+            rows,
+        })
+    }
+
+    /// Copies the router weights of the last window, `[rows, 8]` in ascending expert order, for checks
+    /// and metrics.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `out` is longer than the scratch's rows.
+    pub fn read_weights(&self, out: &mut [f32]) -> Result<()> {
+        if out.len() > self.rows * PER_ROW {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!(
+                    "{} weights are more than {} rows have",
+                    out.len(),
+                    self.rows
+                ),
+            });
+        }
+
+        let offset = self.addresses()[1] - self.buffer.ptr().0;
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        Ok(self.buffer.read((offset, out))?)
+    }
+
+    /// Copies the hidden values of the last window, for checks. Entry `i` of the runs describes row `i`
+    /// of `hidden`; runs past those of this card are stale.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a copy fails.
+    pub fn read_trace(&self) -> Result<MoeTrace> {
+        let base = self.buffer.ptr().0;
+        let offsets = self
+            .addresses()
+            .map(|at| usize::try_from(at - base).unwrap_or(usize::MAX));
+        let runs = self.rows * PER_ROW;
+        let mut words = vec![0u32; runs * size_of::<MoeRun>() / 4];
+        let mut hidden = vec![0u16; runs * EXPERT_HIDDEN];
+        let mut shared_hidden = vec![0u16; self.rows * EXPERT_HIDDEN];
+        self.buffer.read((offsets[5], words.as_mut_slice()))?;
+        self.buffer.read((offsets[6], hidden.as_mut_slice()))?;
+        self.buffer
+            .read((offsets[8], shared_hidden.as_mut_slice()))?;
+        Ok(MoeTrace {
+            runs: words
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|[row, rank, weight, _]| (*row, *rank, f32::from_bits(*weight)))
+                .collect(),
+            hidden,
+            shared_hidden,
+        })
+    }
+
+    /// Returns the address of each array.
+    fn addresses(&self) -> [u64; 10] {
+        let mut next = self.buffer.ptr().0;
+        Self::sizes(self.rows).map(|size| {
+            let at = next;
+            next += size.next_multiple_of(128) as u64;
+            at
+        })
+    }
+}
+
+/// Intermediate values of the last window.
+#[derive(Clone, Debug)]
+pub struct MoeTrace {
+    /// `(row, rank, weight)` of each evaluation on this card.
+    pub runs: Vec<(u32, u32, f32)>,
+    /// The gated hidden values of each evaluation, BF16 `[runs, 512]`.
+    pub hidden: Vec<u16>,
+    /// The shared expert's, BF16 `[rows, 512]`.
+    pub shared_hidden: Vec<u16>,
+}
+
+/// The expert slots and the tables the host changes between windows.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeTier<'a> {
+    /// The slots, [`SLOT_STRIDE`] bytes each.
+    pub slots: &'a DeviceBuffer,
+    /// The residency table, `u32 [layers, 256]`.
+    pub residency: &'a DeviceBuffer,
+    /// The window number, one `u32`, never 0.
+    pub window: &'a DeviceBuffer,
+    /// This device's address of the mailbox region.
+    pub mailboxes: DevicePtr,
+    /// The mailbox layout.
+    pub layout: MailboxLayout,
+    /// Longest wait for the host, in nanoseconds.
+    pub timeout_ns: u64,
+}
+
+/// What a window passes through the block.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeWindow {
+    /// Block input, BF16 `[rows, 2048]`.
+    pub x: DevicePtr,
+    /// Block output, BF16 `[rows, 2048]`.
+    pub y: DevicePtr,
+    /// Mapped host memory for the chosen experts, `u16 [rows, 8]`, or null.
+    pub report: DevicePtr,
+    /// Where to copy this card's partial sum, FP32 `[rows, 2048]`, or null.
+    pub partial: DevicePtr,
+    /// Rows, at least 1.
+    pub rows: u32,
+}
+
+/// One launch of the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Picks each row's experts and their weights.
+    Route,
+    /// Groups them by expert and posts the misses.
+    Plan,
+    /// Gate, up and the gated unit of every resident expert and the shared expert.
+    GateUp,
+    /// Down of the same.
+    Down,
+    /// Waits for the host if it has to, adds everything up and rounds.
+    Combine,
+}
+
+impl Stage {
+    /// Every stage, in order.
+    pub const ALL: [Self; 5] = [
+        Self::Route,
+        Self::Plan,
+        Self::GateUp,
+        Self::Down,
+        Self::Combine,
+    ];
+}
+
+/// The expert block's kernels, loaded on one context.
+#[derive(Clone, Debug)]
+pub struct MoeKernels {
+    /// `moe_route`.
+    route: Function,
+    /// `moe_plan`.
+    plan: Function,
+    /// `moe_gate_up`.
+    gate_up: Function,
+    /// `moe_down`.
+    down: Function,
+    /// `moe_combine`.
+    combine: Function,
+    /// `moe_tile_expert`.
+    tile: Function,
+    /// Most blocks of an expert kernel.
+    blocks: u32,
+}
+
+impl MoeKernels {
+    /// Loads the kernels.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver rejects an image.
+    pub fn load(context: &Context) -> Result<Self> {
+        let moe = Module::load(context, MOE_IMAGE)?;
+        let slots = Module::load(context, MOE_SLOTS_IMAGE)?;
+        Ok(Self {
+            route: moe.function("moe_route")?,
+            plan: moe.function("moe_plan")?,
+            gate_up: moe.function("moe_gate_up")?,
+            down: moe.function("moe_down")?,
+            combine: moe.function("moe_combine")?,
+            tile: slots.function("moe_tile_expert")?,
+            blocks: context.device().sm_count()?.max(1) * BLOCKS_PER_SM,
+        })
+    }
+
+    /// Returns every kernel with the size of its Rust parameter struct.
+    #[must_use]
+    pub fn param_sizes(&self) -> Vec<(&Function, usize)> {
+        let block = size_of::<MoeParams>();
+        vec![
+            (&self.route, block),
+            (&self.plan, block),
+            (&self.gate_up, block),
+            (&self.down, block),
+            (&self.combine, block),
+            (&self.tile, size_of::<MoeTileParams>()),
+        ]
+    }
+
+    /// Builds the parameters of one layer for windows of one size. They stay valid for as long as the
+    /// buffers do, so they can be built once.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window has no rows or more than the scratch or the mailboxes have room for.
+    pub fn params(
+        (layer, scratch, tier, window): (&MoeLayer, &MoeScratch, &MoeTier<'_>, &MoeWindow),
+    ) -> Result<MoeParams> {
+        let capacity = scratch.rows.min(tier.layout.rows());
+        if window.rows == 0 || window.rows as usize > capacity {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("{} rows is not between 1 and {capacity}", window.rows),
+            });
+        }
+
+        let index = layer.layer as usize;
+        let residency = (index * EXPERTS * 4, EXPERTS * 4);
+        if residency.0 + residency.1 > tier.residency.len() {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("the residency table has no row for layer {index}"),
+            });
+        }
+
+        let slot_count = tier.slots.len() / SLOT_STRIDE;
+        let dense = layer.buffer.ptr();
+        let router_bytes = EXPERTS * EXPERT_INPUT * 2;
+        let matrix_bytes = EXPERT_HIDDEN * EXPERT_INPUT * 2;
+        let [
+            experts,
+            weights,
+            resident,
+            plan,
+            jobs,
+            runs,
+            hidden,
+            outputs,
+            shared_hidden,
+            shared_output,
+        ] = scratch.addresses();
+        Ok(MoeParams {
+            x: window.x.0,
+            y: window.y.0,
+            router: dense.0,
+            shared_gate_weights: dense.offset(router_bytes).0,
+            shared_up_weights: dense.offset(router_bytes + matrix_bytes).0,
+            shared_down_weights: dense.offset(router_bytes + 2 * matrix_bytes).0,
+            shared_switch: dense.offset(router_bytes + 3 * matrix_bytes).0,
+            slots: tier.slots.ptr().0,
+            residency: tier.residency.ptr().offset(residency.0).0,
+            window: tier.window.ptr().0,
+            report: window.report.0,
+            partial: window.partial.0,
+            experts,
+            weights,
+            resident,
+            plan,
+            jobs,
+            runs,
+            hidden,
+            outputs,
+            shared_hidden,
+            shared_output,
+            mailbox: tier.layout.addresses((tier.mailboxes, index)),
+            timeout_ns: tier.timeout_ns,
+            rows: window.rows,
+            layer: layer.layer,
+            slot_count: u32::try_from(slot_count).map_err(|_| CudaError::TooLarge(slot_count))?,
+            reserved: 0,
+        })
+    }
+
+    /// Queues the whole block: route, plan, gate+up, down, combine.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses a launch. A host that does not answer is not an error here: see
+    /// [`mailbox::Mailbox::fault`].
+    pub fn forward(&self, (stream, params): (&Stream, &MoeParams)) -> Result<()> {
+        Stage::ALL
+            .into_iter()
+            .try_for_each(|stage| self.stage((stream, params, stage)))
+    }
+
+    /// Queues one stage of the block, for measuring them apart.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn stage(&self, (stream, params, stage): (&Stream, &MoeParams, Stage)) -> Result<()> {
+        let rows = params.rows;
+        let (function, threads, blocks) = match stage {
+            Stage::Route => (&self.route, 512, rows.div_ceil(8)),
+            Stage::Plan => (&self.plan, 256, 1),
+            Stage::GateUp => (&self.gate_up, 128, self.expert_blocks(rows)),
+            Stage::Down => (&self.down, 128, self.expert_blocks(rows)),
+            Stage::Combine => (&self.combine, 256, rows),
+        };
+        let dims = Dims {
+            blocks,
+            threads,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((function, dims, params))?)
+    }
+
+    /// The grid of an expert kernel: enough for every unit the window could have, but no more than fit
+    /// on the card at once.
+    fn expert_blocks(&self, rows: u32) -> u32 {
+        (rows * 8 + rows.div_ceil(8))
+            .saturating_mul(JOB_UNITS)
+            .min(self.blocks)
+    }
+
+    /// Queues rearranging an expert from the pack's payload, in device memory, into a slot.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn tile_expert(&self, (stream, params): (&Stream, &MoeTileParams)) -> Result<()> {
+        // 12,288 steps of 36 words in 288 threads, and one more block for the scalars.
+        let dims = Dims {
+            blocks: 1537,
+            threads: 288,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((&self.tile, dims, params))?)
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT_SCALARS, SLOT_STRIDE};
+    use super::{SLOT_SCALARS, SLOT_STRIDE, tile_bf16};
     use gravel_model::pack;
 
     mod slot_layout {
@@ -27,6 +513,26 @@ mod tests {
             assert_eq!(SLOT_STRIDE, pack::EXPERT_STRIDE);
             assert_eq!(SLOT_SCALARS, pack::EXPERT_PAYLOAD_BYTES);
             assert_eq!(SLOT_SCALARS, pack::Projection::Gate.scalars_offset());
+        }
+    }
+
+    mod tile_bf16_layout {
+        use super::tile_bf16;
+
+        #[test]
+        fn places_each_value_where_the_kernel_reads_it() {
+            let cols = 64;
+            let weights: Vec<u8> = (0..32u16 * 64).flat_map(u16::to_le_bytes).collect();
+            let tiled = tile_bf16((&weights, cols));
+            let value = |at: usize| u16::from_le_bytes([tiled[at], tiled[at + 1]]);
+            // Tile 1, step 2, thread 6: group 1, x 2, so rows 18 and 19 from column 40.
+            let at = ((4 + 2) * 32 + 6) * 16;
+            assert_eq!([value(at), value(at + 2)], [18 * 64 + 40, 18 * 64 + 41]);
+            assert_eq!([value(at + 4), value(at + 6)], [19 * 64 + 40, 19 * 64 + 41]);
+            assert_eq!(
+                [value(at + 8), value(at + 12)],
+                [18 * 64 + 42, 19 * 64 + 42]
+            );
         }
     }
 }

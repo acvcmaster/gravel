@@ -91,6 +91,12 @@ impl MailboxLayout {
         Self { rows }
     }
 
+    /// Returns the window rows a mailbox has room for.
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.rows
+    }
+
     /// Returns the offset of the inputs.
     #[must_use]
     pub const fn inputs(self) -> usize {
