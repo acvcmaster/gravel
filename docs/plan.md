@@ -18,6 +18,7 @@ The repository starts empty. AGENTS.md comes first.
 | Other v1 features | Continuous batching, images, tool calling |
 | Later | Video (interfaces reserved), full-fit mode |
 | APIs | OpenAI, Anthropic, Prometheus `/metrics`, detailed console metrics |
+| Command line | `gravel chat` (interactive TUI) and `gravel complete` (one request from parameters or stdin, no TUI) |
 | Reasoning effort | `high` by default when a request doesn't set one, matching the official encoder. A request's own value always wins. |
 | `unsafe` | Forbidden except in `gravel-sys` and `gravel-cpu`, with a `// SAFETY:` comment on every block |
 | Licence | **MIT**. No personal name: the notice reads `Copyright (c) 2026 The Gravel Engine contributors`. |
@@ -175,6 +176,12 @@ We write our own code. Several Basalt kernels derive from Apache-2.0 projects (I
 
 Always-on counters must cost under 1%, measured with metrics on and off. Per-layer GPU timing changes the timing it measures, so it runs only under `--profile`.
 
+## Command line
+
+- **`gravel chat`:** a terminal UI for multi-turn chat, with streamed text, collapsible reasoning, token and speed figures, and cancel.
+- **`gravel complete`:** one request, for scripts. The prompt comes from an argument or stdin, the answer goes to stdout and everything else to stderr. It never opens a TUI.
+- **Two sources, one code path:** both commands use the `Backend` trait. `--url` attaches to a running `gravel serve`, which matters because a server already holds the VRAM. Without it they load the engine in-process, once M3 provides one. Until then that form is refused with a clear message.
+
 ## Milestones
 
 Each one has a gate that must pass before the next begins.
@@ -186,7 +193,7 @@ Each one has a gate that must pass before the next begins.
 | **M2** | `gravel-sys`, kernel build, `gravel-metrics`, FP4 and E2M1 primitives | Each kernel matches the CPU reference on both cards; microbenchmarks recorded |
 | **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps. QSA kernel with FlashAttention as a measured option (see below) | Top-1 and KLD against the reference; tok/s compared with Basalt on this machine in A-B-B-A runs; FlashAttention measured and kept or dropped on the evidence |
 | **M4** | Fast prompt path, FP4 crossover measurement, checkpoints and prefix reuse | Prefix-reuse output is bitwise equal to a cold run; prompt speed recorded |
-| **M5** | Tokenizer, chat protocol, OpenAI and Anthropic endpoints with streaming and tools, `/metrics`, console | Official OpenAI and Anthropic SDKs work end to end, including tool calls and client disconnect |
+| **M5** | Tokenizer, chat protocol, OpenAI and Anthropic endpoints with streaming and tools, `/metrics`, console, `gravel chat` and `gravel complete` | Official OpenAI and Anthropic SDKs work end to end, including tool calls and client disconnect |
 | **M6** | DFlash 2 (first read its exact forward pass in SGLang), MTP, window policy | Greedy output bitwise identical with drafting on or off; distribution test passes; acceptance near RadixArk's figures on comparable prompts |
 | **M7** | Continuous batching | Greedy batch output equals solo output when placement is frozen; temperature above 0 clean across slots; load test up to the slot limit |
 | **M8** | Peer mode, in both card orders, `--peer-alloc`, RAM spillover, allocation sweep | Each peer expert's rows match the main card's bitwise; greedy output identical with placement frozen; compared with offload mode on the same main card; **all four performance targets measured and reported** |
