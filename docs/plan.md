@@ -225,6 +225,15 @@ The real model is sensitive to harmless rounding: one softmax rounding fix moved
 - **It does not replace per-operation checks.** Noise can hide a small bug in a whole run, so each kernel is still compared with the reference on identical inputs, allowing one BF16 step next to a midpoint.
 - **It is not a quality measure.** It says how far apart two correct runs can be, not how close NVFP4 is to the BF16 model.
 
+### Expert execution in M3
+
+From `docs/spec/kernel-measurements.md`, in order of measured benefit:
+
+1. **One launch per layer for all its experts.** One launch per expert tops out at about 150 tok/s on experts alone (calculated), below every decode target. Grouping 16 gives 4.9x on the 5070 and 2.9x on the 5060 Ti.
+2. **Tile-major weights in VRAM**, a further 1.5x and 2.0x. The pack stays as it is. Measure what rearranging costs at load and during swaps.
+3. **Decode in windows.** 8 tokens cost 2.0–2.7x the expert time of 1 (calculated).
+4. **Swaps must adapt quickly.** Expert heat learned from one text gave only a 21–35% hit rate on the other, while LRU gave 91–95%. Both come from 64-token traces, too short to size tiers, so trace longer texts first.
+
 ### FlashAttention in the QSA kernel (M3 option)
 
 Build the QSA kernel with a plain attention baseline first, then a FlashAttention-style tiled version, and keep whichever the measurements support. AGENTS.md's single-target approach means only one survives.
@@ -290,7 +299,7 @@ Benchmarks record the commit, power limit, clocks, context size and prompts, and
 
 ## Known risks
 
-- **Peer mode cost is mostly latency, not bandwidth.** Peer experts run on the peer card and read their weights from its own memory; those weights never cross PCIe. Each layer sends the peer one 2048-value input row per token plus the routing weights, and gets back one locally summed partial output row. That is about 12 KB per layer, or about 480 KB per token, about 70 µs at the 5060 Ti's 7 GB/s (calculated). The 40 per-layer round trips matter more: measured doorbells are 2.6–3.9 µs idle and about 25 µs while copies run, so about 0.1–1 ms per window. Batching tokens per window limits this, and M8 may still not beat offload.
+- **Peer mode cost is mostly latency, not bandwidth.** Peer experts run on the peer card and read weights from its own memory. A layer sends one 4 KB input row per token and gets back one summed row of up to 8 KB. Measured with both cards busy, that round trip through mapped memory takes 10–11 µs for 1 token and 39–49 µs for 8, so 40 layers add up to 1.55–1.97 ms per 8-token window. Part of it overlaps with the main card's own experts. M8 may still not beat offload.
 - **The CPU tier is small.** Measured with other jobs running: one cold expert takes 36–51 µs on 8 P-cores and system RAM bandwidth (39–50 GB/s) is the limit, so more threads don't help. At 3 ms per token, or 75 µs per layer, that is 1 to 2 cold experts of the 8 each layer needs. Tokens that share an expert are cheap (8 tokens on one expert took 75–120 µs), so offload mode depends on hit rate and on window batching. Not yet confirmed on an idle machine or with GPU copies competing for RAM.
 - **N-gram reads cost more than one layer.** A 16-page batch, one token, takes 170–184 µs at p50 and up to 455 µs at p99.9 through io_uring. A window of 8 tokens needs up to 128 pages, and only the embedding and layer 0 hide the wait, so the row cache and early reads for drafted tokens matter.
 - **Dense BF16 speed:** keeping the checkpoint's BF16 dense weights may be slower than Basalt's int8 rows. M3 will show the difference.
