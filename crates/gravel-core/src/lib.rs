@@ -1,3 +1,5 @@
 //! Sessions, decode and prompt pipelines, expert tiers, drafters, sampling, and slots.
 
 #![forbid(unsafe_code)]
+
+pub mod response;

@@ -8,6 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gravel-server.workspace = true
+gravel-tokenizer.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gravel-metrics.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

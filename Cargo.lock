@@ -21,6 +21,13 @@ version = "0.1.0"
 [[package]]
 name = "gravel-core"
 version = "0.1.0"
+dependencies = [
+ "gravel-metrics",
+ "gravel-server",
+ "gravel-tokenizer",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "gravel-cpu"
