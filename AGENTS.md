@@ -22,6 +22,9 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   context size, prompts and run-to-run spread. Sanity-check every number and flag odd ones with the suspected cause. Never
   claim a target is met without such a run.
 - **Do not copy tuning constants from Basalt on faith.** Measure them here.
+- **Speed-critical threads run on P-cores only, and never on physical core 0.** The OS puts its own work on core 0, and the
+  E-cores are slower. That covers the window thread, the expert pool and the swap thread. The choice is made in one place,
+  `gravel_cpu::topology`, from the detected topology and not from fixed CPU numbers.
 - **Never silently adjust what the user configured.** A setting that cannot be honoured, such as a `--peer-alloc` share
   that does not fit its card, is refused at startup with the numbers.
 
