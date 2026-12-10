@@ -17,15 +17,23 @@ const HELP_TEMPLATE: &str = "\
 
 {all-args}{after-help}";
 
-/// An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
-///
-/// Gravel runs the NVFP4 checkpoint and nothing else, so every kernel is written for its exact shape.
-/// The model doesn't have to fit in one card: the most used experts stay in VRAM, the others go to
-/// a second card or to system RAM, and the n-gram table is read from the SSD.
+/// The header's text, in the short and the long help alike. clap does not wrap here, so the lines
+/// are broken by hand.
+const DESCRIPTION: &str = "\
+An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
+
+Gravel runs the NVFP4 checkpoint and nothing else, so every kernel is written
+for its exact shape. The model doesn't have to fit in one card: the most used
+experts stay in VRAM, the others go to a second card or to system RAM, and the
+n-gram table is read from the SSD.";
+
+/// The command line.
 #[derive(Debug, Parser)]
 #[command(
     name = "gravel",
     version,
+    about = DESCRIPTION,
+    long_about = DESCRIPTION,
     arg_required_else_help = true,
     before_help = GRAVEL_BLOCK,
     help_template = HELP_TEMPLATE
@@ -319,7 +327,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("no {text}: {help}"))
                 };
                 assert!(help.starts_with("gravel "), "{help}");
-                assert!(at("Qwen4-35B-A3B") < at(first), "{help}");
+                assert!(at(DESCRIPTION) < at(first), "{help}");
                 assert!(at(first) < at("Usage:"), "{help}");
             }
         }
@@ -341,6 +349,7 @@ mod tests {
         fn is_plain_ascii_that_fits_a_narrow_terminal() {
             assert!(GRAVEL_BLOCK.is_ascii());
             assert!(GRAVEL_BLOCK.lines().all(|line| line.len() <= 40));
+            assert!(DESCRIPTION.lines().all(|line| line.len() <= 80));
         }
     }
 
