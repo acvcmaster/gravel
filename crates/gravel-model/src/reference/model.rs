@@ -6,7 +6,7 @@ use super::math::{Rope, Rotation};
 use super::moe::Moe;
 use super::ple::{Ple, PleState};
 use super::weights::TEXT_PREFIX;
-use super::{Error, Matrix, Shape, Weights};
+use super::{Error, Matrix, Shape, Variation, Weights};
 
 /// A layer's attention block.
 #[derive(Debug)]
@@ -102,6 +102,8 @@ pub struct ReferenceModel {
     head: Matrix,
     /// The rotary embedding.
     rope: Rope,
+    /// The harmless changes to apply; none by default.
+    variation: Variation,
 }
 
 impl std::fmt::Debug for ReferenceModel {
@@ -140,7 +142,13 @@ impl ReferenceModel {
             head,
             rope,
             shape,
+            variation: Variation::default(),
         })
+    }
+
+    /// Applies harmless changes to every later step; see [`Variation`].
+    pub fn set_variation(&mut self, variation: Variation) {
+        self.variation = variation;
     }
 
     /// The model's dimensions.
@@ -193,6 +201,7 @@ impl ReferenceModel {
             });
         }
 
+        let _guard = self.variation.enter();
         let mut embedded = vec![0.0; self.shape.hidden];
         self.weights.row((&self.embedding, index, &mut embedded))?;
         let mut streams = embedded.repeat(self.shape.streams);

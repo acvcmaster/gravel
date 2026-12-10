@@ -60,6 +60,13 @@ impl TestServer {
     pub fn count(&self, labels: (Api, Outcome)) -> u64 {
         self.metrics.requests.total.get(labels).get()
     }
+
+    /// Waits for a request counter to reach a value. The server counts a request after it has sent the
+    /// response, so a client can be here first.
+    pub fn expect_count(&self, (labels, expected): ((Api, Outcome), u64)) {
+        wait_for("the request count", || self.count(labels) >= expected);
+        assert_eq!(self.count(labels), expected);
+    }
 }
 
 /// Waits for a condition, failing after a few seconds.

@@ -212,7 +212,7 @@ fn an_oversized_content_length_is_refused_in_the_shape_of_the_api() {
     assert_eq!(response.head.status, 413);
     assert_eq!(response.head.header("connection"), Some("close"));
     assert_eq!(response.json()["error"]["type"], "invalid_request_error");
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::TooLarge)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::TooLarge), 1));
 
     let mut client = server.client();
     client.send(format!("POST {MESSAGES} HTTP/1.1\r\nContent-Length: 2000\r\n\r\n").as_bytes());
@@ -260,7 +260,7 @@ fn an_oversized_head_is_refused() {
     client.send(format!("GET /healthz HTTP/1.1\r\nX-Pad: {padding}").as_bytes());
     let response = client.read_response();
     assert_eq!(response.head.status, 431);
-    assert_eq!(server.count((Api::Other, Outcome::TooLarge)), 1);
+    server.expect_count(((Api::Other, Outcome::TooLarge), 1));
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn wrong_methods_and_paths_have_their_statuses() {
     let response = client.read_response();
     assert_eq!(response.head.status, 404);
     assert_eq!(response.json()["error"]["type"], "not_found_error");
-    assert_eq!(server.count((Api::Other, Outcome::Invalid)), 3);
+    server.expect_count(((Api::Other, Outcome::Invalid), 3));
 }
 
 /// A server that requires a key.
@@ -371,11 +371,8 @@ fn a_missing_or_wrong_key_gets_401_in_the_shape_of_the_api() {
         assert_eq!(response.json()["error"]["type"], "authentication_error");
     }
 
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Unauthorized)), 4);
-    assert_eq!(
-        server.count((Api::AnthropicMessages, Outcome::Unauthorized)),
-        4
-    );
+    server.expect_count(((Api::OpenAiChat, Outcome::Unauthorized), 4));
+    server.expect_count(((Api::AnthropicMessages, Outcome::Unauthorized), 4));
     assert!(server.mock.last_chat().is_none());
 }
 
@@ -432,7 +429,7 @@ fn over_the_connection_limit_gets_503() {
     let refused = second.read_response();
     assert_eq!(refused.head.status, 503);
     assert_eq!(refused.json()["error"]["type"], "server_error");
-    assert_eq!(server.count((Api::Other, Outcome::Overloaded)), 1);
+    server.expect_count(((Api::Other, Outcome::Overloaded), 1));
     drop(first);
     wait_for("the slot to free up", || {
         let mut client = server.client();
@@ -604,10 +601,10 @@ fn requests_count_by_api_and_outcome_with_tokens_and_latency() {
     );
     client.get("/v1/models");
     client.read_response();
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Ok)), 2);
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Invalid)), 1);
-    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Ok)), 1);
-    assert_eq!(server.count((Api::OpenAiModels, Outcome::Ok)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Ok), 2));
+    server.expect_count(((Api::OpenAiChat, Outcome::Invalid), 1));
+    server.expect_count(((Api::AnthropicMessages, Outcome::Ok), 1));
+    server.expect_count(((Api::OpenAiModels, Outcome::Ok), 1));
     let tokens = &server.metrics.requests.tokens;
     assert_eq!(tokens.get((Api::OpenAiChat, TokenKind::Prompt)).get(), 4);
     assert!(tokens.get((Api::OpenAiChat, TokenKind::Completion)).get() > 0);
@@ -636,7 +633,7 @@ fn a_stream_without_a_finish_reason_ends_with_an_error() {
     let frames = parse_sse(&response.text());
     let failure = frames.last().unwrap();
     assert_eq!(failure.json()["error"]["type"], "server_error");
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Error), 1));
     client.get("/healthz");
     assert_eq!(client.read_response().head.status, 200);
 }

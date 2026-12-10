@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use super::hyper::{load_matrix, load_norm, load_vector};
 use super::math::{
     DepthwiseConv, RmsNorm, Rotation, dot, float, inverse_rms, narrow, sigmoid, silu, softmax,
-    softplus,
+    softplus, weighted_rows,
 };
 use super::ple::load_conv;
-use super::{Error, Matrix, Precision, Shape, Weights};
+use super::variation::fingerprint;
+use super::{Error, Matrix, Precision, Shape, Variation, Weights};
 
 /// Scales a head to unit length: `x * rsqrt(sum(x²) + eps)`, in fp32.
 fn l2_normalize((head, epsilon): (&mut [f32], f32)) {
@@ -180,17 +181,11 @@ impl Gdn {
             *cell *= decay;
         }
 
-        let delta: Vec<f32> = (0..self.value_dim)
-            .map(|column| {
-                let memory: f64 = state
-                    .iter()
-                    .skip(column)
-                    .step_by(self.value_dim)
-                    .zip(key)
-                    .map(|(cell, component)| f64::from(*cell) * f64::from(*component))
-                    .sum();
-                (value[column] - narrow(memory)) * beta
-            })
+        let width = self.value_dim;
+        let delta: Vec<f32> = weighted_rows((state.chunks_exact(width), key, width))
+            .into_iter()
+            .zip(value)
+            .map(|(memory, target)| (target - narrow(memory)) * beta)
             .collect();
         state
             .chunks_exact_mut(self.value_dim)
@@ -200,17 +195,9 @@ impl Gdn {
                     .zip(&delta)
                     .for_each(|(cell, change)| *cell += component * change);
             });
-        (0..self.value_dim)
-            .map(|column| {
-                let read: f64 = state
-                    .iter()
-                    .skip(column)
-                    .step_by(self.value_dim)
-                    .zip(query)
-                    .map(|(cell, component)| f64::from(*cell) * f64::from(*component))
-                    .sum();
-                narrow(read)
-            })
+        weighted_rows((state.chunks_exact(width), query, width))
+            .into_iter()
+            .map(narrow)
             .collect()
     }
 
@@ -271,7 +258,12 @@ impl Gdn {
 fn top_groups((scores, budget): (&[f32], usize)) -> Vec<usize> {
     let mut ranked: Vec<usize> = (0..scores.len()).collect();
     ranked.sort_by(|left, right| scores[*right].total_cmp(&scores[*left]));
-    ranked.truncate(budget);
+    Variation::current().take_best((
+        &mut ranked,
+        budget,
+        fingerprint(scores),
+        |left: &usize, right: &usize| scores[*left].to_bits() == scores[*right].to_bits(),
+    ));
     ranked
 }
 
@@ -550,17 +542,10 @@ impl Qsa {
             .into_iter()
             .map(|weight| precision.round_exact(weight))
             .collect();
-        (0..dim)
-            .map(|index| {
-                let total: f64 = cells
-                    .iter()
-                    .zip(&weights)
-                    .map(|(cell, weight)| {
-                        f64::from(*weight) * f64::from(state.values[cell_range(*cell)][index])
-                    })
-                    .sum();
-                precision.round(narrow(total))
-            })
+        let values = cells.iter().map(|cell| &state.values[cell_range(*cell)]);
+        weighted_rows((values, &weights, dim))
+            .into_iter()
+            .map(|total| precision.round(narrow(total)))
             .collect()
     }
 }

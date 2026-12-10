@@ -2,6 +2,17 @@
 
 use std::collections::VecDeque;
 
+use super::Variation;
+
+/// Threads used for one large matrix, and for the experts of one token.
+pub(crate) const THREADS: usize = 8;
+
+/// Matrices with fewer weights than this run on the calling thread.
+const THREADED_WEIGHTS: usize = 1 << 22;
+
+/// Rows whose products are computed together.
+const PANEL_ROWS: usize = 8;
+
 /// The dtype the Hugging Face graph computes in, which decides where values get rounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
@@ -60,10 +71,50 @@ impl Precision {
     /// A bias-free linear layer: the matrix product, each output rounded.
     #[must_use]
     pub fn linear(self, (matrix, input): (&crate::reference::Matrix, &[f32])) -> Vec<f32> {
-        matrix
-            .rows_iter()
-            .map(|row| self.round(narrow(dot((row, input)))))
-            .collect()
+        let threads = if matrix.data.len() < THREADED_WEIGHTS {
+            1
+        } else {
+            THREADS
+        };
+        let rows_per_thread = matrix.rows.div_ceil(threads).next_multiple_of(PANEL_ROWS);
+        let mut output = vec![0.0; matrix.rows];
+        let parts = output
+            .chunks_mut(rows_per_thread)
+            .zip(matrix.data.chunks(rows_per_thread * matrix.cols));
+        if threads == 1 {
+            parts.for_each(|(out, rows)| self.multiply_rows((rows, input, out)));
+            return output;
+        }
+
+        let variation = Variation::current();
+        std::thread::scope(|scope| {
+            for (out, rows) in parts {
+                scope.spawn(move || {
+                    let _guard = variation.enter();
+                    self.multiply_rows((rows, input, out));
+                });
+            }
+        });
+        output
+    }
+
+    /// The products of consecutive matrix rows with `input`, each rounded.
+    fn multiply_rows(self, (rows, input, output): (&[f32], &[f32], &mut [f32])) {
+        output
+            .chunks_mut(PANEL_ROWS)
+            .zip(rows.chunks(PANEL_ROWS * input.len()))
+            .for_each(|(out, panel)| {
+                if out.len() < PANEL_ROWS || Variation::current().dot_order {
+                    out.iter_mut()
+                        .zip(panel.chunks_exact(input.len()))
+                        .for_each(|(value, row)| *value = self.round(narrow(dot((row, input)))));
+                    return;
+                }
+
+                out.iter_mut()
+                    .zip(panel_dots((panel, input)))
+                    .for_each(|(value, sum)| *value = self.round(narrow(sum)));
+            });
     }
 }
 
@@ -117,13 +168,111 @@ pub fn float(count: usize) -> f32 {
     count as f32
 }
 
-/// The inner product, accumulated in `f64` so that it does not depend on term order.
+/// The inner product, accumulated in `f64` so that it does not depend on term order, unless
+/// [`Variation::dot_order`] is on.
 #[must_use]
 pub fn dot((left, right): (&[f32], &[f32])) -> f64 {
+    let variation = Variation::current();
+    if variation.dot_order {
+        return f64::from(dot_fp32((left, right, &variation)));
+    }
+
     left.iter()
         .zip(right)
         .map(|(a, b)| f64::from(*a) * f64::from(*b))
         .sum()
+}
+
+/// Accumulators of [`dot_fp32`].
+const LANES: usize = 16;
+
+/// The inner product in fp32: [`LANES`] partial sums over the terms, beginning at a term that
+/// depends on the seed and the data, then their sum.
+fn dot_fp32((left, right, variation): (&[f32], &[f32], &Variation)) -> f32 {
+    let (Some(first_left), Some(first_right)) = (left.first(), right.first()) else {
+        return 0.0;
+    };
+    let length = left.len().min(right.len());
+    let random = variation.random([
+        u64::from(first_left.to_bits()),
+        u64::from(first_right.to_bits()),
+    ]);
+    let start = usize::try_from(random % length as u64).unwrap_or(0);
+    let mut lanes = [0.0f32; LANES];
+    for range in [start..length, 0..start] {
+        let (left, right) = (&left[range.clone()], &right[range]);
+        let (left_blocks, left_rest) = left.as_chunks::<LANES>();
+        let (right_blocks, right_rest) = right.as_chunks::<LANES>();
+        for (a, b) in left_blocks.iter().zip(right_blocks) {
+            for lane in 0..LANES {
+                lanes[lane] += a[lane] * b[lane];
+            }
+        }
+
+        for ((lane, a), b) in lanes.iter_mut().zip(left_rest).zip(right_rest) {
+            *lane += a * b;
+        }
+    }
+
+    lanes.iter().sum()
+}
+
+/// The inner products of [`PANEL_ROWS`] consecutive rows with `input`. Each row has its own
+/// accumulator and adds its terms in the order [`dot`] does, so the results are the same bits; the
+/// processor can just work on eight sums at once instead of waiting for one.
+fn panel_dots((panel, input): (&[f32], &[f32])) -> [f64; PANEL_ROWS] {
+    let mut rows = panel.chunks_exact(input.len());
+    let rows: [&[f32]; PANEL_ROWS] =
+        std::array::from_fn(|_| rows.next().map_or(&[][..], |row| &row[..input.len()]));
+    // Negative zero is where `Iterator::sum` starts.
+    let mut sums = [-0.0f64; PANEL_ROWS];
+    for (column, value) in input.iter().enumerate() {
+        let value = f64::from(*value);
+        for (sum, row) in sums.iter_mut().zip(&rows) {
+            *sum += f64::from(row[column]) * value;
+        }
+    }
+
+    sums
+}
+
+/// `Σ weight * row` over the rows of a row-major matrix: for each column, the sum [`dot`] would give
+/// for that column and `weights`, with the same bits.
+#[must_use]
+pub fn weighted_rows<'a, I: Iterator<Item = &'a [f32]>>(
+    (rows, weights, width): (I, &[f32], usize),
+) -> Vec<f64> {
+    let variation = Variation::current();
+    if variation.dot_order {
+        return weighted_rows_fp32((rows.collect(), weights, width, &variation));
+    }
+
+    let mut sums = vec![-0.0f64; width];
+    for (row, weight) in rows.zip(weights) {
+        let weight = f64::from(*weight);
+        for (sum, value) in sums.iter_mut().zip(row) {
+            *sum += f64::from(*value) * weight;
+        }
+    }
+
+    sums
+}
+
+/// [`weighted_rows`] with fp32 sums, beginning at a row that depends on the seed and the weights.
+fn weighted_rows_fp32(
+    (rows, weights, width, variation): (Vec<&[f32]>, &[f32], usize, &Variation),
+) -> Vec<f64> {
+    let count = rows.len().min(weights.len());
+    let random = variation.random(weights.first().map(|weight| u64::from(weight.to_bits())));
+    let start = usize::try_from(random % count.max(1) as u64).unwrap_or(0);
+    let mut sums = vec![0.0f32; width];
+    for index in (start..count).chain(0..start) {
+        for (sum, value) in sums.iter_mut().zip(rows[index]) {
+            *sum += value * weights[index];
+        }
+    }
+
+    sums.into_iter().map(f64::from).collect()
 }
 
 /// The logistic function.
@@ -158,14 +307,44 @@ pub fn relative_exponentials(values: &[f32]) -> Vec<f64> {
         .collect()
 }
 
+/// The sum of a softmax's exponentials: in `f64`, or in fp32 under [`Variation::dot_order`].
+#[must_use]
+pub fn total_weight(exponentials: &[f64]) -> f64 {
+    let variation = Variation::current();
+    if !variation.dot_order {
+        return exponentials.iter().sum();
+    }
+
+    let narrowed: Vec<f32> = exponentials.iter().copied().map(narrow).collect();
+    f64::from(dot_fp32((
+        &narrowed,
+        &vec![1.0; narrowed.len()],
+        &variation,
+    )))
+}
+
+/// A softmax's exponential divided by their total: in `f64`, or in fp32 under
+/// [`Variation::dot_order`], so that a later rounding to BF16 is the second one.
+#[must_use]
+pub fn normalize_weight((exponential, total): (f64, f64)) -> f64 {
+    if Variation::current().dot_order {
+        return f64::from(narrow(exponential) / narrow(total));
+    }
+
+    exponential / total
+}
+
 /// The softmax, as exact as `f64` allows. Callers round each result once with
 /// [`Precision::round_exact`]. torch instead sums in fp32, in an order that depends on the input's
 /// order, and rounds twice; see "Softmax" in `docs/spec/text-decoder.md`.
 #[must_use]
 pub fn softmax(values: &[f32]) -> Vec<f64> {
     let exponentials = relative_exponentials(values);
-    let total: f64 = exponentials.iter().sum();
-    exponentials.iter().map(|value| value / total).collect()
+    let total = total_weight(&exponentials);
+    exponentials
+        .iter()
+        .map(|value| normalize_weight((*value, total)))
+        .collect()
 }
 
 /// `RMSNorm`: computed in fp32, per group, with the output rounded.
@@ -330,6 +509,121 @@ impl DepthwiseConv {
 mod tests {
     use super::{DepthwiseConv, Precision, Rope, bf16_round, round_to_odd, softmax};
     use std::collections::VecDeque;
+
+    /// Values of mixed sign and scale, with zeros of both signs.
+    fn awkward_values(count: usize) -> Vec<f32> {
+        let mut seed = 0x9e37_79b9_u32;
+        (0..count)
+            .map(|index| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                match index % 11 {
+                    0 => 0.0,
+                    5 => -0.0,
+                    _ => f32::from_bits((seed & 0x87ff_ffff) | 0x3800_0000),
+                }
+            })
+            .collect()
+    }
+
+    /// The bits of each value.
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    mod linear_bits {
+        use super::super::{THREADED_WEIGHTS, dot, narrow};
+        use super::{Precision, awkward_values, bits};
+        use crate::reference::Matrix;
+
+        /// Compares the panelled product with one plain [`dot`] per row.
+        fn check((rows, cols): (usize, usize)) {
+            let matrix = Matrix {
+                rows,
+                cols,
+                data: awkward_values(rows * cols),
+            };
+            let input = awkward_values(cols + 3)[3..].to_vec();
+            for precision in [Precision::F32, Precision::Bf16] {
+                let plain: Vec<f32> = matrix
+                    .rows_iter()
+                    .map(|row| precision.round(narrow(dot((row, &input)))))
+                    .collect();
+                assert_eq!(bits(&precision.linear((&matrix, &input))), bits(&plain));
+            }
+        }
+
+        #[test]
+        fn match_one_dot_per_row() {
+            for shape in [(1, 7), (4, 33), (8, 16), (19, 130), (24, 1)] {
+                check(shape);
+            }
+        }
+
+        #[test]
+        fn match_one_dot_per_row_when_threaded() {
+            check((THREADED_WEIGHTS / 512 + 5, 512));
+        }
+    }
+
+    mod dot_order_effect {
+        use super::super::{dot, weighted_rows};
+        use super::awkward_values;
+        use crate::reference::Variation;
+
+        #[test]
+        fn changes_the_sums_by_fp32_rounding_only() {
+            let (rows, width) = (512, 64);
+            let matrix = awkward_values(rows * width);
+            let weights = awkward_values(rows);
+            let scale: f64 = weights.iter().map(|value| f64::from(value.abs())).sum();
+            let exact = weighted_rows((matrix.chunks_exact(width), &weights, width));
+            let exact_dot = dot((&matrix[..rows], &weights));
+            let mut seen = std::collections::BTreeSet::new();
+            for seed in 0..8 {
+                let _guard = Variation {
+                    seed,
+                    dot_order: true,
+                    ..Variation::default()
+                }
+                .enter();
+                let varied = weighted_rows((matrix.chunks_exact(width), &weights, width));
+                assert!(
+                    varied
+                        .iter()
+                        .zip(&exact)
+                        .any(|(a, b)| a.to_bits() != b.to_bits())
+                );
+                assert!(
+                    varied
+                        .iter()
+                        .zip(&exact)
+                        .all(|(a, b)| (a - b).abs() < scale * 1e-4)
+                );
+                let varied_dot = dot((&matrix[..rows], &weights));
+                assert!((varied_dot - exact_dot).abs() < scale * 1e-4);
+                seen.insert(varied_dot.to_bits());
+            }
+
+            assert!(seen.len() > 1, "the seed does not change the order");
+        }
+    }
+
+    mod weighted_rows_bits {
+        use super::super::{dot, weighted_rows};
+        use super::awkward_values;
+
+        #[test]
+        fn match_one_dot_per_column() {
+            let (rows, width) = (37, 21);
+            let matrix = awkward_values(rows * width);
+            let weights = awkward_values(rows);
+            let sums = weighted_rows((matrix.chunks_exact(width), &weights, width));
+            for (column, sum) in sums.iter().enumerate() {
+                let values: Vec<f32> = matrix.iter().skip(column).step_by(width).copied().collect();
+                assert_eq!(sum.to_bits(), dot((&values, &weights)).to_bits());
+            }
+        }
+    }
 
     mod bf16_round_values {
         use super::bf16_round;

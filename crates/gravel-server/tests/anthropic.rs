@@ -103,7 +103,7 @@ fn a_message_answers_in_one_body() {
     assert_eq!(body["stop_sequence"], Value::Null);
     assert_eq!(body["usage"]["input_tokens"], 2);
     assert_eq!(body["usage"]["output_tokens"], 5);
-    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Ok)), 1);
+    server.expect_count(((Api::AnthropicMessages, Outcome::Ok), 1));
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn count_tokens_counts() {
     let response = client.exchange(("/v1/messages/count_tokens", &body, ""));
     assert_eq!(response.head.status, 200, "{}", response.text());
     assert_eq!(response.json(), json!({"input_tokens": 7}));
-    assert_eq!(server.count((Api::AnthropicCountTokens, Outcome::Ok)), 1);
+    server.expect_count(((Api::AnthropicCountTokens, Outcome::Ok), 1));
     let bad = json!({"model": "any", "messages": []});
     let response = client.exchange(("/v1/messages/count_tokens", &bad, ""));
     assert_eq!(response.head.status, 400);
@@ -388,7 +388,7 @@ fn malformed_requests_get_anthropic_errors() {
     assert!(response.text().contains("max_tokens"));
     client.get(MESSAGES);
     assert_error(&client.read_response(), (405, "invalid_request_error"));
-    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Invalid)), 2);
+    server.expect_count(((Api::AnthropicMessages, Outcome::Invalid), 2));
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn a_failure_in_mid_stream_is_an_error_event() {
     assert_eq!(last.event.as_deref(), Some("error"));
     assert_eq!(last.json()["error"]["type"], "api_error");
     assert!(!names(&events).contains(&"message_stop"));
-    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Error)), 1);
+    server.expect_count(((Api::AnthropicMessages, Outcome::Error), 1));
 }
 
 #[test]
@@ -594,10 +594,7 @@ fn an_abort_ends_the_stream_with_an_error_event_and_no_success_marks() {
     let reason = last.json()["error"]["message"].as_str().unwrap().to_owned();
     assert!(reason.contains("tool call 1"), "{reason}");
     assert!(!last.data.contains("SECRET"), "{reason}");
-    assert_eq!(
-        server.count((Api::AnthropicMessages, Outcome::ToolCallAborted)),
-        1
-    );
+    server.expect_count(((Api::AnthropicMessages, Outcome::ToolCallAborted), 1));
     assert_eq!(
         server.mock.cancellations(),
         1,
@@ -616,7 +613,7 @@ fn an_abort_in_one_body_leaves_the_other_call() {
     assert_eq!(body["content"][1]["name"], "weather");
     assert_eq!(body["stop_reason"], "tool_use");
     assert!(!response.text().contains("SECRET"));
-    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Ok)), 1);
+    server.expect_count(((Api::AnthropicMessages, Outcome::Ok), 1));
 }
 
 #[test]
