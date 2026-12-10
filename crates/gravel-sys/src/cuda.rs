@@ -653,6 +653,56 @@ impl DeviceBuffer {
     }
 }
 
+/// A byte range of host-mapped memory, the source or target of a direct copy-engine transfer.
+#[derive(Clone, Copy, Debug)]
+pub struct HostRange<'a> {
+    /// The mapped region.
+    pub view: &'a HostView,
+    /// Offset into the region.
+    pub offset: usize,
+    /// Bytes in the range.
+    pub bytes: usize,
+}
+
+impl DeviceBuffer {
+    /// Copies pinned host memory to this buffer at byte `offset`, waiting until it lands. The copy
+    /// engine reads the pages directly, with no staging buffer.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either range does not fit or the driver reports a copy failure.
+    pub fn copy_from_host(&self, (offset, source): (usize, HostRange<'_>)) -> Result<()> {
+        self.check_range((offset, source.bytes))?;
+        source.view.check_range((source.offset, source.bytes))?;
+        self.context.make_current()?;
+        // SAFETY: the range was checked, so the offset stays inside the region.
+        let start = unsafe { source.view.pointer.add(source.offset) };
+        // SAFETY: both ranges were checked, and the region is mapped for this device.
+        let code = unsafe {
+            ffi::cuMemcpyHtoD_v2(self.pointer.0 + offset as u64, start.cast(), source.bytes)
+        };
+        check(("cuMemcpyHtoD", code))
+    }
+
+    /// Copies from this buffer at byte `offset` to pinned host memory, waiting until it lands.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either range does not fit or the driver reports a copy failure.
+    pub fn copy_to_host(&self, (offset, target): (usize, HostRange<'_>)) -> Result<()> {
+        self.check_range((offset, target.bytes))?;
+        target.view.check_range((target.offset, target.bytes))?;
+        self.context.make_current()?;
+        // SAFETY: the range was checked, so the offset stays inside the region.
+        let start = unsafe { target.view.pointer.add(target.offset) };
+        // SAFETY: both ranges were checked, and the region is mapped for this device.
+        let code = unsafe {
+            ffi::cuMemcpyDtoH_v2(start.cast(), self.pointer.0 + offset as u64, target.bytes)
+        };
+        check(("cuMemcpyDtoH", code))
+    }
+}
+
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if self.context.make_current().is_ok() {
@@ -1232,7 +1282,9 @@ impl Drop for Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, CudaError, Device, Module, check, device_count, is_complete_elf};
+    use super::{
+        Context, CudaError, Device, HostRange, Module, check, device_count, is_complete_elf,
+    };
 
     mod check_result {
         use super::{CudaError, check};
@@ -1312,7 +1364,7 @@ mod tests {
     }
 
     mod mapped_host {
-        use super::{Context, Device};
+        use super::{Context, Device, HostRange};
         use std::sync::atomic::Ordering;
 
         #[test]
@@ -1324,6 +1376,17 @@ mod tests {
             assert_ne!(first.device_pointer(host.view()).unwrap().0, 0);
             assert_ne!(second.device_pointer(host.view()).unwrap().0, 0);
             host.view().write((0, &[7u32])).unwrap();
+            assert_eq!(host.view().atomic_u32(0).load(Ordering::Acquire), 7);
+
+            let buffer = first.alloc(4096).unwrap();
+            let range = HostRange {
+                view: host.view(),
+                offset: 0,
+                bytes: 4,
+            };
+            buffer.copy_from_host((8, range)).unwrap();
+            host.view().write((0, &[0u32])).unwrap();
+            buffer.copy_to_host((8, range)).unwrap();
             assert_eq!(host.view().atomic_u32(0).load(Ordering::Acquire), 7);
         }
     }
