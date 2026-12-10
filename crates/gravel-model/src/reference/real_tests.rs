@@ -42,7 +42,7 @@ const PROMPTS: [Prompt; 3] = [
             727, 73111, 1393, 1590, 198, 262, 413, 307, 361, 220, 17, 25, 198, 285, 460, 307, 198,
             262, 460,
         ],
-        expected: (FIB, " fib"),
+        expected: (FIBONACCI, " fibonacci"),
     },
 ];
 
@@ -50,8 +50,8 @@ const PROMPTS: [Prompt; 3] = [
 const PARIS: u32 = 11751;
 /// The id of " seven".
 const SEVEN: u32 = 7840;
-/// The id of " fib".
-const FIB: u32 = 15336;
+/// The id of " fibonacci", the name the prompt defines.
+const FIBONACCI: u32 = 73111;
 /// Greedy tokens generated after each prompt.
 const GENERATED: usize = 8;
 /// How many top logits go in the committed fixture.

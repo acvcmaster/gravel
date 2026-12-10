@@ -33,6 +33,11 @@ mid-sequence, twice in a row and (in `tiny-f32`) first.
 - `expected/model.safetensors`: `tokens`, `logits` `[T, vocab]`, `layer_outputs` `[T, layers, 4*hidden]` and
   `selections_i64` `[T, qsa_layers, budget + group - 1]` (`-1` is padding), from one `DynamicCache` step per token.
 
+`real-nvfp4/model.safetensors` is not from this script. The `#[ignore]`d `real_prompts_continue_plausibly` test writes it from
+the Rust reference on the real checkpoint: `{prompt}.tokens`, `{prompt}.top_ids` and `{prompt}.top_logits` `[T, 100]`. The same
+run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safetensors` (57 MB, gitignored), as
+`{prompt}.tokens` and `{prompt}.logits` `[T, 248320]`. No Hugging Face run backs these: they pin the reference for later kernels.
+
 ## Choices that matter
 
 - **Loaded through `from_pretrained`.** `model.to(bfloat16)` also rounds the `inv_freq` buffer, and
