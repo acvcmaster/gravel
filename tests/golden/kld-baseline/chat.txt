@@ -1,0 +1,25 @@
+User: Hi! My sourdough keeps coming out flat and I have no idea why. Can you help?
+
+Assistant: Happy to. Flat loaves usually come from one of three things: a weak starter, too little or too much fermentation, or poor shaping. Can you tell me how long you let the dough rise, how warm your kitchen is, and whether your starter doubles after you feed it?
+
+User: The starter doubles in about 10 hours. Kitchen is around 18 degrees. I let the dough rise for 4 hours and then shape it and put it in the fridge overnight.
+
+Assistant: That points to underfermentation. At 18 degrees, 4 hours is short, especially with a starter that needs 10 hours to double. A healthy starter at that temperature would ideally double in 6 to 8 hours.
+
+Here is what I would change first:
+
+1. Feed the starter twice a day for three days, at a ratio of 1:2:2 (starter, flour, water by weight).
+2. Let the dough rise until it has grown by about half, not for a fixed time. In your kitchen that may be 7 to 9 hours.
+3. Put a little dough in a straight glass and mark the level, so that you can see the growth.
+
+Change only these things at first. If the next loaf is still flat but the inside has even, medium bubbles, we can look at the shaping.
+
+User: ok that makes sense. Do I need to buy a proofing box? They look expensive
+
+Assistant: No. An oven that is switched off with only the light on is often 24 to 26 degrees, which is ideal. Check it with a thermometer first, because some lights make the oven warmer than you would expect. A cool box with a bottle of warm water works as well.
+
+User: Great, last question. My loaf also sticks to the basket every single time, even with lots of flour. What am I doing wrong?
+
+Assistant: Try rice flour, or half rice flour and half wheat flour. Wheat flour absorbs water from the dough overnight and turns into glue, while rice flour stays dry. Dust the basket and also the top of the loaf, and leave the loaf uncovered for ten minutes before it goes in, so that its surface dries a little.
+
+User: Brilliant, thank you!! I'll report back on Sunday :)

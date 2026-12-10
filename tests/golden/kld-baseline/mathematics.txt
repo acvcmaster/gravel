@@ -1,0 +1,25 @@
+Theorem. There are infinitely many primes of the form 4k + 3.
+
+Proof. Suppose that there are only finitely many, and call them p_1 = 3, p_2 = 7, ..., p_n. Consider the number
+
+    N = 4 p_1 p_2 ... p_n - 1.
+
+Then N = 4(p_1 p_2 ... p_n - 1) + 3, so N leaves the remainder 3 when divided by 4. Since N is odd, all of its prime factors are odd, and each of them is congruent to 1 or to 3 modulo 4. If every prime factor were congruent to 1, then the product would also be congruent to 1, because (4a + 1)(4b + 1) = 4(4ab + a + b) + 1. But N is congruent to 3, so at least one prime factor q of N satisfies q = 3 (mod 4).
+
+By assumption q is one of the p_i. Then q divides 4 p_1 p_2 ... p_n and it also divides N, so it divides their difference, which is 1. This is impossible. Hence the list was not complete, and there are infinitely many such primes. QED
+
+Remark. The same argument does not work for primes of the form 4k + 1, because a product of two numbers congruent to 3 is congruent to 1. For that case one uses N = (2 p_1 p_2 ... p_n)^2 + 1 and the fact that an odd prime dividing x^2 + 1 must be congruent to 1 modulo 4.
+
+Exercise 1. Show that there are infinitely many primes of the form 6k + 5.
+
+Solution. Let p_1, ..., p_n be all of them and set N = 6 p_1 ... p_n - 1. N is not divisible by 2 or by 3, so each prime factor is congruent to 1 or 5 modulo 6. They cannot all be congruent to 1, so some factor q is congruent to 5, and q divides 1, a contradiction.
+
+Exercise 2. Compute the sum of 1/(k(k+1)) for k from 1 to 99.
+
+Solution. Since 1/(k(k+1)) = 1/k - 1/(k+1), the sum telescopes:
+
+    (1 - 1/2) + (1/2 - 1/3) + ... + (1/99 - 1/100) = 1 - 1/100 = 99/100.
+
+Exercise 3. Let f(x) = x^3 - 3x + 1. Find the local extrema of f.
+
+Solution. f'(x) = 3x^2 - 3 = 3(x - 1)(x + 1), which is zero at x = 1 and x = -1. Since f''(x) = 6x, we have f''(1) = 6 > 0, so x = 1 is a local minimum with f(1) = -1, and f''(-1) = -6 < 0, so x = -1 is a local maximum with f(-1) = 3.

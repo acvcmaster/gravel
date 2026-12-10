@@ -1,0 +1,11 @@
+How a write-ahead log keeps a database safe
+
+A database that changes its data files directly has a problem: a power failure can stop it halfway through a change. One page has the new balance, another still has the old one, and nothing on the disk says which is right. A write-ahead log solves this with one rule. Before any data page reaches the disk, a description of the change must already be there, in a separate file that is only ever appended to.
+
+When a transaction commits, the database writes its log records and calls fsync, which returns only after the drive has reported the data as durable. At that point the transaction is safe, even though the data pages themselves may stay in memory for minutes. This is faster than it sounds, because the log is written in order. The drive does not have to seek, and many transactions that commit at the same time can share a single fsync, which is called group commit.
+
+After a crash, recovery reads the log from the last checkpoint and does two things. First it replays every change whose record is newer than the page it belongs to. Each page carries the sequence number of the last record applied to it, so replaying a change twice does no harm. Then it undoes the changes of transactions that never committed. A checkpoint is simply a point at which all older changes are known to be in the data files, so the log before it can be deleted or reused.
+
+Two details cause most of the bugs. A record can be torn, meaning that only its first part reached the disk, so every record needs a checksum, and recovery must stop at the first record that fails it. And fsync can fail. On some systems, a failed fsync marks the pages as clean, so calling it again returns success although the data was lost. The only safe reaction is to stop the process and recover from the log, because memory and disk can no longer be assumed to agree.
+
+The cost of all this is that every change is written twice, once to the log and once to the data files. Systems based on log-structured merge trees reduce the cost by making the log part of the design, and pay for it later during compaction.
