@@ -241,7 +241,7 @@ def generate(name: str, dtype: str, seed: int, tokens: list[int], out_root: path
             "selections_i64": selections.to(torch.int64),
         },
         directory / "expected" / "model.safetensors",
-        metadata={"format": "pt", "transformers_commit": TRANSFORMERS_COMMIT},
+        metadata={"transformers_commit": TRANSFORMERS_COMMIT},  # One key: its order is random.
     )
 
     decisions, with_zero, tied, router_tied = selection_ties(model, tokens)
