@@ -359,6 +359,8 @@ fn refuses_bad_shapes_rows_and_values() {
     ));
     assert!(attempt((&[0, 1], &[1.0, 1.0], &inputs, &mut partial)).is_ok());
     inputs[2048 + 5] = f32::NAN;
+    // A row that no expert names may hold anything.
+    assert!(attempt((&[0], &[1.0], &inputs, &mut partial)).is_ok());
     assert_eq!(
         attempt((&[1], &[1.0], &inputs, &mut partial)),
         Err(ExpertError::NonFinite {

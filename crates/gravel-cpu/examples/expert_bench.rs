@@ -573,7 +573,7 @@ enum LayoutRunner {
     /// Row-major weights, outputs per expert.
     Rows(Executor),
     /// Tile-major weights, one weighted partial sum.
-    Tiled(PartialExecutor),
+    Tiled(Box<PartialExecutor>),
 }
 
 /// Builds the pool of a placement and the executor of one contender.
@@ -592,7 +592,7 @@ fn layout_runner((cpus, layout, variant): (Vec<usize>, &str, KernelVariant)) -> 
         ));
     }
 
-    LayoutRunner::Tiled(PartialExecutor::new((pool, variant, 8)).unwrap())
+    LayoutRunner::Tiled(Box::new(PartialExecutor::new((pool, variant, 8)).unwrap()))
 }
 
 /// Copies the experts tile-major into one arena, 2 MiB aligned.
