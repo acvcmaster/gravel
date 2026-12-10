@@ -125,7 +125,10 @@ impl<'a> ExpertWeights<'a> {
 }
 
 /// Returns [`ExpertError::BadLength`] unless a length is the expected one.
-fn check_len((what, actual): (&'static str, usize), expected: usize) -> Result<(), ExpertError> {
+pub(crate) fn check_len(
+    (what, actual): (&'static str, usize),
+    expected: usize,
+) -> Result<(), ExpertError> {
     if actual != expected {
         return Err(ExpertError::BadLength {
             what,
@@ -144,14 +147,16 @@ pub enum TokenInputs<'a> {
     F32(&'a [f32]),
     /// FP16 activations, as their bit patterns.
     F16(&'a [u16]),
+    /// BF16 activations, as their bit patterns.
+    Bf16(&'a [u16]),
 }
 
 impl TokenInputs<'_> {
     /// Number of tokens in the matrix.
-    fn tokens(&self) -> Result<usize, ExpertError> {
+    pub(crate) fn tokens(&self) -> Result<usize, ExpertError> {
         let len = match self {
             TokenInputs::F32(values) => values.len(),
-            TokenInputs::F16(values) => values.len(),
+            TokenInputs::F16(values) | TokenInputs::Bf16(values) => values.len(),
         };
         if len % HIDDEN != 0 {
             return Err(ExpertError::BadLength {
@@ -288,6 +293,13 @@ impl Kernel {
                 }
                 TokenInputs::F16(values) => {
                     self.convert_halves((&values[columns], &mut *floats));
+                    floats
+                }
+                TokenInputs::Bf16(values) => {
+                    for (value, bits) in zip(floats.iter_mut(), &values[columns]) {
+                        *value = f32::from_bits(u32::from(*bits) << 16);
+                    }
+
                     floats
                 }
             };

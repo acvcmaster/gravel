@@ -13,13 +13,16 @@
 mod avx2;
 pub mod expert;
 pub mod format;
+pub mod partial;
 pub mod pool;
 mod scalar;
+mod tiled;
 pub mod topology;
 
 pub use expert::{
     Executor, ExpertError, ExpertJob, ExpertParts, ExpertScratch, ExpertTask, ExpertWeights,
     Kernel, KernelVariant, LayerJob, SplitJob, TokenInputs,
 };
+pub use partial::{ExpertRows, PartialExecutor, PartialJob, TiledExpert, tile_payload};
 pub use pool::{Item, PoolConfig, PoolError, WorkerPool};
 pub use topology::{CoreOrder, Topology, TopologyError};

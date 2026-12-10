@@ -40,7 +40,7 @@ fn load_block(block: &Block16) -> __m256i {
 /// Loads eight floats from an array.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn load_floats(values: &[f32; 8]) -> __m256 {
+pub fn load_floats(values: &[f32; 8]) -> __m256 {
     // SAFETY: the array holds the eight values read.
     unsafe { _mm256_loadu_ps(values.as_ptr()) }
 }
@@ -48,7 +48,7 @@ fn load_floats(values: &[f32; 8]) -> __m256 {
 /// Stores eight floats to an array.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn store_floats((values, out): (__m256, &mut [f32; 8])) {
+pub fn store_floats((values, out): (__m256, &mut [f32; 8])) {
     // SAFETY: the array holds the eight values written.
     unsafe { _mm256_storeu_ps(out.as_mut_ptr(), values) };
 }
@@ -393,7 +393,7 @@ pub fn hidden(job: Hidden<'_>) {
 
 /// The largest magnitude of a vector, or `None` if a value is not finite.
 #[target_feature(enable = "avx2,fma,f16c")]
-fn peak(values: &[f32]) -> Option<f32> {
+pub fn peak(values: &[f32]) -> Option<f32> {
     let sign = _mm256_set1_ps(-0.0);
     let infinity = _mm256_set1_ps(f32::INFINITY);
     let mut largest = _mm256_setzero_ps();

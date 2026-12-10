@@ -1,7 +1,7 @@
 //! Benchmarks of the CPU expert tier on real checkpoint experts.
 //!
 //! `cargo run --release -p gravel-cpu --example expert_bench -- [sections] [--experts N]`, with
-//! sections among `kernel threads split layer memory pool`, by default all of them. Reads experts
+//! sections among `kernel threads split layer layout memory pool`, by default all of them. Reads experts
 //! from `models/Qwen4-35B-A3B-NVFP4`.
 //!
 //! "cold" draws each expert at random from a pool far larger than the 30 MiB L3, so its weights
@@ -20,8 +20,9 @@
 )]
 
 use gravel_cpu::{
-    CoreOrder, Executor, ExpertJob, ExpertParts, ExpertScratch, ExpertTask, ExpertWeights, Item,
-    Kernel, KernelVariant, LayerJob, PoolConfig, SplitJob, TokenInputs, Topology, WorkerPool,
+    CoreOrder, Executor, ExpertJob, ExpertParts, ExpertRows, ExpertScratch, ExpertTask,
+    ExpertWeights, Item, Kernel, KernelVariant, LayerJob, PartialExecutor, PartialJob, PoolConfig,
+    SplitJob, TiledExpert, TokenInputs, Topology, WorkerPool, tile_payload,
 };
 use std::fs::File;
 use std::hint::black_box;
@@ -559,6 +560,176 @@ fn bench_layer(experts: &[ExpertWeights<'_>], (inputs, topology): (&[f32], &Topo
     }
 }
 
+/// The contenders of [`bench_layout`].
+const LAYOUTS: [(&str, KernelVariant); 4] = [
+    ("rows", KernelVariant::Avx2),
+    ("tiled", KernelVariant::Avx2),
+    ("tiled", KernelVariant::AvxVnni),
+    ("rows", KernelVariant::AvxVnni),
+];
+
+/// One thread pool's executor of either layout.
+enum LayoutRunner {
+    /// Row-major weights, outputs per expert.
+    Rows(Executor),
+    /// Tile-major weights, one weighted partial sum.
+    Tiled(PartialExecutor),
+}
+
+/// Builds the pool of a placement and the executor of one contender.
+fn layout_runner((cpus, layout, variant): (Vec<usize>, &str, KernelVariant)) -> LayoutRunner {
+    let pool = WorkerPool::new(&PoolConfig {
+        threads: cpus.len(),
+        cpus,
+        pin_caller: true,
+        spin: Duration::from_micros(200),
+    })
+    .unwrap();
+    if layout == "rows" {
+        return LayoutRunner::Rows(Executor::new(
+            (pool, Kernel::with_variant(variant).unwrap()),
+            8,
+        ));
+    }
+
+    LayoutRunner::Tiled(PartialExecutor::new((pool, variant, 8)).unwrap())
+}
+
+/// Copies the experts tile-major into one arena, 2 MiB aligned.
+fn tile_all((data, arena): (&[ExpertData], &mut Vec<u8>)) -> usize {
+    let bytes = 3 * gravel_cpu::partial::TILED_MATRIX_BYTES;
+    arena.resize(data.len() * bytes + HUGE, 0);
+    let start = (HUGE - arena.as_ptr() as usize % HUGE) % HUGE;
+    let mut payload = Vec::with_capacity(bytes);
+    for (expert, out) in data.iter().zip(arena[start..].chunks_exact_mut(bytes)) {
+        payload.clear();
+        for part in [&expert.gate.0, &expert.up.0, &expert.down.0] {
+            payload.extend_from_slice(part);
+        }
+
+        for part in [&expert.gate.1, &expert.up.1, &expert.down.1] {
+            payload.extend_from_slice(part);
+        }
+
+        tile_payload((&payload, out)).unwrap();
+    }
+
+    start
+}
+
+/// Row-major against tile-major weights on the same real experts, both as one layer of K cold experts
+/// serving the same T rows. Every placement runs the contenders forwards and then backwards.
+fn bench_layout(
+    (data, experts): (&[ExpertData], &[ExpertWeights<'_>]),
+    (inputs, topology): (&[f32], &Topology),
+) {
+    say_load("layout: a layer of K cold experts for T rows, p50 us forwards / backwards (p99)");
+    let mut arena = Vec::new();
+    let start = tile_all((data, &mut arena));
+    let bytes = 3 * gravel_cpu::partial::TILED_MATRIX_BYTES;
+    let tiled: Vec<TiledExpert<'_>> = data
+        .iter()
+        .zip(arena[start..].chunks_exact(bytes))
+        .map(|(data, weights)| {
+            TiledExpert::new((weights, [data.gate.2, data.up.2, data.down.2])).unwrap()
+        })
+        .collect();
+    say!("placement   K  T  layout kernel        first   second      p99");
+    let rows: Vec<u32> = (0..8).collect();
+    let ones = [1.0f32; 8];
+    for name in ["P1", "P4", "P8"] {
+        for (count, tokens) in [
+            (1, 1),
+            (2, 1),
+            (4, 1),
+            (8, 1),
+            (1, 2),
+            (2, 2),
+            (4, 2),
+            (1, 8),
+            (4, 8),
+        ] {
+            let mut results = vec![Vec::new(); LAYOUTS.len()];
+            for which in [0, 1, 2, 3, 3, 2, 1, 0] {
+                let (layout, variant) = LAYOUTS[which];
+                let mut runner = layout_runner((placement(topology, name), layout, variant));
+                let mut rng = Rng(21);
+                let mut samples = Vec::new();
+                let mut out = vec![0.0f32; count * tokens * 2048];
+                let begin = Instant::now();
+                while begin.elapsed() < Duration::from_millis(300) {
+                    let picks: Vec<usize> = (0..count)
+                        .map(|_| rng.next() as usize % experts.len())
+                        .collect();
+                    let gap = Instant::now();
+                    while gap.elapsed() < Duration::from_micros(75) {
+                        std::hint::spin_loop();
+                    }
+
+                    let inputs = TokenInputs::F32(&inputs[..tokens * 2048]);
+                    let start = Instant::now();
+                    match &mut runner {
+                        LayoutRunner::Rows(executor) => {
+                            let tasks: Vec<ExpertTask<'_>> = picks
+                                .iter()
+                                .map(|pick| ExpertTask {
+                                    expert: *pick as u32,
+                                    tokens: &rows[..tokens],
+                                })
+                                .collect();
+                            executor
+                                .run_layer(LayerJob {
+                                    weights: experts,
+                                    inputs,
+                                    tasks: &tasks,
+                                    out: &mut out,
+                                })
+                                .unwrap();
+                        }
+                        LayoutRunner::Tiled(executor) => {
+                            let groups: Vec<ExpertRows<'_>> = picks
+                                .iter()
+                                .map(|pick| ExpertRows {
+                                    expert: tiled[*pick],
+                                    rows: &rows[..tokens],
+                                    weights: &ones[..tokens],
+                                })
+                                .collect();
+                            executor
+                                .run(PartialJob {
+                                    experts: &groups,
+                                    inputs,
+                                    partial: &mut out[..tokens * 2048],
+                                })
+                                .unwrap();
+                        }
+                    }
+
+                    samples.push(start.elapsed().as_secs_f64() * 1e6);
+                    black_box(&mut out);
+                }
+
+                samples.sort_by(f64::total_cmp);
+                results[which].push((percentile(&samples, 0.5), percentile(&samples, 0.99)));
+            }
+
+            for ((layout, variant), runs) in LAYOUTS.iter().zip(&results) {
+                say!(
+                    "{:<10} {:>2} {:>2}  {:<6} {:<10} {:>8.1} {:>8.1} {:>8.1}",
+                    name,
+                    count,
+                    tokens,
+                    layout,
+                    format!("{variant:?}"),
+                    runs[0].0,
+                    runs[1].0,
+                    runs[0].1.max(runs[1].1)
+                );
+            }
+        }
+    }
+}
+
 /// Read bandwidth of plain 256-bit loads over per-thread buffers larger than the L3.
 fn bench_memory(topology: &Topology) {
     say_load("memory read bandwidth, each thread over its own 512 MiB");
@@ -721,7 +892,7 @@ fn main() {
         bench_pool(&topology);
     }
 
-    let wants_experts = ["kernel", "threads", "split", "layer"]
+    let wants_experts = ["kernel", "threads", "split", "layer", "layout"]
         .iter()
         .any(|name| wants(name));
     if !wants_experts {
@@ -752,6 +923,10 @@ fn main() {
 
     if wants("split") {
         bench_split(&experts, (&inputs, &topology));
+    }
+
+    if wants("layout") {
+        bench_layout((&data, &experts), (&inputs, &topology));
     }
 
     if wants("layer") {
