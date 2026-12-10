@@ -188,8 +188,8 @@ impl Kernel {
     /// The production variant for this CPU, detected once and then cached.
     ///
     /// This is [`KernelVariant::Avx2`] even on a CPU with AVX-VNNI. On an i9-12900KS the VNNI path
-    /// is equal for one token and 1 to 5% slower for more, on both core types, because `vpdpwssd`
-    /// has a longer latency through its accumulator than `vpaddd`. Choose it with [`Self::with_variant`].
+    /// is equal for one token, which runs the same code, and about 1 to 5% slower for more. Choose it
+    /// with [`Self::with_variant`].
     #[must_use]
     pub fn detect() -> Self {
         /// The cached result of the first detection.
@@ -702,9 +702,10 @@ impl Executor {
         &mut self.pool
     }
 
-    /// Runs a layer's experts. The caller joins the work. With no more experts than threads, each
-    /// expert's rows spread over the pool in turn, which measured no slower and keeps a busy core
-    /// from delaying the layer by a whole expert. With more, each expert is one pool item.
+    /// Runs a layer's experts. The caller joins the work. With fewer experts than threads, each
+    /// expert's rows spread over the pool in turn, so no thread idles. Otherwise each expert is one
+    /// pool item: in A-B-B-A runs with as many experts as threads and 8 tokens each, splitting took
+    /// about 15 to 20% longer on 4 P-cores and on 16 P-core threads.
     ///
     /// # Errors
     /// A shape or index problem found before anything runs, or the first non-finite value met.
@@ -731,7 +732,7 @@ impl Executor {
         }
 
         check_len(("layer output", out.len()), total)?;
-        if tasks.len() <= self.pool.threads() {
+        if tasks.len() < self.pool.threads() {
             let mut rest = out;
             for task in tasks {
                 let (first, others) = rest.split_at_mut(task.tokens.len() * HIDDEN);
