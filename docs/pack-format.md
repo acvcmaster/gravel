@@ -1,0 +1,160 @@
+# The `.gravel` pack format
+
+A pack is one file holding everything the engine loads for Qwen4-35B-A3B. `gravel_model::convert` writes it,
+`gravel_model::pack::Pack` reads it. Any format change bumps `PACK_VERSION` and is recorded under [History](#history).
+
+All integers and floats are little-endian. `PAGE` is 4096 bytes.
+
+## Layout
+
+```
+offset 0      header page
+offset 4096   sections, in this order, each starting on a page boundary:
+              Experts, NgramTable, NgramScale, Dense, Mtp, Vision, Dflash, Blobs, Directory
+end           zero padding up to a page boundary
+```
+
+The bytes between sections are zero and belong to no section. The file's length is exactly the end of the last section,
+rounded up to a page, so a truncated file is refused at open.
+
+## Header page
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Magic, `GRAVELPK` |
+| 8 | 4 | Format version, currently 1 |
+| 12 | 4 | Section count |
+| 16 | 8 | XXH64 of this page, computed with this field zeroed |
+| 24 | 8 | Validation record: manifest digest |
+| 32 | 8 | Validation record: NVFP4 checkpoint tensors checked |
+| 40 | 8 | Validation record: `DFlash` 2 tensors checked |
+| 48 | 16 | Reserved, zero |
+| 64 | 32 each | Section entries, in file order |
+
+The rest of the page is zero. A section entry is:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Section code, from the table below |
+| 4 | 4 | Reserved, zero |
+| 8 | 8 | Absolute offset, a multiple of `PAGE` |
+| 16 | 8 | Length in bytes, with no padding after the section's last byte |
+| 24 | 8 | XXH64 of the section's bytes, seed 0 |
+
+### Validation record
+
+The converter refuses a checkpoint unless it matches a manifest fixed at compile time, then records what it checked.
+The digest is the XXH64 over every expected tensor, in manifest order, of `name`, `0x00`, `dtype name`, `0x00`, then each
+dimension as a `u64`. NVFP4 tensors come first and `DFlash` 2 tensors after them. The expected value is
+`pack::MANIFEST_DIGEST`, and a unit test recomputes it from the manifest.
+
+## Sections
+
+| Code | Name | Content | Directory entries |
+|---|---|---|---|
+| 1 | `Experts` | Routed experts, fixed stride | No |
+| 2 | `NgramTable` | The n-gram table, FP8 E4M3 | No |
+| 3 | `NgramScale` | The table's F32 scale, 4 bytes | No |
+| 4 | `Dense` | Text-decoder tensors, including the three `I64` n-gram hash buffers | Yes |
+| 5 | `Mtp` | MTP tensors | Yes |
+| 6 | `Vision` | Vision tensors | Yes |
+| 7 | `Dflash` | `DFlash` 2 tensors | Yes |
+| 8 | `Blobs` | Opaque files as `U8` tensors | Yes |
+| 9 | `Directory` | The table of named tensors | No |
+
+### `Experts`
+
+10,240 blobs in layer-then-expert order, so expert `e` of layer `l` starts at
+`section.offset + (l * 256 + e) * 1,773,568`. The stride is 433 pages. Codes and scales are the checkpoint's bytes,
+unchanged.
+
+| Offset in blob | Size | Content | Source tensor under `model.language_model.layers.L.mlp.experts.E` |
+|---|---|---|---|
+| 0 | 524,288 | Gate codes | `gate_proj.weight`, U8 `[512, 1024]` |
+| 524,288 | 524,288 | Up codes | `up_proj.weight`, U8 `[512, 1024]` |
+| 1,048,576 | 524,288 | Down codes | `down_proj.weight`, U8 `[2048, 256]` |
+| 1,572,864 | 65,536 | Gate block scales | `gate_proj.weight_scale`, F8_E4M3 `[512, 128]` |
+| 1,638,400 | 65,536 | Up block scales | `up_proj.weight_scale`, F8_E4M3 `[512, 128]` |
+| 1,703,936 | 65,536 | Down block scales | `down_proj.weight_scale`, F8_E4M3 `[2048, 32]` |
+| 1,769,472 | 4 + 4 | Gate global and input scale | `gate_proj.weight_scale_2`, `gate_proj.input_scale`, F32 scalar |
+| 1,769,480 | 4 + 4 | Up global and input scale | `up_proj.weight_scale_2`, `up_proj.input_scale`, F32 scalar |
+| 1,769,488 | 4 + 4 | Down global and input scale | `down_proj.weight_scale_2`, `down_proj.input_scale`, F32 scalar |
+| 1,769,496 | 4,072 | Zero padding | |
+
+All six code and block-scale parts start on a page boundary. Together they are the first 1,769,472 bytes (432 pages), so a
+tier can upload them with one aligned read and skip the scalar page. Giving the scalars a page in each blob costs 40 MiB
+across the model.
+
+### `NgramTable` and `NgramScale`
+
+The 128 checkpoint shards `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight`, each
+`[1250028, 128]`, concatenated in shard order: 160,003,584 rows of 128 bytes, 20,480,458,752 bytes in total. Row `r` is at
+`section.offset + r * 128`. The section starts on a page and 128 divides 4096, so 32 rows fit each page and no row straddles
+one.
+
+The scale, `...ngram_embedding.weight_scale`, has shape `[1]` in the checkpoint and is stored as its own 4-byte section so
+the table section contains rows and nothing else.
+
+### Named sections
+
+Each tensor starts on a page boundary, with zero padding between tensors that counts toward the section's length and
+checksum. Tensors keep the checkpoint's name, dtype, shape and bytes. Names are unique within a section, not across
+sections: `DFlash` 2 uses names such as `norm.weight`.
+
+`Blobs` holds files by their path relative to the checkpoint, as `U8 [length]`. They are never executed. Files from the
+`DFlash` 2 checkpoint get the prefix `dflash2/`. The list is `QWEN_BLOBS` and `DFLASH_BLOBS` in `convert.rs`: licences,
+configuration, `tiktoken.model`, tokenizer and chat files. READMEs and upstream tests are left out.
+
+### `Directory`
+
+```
+u32 entry count
+entries, packed with no alignment:
+  u32 section code
+  u32 dtype code
+  u32 rank
+  u32 name length
+  u64 offset from the start of the section, a multiple of PAGE
+  u64 length in bytes
+  u64 dimension, repeated rank times
+  name, UTF-8, not terminated
+```
+
+Dtype codes are positions in `Dtype::ALL`: 0 `BOOL`, 1 `U8`, 2 `I8`, 3 `U16`, 4 `I16`, 5 `U32`, 6 `I32`, 7 `U64`, 8 `I64`,
+9 `F8_E4M3`, 10 `F16`, 11 `BF16`, 12 `F32`, 13 `F64`.
+
+## Checksums
+
+Sections use XXH64, seed 0, computed while writing, so conversion reads each source byte once and the checksum needs no
+second pass.
+
+- **Not the bottleneck:** verifying the whole 47.7 GB pack, reading and hashing, took 9.2 to 9.8 s in two runs, against 40 to
+  44 s to convert it. These are single runs with the files largely in the page cache, not a benchmark of the hash.
+- **64 bits:** sections reach 20 GB, where a 32-bit CRC's 1 in 4 billion miss rate is a weaker guarantee.
+- **No dependency:** it is about 100 lines of safe Rust in `pack.rs`, written from the public specification and tested
+  against published vectors.
+
+It detects corruption, not tampering. A pack is as trustworthy as the disk it sits on.
+
+## What is checked when
+
+| When | Checks |
+|---|---|
+| `convert::validate`, and `convert` before creating any file | Every expected tensor by name, dtype and shape, with none extra; total n-gram rows; values of the n-gram multipliers, head sizes, head offsets and scale; both `config.json` files against the constants; presence of every opaque file |
+| `Pack::open` | Magic, version, header checksum, validation record, one of each section, alignment and order, file size, expert and n-gram section sizes, directory checksum and every directory entry |
+| `Pack::verify` | Every section's checksum. This reads the whole file |
+
+`Pack::open` does not read tensor data, so it stays fast. Run `Pack::verify` to detect corruption in the data itself.
+
+Validation takes its expected values from `gravel_model::geometry` and explicit tables in `convert.rs`, never from the
+checkpoint. The checkpoint's `config.json` files are only compared against those constants. Beyond headers and `config.json`,
+it reads four small tensors, whose values define the n-gram hash: the three `I64` buffers and the scale.
+
+The converter writes to `<output>.partial`, flushes, and renames only on success. It removes the partial file on failure and
+refuses an output that already exists.
+
+## History
+
+| Version | Change |
+|---|---|
+| 1 | First format |
