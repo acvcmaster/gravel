@@ -212,10 +212,11 @@ impl Session {
         }
     }
 
-    /// Saves the state and ends the process with status 3, if the time is up. Output is written
-    /// without buffering, so it is complete up to this token.
+    /// Saves the state and ends the process with status 3, if the time is up or a file called
+    /// `pause` exists in the output directory. Output is written without buffering, so it is
+    /// complete up to this token.
     fn stop_if_late(&self) {
-        if Instant::now() < self.deadline {
+        if Instant::now() < self.deadline && !self.saved.with_file_name("pause").exists() {
             return;
         }
 
@@ -359,7 +360,7 @@ fn compare((position, reference, varied): (usize, &[f32], &[f32])) -> serde_json
 /// `dots`, `order`, `partials`, `all` of them, `rounding` (all but `ties`, which kernels must not
 /// change) or `none`. Finished results are skipped. A run that takes more
 /// than `BASELINE_SECONDS` (2100) saves its state and ends with status 3, and the same command
-/// continues it. Needs 10 GB of RAM.
+/// continues it. Creating a file called `pause` in `OUTPUT_DIR` does the same at the next token. Needs 10 GB of RAM.
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
