@@ -11,7 +11,7 @@ use super::residency::{Load, Residency, SlotCountError};
 use super::store::HostStore;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
-use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, DevicePtr, Event, HostView, Stream};
+use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, Event, HostView, Stream};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -59,17 +59,6 @@ pub struct CardSetup<'a> {
     pub policy: Policy,
     /// The initial placement, most wanted first.
     pub order: &'a [ExpertId],
-}
-
-/// What the expert kernels need to find the weights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlotAddresses {
-    /// The first slot.
-    pub base: DevicePtr,
-    /// Bytes between slots.
-    pub stride: usize,
-    /// The residency table, `u32 [40][256]`.
-    pub table: DevicePtr,
 }
 
 /// The experts that the router chose, as the device reports them in mapped host memory: for each layer,
@@ -221,14 +210,17 @@ impl CardTier {
         Ok(tier)
     }
 
-    /// Where the kernels find the weights. Fixed for the life of this value, so a graph can hold them.
+    /// The slots, for `gravel_kernels::moe::MoeTier`. Its address is fixed for the life of this value, so
+    /// a graph can hold it.
     #[must_use]
-    pub fn addresses(&self) -> SlotAddresses {
-        SlotAddresses {
-            base: self.slots.ptr(),
-            stride: SLOT_STRIDE,
-            table: self.table.ptr(),
-        }
+    pub fn slots(&self) -> &DeviceBuffer {
+        &self.slots
+    }
+
+    /// The residency table, `u32 [40][256]`, with a fixed address too.
+    #[must_use]
+    pub fn table(&self) -> &DeviceBuffer {
+        &self.table
     }
 
     /// Which expert is where.

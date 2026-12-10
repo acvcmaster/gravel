@@ -8,6 +8,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::cast_possible_truncation,
+    clippy::print_stdout,
+    clippy::too_many_lines,
     clippy::cast_precision_loss,
     missing_docs,
     clippy::missing_docs_in_private_items,
@@ -17,14 +19,18 @@
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::card::{CardSetup, CardTier, RouteReport};
 use gravel_core::experts::policy::Policy;
-use gravel_core::experts::service::{FailureStatus, MissService};
+use gravel_core::experts::service::{FailureStatus, MissService, decode_pool};
 use gravel_core::experts::store::{HostStore, LoadRequest, StoreError};
-use gravel_cpu::{PartialExecutor, PoolConfig, WorkerPool};
+use gravel_cpu::{PartialExecutor, PoolConfig, Topology, WorkerPool};
 use gravel_kernels::expert::{WeightShape, tile_weights};
-use gravel_kernels::moe::{MATRIX_BYTES, NOT_RESIDENT, SLOT_SCALARS};
-use gravel_model::pack::{Pack, Projection};
+use gravel_kernels::moe::mailbox::Mailbox;
+use gravel_kernels::moe::{
+    MATRIX_BYTES, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT,
+    SLOT_SCALARS,
+};
+use gravel_model::pack::{Pack, Projection, SectionKind};
 use gravel_model::reference::{Matrix, Nvfp4Weights, Precision, Shape, Weights};
-use gravel_sys::cuda::{Context, Device, HostView, device_count, init};
+use gravel_sys::cuda::{Context, Device, DevicePtr, HostView, device_count, init};
 use gravel_sys::pinned::{PinError, PinPool};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -210,28 +216,277 @@ fn check_device_slots((card, store, state): (&CardTier, &HostStore, &mut u64)) -
     named.len()
 }
 
-/// `down·(silu(gate·x) * (up·x))` in `f64` from the reference's decoded weights.
-fn exact_expert((weights, id, x): (&Nvfp4Weights, ExpertId, &[f32])) -> Vec<f64> {
+/// The dense weights of a layer's expert block on a card.
+fn dense_layer((pack, context, layer): (&Pack, &Context, u32)) -> MoeLayer {
+    let tensor = |suffix: &str| {
+        let name = format!("model.language_model.layers.{layer}.mlp.{suffix}.weight");
+        let location = pack.tensor((SectionKind::Dense, &name)).unwrap();
+        let mut bytes = vec![0u8; location.range.length as usize];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
+    let names = [
+        "gate",
+        "shared_expert.gate_proj",
+        "shared_expert.up_proj",
+        "shared_expert.down_proj",
+        "shared_expert_gate",
+    ];
+    let [router, gate, up, down, switch] = names.map(tensor);
+    let weights = MoeWeights {
+        router: &router,
+        shared_gate: &gate,
+        shared_up: &up,
+        shared_down: &down,
+        shared_switch: &switch,
+    };
+    MoeLayer::upload((context, layer, &weights)).unwrap()
+}
+
+/// BF16 inputs of layer 1 for 8 rows: real activations if the parity test of `gravel-kernels` has made
+/// them in this target directory, otherwise synthetic ones.
+fn layer_inputs() -> Vec<u16> {
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("moe_inputs.bin");
+    if let Ok(bytes) = std::fs::read(cache) {
+        println!("inputs: real activations");
+        return bytes[17 * 4096..][..8 * 4096]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+    }
+
+    println!("inputs: synthetic");
+    let mut state = 0x7777_5555_3333_1111u64;
+    (0..8 * 2048)
+        .map(|_| ((next(&mut state) as f32 % 4096.0 / 4096.0 - 0.5).to_bits() >> 16) as u16)
+        .collect()
+}
+
+/// The whole expert path on real kernels: a card that starts without any expert of the layer asks the
+/// host for all of them, swaps them in while windows run, and must give the same output at every point.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn a_card_gives_the_same_output_while_its_misses_turn_into_residents() {
+    const LAYER: usize = 1;
+    const ROWS: usize = 8;
+    let contexts = contexts();
+    let pack = pack();
+    let store = store(&contexts[0]);
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let executor = PartialExecutor::detect((pool, ROWS)).unwrap();
+    let mut service = MissService::new((Arc::clone(&store), executor, ROWS));
+    let inputs = layer_inputs();
+    let of_layer = |wanted: usize| -> Vec<ExpertId> {
+        (0..256)
+            .map(|expert| ExpertId::new((wanted, expert)).unwrap())
+            .collect()
+    };
+    for context in &contexts {
+        let name = context.device().name().unwrap();
+        let kernels = MoeKernels::load(context).unwrap();
+        let scratch = MoeScratch::new(context, ROWS).unwrap();
+        let dense = dense_layer((&pack, context, LAYER as u32));
+        let stream = context.stream().unwrap();
+        let window_buffer = context.alloc(4).unwrap();
+        let (x, y) = (
+            context.alloc(ROWS * 4096).unwrap(),
+            context.alloc(ROWS * 4096).unwrap(),
+        );
+        x.write((0, inputs.as_slice())).unwrap();
+        let mut report = RouteReport::new(ROWS);
+        let routes = context.alloc_mapped_host(report.bytes()).unwrap();
+        routes
+            .view()
+            .write((0, vec![0u8; report.bytes()].as_slice()))
+            .unwrap();
+        let layout = service.layout();
+        let mailboxes = context.alloc_mapped_host(40 * layout.stride()).unwrap();
+        mailboxes
+            .view()
+            .write((0, vec![0u8; mailboxes.view().len()].as_slice()))
+            .unwrap();
+        let mut expected: Option<Vec<u16>> = None;
+        let mut window = 0;
+        // First with the whole layer resident, then starting from none of it.
+        for (slots, start, windows) in [(256 + 16, of_layer(LAYER), 2), (150, of_layer(0), 24)] {
+            let mut card = CardTier::new(&CardSetup {
+                context,
+                store: &store,
+                slots,
+                copies_per_window: 8,
+                policy: Policy::Decayed { half_life: 64.0 },
+                order: &start,
+            })
+            .unwrap();
+            let tier = MoeTier {
+                slots: card.slots(),
+                residency: card.table(),
+                window: &window_buffer,
+                mailboxes: context.device_pointer(mailboxes.view()).unwrap(),
+                layout,
+                timeout_ns: 2_000_000_000,
+            };
+            let report_base = context.device_pointer(routes.view()).unwrap();
+            let params = MoeKernels::params((
+                &dense,
+                &scratch,
+                &tier,
+                &MoeWindow {
+                    x: x.ptr(),
+                    y: y.ptr(),
+                    report: report_base.offset(LAYER * report.stride()),
+                    partial: DevicePtr::NULL,
+                    rows: ROWS as u32,
+                },
+            ))
+            .unwrap();
+            let before = service.counters();
+            let mut missed = Vec::new();
+            let mut differing = Vec::new();
+            for _ in 0..windows {
+                window += 1;
+                card.begin_window(&stream).unwrap();
+                service.warm_up();
+                stream.write((&window_buffer, 0, &[window])).unwrap();
+                kernels.forward((&stream, &params)).unwrap();
+                let served = service
+                    .serve((mailboxes.view(), window, &mut || stream.is_idle()))
+                    .unwrap();
+                assert_eq!(served.failure, None);
+                let mailbox = Mailbox::new((mailboxes.view(), layout, LAYER));
+                assert_eq!(mailbox.fault(window), None);
+                missed.push(service.counters().experts);
+                let mut output = vec![0u16; ROWS * 2048];
+                y.read((0, output.as_mut_slice())).unwrap();
+                let expected = expected.get_or_insert_with(|| output.clone());
+                let distance = bf16_distance((&output, expected));
+                differing.push(distance.0);
+                assert!(
+                    distance.1 < 1.0 / 256.0,
+                    "{name} window {window}: {distance:?}"
+                );
+                if served.requests == 0 {
+                    assert!(
+                        output == *expected,
+                        "{name}: a resident window changed bits"
+                    );
+                }
+
+                card.end_window((report.read((routes.view(), ROWS)).unwrap(), ROWS))
+                    .unwrap();
+                // Time for the copies to land, as the other 39 layers would give.
+                std::thread::sleep(Duration::from_millis(4));
+            }
+
+            let per_window: Vec<u64> = missed
+                .iter()
+                .scan(before.experts, |last, total| {
+                    Some(total - std::mem::replace(last, *total))
+                })
+                .collect();
+            println!("{name}, {slots} slots: host experts per window {per_window:?}");
+            println!("  of 16384 output values, different from all resident: {differing:?}");
+            if start[0].layer() == LAYER {
+                assert_eq!(per_window, [0, 0]);
+            } else {
+                assert!(per_window[0] > 8, "nothing was missed at the start");
+                assert_eq!(per_window.last(), Some(&0), "the misses never went away");
+            }
+        }
+    }
+}
+
+/// How many BF16 values differ, and the largest difference as a share of the row's largest value.
+fn bf16_distance((left, right): (&[u16], &[u16])) -> (usize, f32) {
+    let value = |bits: &u16| f32::from_bits(u32::from(*bits) << 16);
+    let differing = left.iter().zip(right).filter(|(a, b)| a != b).count();
+    let worst = left
+        .chunks(2048)
+        .zip(right.chunks(2048))
+        .map(|(left, right)| {
+            let peak = right
+                .iter()
+                .fold(0.0f32, |peak, bits| peak.max(value(bits).abs()));
+            left.iter().zip(right).fold(0.0f32, |worst, (a, b)| {
+                worst.max((value(a) - value(b)).abs() / peak)
+            })
+        })
+        .fold(0.0f32, f32::max);
+    (differing, worst)
+}
+
+/// What an expert's output may be.
+struct Expected {
+    /// With sums in `f64` and the hidden values rounded to BF16 as the decode contract's block does.
+    output: Vec<f64>,
+    /// How far an FP32 kernel may be from it.
+    allowed: Vec<f64>,
+    /// Hidden values that an FP32 sum may round to either of two BF16 values.
+    ambiguous: usize,
+}
+
+/// `down·(silu(gate·x) * (up·x))` from the reference's decoded weights. An FP32 sum may be off by
+/// `(steps + 24) * 2^-24` of the sum of its magnitudes, as in the parity test of `gravel-kernels`. Next to a
+/// rounding midpoint that moves a hidden value by a whole BF16 step, so each output is allowed the sum of
+/// what those steps do to it.
+fn expected_expert((weights, id, x): (&Nvfp4Weights, ExpertId, &[f32])) -> Expected {
     let expert = weights.expert((id.layer(), id.expert())).unwrap();
-    let multiply = |matrix: &Matrix, x: &[f64]| -> Vec<f64> {
+    let multiply = |(matrix, x, steps): (&Matrix, &[f64], f64)| -> Vec<(f64, f64)> {
         matrix
             .rows_iter()
             .map(|row| {
-                row.iter()
-                    .zip(x)
-                    .map(|(weight, x)| f64::from(*weight) * x)
-                    .sum()
+                let products = row.iter().zip(x).map(|(w, x)| f64::from(*w) * x);
+                let (sum, mass) = products.fold((0.0, 0.0), |(s, m), p| (s + p, m + p.abs()));
+                (sum, (steps + 24.0) * 2f64.powi(-24) * mass)
             })
             .collect()
     };
+    let round = |value: f64| f64::from(Precision::Bf16.round_exact(value));
+    let hidden_of = |gate: f64, up: f64| {
+        let gate = round(gate);
+        round(round(gate / (1.0 + (-gate).exp())) * round(up))
+    };
     let x: Vec<f64> = x.iter().map(|value| f64::from(*value)).collect();
-    let (gate, up) = (multiply(&expert.gate, &x), multiply(&expert.up, &x));
-    let hidden: Vec<f64> = gate
+    let gate = multiply((&expert.gate, &x, 128.0));
+    let up = multiply((&expert.up, &x, 128.0));
+    let mut ambiguous = 0;
+    let (hidden, moves): (Vec<f64>, Vec<f64>) = gate
         .iter()
         .zip(&up)
-        .map(|(gate, up)| gate / (1.0 + (-gate).exp()) * up)
+        .map(|((gate, gate_error), (up, up_error))| {
+            let hidden = hidden_of(*gate, *up);
+            let mut largest = 0.0f64;
+            for gate in [gate - gate_error, gate + gate_error] {
+                for up in [up - up_error, up + up_error] {
+                    largest = largest.max((hidden_of(gate, up) - hidden).abs());
+                }
+            }
+
+            ambiguous += usize::from(largest > 0.0);
+            (hidden, largest)
+        })
+        .unzip();
+    let sums = multiply((&expert.down, &hidden, 32.0));
+    let allowed = expert
+        .down
+        .rows_iter()
+        .zip(&sums)
+        .map(|(row, (_, error))| {
+            let from_hidden: f64 = row
+                .iter()
+                .zip(&moves)
+                .map(|(w, m)| f64::from(w.abs()) * m)
+                .sum();
+            error + from_hidden
+        })
         .collect();
-    multiply(&expert.down, &hidden)
+    Expected {
+        output: sums.into_iter().map(|(sum, _)| sum).collect(),
+        allowed,
+        ambiguous,
+    }
 }
 
 /// Distance in BF16 steps between an `f32` rounded to BF16 and an exact value rounded to BF16.
@@ -413,16 +668,23 @@ fn the_miss_service_returns_the_references_partial_sums() {
     });
     assert_eq!(served.requests, 4);
     assert_eq!(served.failure, Some((2, FailureStatus::MissingExpert)));
+    let (mut ambiguous, mut share_used) = (0, 0.0f64);
     let mut host = Distance::default();
     let mut rounded_graph = Distance::default();
     for row in [0usize, 2] {
         let x = &decoded[row * 2048..][..2048];
         let mut exact = vec![0.0f64; 2048];
+        let mut allowed = vec![0.0f64; 2048];
         let mut reference = vec![0.0f32; 2048];
         for (_, expert, weight) in entries.iter().filter(|entry| usize::from(entry.0) == row) {
             let id = ExpertId::new((1, usize::from(*expert))).unwrap();
-            for (total, value) in exact.iter_mut().zip(exact_expert((&weights, id, x))) {
-                *total += f64::from(*weight) * value;
+            let expected = expected_expert((&weights, id, x));
+            ambiguous += expected.ambiguous;
+            for (column, (output, error)) in
+                expected.output.iter().zip(&expected.allowed).enumerate()
+            {
+                exact[column] += f64::from(*weight) * output;
+                allowed[column] += f64::from(*weight) * error;
             }
 
             let output = bf16_expert((&weights, id, x));
@@ -430,14 +692,26 @@ fn the_miss_service_returns_the_references_partial_sums() {
             reference = Precision::Bf16.plus((&reference, &scaled));
         }
 
-        host.add((&device.partial((1, row)), &exact));
+        let partial = device.partial((1, row));
+        for (column, value) in partial.iter().enumerate() {
+            let error = (f64::from(*value) - exact[column]).abs();
+            assert!(
+                error <= allowed[column],
+                "row {row} column {column}: {error:e} over {:e}",
+                allowed[column]
+            );
+            share_used = share_used.max(error / allowed[column]);
+        }
+
+        host.add((&partial, &exact));
         rounded_graph.add((&reference, &exact));
     }
 
     println!("host tier against the exact sum:  {host:?}");
     println!("BF16 reference against the exact: {rounded_graph:?}");
-    assert!(host.error_of_peak < 1e-4);
-    assert!(host.largest_value_off_by_more_than_1 < 0.01);
+    println!(
+        "{ambiguous} of 2048 hidden values ambiguous, largest share of the allowance {share_used:.3}"
+    );
     assert!(host.off_by_more_than_1 * 4 < rounded_graph.off_by_more_than_1);
     println!("{:?}", service.counters());
     assert_eq!(service.counters().failures, 3);
