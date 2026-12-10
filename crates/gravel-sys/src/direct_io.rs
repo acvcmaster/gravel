@@ -1004,6 +1004,8 @@ const SETUP_R_DISABLED: u32 = 1 << 6;
 const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 /// `io_uring_setup` flag: post completions only when the issuer enters the kernel to ask.
 const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+/// `io_uring_setup` flag: raise `SQ_FLAG_TASKRUN` when completions wait to be posted.
+const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 /// `io_uring_enter` flag: wait for completions.
 const ENTER_GETEVENTS: u32 = 1;
 /// `io_uring_register` opcode: register buffers.
@@ -1249,7 +1251,11 @@ impl UringRing {
             flags: match mode {
                 UringMode::Interrupt => SETUP_SUBMIT_ALL,
                 UringMode::DeferTaskrun => {
-                    SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN | SETUP_R_DISABLED
+                    SETUP_SUBMIT_ALL
+                        | SETUP_SINGLE_ISSUER
+                        | SETUP_DEFER_TASKRUN
+                        | SETUP_TASKRUN_FLAG
+                        | SETUP_R_DISABLED
                 }
             },
             ..Params::default()
@@ -1898,6 +1904,37 @@ mod tests {
                     let completion = out.pop().unwrap();
                     assert!(matches!(completion.status, ReadStatus::Complete));
                     check_and_release(&mut reader, completion);
+                }
+            }
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn polling_alone_collects_every_read_without_ever_blocking() {
+            let dir = test_dir("poll-only");
+            let path = numbered_file(&dir, 64);
+            for backend in backends() {
+                let mut reader = reader(&path, (16, backend));
+                let batch: Vec<PageRead> = (0..16)
+                    .map(|page| PageRead {
+                        file: 0,
+                        page,
+                        tag: page,
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                for _ in 0..50 {
+                    assert_eq!(reader.submit(&batch).unwrap(), 16);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while out.len() < 16 {
+                        reader.poll(&mut out).unwrap();
+                        assert!(std::time::Instant::now() < deadline, "reads never surfaced");
+                    }
+
+                    for completion in out.drain(..) {
+                        check_and_release(&mut reader, completion);
+                    }
                 }
             }
 
