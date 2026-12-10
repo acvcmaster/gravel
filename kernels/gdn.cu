@@ -207,7 +207,10 @@ extern "C" __global__ void gdn_delta(GdnDeltaParams p) {
     if (c < rows) {
       const unsigned short *projected = p.memory.projected + (first + c) * PROJECTED;
       const float raw_decay = bf16_to_f32(projected[A_AT + head]) + bf16_to_f32(p.dt_bias[head]);
-      const float decay = expf(-expf(bf16_to_f32(p.a_log[head])) * softplus(raw_decay));
+      // Not `expf`, whose error near 1 is a whole ulp: it repeats at every step of a head that forgets
+      // slowly, and grows with the sequence.
+      const float log_decay = -expf(bf16_to_f32(p.a_log[head])) * softplus(raw_decay);
+      const float decay = 1.0f + expm1f(log_decay);
       betas[c] = round_bf16(sigmoid(bf16_to_f32(projected[B_AT + head])));
       decays[c] = decay;
       p.memory.decays[(first + c) * HEADS + head] = decay;

@@ -573,6 +573,55 @@ fn constants_match_the_model_geometry() {
     );
 }
 
+/// The decays the kernel stores against `exp(g)` computed in `f64` from the card's own projections and
+/// rounded once. They multiply `S` at every step, so an error of one ulp that repeats for a head whose
+/// decay is near 1 grows with the length of the sequence.
+#[test]
+#[ignore = "needs both GPUs and the checkpoint; the first run takes minutes and 10 GB of RAM"]
+fn decays_are_correctly_rounded_where_memory_is_long() {
+    let shape = Shape::from_dir(&checkpoint()).unwrap();
+    let weights = Nvfp4Weights::open((&checkpoint(), &shape)).unwrap();
+    for (layer, inputs) in LAYERS.into_iter().zip(captured_inputs()) {
+        let tensor = |name: &str| {
+            let name = format!("{PREFIX}.layers.{layer}.linear_attn.{name}");
+            weights.tensor(&name).unwrap().data
+        };
+        let (a_log, dt_bias) = (tensor("A_log"), tensor("dt_bias"));
+        for ordinal in 0..2 {
+            let runner = Runner::new((ordinal, layer, 8));
+            let (mut wrong, mut wrong_long, mut count_long, mut bias) = (0, 0, 0, 0.0);
+            for rows in inputs.as_chunks::<8>().0 {
+                let _ = runner.window(rows);
+                let projected = read_rows((&runner.window.projected, 8, PROJECTED));
+                let decays: Vec<f32> = read_all(&runner.window.decays);
+                for (row, actual) in projected.iter().zip(decays.as_chunks::<HEADS>().0) {
+                    for head in 0..HEADS {
+                        let raw = bf16_bits_to_f32(row[CHANNELS + GATED + HEADS + head]);
+                        let shifted = f64::from(raw) + f64::from(dt_bias[head]);
+                        let exact = (-f64::from(a_log[head]).exp() * shifted.exp().ln_1p()).exp();
+                        let differs = actual[head].to_bits() != (exact as f32).to_bits();
+                        wrong += usize::from(differs);
+                        if exact > 0.9 {
+                            count_long += 1;
+                            wrong_long += usize::from(differs);
+                            bias += f64::from(actual[head]) - exact;
+                        }
+                    }
+                }
+            }
+
+            let mean = bias / f64::from(u32::try_from(count_long).unwrap().max(1));
+            println!(
+                "{} layer {layer}: {wrong} of {} decays are not the rounding of the exact value; above \
+                 0.9, {wrong_long} of {count_long}, mean error {mean:.2e}",
+                runner.name,
+                CAPTURED * HEADS
+            );
+            assert!(wrong_long * 20 < count_long, "{wrong_long} of {count_long}");
+        }
+    }
+}
+
 /// Runs the whole model once for the other tests, without a GPU, and checks what it captured.
 #[test]
 #[ignore = "needs the checkpoint; the first run takes minutes and 10 GB of RAM"]

@@ -211,7 +211,7 @@ pub struct GdnWindow {
     /// The corrections, FP32, `[capacity, 32, 128]`.
     changes: DeviceBuffer,
     /// The decays, FP32, `[capacity, 32]`.
-    decays: DeviceBuffer,
+    pub decays: DeviceBuffer,
     /// The most rows a window may have.
     capacity: usize,
 }
