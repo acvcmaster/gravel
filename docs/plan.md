@@ -255,3 +255,13 @@ Benchmarks record the commit, power limit, clocks, context size and prompts, and
 - **Basalt comparisons aren't like for like:** its pack uses different dense and n-gram formats, so speed and KLD have to be compared together.
 - **Not yet read:** DFlash 2's exact forward pass (M6), and the vision preprocessing details (M9). The text-decoder spec is from transformers source, but its multi-token GDN form is only inferred to match single-step GDN mathematically, not bitwise.
 - **Scale:** this is a large build, and M3 is the point where real feasibility and speed become known.
+
+## M5 wiring notes (engine, tokenizer and server)
+
+- **Non-streaming requests build their result with `ParsedResponse`, never from stream events.** `ToolCallAborted` with `StreamedArgumentsRevised` (a repeated key with a different value, or a streamed string that never closes) is a call `ParsedResponse` keeps, so going through abort events would lose it. Add a test for this path.
+- **Abort reasons:** drop the `String` in every `ParseIssue`, since it holds raw call text. `UnterminatedToolCall` maps to `Unterminated`; `MalformedToolCall` and `StreamedArgumentsRevised` map to `Malformed`.
+- **Indexes:** aborted calls keep theirs, so later ones can have gaps. Streams end at the first abort, so clients never see a gap, but this is safe by inspection only and needs a test. Convert `usize` to `u32`.
+- **`ToolCallEnd(ParsedToolCall)`** maps to the server's `ToolCallEnd { index }`, without resending `arguments_json`. Pass `id: None` on start; the server generates the id.
+- **Tools and arguments:** use `ToolDefinition.raw` via `JsonValue::parse`, and pass `ToolCall.arguments` as `JsonValue::String`, unparsed.
+- **Effort:** leave it unset for the encoder's `high`. API `medium` maps to `high`.
+- **Late values:** tools with no schema, and non-string values, send nothing until the parameter closes. Clients see a pause; keep-alive frames hold the stream open.
