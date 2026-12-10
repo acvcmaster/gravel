@@ -26,14 +26,10 @@
 
 use gravel_kernels::Kernels;
 use gravel_kernels::expert::{Batch, ExpertOnDevice, Trace, WeightShape, tile_weights};
-use gravel_kernels::fixture::{
-    self, Expert, Rng, ScaleRange, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
-    f32_to_f16_bits,
-};
+use gravel_kernels::fixture::{self, Expert, ScaleRange, f16_bits_to_f32, f32_to_f16_bits};
 use gravel_kernels::params::{
     DOWN_ROW_BYTES, DOWN_SCALE_BYTES, EXPERT_HIDDEN, EXPERT_INPUT, GATE_ROW_BYTES,
-    GATE_SCALE_BYTES, GemmBf16Params, HostTrafficParams, QuantizeF16Params, TiledEntry,
-    TiledGroupParams,
+    GATE_SCALE_BYTES, HostTrafficParams, QuantizeF16Params, TiledEntry, TiledGroupParams,
 };
 use gravel_model::geometry;
 use gravel_model::nvfp4::{decode_e2m1, decode_e4m3, split_codes};
@@ -864,67 +860,6 @@ fn fp4_quantize_rounds_ties_and_saturates_as_documented() {
         card.stream.sync().unwrap();
         assert_eq!(read_all::<u8>(&out_codes), codes, "{}", card.name);
         assert_eq!(read_all::<u8>(&out_scales), scales, "{}", card.name);
-    }
-}
-
-/// The dense BF16 product, including row and token counts that do not fill a tile.
-#[test]
-#[ignore = "needs both GPUs"]
-fn bf16_gemm_matches_scalar_on_both_cards() {
-    for (rows, cols, tokens) in [
-        (37usize, 64usize, 11usize),
-        (512, 2048, 8),
-        (1, 2048, 3),
-        (640, 2048, 1),
-    ] {
-        let mut rng = Rng::new(61);
-        let weights: Vec<u16> = (0..rows * cols)
-            .map(|_| f32_to_bf16_bits(rng.normal() * 0.05))
-            .collect();
-        let inputs: Vec<u16> = (0..tokens * cols)
-            .map(|_| f32_to_bf16_bits(rng.normal()))
-            .collect();
-        let matrix = Decoded {
-            rows,
-            cols,
-            values: weights
-                .iter()
-                .map(|bits| f64::from(bf16_bits_to_f32(*bits)))
-                .collect(),
-        };
-        let exact_inputs: Vec<f64> = inputs
-            .iter()
-            .map(|bits| f64::from(bf16_bits_to_f32(*bits)))
-            .collect();
-        for card in cards() {
-            let weight_buffer = card.context.alloc(rows * cols * 2).unwrap();
-            weight_buffer.write((0, weights.as_slice())).unwrap();
-            let input_buffer = card.context.alloc(tokens * cols * 2).unwrap();
-            input_buffer.write((0, inputs.as_slice())).unwrap();
-            let output = card.context.alloc(tokens * rows * 4).unwrap();
-            card.kernels
-                .gemm_bf16((
-                    &card.stream,
-                    &GemmBf16Params {
-                        weights: weight_buffer.ptr().0,
-                        inputs: input_buffer.ptr().0,
-                        output: output.ptr().0,
-                        rows: u32::try_from(rows).unwrap(),
-                        cols: u32::try_from(cols).unwrap(),
-                        tokens: u32::try_from(tokens).unwrap(),
-                        reserved: 0,
-                    },
-                ))
-                .unwrap();
-            card.stream.sync().unwrap();
-            let mut worst = Worst::default();
-            let actual = read_all::<f32>(&output);
-            compare_product(
-                &mut worst,
-                (&matrix, &exact_inputs, 1.0, cols / 16, &actual),
-            );
-            worst.finish(&format!("{} bf16 {rows}x{cols} T={tokens}", card.name));
-        }
     }
 }
 

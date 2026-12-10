@@ -20,7 +20,7 @@ pub mod qsa;
 use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
 use params::{
     DoorbellParams, DownE2m1Params, DownFp4Params, EXPERT_HIDDEN, EXPERT_INPUT, GateUpE2m1Params,
-    GateUpFp4Params, GemmBf16Params, GroupParams, HostTrafficParams, NoopParams, QuantizeF16Params,
+    GateUpFp4Params, GroupParams, HostTrafficParams, NoopParams, QuantizeF16Params,
     QuantizeF32Params, TiledGroupParams,
 };
 
@@ -31,8 +31,6 @@ pub const GENERATED_HEADER: &str = include_str!(concat!(env!("OUT_DIR"), "/grave
 pub const EXPERT_E2M1_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_e2m1.cubin"));
 /// The W4A4 expert kernels.
 pub const EXPERT_FP4_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_fp4.cubin"));
-/// The dense BF16 kernel.
-pub const DENSE_BF16_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_bf16.cubin"));
 /// The measurement kernels.
 pub const PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.cubin"));
 
@@ -87,8 +85,6 @@ pub struct Kernels {
     gate_up_fp4: Function,
     /// `expert_down_fp4`.
     down_fp4: Function,
-    /// `gemm_bf16`.
-    gemm_bf16: Function,
     /// `noop`.
     noop: Function,
     /// `host_traffic`.
@@ -141,7 +137,6 @@ impl Kernels {
     pub fn load(context: &Context) -> Result<Self> {
         let e2m1 = Module::load(context, EXPERT_E2M1_IMAGE)?;
         let fp4 = Module::load(context, EXPERT_FP4_IMAGE)?;
-        let dense = Module::load(context, DENSE_BF16_IMAGE)?;
         let probe = Module::load(context, PROBE_IMAGE)?;
         let tiled = Module::load(context, EXPERT_TILED_IMAGE)?;
         Ok(Self {
@@ -151,7 +146,6 @@ impl Kernels {
             quantize_f32: fp4.function("fp4_quantize_f32")?,
             gate_up_fp4: fp4.function("expert_gate_up_fp4")?,
             down_fp4: fp4.function("expert_down_fp4")?,
-            gemm_bf16: dense.function("gemm_bf16")?,
             noop: probe.function("noop")?,
             host_traffic: probe.function("host_traffic")?,
             doorbell: probe.function("doorbell")?,
@@ -175,7 +169,6 @@ impl Kernels {
             (&self.quantize_f32, size_of::<QuantizeF32Params>()),
             (&self.gate_up_fp4, size_of::<GateUpFp4Params>()),
             (&self.down_fp4, size_of::<DownFp4Params>()),
-            (&self.gemm_bf16, size_of::<GemmBf16Params>()),
             (&self.noop, size_of::<NoopParams>()),
             (&self.host_traffic, size_of::<HostTrafficParams>()),
             (&self.doorbell, size_of::<DoorbellParams>()),
@@ -252,23 +245,6 @@ impl Kernels {
     pub fn down_fp4(&self, (stream, params): (&Stream, &DownFp4Params)) -> Result<()> {
         let dims = tile_dims(tile_blocks((width(EXPERT_INPUT), params.tokens)));
         Ok(stream.launch((&self.down_fp4, dims, params))?)
-    }
-
-    /// Queues a dense BF16 product.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `cols` is not a positive multiple of 16, or the driver refuses the launch.
-    pub fn gemm_bf16(&self, (stream, params): (&Stream, &GemmBf16Params)) -> Result<()> {
-        if params.cols == 0 || !params.cols.is_multiple_of(16) {
-            return Err(KernelError::Invalid {
-                kernel: "gemm_bf16",
-                reason: format!("{} columns is not a positive multiple of 16", params.cols),
-            });
-        }
-
-        let dims = tile_dims(tile_blocks((params.rows, params.tokens)));
-        Ok(stream.launch((&self.gemm_bf16, dims, params))?)
     }
 
     /// Queues gate, up and the gated unit of `experts` tile-major experts in one launch.
