@@ -702,8 +702,9 @@ impl Executor {
         &mut self.pool
     }
 
-    /// Runs a layer's experts. The caller joins the work. With at least two threads per expert, each
-    /// expert's rows spread over the pool in turn; otherwise each expert is one pool item.
+    /// Runs a layer's experts. The caller joins the work. With no more experts than threads, each
+    /// expert's rows spread over the pool in turn, which measured no slower and keeps a busy core
+    /// from delaying the layer by a whole expert. With more, each expert is one pool item.
     ///
     /// # Errors
     /// A shape or index problem found before anything runs, or the first non-finite value met.
@@ -730,7 +731,7 @@ impl Executor {
         }
 
         check_len(("layer output", out.len()), total)?;
-        if tasks.len() * 2 <= self.pool.threads() {
+        if tasks.len() <= self.pool.threads() {
             let mut rest = out;
             for task in tasks {
                 let (first, others) = rest.split_at_mut(task.tokens.len() * HIDDEN);
