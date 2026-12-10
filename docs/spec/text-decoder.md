@@ -146,12 +146,16 @@ Projections from x: `q_proj` 8192 → 16×(256 query + 256 gate); `k_proj`, `v_p
 
 RoPE: θ=1e7, dim=64. `inv_freq[i]=θ^(-2i/64)`, i<32. cos and sin are 32 values, each duplicated to 64. Applied to the first
 64 dims after norm: `(a,b) → (a cos - b sin, b cos + a sin)`, a and b the two 32-dim halves. For text the mRoPE interleave
-has no effect. HF computes `position.float()*inv_freq` in fp32, then casts cos/sin to x's dtype.
+has no effect. HF computes `position.float()*inv_freq` in fp32, then casts cos/sin to x's dtype. **Corrected:** `inv_freq` is
+fp32 only after `from_pretrained(dtype=...)`, as used for the real model; `model.to(bfloat16)` rounds this buffer too and
+changes the sines (`inv_freq[1]` becomes 0.00031662 instead of 0.00031623).
 
 - `Q = rope(q_norm(q))`, `K = rope(k_norm(k))`, per head; V not normalized.
 - K and V are appended to the cache **before** selection.
 - Each KV head serves 8 query heads.
-- `scores = QKᵀ/16`, softmax over selected cells in fp32, then `A*V`.
+- `scores = QKᵀ/16`, softmax over selected cells in fp32, then `A*V`. This is HF's eager path. **Added:** HF defaults to
+  `sdpa`, which is equal to rounding in fp32 but not in BF16 (up to 5% of the largest logit on the tiny model). The
+  reference follows eager.
 - `out=o_proj(flatten(A)*sigmoid(gate))`.
 
 KV cache: K and V each `[B,2,T,256]`: 2048 B per token per layer at BF16, 20,480 B per token over 10 layers.
@@ -172,19 +176,31 @@ plus tail: cells 4*floor(c/4) + {0,1,2} that are < c
 At most 2051 cells per query. Attention covers all history until there are more than 512 complete groups. When c%4==0 there is
 no tail, so the current token is attended only if its group wins top-k. Top-k order does not matter (derived).
 
+**Corrected: tie-breaking does matter.** A score is exactly 0 when every head's `q·K_g` is negative. If such ties straddle the
+cut, `torch.topk` picks through libstdc++ `nth_element`, which no API defines: on the tiny model it kept group 2 over group 0
+at equal scores. The reference keeps the lowest group index, as HF's `deterministic=True` mode does, and kernels must too.
+
 ## MoE
 
 ```
 logits = x·gate.weight                # [256,2048]
 p = softmax(logits)                   # fp32
-top 8, p /= sum(p)                    # norm_topk_prob defaults True
+top 8, p /= sum(p)                    # norm_topk_prob defaults True; lowest index wins a tie
 expert e: gate,up = chunk(gate_up[e]·x)   # gate_up_proj [256,1024,2048]
           out_e = down[e]·(silu(gate)*up) # down_proj [256,2048,512]
 shared:   sh = down·(silu(gate·x)*(up·x)) # 512-wide
 result = Σ p_e*out_e + sigmoid(shared_expert_gate·x)*sh   # gate [1,2048]
 ```
 
-The NVFP4 checkpoint splits `gate_up_proj` into `gate_proj` and `up_proj` per expert.
+The NVFP4 checkpoint splits `gate_up_proj` into `gate_proj` and `up_proj` per expert. `input_scale` is not used by this
+computation.
+
+**Added:** router logits are rounded to BF16 before the softmax, so equal probabilities across the top-k cut really occur, and
+`torch.topk` leaves them undefined as above. On the tiny BF16 model (6 experts) 1 or 2 of 352 decisions tied in 2 of 3 seeds
+tried. On the real NVFP4 model **813 of 2,400 decisions (34%) tied** across 60 tokens, so this is the normal case and not an
+edge case. The result is visibly different on the tiny model; on the real model its effect is unmeasured. The lowest expert
+index wins here. HF adds the selected experts in **ascending
+expert index**, rounding after each addition, and this order is part of the BF16 result.
 
 ## MTP (drafts only)
 
@@ -200,6 +216,31 @@ logits = shared lm_head(y)            # no post-norm
 
 No MTP PLE tensors. The block carries `self_attn.indexer.*`; its KV and indexer state must be fed every token, including in
 prefill.
+
+## BF16 rounding (added; verified against goldens)
+
+On CPU every BF16 operation in torch 2.15.0 equals the fp32 operation followed by one round to nearest even: `linear`,
+`matmul`, `conv1d`, `sum`, `mean`, activations and arithmetic were measured directly, and nothing accumulates in BF16. So a
+BF16 result is rounded once per operation, in this graph:
+
+| Place | Rounded | Stays fp32 until the end of the block |
+|---|---|---|
+| Any `linear`, `conv1d`, elementwise `*`, `+`, `/`, `sigmoid`, `silu` on BF16 inputs | each output | |
+| `RMSNorm` | output only | `x`, `rsqrt`, `(1+w)` |
+| `RMSNormGated` | after `x*rsqrt`; after `w*`; after `*sigmoid(z)` | `sigmoid(z)` is not rounded |
+| GDN | `β`; the read `o` on leaving the rule | `g`, normalized `q`, `k`, and `S` |
+| PLE gate | each `K*Q`; the sum; `/sqrt`; `sqrt`; `*sign`; `sigmoid` | |
+| RoPE | `cos` and `sin`; each product; each sum | the angle |
+| QSA | `QKᵀ`; `*scale`; the softmax's output; `A*V` | the softmax itself |
+| Indexer | the group mean, then the norm, then RoPE | scores |
+| Router | logits; the normalized `p` | softmax and normalization |
+
+The PLE floor is `clamp_min(1e-6)` in BF16, and `sign(0)=0`. GDN conv history holds the rounded projection, as the input dtype.
+
+The first token of a sequence goes through `torch_chunk_gated_delta_rule` in HF even when feeding one token at a time, because
+no recurrent state exists yet. **Corrected:** chunked and single-step forms agree to 2.2e-6 of 1.9 in fp32 (measured, 44
+tokens, no longer only inferred). In BF16 they were bitwise equal on the tie-free tiny fixture, but differed by up to 3.7% of the
+largest logit on seeds with a router tie; the cause there is suspected to be the tie, and was not isolated.
 
 ## Per-sequence state
 
@@ -223,7 +264,6 @@ state commits replay only accepted rows, so rejected drafts never touch committe
 
 ## Unresolved
 
-- Where BF16 rounding occurs for bit-exact output: HF behaviour is only implicit in its casts.
 - Basalt notes that its MTP layer's "attention has no indexer" and limits its window. The checkpoint and HF have an indexer.
   Follow HF.
 - Basalt initializes `ple_prev` to -1; HF uses EOS. Use EOS.
