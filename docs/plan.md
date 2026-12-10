@@ -314,3 +314,5 @@ Benchmarks record the commit, power limit, clocks, context size and prompts, and
 - **Tools and arguments:** use `ToolDefinition.raw` via `JsonValue::parse`, and pass `ToolCall.arguments` as `JsonValue::String`, unparsed.
 - **Effort:** leave it unset for the encoder's `high`. API `medium` maps to `high`.
 - **Late values:** tools with no schema, and non-string values, send nothing until the parameter closes. Clients see a pause; keep-alive frames hold the stream open.
+- **Running token counts:** streams report usage only at the end, so `gravel chat` estimates live tok/s from text length (marked `~`) and a stopped answer never gets a real count. Add the standard `continuous_usage_stats` stream option; the client already reads usage from any chunk.
+- **`/v1/completions` must refuse `reasoning_effort`.** It ignores it today, which breaks the rule against silently changing what was asked.
