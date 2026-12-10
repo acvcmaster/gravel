@@ -1,0 +1,516 @@
+//! One card's side of a window: its weights, state and buffers, and the order of the launches.
+//!
+//! ```text
+//! embed
+//! per layer:  [layer 1: residual, n-gram block]
+//!             read (applies the residual before it), attention
+//!             read (applies attention's residual),   experts
+//! read of the mixer (applies the last residual)
+//! head, selection
+//! ```
+//!
+//! Everything up to the mixer depends only on the number of rows, so it is captured as one graph for
+//! each. What changes between windows is in `ControlWords`, written to the card before the launch. The head
+//! and the selection are launched one by one, because their rows and sampling settings change.
+
+use gravel_kernels::dense::DenseKernels;
+use gravel_kernels::gdn::{
+    GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow, HISTORY_BYTES,
+    STATE_BYTES,
+};
+use gravel_kernels::head::{
+    HeadKernels, Logits, Lookup, Sampling, Selection, VOCAB, logits_bytes,
+    scratch_bytes as head_scratch,
+};
+use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
+use gravel_kernels::moe::mailbox::MailboxLayout;
+use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
+use gravel_kernels::params::moe::MoeParams;
+use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
+use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
+use std::time::Duration;
+
+use super::WINDOW_ROWS;
+use super::error::{DecodeError, Result};
+use super::weights::{Attention, DenseWeights, Hyper};
+use crate::experts::card::{CardTier, RouteReport};
+
+/// The kernels of every family.
+pub(super) struct Families {
+    /// Hyper-connections.
+    pub hyper: HyperKernels,
+    /// Embedding, head and selection.
+    pub head: HeadKernels,
+    /// Gated `DeltaNet`.
+    pub gdn: GdnKernels,
+    /// Experts.
+    pub moe: MoeKernels,
+    /// The n-gram block.
+    pub ple: PleKernels,
+    /// Linear layers, for uploads.
+    pub dense: DenseKernels,
+}
+
+impl Families {
+    /// Loads all of them.
+    pub fn load(context: &Context) -> Result<Self> {
+        let dense = DenseKernels::load(context)?;
+        Ok(Self {
+            hyper: HyperKernels::load(context)?,
+            head: HeadKernels::load((context, &dense))?,
+            gdn: GdnKernels::load(context)?,
+            moe: MoeKernels::load(context)?,
+            ple: PleKernels::load(context)?,
+            dense,
+        })
+    }
+}
+
+/// The words that change from window to window, as they lie in device memory.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(super) struct ControlWords {
+    /// The window number, never 0. First, because the expert block takes the buffer's start.
+    pub window: u32,
+    /// Committed tokens.
+    pub position: u32,
+    /// The token ids.
+    pub tokens: [u32; WINDOW_ROWS],
+    /// A random number in `[0, 1)` for each chosen row.
+    pub uniforms: [f32; WINDOW_ROWS],
+}
+
+/// Offset of [`ControlWords::tokens`].
+const TOKENS_AT: usize = std::mem::offset_of!(ControlWords, tokens);
+/// Offset of [`ControlWords::uniforms`].
+const UNIFORMS_AT: usize = std::mem::offset_of!(ControlWords, uniforms);
+
+/// Buffers that the blocks of a window share.
+struct Buffers {
+    /// [`ControlWords`].
+    control: DeviceBuffer,
+    /// BF16 `[8, 4, 2048]`.
+    streams: DeviceBuffer,
+    /// A block's input, or the mixer's output, BF16 `[8, 2048]`.
+    mixed: DeviceBuffer,
+    /// A block's injection weights, BF16 `[8, 4]`.
+    injection: DeviceBuffer,
+    /// A block's output, BF16 `[8, 2048]`.
+    output: DeviceBuffer,
+    /// BF16 `[8, 248320]`.
+    logits: DeviceBuffer,
+    /// Scratch of the hyper-connections.
+    hyper: DeviceBuffer,
+    /// Scratch of the selection.
+    select: DeviceBuffer,
+    /// The chosen tokens, `u32 [8]`.
+    chosen: MappedHost,
+    /// The miss mailboxes of every layer.
+    mailboxes: MappedHost,
+    /// The route report of every layer.
+    routes: MappedHost,
+}
+
+impl Buffers {
+    /// Allocates them.
+    fn new((context, layout, route_bytes): (&Context, MailboxLayout, usize)) -> Result<Self> {
+        let rows = WINDOW_ROWS;
+        let count = small(rows);
+        let zeroed = |bytes: usize| -> Result<MappedHost> {
+            let memory = context.alloc_mapped_host(bytes)?;
+            memory.view().write((0, vec![0u8; bytes].as_slice()))?;
+            Ok(memory)
+        };
+        Ok(Self {
+            control: context.alloc(size_of::<ControlWords>())?,
+            streams: context.alloc(rows * STREAM_WIDTH * 2)?,
+            mixed: context.alloc(rows * HIDDEN * 2)?,
+            injection: context.alloc(rows * 8)?,
+            output: context.alloc(rows * HIDDEN * 2)?,
+            logits: context.alloc(logits_bytes(count))?,
+            hyper: context.alloc(hyper_scratch(count))?,
+            select: context.alloc(head_scratch(count))?,
+            chosen: zeroed(rows * 4)?,
+            mailboxes: zeroed(LAYERS * layout.stride())?,
+            routes: zeroed(route_bytes)?,
+        })
+    }
+}
+
+/// One GDN layer's state and what its window leaves for the commit.
+struct GdnMemory {
+    /// The committed state.
+    state: GdnState,
+    /// The window's.
+    window: GdnWindow,
+}
+
+/// What the device side needs from the rest of the engine.
+pub(super) struct WindowSetup<'a> {
+    /// The card.
+    pub context: &'a Context,
+    /// Its experts.
+    pub card: &'a CardTier,
+    /// The layout of the miss mailboxes.
+    pub layout: MailboxLayout,
+    /// Where routes are reported.
+    pub report: &'a RouteReport,
+    /// The embedding table in mapped memory.
+    pub embedding: &'a HostView,
+    /// How long a kernel waits for the host.
+    pub limit: Duration,
+}
+
+/// Rows of logits to compute and choose tokens from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HeadRows {
+    /// The first window row.
+    pub first: usize,
+    /// How many.
+    pub count: usize,
+    /// How to choose.
+    pub sampling: Sampling,
+}
+
+/// Everything of a window that lives on the card.
+pub(super) struct CardWindow {
+    /// The launches, in order.
+    pub stream: Stream,
+    /// The kernels.
+    kernels: Families,
+    /// The weights.
+    weights: DenseWeights,
+    /// The embedding's device address.
+    embedding: DevicePtr,
+    /// Shared buffers.
+    buffers: Buffers,
+    /// The device's address of the chosen tokens.
+    chosen_at: DevicePtr,
+    /// State of the GDN layers, `None` for the others.
+    gdn: Vec<Option<GdnMemory>>,
+    /// Scratch of the GDN layers.
+    gdn_scratch: GdnScratch,
+    /// Every GDN layer, for the commit.
+    gdn_commit: GdnCommitTable,
+    /// The n-gram block's state.
+    ple_state: PleState,
+    /// The n-gram block's window.
+    ple_window: PleWindow,
+    /// Where the host delivers n-gram rows.
+    pub rows: RowMailbox,
+    /// Scratch of the expert blocks, whose parameters hold its addresses.
+    _moe_scratch: MoeScratch,
+    /// The expert blocks' parameters, `[rows - 1][layer]`.
+    moe: Vec<Vec<MoeParams>>,
+    /// How long a kernel waits for the host.
+    limit: Duration,
+    /// The captured body for each number of rows, or empty before [`Self::capture`].
+    graphs: Vec<GraphExec>,
+}
+
+/// A count far below the limit of `u32`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "windows have at most 8 rows"
+)]
+const fn small(value: usize) -> u32 {
+    value as u32
+}
+
+impl CardWindow {
+    /// Allocates the state and the buffers, and takes over the kernels and the weights.
+    pub fn new(
+        (setup, stream, kernels, weights): (&WindowSetup<'_>, Stream, Families, DenseWeights),
+    ) -> Result<Self> {
+        let context = setup.context;
+        let buffers = Buffers::new((context, setup.layout, setup.report.bytes()))?;
+        let gdn = weights
+            .layers
+            .iter()
+            .map(|layer| match layer.attention {
+                Attention::Gdn(_) => Ok(Some(GdnMemory {
+                    state: GdnState::new(context)?,
+                    window: GdnWindow::new((context, WINDOW_ROWS))?,
+                })),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let table: Vec<(&GdnState, &GdnWindow)> = gdn
+            .iter()
+            .flatten()
+            .map(|memory| (&memory.state, &memory.window))
+            .collect();
+        let gdn_commit = GdnCommitTable::new((context, &table))?;
+        let moe_scratch = MoeScratch::new(context, WINDOW_ROWS)?;
+        let tier = MoeTier {
+            slots: setup.card.slots(),
+            residency: setup.card.table(),
+            window: &buffers.control,
+            mailboxes: context.device_pointer(buffers.mailboxes.view())?,
+            layout: setup.layout,
+            timeout_ns: u64::try_from(setup.limit.as_nanos()).unwrap_or(u64::MAX),
+        };
+        let routes = context.device_pointer(buffers.routes.view())?;
+        let moe = (1..=WINDOW_ROWS)
+            .map(|rows| {
+                weights
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, layer)| {
+                        let window = MoeWindow {
+                            x: buffers.mixed.ptr(),
+                            y: buffers.output.ptr(),
+                            report: routes.offset(index * setup.report.stride()),
+                            partial: DevicePtr::NULL,
+                            rows: small(rows),
+                        };
+                        MoeKernels::params((&layer.experts, &moe_scratch, &tier, &window))
+                    })
+                    .collect::<gravel_kernels::Result<Vec<_>>>()
+            })
+            .collect::<gravel_kernels::Result<Vec<_>>>()?;
+        Ok(Self {
+            stream,
+            kernels,
+            weights,
+            embedding: context.device_pointer(setup.embedding)?,
+            chosen_at: context.device_pointer(buffers.chosen.view())?,
+            buffers,
+            gdn,
+            gdn_scratch: GdnScratch::new((context, WINDOW_ROWS))?,
+            gdn_commit,
+            ple_state: PleState::new(context)?,
+            ple_window: PleWindow::new((context, WINDOW_ROWS))?,
+            rows: RowMailbox::new((context, WINDOW_ROWS))?,
+            _moe_scratch: moe_scratch,
+            moe,
+            limit: setup.limit,
+            graphs: Vec::new(),
+        })
+    }
+
+    /// Layers loaded.
+    pub fn layers(&self) -> usize {
+        self.weights.layers.len()
+    }
+
+    /// The miss mailboxes, seen from the host.
+    pub fn mailboxes(&self) -> &HostView {
+        self.buffers.mailboxes.view()
+    }
+
+    /// The route reports, seen from the host.
+    pub fn routes(&self) -> &HostView {
+        self.buffers.routes.view()
+    }
+
+    /// Returns to the start of a sequence. The stream must be idle.
+    pub fn reset(&self) -> Result<()> {
+        let zeros = vec![0u8; STATE_BYTES];
+        for memory in self.gdn.iter().flatten() {
+            memory.state.recurrent.write((0, zeros.as_slice()))?;
+            memory.state.history.write((0, &zeros[..HISTORY_BYTES]))?;
+        }
+
+        Ok(self.ple_state.reset()?)
+    }
+
+    /// Queues the control words.
+    pub fn write_control(&self, words: &ControlWords) -> Result<()> {
+        Ok(self
+            .stream
+            .write((&self.buffers.control, 0, std::slice::from_ref(words)))?)
+    }
+
+    /// Queues a read of the streams into a block's input, applying the residual of the block before it
+    /// first if there is one.
+    fn read(&self, (hyper, rows, pending): (&Hyper, usize, bool)) -> Result<()> {
+        let read = Read {
+            weights: hyper.weights,
+            streams: self.buffers.streams.ptr(),
+            pending: pending.then(|| self.residual()),
+            mixed: self.buffers.mixed.ptr(),
+            injection: self.buffers.injection.ptr(),
+            scratch: self.buffers.hyper.ptr(),
+            tokens: small(rows),
+        };
+        Ok(self.kernels.hyper.read((&self.stream, &read))?)
+    }
+
+    /// The residual of the last block that ran.
+    fn residual(&self) -> Residual {
+        Residual {
+            output: self.buffers.output.ptr(),
+            injection: self.buffers.injection.ptr(),
+        }
+    }
+
+    /// Queues the residual of the last block on its own.
+    pub fn inject(&self, rows: usize) -> Result<()> {
+        let request = (
+            &self.stream,
+            self.buffers.streams.ptr(),
+            &self.residual(),
+            small(rows),
+        );
+        Ok(self.kernels.hyper.inject(request)?)
+    }
+
+    /// Queues the embedding.
+    pub fn embed(&self, rows: usize) -> Result<()> {
+        let lookup = Lookup {
+            table: self.embedding,
+            ids: self.buffers.control.ptr().offset(TOKENS_AT),
+            streams: self.buffers.streams.ptr(),
+            tokens: small(rows),
+        };
+        Ok(self.kernels.head.embed((&self.stream, &lookup))?)
+    }
+
+    /// Queues a layer. `pending` says whether the block before it left a residual. Its own last
+    /// residual is always left for what follows.
+    pub fn layer(&self, (index, rows, mut pending): (usize, usize, bool)) -> Result<()> {
+        let layer = &self.weights.layers[index];
+        if index == PLE_LAYER {
+            if pending {
+                self.inject(rows)?;
+                pending = false;
+            }
+
+            let forward = PleForward {
+                weights: &self.weights.ple,
+                state: &self.ple_state,
+                window: &self.ple_window,
+                mailbox: &self.rows,
+                limit: self.limit,
+                streams: self.buffers.streams.ptr(),
+                output: self.buffers.streams.ptr(),
+                tokens: rows,
+            };
+            self.kernels.ple.forward((&self.stream, &forward))?;
+        }
+
+        self.read((&layer.attention_mix, rows, pending))?;
+        match (&layer.attention, &self.gdn[index]) {
+            (Attention::Gdn(weights), Some(memory)) => {
+                let forward = GdnForward {
+                    layer: weights,
+                    state: &memory.state,
+                    window: &memory.window,
+                    scratch: &self.gdn_scratch,
+                    input: self.buffers.mixed.ptr(),
+                    output: self.buffers.output.ptr(),
+                    tokens: small(rows),
+                };
+                self.kernels.gdn.forward((&self.stream, &forward))?;
+            }
+            (Attention::Gdn(_), None) => {
+                return Err(DecodeError::Misuse("a GDN layer without state"));
+            }
+        }
+
+        self.read((&layer.expert_mix, rows, true))?;
+        Ok(self
+            .kernels
+            .moe
+            .forward((&self.stream, &self.moe[rows - 1][index]))?)
+    }
+
+    /// Queues the final mixer.
+    pub fn mix(&self, (rows, pending): (usize, bool)) -> Result<()> {
+        self.read((&self.weights.mixer, rows, pending))
+    }
+
+    /// Queues everything from the embedding to the mixer, launch by launch.
+    fn body(&self, rows: usize) -> Result<()> {
+        self.embed(rows)?;
+        (0..self.layers()).try_for_each(|index| self.layer((index, rows, index > 0)))?;
+        self.mix((rows, true))
+    }
+
+    /// Captures the body for every number of rows.
+    pub fn capture(&mut self) -> Result<()> {
+        self.graphs = (1..=WINDOW_ROWS)
+            .map(|rows| {
+                let capture = self.stream.begin_capture()?;
+                self.body(rows)?;
+                Ok(capture.end()?.instantiate()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(())
+    }
+
+    /// Drops the graphs, so that windows are launched one launch at a time.
+    pub fn discard_graphs(&mut self) {
+        self.graphs.clear();
+    }
+
+    /// Queues the body, as a graph if there is one.
+    pub fn launch(&self, rows: usize) -> Result<()> {
+        match self.graphs.get(rows - 1) {
+            Some(graph) => Ok(self.stream.launch_graph(graph)?),
+            None => self.body(rows),
+        }
+    }
+
+    /// Queues the head and the selection for some of the window's rows.
+    pub fn choose(&self, rows: HeadRows) -> Result<()> {
+        let count = small(rows.count);
+        let logits = Logits {
+            head: self.weights.head,
+            hidden: self.buffers.mixed.ptr().offset(rows.first * HIDDEN * 2),
+            logits: self.buffers.logits.ptr(),
+            rows: count,
+        };
+        self.kernels.head.logits((&self.stream, &logits))?;
+        let selection = Selection {
+            logits: self.buffers.logits.ptr(),
+            sampling: rows.sampling,
+            uniforms: self.buffers.control.ptr().offset(UNIFORMS_AT),
+            tokens: self.chosen_at,
+            candidates: None,
+            scratch: self.buffers.select.ptr(),
+            rows: count,
+        };
+        Ok(self.kernels.head.select((&self.stream, &selection))?)
+    }
+
+    /// Reads the chosen tokens. The stream must be idle.
+    pub fn chosen(&self, count: usize) -> Result<Vec<u32>> {
+        let mut tokens = vec![0; count];
+        self.buffers
+            .chosen
+            .view()
+            .read((0, tokens.as_mut_slice()))?;
+        Ok(tokens)
+    }
+
+    /// Reads a row of the logits last computed, as BF16 bits. The stream must be idle.
+    pub fn logits(&self, row: usize) -> Result<Vec<u16>> {
+        let mut logits = vec![0; VOCAB as usize];
+        let offset = row * logits.len() * 2;
+        self.buffers.logits.read((offset, logits.as_mut_slice()))?;
+        Ok(logits)
+    }
+
+    /// Reads the streams, BF16 bits `[rows, 8192]`. The stream must be idle.
+    pub fn streams(&self, rows: usize) -> Result<Vec<u16>> {
+        let mut streams = vec![0; rows * STREAM_WIDTH];
+        self.buffers.streams.read((0, streams.as_mut_slice()))?;
+        Ok(streams)
+    }
+
+    /// Queues the commit of the last window's first rows to every layer with recurrent state.
+    pub fn commit(&self, rows: usize) -> Result<()> {
+        self.kernels
+            .gdn
+            .commit((&self.stream, &self.gdn_commit, small(rows)))?;
+        let commit = PleCommit {
+            state: &self.ple_state,
+            window: &self.ple_window,
+            rows,
+        };
+        Ok(self.kernels.ple.commit((&self.stream, &commit))?)
+    }
+}
