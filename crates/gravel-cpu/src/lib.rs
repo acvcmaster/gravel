@@ -4,7 +4,7 @@
 //! - [`partial`]: the safe, checked API. One call runs a layer's missed experts and returns the weighted
 //!   partial sum of each row.
 //! - [`pool`]: the fixed worker pool, in which the caller joins the work.
-//! - [`topology`]: the P-core and E-core layout and the pinning policy.
+//! - [`topology`]: the P-core and E-core layout, and which CPUs the engine's threads may use.
 
 #![allow(
     unsafe_code,
@@ -23,4 +23,4 @@ pub use partial::{
     ExpertRows, KernelVariant, PartialExecutor, PartialJob, TiledExpert, TokenInputs, tile_payload,
 };
 pub use pool::{Item, PoolConfig, PoolError, WorkerPool};
-pub use topology::{CoreOrder, Topology, TopologyError};
+pub use topology::{EngineCpus, Topology, TopologyError};

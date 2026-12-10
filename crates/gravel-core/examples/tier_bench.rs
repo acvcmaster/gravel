@@ -1,6 +1,11 @@
 //! Measures the host side of the experts: loading the store, swaps, boundaries and the miss service.
 //!
-//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|profile|boundary|serve|device]...`
+//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|profile|boundary|serve|device]...
+//! [placement CARD ROWS INPUTS]`
+//!
+//! `placement` compares where the engine's threads run, on windows made of the expert blocks of all loaded
+//! layers. INPUTS is the file of real block inputs that the parity test of `gravel-kernels` writes to
+//! `target/tmp/moe_inputs.bin`.
 //!
 //! 40 layers pin 16.9 GiB. `serve` plays the device with a host thread, so it measures everything of a
 //! round trip except `PCIe` and the device's own polling. `device` runs the real expert block of layer 1
@@ -21,15 +26,20 @@ use gravel_core::experts::policy::{Heat, Policy};
 use gravel_core::experts::residency::{Load, Residency};
 use gravel_core::experts::service::{MissService, decode_pool};
 use gravel_core::experts::store::{HostStore, LoadRequest};
+use gravel_core::ngram::{NgramConfig, NgramContext, NgramStore, NgramWindow, TOKEN_BYTES};
+use gravel_cpu::topology::pin_current_thread;
 use gravel_cpu::{PartialExecutor, PoolConfig, Topology, WorkerPool};
 use gravel_kernels::Kernels;
-use gravel_kernels::moe::mailbox::Mailbox;
+use gravel_kernels::moe::mailbox::{Mailbox, MailboxLayout};
 use gravel_kernels::moe::{
-    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, SLOT_STRIDE,
+    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT, SLOT_STRIDE,
 };
 use gravel_kernels::params::NoopParams;
+use gravel_kernels::params::moe::MoeParams;
 use gravel_model::pack::{Pack, SectionKind};
-use gravel_sys::cuda::{Context, Device, DevicePtr, Event, device_count, init};
+use gravel_sys::cuda::{
+    Context, Device, DeviceBuffer, DevicePtr, Event, HostView, Stream, device_count, init,
+};
 use gravel_sys::pinned::PinPool;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -131,32 +141,31 @@ const ROWS: usize = 8;
 /// How long a window lasts.
 const WINDOW: Duration = Duration::from_millis(7);
 
-/// Routes that use `fresh` experts for the first time in a long while, from a ring over all loaded experts,
-/// and otherwise only a few that stay resident.
+/// Routes that use `fresh` experts for the first time in a long while, taken in turn from all loaded layers,
+/// and otherwise only the first 8 experts of each layer.
 struct MovingRoutes {
     /// Loaded experts.
     loaded: usize,
-    /// The next expert of the ring.
+    /// How many fresh experts were used so far.
     next: usize,
     /// Experts that enter per window.
     fresh: usize,
 }
 
 impl MovingRoutes {
-    /// The routes of the next window, `[40][ROWS][8]`.
-    fn window(&mut self) -> Vec<u16> {
-        // Layers that are not loaded repeat their first experts; the store does not hold them.
-        let mut routes: Vec<u16> = (0..40 * ROWS * 8).map(|index| (index % 8) as u16).collect();
-        for _ in 0..self.fresh {
-            // The first 8 experts of each layer are in every window already.
-            while self.next % 256 < 8 {
-                self.next = (self.next + 1) % self.loaded;
-            }
-
-            let (layer, expert) = (self.next / 256, self.next % 256);
-            let place = layer * ROWS * 8 + expert % (ROWS * 8 - 8) + 8;
-            routes[place] = expert as u16;
-            self.next = (self.next + 1) % self.loaded;
+    /// The routes of the next window, `[40][rows][8]`.
+    fn window(&mut self, rows: usize) -> Vec<u16> {
+        // Layers that are not loaded use their first experts too; the store does not hold them.
+        let per_layer = rows * 8;
+        let mut routes: Vec<u16> = (0..40 * per_layer)
+            .map(|index| (index % 8) as u16)
+            .collect();
+        let layers = self.loaded / 256;
+        for turn in 0..self.fresh {
+            let (layer, expert) = (self.next % layers, 8 + self.next / layers % 248);
+            let from_end = turn / layers;
+            routes[(layer + 1) * per_layer - 1 - from_end] = expert as u16;
+            self.next += 1;
         }
 
         routes
@@ -232,7 +241,7 @@ fn profile((contexts, store): (&[Context], &Arc<HostStore>)) {
             }
 
             lap();
-            let next = routes.window();
+            let next = routes.window(ROWS);
             // The window itself is not part of any step.
             spin_until(begin + WINDOW);
             lap();
@@ -334,7 +343,7 @@ fn boundary((contexts, store): (&[Context], &Arc<HostStore>)) {
         let (mut begin, mut end, mut both) = (Vec::new(), Vec::new(), Vec::new());
         let mut launches = Vec::new();
         for window in 0..400 {
-            let next = routes.window();
+            let next = routes.window(ROWS);
             let start = Instant::now();
             card.begin_window(&windows).unwrap();
             let opening = start.elapsed().as_secs_f64() * 1e6;
@@ -405,7 +414,7 @@ fn serve((context, store): (&Context, &Arc<HostStore>)) {
         let first = window + 1;
         let mut samples = std::thread::scope(|scope| {
             let device = scope.spawn(|| {
-                gravel_cpu::topology::pin_current_thread(device_cpu).unwrap();
+                pin_current_thread(device_cpu).unwrap();
                 let mut state = 0x0bad_cafe_0bad_cafeu64;
                 let x: Vec<u16> = (0..rows * 2048)
                     .map(|_| {
@@ -666,6 +675,408 @@ fn device((pack, contexts, store): (&Pack, &[Context], &Arc<HostStore>)) {
     }
 }
 
+/// Rows of real inputs per layer in the inputs file.
+const INPUT_ROWS: usize = 17;
+/// Copies per window in the placement comparison.
+const PLACEMENT_COPIES: usize = 32;
+/// How long one contender runs at a time. Short, because other work on the machine comes and goes.
+const BLOCK_TIME: Duration = Duration::from_millis(900);
+/// Times that every contender has a turn, in alternating order.
+const SWEEPS: usize = 8;
+
+/// Where the threads of one contender run.
+struct Placement {
+    /// Its name.
+    name: &'static str,
+    /// The pool, the window thread's CPU first.
+    pool: Vec<usize>,
+    /// The swap thread's CPU.
+    swap: usize,
+}
+
+/// The placements compared: the one before core 0 and the E-cores were left out, and the candidates.
+fn placements(topology: &Topology) -> Vec<Placement> {
+    let cores = &topology.performance;
+    let mut before = [topology.reserved[..1].to_vec(), cores.clone()].concat();
+    before.sort_unstable();
+    let second = [vec![cores[1], cores[0]], cores[2..].to_vec()].concat();
+    let last = cores.len() - 1;
+    vec![
+        Placement {
+            name: "before",
+            pool: before,
+            swap: topology.efficiency[topology.efficiency.len() - 1],
+        },
+        Placement {
+            name: "swap beside window",
+            pool: cores.clone(),
+            swap: topology.siblings[0],
+        },
+        Placement {
+            name: "swap beside pool",
+            pool: cores.clone(),
+            swap: topology.siblings[last],
+        },
+        Placement {
+            name: "swap beside pool, 2nd",
+            pool: second,
+            swap: topology.siblings[last],
+        },
+        Placement {
+            name: "swap on its own core",
+            pool: cores[..last].to_vec(),
+            swap: cores[last],
+        },
+    ]
+}
+
+/// `NVMe` interrupts so far on one CPU.
+fn nvme_interrupts(cpu: usize) -> u64 {
+    std::fs::read_to_string("/proc/interrupts")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("nvme"))
+        .filter_map(|line| line.split_whitespace().nth(cpu + 1)?.parse::<u64>().ok())
+        .sum()
+}
+
+/// One contender's threads and what they measured.
+struct Contender {
+    /// Where its threads run.
+    placement: Placement,
+    /// Its pool.
+    service: MissService,
+    /// Its swaps, on slots that the blocks do not read.
+    card: CardTier,
+    /// Window times in microseconds.
+    samples: Vec<f64>,
+    /// `NVMe` interrupts on the window thread's CPU.
+    interrupts: u64,
+}
+
+/// The expert blocks of all loaded layers on one card, with every expert in a slot.
+struct Blocks<'a> {
+    /// The kernels.
+    kernels: MoeKernels,
+    /// The window thread's stream.
+    stream: Stream,
+    /// The window number.
+    number: DeviceBuffer,
+    /// The residency table.
+    table: DeviceBuffer,
+    /// Parameters by layer, then by first input row.
+    params: Vec<Vec<MoeParams>>,
+    /// The distinct experts that those choose.
+    chosen: Vec<Vec<Vec<u16>>>,
+    /// The mailboxes.
+    mailboxes: &'a HostView,
+    /// The last window number used.
+    window: u32,
+}
+
+impl Blocks<'_> {
+    /// Runs one window. Returns its microseconds, from the first boundary to the second.
+    fn run(
+        &mut self,
+        (contender, ngrams, input): (&mut Contender, &mut NgramStore, WindowInput<'_>),
+    ) -> f64 {
+        self.window += 1;
+        self.stream.write((&self.table, 0, input.table)).unwrap();
+        self.stream.sync().unwrap();
+        let grams = NgramWindow {
+            context: NgramContext::START,
+            tokens: input.tokens,
+        };
+        let mut rows = vec![0u8; input.tokens.len() * TOKEN_BYTES];
+        let start = Instant::now();
+        contender.card.begin_window(&self.stream).unwrap();
+        self.stream
+            .write((&self.number, 0, &[self.window]))
+            .unwrap();
+        ngrams.request(grams).unwrap();
+        for params in &self.params {
+            self.kernels
+                .forward((&self.stream, &params[input.first]))
+                .unwrap();
+        }
+
+        let served = contender
+            .service
+            .serve((self.mailboxes, self.window, &mut || self.stream.is_idle()))
+            .unwrap();
+        ngrams.collect_bytes((grams, &mut rows)).unwrap();
+        contender
+            .card
+            .end_window((input.routes, input.tokens.len()))
+            .unwrap();
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(served.failure, None);
+        assert_eq!(served.requests, input.requests);
+        elapsed
+    }
+}
+
+/// What one window runs on.
+struct WindowInput<'a> {
+    /// The first input row.
+    first: usize,
+    /// The residency table with this window's missing experts.
+    table: &'a [u32],
+    /// Layers with a missing expert.
+    requests: u32,
+    /// Tokens for the n-gram reads.
+    tokens: &'a [u32],
+    /// Routes for the swap thread.
+    routes: &'a [u16],
+}
+
+/// Compares where the engine's threads run.
+fn compare_placements(
+    (pack, store, card, rows, inputs): (&Pack, &Arc<HostStore>, usize, usize, &str),
+) {
+    let topology = Topology::detect().unwrap();
+    let context = Context::new(&Device::get(card as u32).unwrap()).unwrap();
+    let order: Vec<ExpertId> = ExpertId::interleaved()
+        .into_iter()
+        .filter(|id| store.holds(*id))
+        .collect();
+    let layers = order.len() / 256;
+    let layout = MailboxLayout::new(rows);
+    let mailboxes = context.alloc_mapped_host(40 * layout.stride()).unwrap();
+    let mut report = RouteReport::new(rows);
+    let routes = context.alloc_mapped_host(report.bytes()).unwrap();
+    for memory in [&routes, &mailboxes] {
+        let zeros = vec![0u8; memory.view().len()];
+        memory.view().write((0, zeros.as_slice())).unwrap();
+    }
+
+    // Every expert has the slot of its own index, and a window takes the missing ones out of the table.
+    let slots = context.alloc(order.len() * SLOT_STRIDE).unwrap();
+    let stream = context.stream().unwrap();
+    let mut full = vec![NOT_RESIDENT; 40 * 256];
+    for id in &order {
+        let source = store.slot(*id).unwrap();
+        stream
+            .copy_frozen((&slots, id.index() * SLOT_STRIDE, &source))
+            .unwrap();
+        full[id.index()] = id.index() as u32;
+    }
+
+    let table = context.alloc(full.len() * 4).unwrap();
+    let number = context.alloc(4).unwrap();
+    let scratch = MoeScratch::new(&context, rows).unwrap();
+    let bytes = std::fs::read(inputs).unwrap();
+    let x = context.alloc(layers * INPUT_ROWS * 4096).unwrap();
+    x.write((0, &bytes[..layers * INPUT_ROWS * 4096])).unwrap();
+    let y = context.alloc(rows * 4096).unwrap();
+    let tier = MoeTier {
+        slots: &slots,
+        residency: &table,
+        window: &number,
+        mailboxes: context.device_pointer(mailboxes.view()).unwrap(),
+        layout,
+        timeout_ns: 1_000_000_000,
+    };
+    let dense: Vec<MoeLayer> = (0..layers)
+        .map(|layer| dense_layer((pack, &context, layer as u32)))
+        .collect();
+    let report_base = context.device_pointer(routes.view()).unwrap();
+    let firsts = INPUT_ROWS - rows + 1;
+    let params: Vec<Vec<MoeParams>> = dense
+        .iter()
+        .enumerate()
+        .map(|(layer, dense)| {
+            (0..firsts)
+                .map(|first| {
+                    let window = MoeWindow {
+                        x: x.ptr().offset((layer * INPUT_ROWS + first) * 4096),
+                        y: y.ptr(),
+                        report: report_base.offset(layer * report.stride()),
+                        partial: DevicePtr::NULL,
+                        rows: rows as u32,
+                    };
+                    MoeKernels::params((dense, &scratch, &tier, &window)).unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    let mut blocks = Blocks {
+        kernels: MoeKernels::load(&context).unwrap(),
+        stream,
+        number,
+        table,
+        params,
+        chosen: vec![Vec::new(); layers],
+        mailboxes: mailboxes.view(),
+        window: 0,
+    };
+    blocks.table.write((0, full.as_slice())).unwrap();
+    for first in 0..firsts {
+        blocks.window += 1;
+        blocks.number.write((0, &[blocks.window])).unwrap();
+        for params in &blocks.params {
+            blocks
+                .kernels
+                .forward((&blocks.stream, &params[first]))
+                .unwrap();
+        }
+
+        blocks.stream.sync().unwrap();
+        let routes = report.read((routes.view(), rows)).unwrap();
+        for (chosen, picks) in blocks.chosen.iter_mut().zip(routes.chunks(rows * 8)) {
+            let mut picks = picks.to_vec();
+            picks.sort_unstable();
+            picks.dedup();
+            chosen.push(picks);
+        }
+    }
+
+    let mut ngrams = NgramStore::open((pack, NgramConfig::default())).unwrap();
+    let mut contenders: Vec<Contender> = placements(&topology)
+        .into_iter()
+        .map(|placement| {
+            let pool = WorkerPool::new(&PoolConfig {
+                threads: placement.pool.len(),
+                cpus: placement.pool.clone(),
+                pin_caller: true,
+                spin: Duration::from_millis(20),
+            })
+            .unwrap();
+            let executor = PartialExecutor::detect((pool, rows)).unwrap();
+            let setup = CardSetup {
+                context: &context,
+                store,
+                slots: order.len() / 12,
+                copies_per_window: PLACEMENT_COPIES,
+                policy: Policy::DEFAULT,
+                order: &order,
+            };
+            Contender {
+                service: MissService::new((Arc::clone(store), executor, rows)),
+                card: CardTier::with_swap_cpu((&setup, Some(placement.swap))).unwrap(),
+                placement,
+                samples: Vec::new(),
+                interrupts: 0,
+            }
+        })
+        .collect();
+    say!(
+        "{}, {layers} layers of {rows} rows per window, up to {PLACEMENT_COPIES} copies and {} n-gram reads per \
+         window, load average {}",
+        context.device().name().unwrap(),
+        rows * 16,
+        load_average().trim()
+    );
+    for contender in &contenders {
+        say!(
+            "  {}: pool {:?}, swap thread cpu{}",
+            contender.placement.name,
+            contender.placement.pool,
+            contender.placement.swap
+        );
+    }
+
+    let mut state = 0x5851_f42d_4c95_7f2du64;
+    let mut moving = MovingRoutes {
+        loaded: order.len(),
+        next: 0,
+        fresh: PLACEMENT_COPIES,
+    };
+    for missing in [0usize, 1, 2, 4, 8] {
+        let contenders_count = contenders.len();
+        let mut medians = vec![Vec::new(); contenders.len()];
+        let copied: Vec<u64> = contenders
+            .iter()
+            .map(|contender| contender.card.counters().copies_landed)
+            .collect();
+        let turns = (0..SWEEPS).flat_map(|sweep| {
+            let count = contenders_count;
+            (0..count).map(move |turn| {
+                if sweep % 2 == 0 {
+                    turn
+                } else {
+                    count - 1 - turn
+                }
+            })
+        });
+        for which in turns {
+            let contender = &mut contenders[which];
+            let cpu = contender.placement.pool[0];
+            pin_current_thread(cpu).unwrap();
+            // The other contenders' workers park meanwhile.
+            std::thread::sleep(Duration::from_millis(30));
+            contender.service.warm_up();
+            let before = contender.samples.len();
+            let interrupts = nvme_interrupts(cpu);
+            let begin = Instant::now();
+            let mut warm = 0;
+            while begin.elapsed() < BLOCK_TIME {
+                let first = next(&mut state) % firsts;
+                let mut table = full.clone();
+                for (layer, chosen) in blocks.chosen.iter().enumerate() {
+                    let mut left = chosen[first].clone();
+                    for _ in 0..missing.min(left.len()) {
+                        let expert = left.swap_remove(next(&mut state) % left.len());
+                        table[layer * 256 + usize::from(expert)] = NOT_RESIDENT;
+                    }
+                }
+
+                let tokens: Vec<u32> = (0..rows)
+                    .map(|_| (next(&mut state) % 200_000) as u32)
+                    .collect();
+                let routes = moving.window(rows);
+                let input = WindowInput {
+                    first,
+                    table: &table,
+                    requests: if missing == 0 { 0 } else { layers as u32 },
+                    tokens: &tokens,
+                    routes: &routes,
+                };
+                let elapsed = blocks.run((contender, &mut ngrams, input));
+                warm += 1;
+                if warm > 20 {
+                    contender.samples.push(elapsed);
+                }
+            }
+
+            contender.interrupts += nvme_interrupts(cpu) - interrupts;
+            let mut pass = contender.samples[before..].to_vec();
+            pass.sort_by(f64::total_cmp);
+            medians[which].push(pass[pass.len() / 2]);
+        }
+
+        say!("-- {missing} missing experts per layer, window us");
+        for ((contender, own), copied) in contenders.iter_mut().zip(&medians).zip(copied) {
+            let count = contender.samples.len();
+            contender.samples.sort_by(f64::total_cmp);
+            let at = |share: f64| contender.samples[((count - 1) as f64 * share) as usize];
+            // Against the first contender in the same sweep, so that the load at the time cancels out.
+            let mut ratios: Vec<f64> = own
+                .iter()
+                .zip(&medians[0])
+                .map(|(own, first)| (own / first - 1.0) * 100.0)
+                .collect();
+            ratios.sort_by(f64::total_cmp);
+            let middle = f64::midpoint(ratios[SWEEPS / 2 - 1], ratios[SWEEPS / 2]);
+            say!(
+                "{:<22} p50 {:>6.0} p99 {:>6.0} p99.9 {:>6.0} max {:>6.0} | {middle:>+5.1}% against the first \
+                 ({:>+5.1} to {:>+5.1}) | {count} windows, {:.0} copies, {:.0} NVMe interrupts on the window CPU",
+                contender.placement.name,
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                at(1.0),
+                ratios[0],
+                ratios[SWEEPS - 1],
+                (contender.card.counters().copies_landed - copied) as f64 / count as f64,
+                contender.interrupts as f64 / count as f64
+            );
+            contender.samples.clear();
+            contender.interrupts = 0;
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pack = Pack::open(Path::new(&args[0])).unwrap();
@@ -675,6 +1086,13 @@ fn main() {
     let contexts: Vec<Context> = (0..device_count().unwrap())
         .map(|ordinal| Context::new(&Device::get(ordinal).unwrap()).unwrap())
         .collect();
+    if let Some(at) = args.iter().position(|arg| arg == "placement") {
+        let store = load((&pack, &contexts[0], layers, 8));
+        let [card, rows] = [1, 2].map(|place| args[at + place].parse().unwrap());
+        compare_placements((&pack, &store, card, rows, &args[at + 3]));
+        return;
+    }
+
     if wants("load") {
         for threads in [1, 4, 16, 8] {
             drop(load((&pack, &contexts[0], layers, threads)));

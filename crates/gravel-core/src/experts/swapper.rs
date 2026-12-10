@@ -18,7 +18,6 @@ use super::card::CardError;
 use super::policy::Heat;
 use super::residency::{Load, Residency};
 use super::store::HostStore;
-use gravel_cpu::Topology;
 use gravel_cpu::topology::pin_current_thread;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, LAYERS};
@@ -90,6 +89,8 @@ pub struct SwapSetup {
     pub heat: Heat,
     /// Copies started per window at most.
     pub copies_per_window: usize,
+    /// The CPU to run on, or `None` to run wherever the system puts the thread.
+    pub cpu: Option<usize>,
 }
 
 /// The window thread's end of the swap thread.
@@ -103,7 +104,7 @@ pub struct Swapper {
 }
 
 impl Swapper {
-    /// Starts the thread on an E-core, away from the P-cores that run missed experts.
+    /// Starts the thread on its CPU.
     ///
     /// # Errors
     ///
@@ -111,7 +112,8 @@ impl Swapper {
     pub fn start(setup: SwapSetup) -> Result<Self, CardError> {
         let shared = Arc::new(Shared::default());
         let (windows, inbox) = channel();
-        let ordinal = setup.context.device().ordinal() as usize;
+        let ordinal = setup.context.device().ordinal();
+        let cpu = setup.cpu;
         let mut worker = Worker {
             shared: Arc::clone(&shared),
             setup,
@@ -124,11 +126,9 @@ impl Swapper {
         let thread = std::thread::Builder::new()
             .name(format!("gravel-swap-{ordinal}"))
             .spawn(move || {
-                // Without E-cores, or if the kernel refuses, the thread runs wherever it is put.
-                if let Ok(topology) = Topology::detect()
-                    && let Some(cpu) = topology.efficiency.iter().rev().nth(ordinal)
-                {
-                    drop(pin_current_thread(*cpu));
+                // If the kernel refuses, the thread runs wherever it is put: slower, but correct.
+                if let Some(cpu) = cpu {
+                    drop(pin_current_thread(cpu));
                 }
 
                 worker.run(&inbox);

@@ -10,6 +10,7 @@ use super::policy::{Heat, Policy};
 use super::residency::{Residency, SlotCountError};
 use super::store::HostStore;
 use super::swapper::{SwapSetup, Swapper};
+use gravel_cpu::Topology;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, Stream};
@@ -59,7 +60,9 @@ pub struct CardSetup<'a> {
     /// Slots in VRAM, spares included.
     pub slots: usize,
     /// Copies started per window at most. Twice as many slots stay spare, because a swap keeps one busy
-    /// for about two windows.
+    /// for about two windows. More than the link moves in a window only takes slots away: by replay, 32 is right
+    /// for the 5060 Ti, whose link lands 31 in 8 ms. The 5070 could land 114. There, 64 is within 7% of the best
+    /// limit and leaves half of the link to the mailboxes.
     pub copies_per_window: usize,
     /// How experts are ranked.
     pub policy: Policy,
@@ -146,12 +149,27 @@ pub struct CardTier {
 }
 
 impl CardTier {
-    /// Allocates the slots, copies the initial placement in and uploads the table. Waits for all of it.
+    /// Allocates the slots, copies the initial placement in and uploads the table. Waits for all of it. The
+    /// card's swap thread runs where [`Topology::engine`] puts it.
     ///
     /// # Errors
     ///
     /// Fails if the slot count cannot work, the card has too little memory, or a copy fails.
     pub fn new(setup: &CardSetup<'_>) -> Result<Self, CardError> {
+        let ordinal = setup.context.device().ordinal() as usize;
+        // On a machine whose layout cannot be read the thread is not pinned.
+        let cpu = Topology::detect()
+            .ok()
+            .and_then(|topology| topology.engine().swap.get(ordinal).copied());
+        Self::with_swap_cpu((setup, cpu))
+    }
+
+    /// As [`Self::new`], with the swap thread on a given CPU, or on any if it is `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn with_swap_cpu((setup, cpu): (&CardSetup<'_>, Option<usize>)) -> Result<Self, CardError> {
         let mut residency = Residency::new((setup.slots, 2 * setup.copies_per_window))?;
         let heat = Heat::new(setup.policy).with_order(setup.order);
         let slots = Arc::new(setup.context.alloc(setup.slots * SLOT_STRIDE)?);
@@ -193,6 +211,7 @@ impl CardTier {
             residency,
             heat,
             copies_per_window: setup.copies_per_window,
+            cpu,
         })?;
         Ok(Self {
             swapper,

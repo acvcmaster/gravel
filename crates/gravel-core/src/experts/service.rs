@@ -27,14 +27,15 @@ const POLLS_PER_DONE_CHECK: u32 = 16;
 /// the engine is idle.
 const SPIN: Duration = Duration::from_millis(20);
 
-/// The pool for the miss service: one thread on each P-core, the caller's first, kept awake between the
-/// layers of a window. Eight P-cores already take all of the RAM's bandwidth when the experts come from
-/// RAM, so the second hardware threads and the E-cores add nothing and stay free for other work.
+/// The pool for the miss service, kept awake between the layers of a window. [`Topology::engine`] chooses the
+/// CPUs: one thread on each P-core that the engine may use, the caller's first. Building the pool pins the
+/// calling thread, so build it on the thread that launches windows.
 #[must_use]
 pub fn decode_pool(topology: &Topology) -> PoolConfig {
+    let cpus = topology.engine().pool;
     PoolConfig {
-        threads: topology.performance.len(),
-        cpus: topology.performance.clone(),
+        threads: cpus.len(),
+        cpus,
         pin_caller: true,
         spin: SPIN,
     }
