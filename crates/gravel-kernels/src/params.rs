@@ -5,7 +5,6 @@
 //! `u64` so the build script needs no dependency; 0 stands for a null pointer.
 
 use std::fmt::Write as _;
-use std::mem::{offset_of, size_of};
 
 /// Input width of an expert's gate and up projections, and output width of its down projection.
 pub const EXPERT_INPUT: usize = 2048;
@@ -65,20 +64,48 @@ macro_rules! param_structs {
             }
         )*
 
-        /// The layout of every parameter struct.
+        /// The layout of every parameter struct of this file.
         pub const STRUCTS: &[StructLayout] = &[$(
             StructLayout {
                 name: stringify!($name),
-                size: size_of::<$name>(),
+                size: std::mem::size_of::<$name>(),
                 fields: &[$(FieldLayout {
                     name: stringify!($field),
                     c_type: $c_type,
-                    offset: offset_of!($name, $field),
+                    offset: std::mem::offset_of!($name, $field),
                 },)*],
             },
         )*];
     };
 }
+
+// The build script includes this file by path, so each family names its file explicitly.
+#[path = "params/dense.rs"]
+pub mod dense;
+#[path = "params/gdn.rs"]
+pub mod gdn;
+#[path = "params/head.rs"]
+pub mod head;
+#[path = "params/hyper.rs"]
+pub mod hyper;
+#[path = "params/moe.rs"]
+pub mod moe;
+#[path = "params/ple.rs"]
+pub mod ple;
+#[path = "params/qsa.rs"]
+pub mod qsa;
+
+/// The layouts of every kernel family, in header order.
+pub const FAMILIES: &[&[StructLayout]] = &[
+    STRUCTS,
+    dense::STRUCTS,
+    gdn::STRUCTS,
+    head::STRUCTS,
+    hyper::STRUCTS,
+    moe::STRUCTS,
+    ple::STRUCTS,
+    qsa::STRUCTS,
+];
 
 param_structs! {
     /// Gate, up and the gated unit in the decode shape.
@@ -447,7 +474,7 @@ pub fn generate_header() -> String {
         let _ = writeln!(text, "#define {name} {value}u");
     }
 
-    for layout in STRUCTS {
+    for layout in FAMILIES.iter().copied().flatten() {
         let _ = writeln!(text, "\nstruct {} {{", layout.name);
         for field in layout.fields {
             match field.c_type.split_once('[') {

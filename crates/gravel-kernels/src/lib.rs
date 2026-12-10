@@ -6,9 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dense;
 pub mod expert;
 pub mod fixture;
+pub mod gdn;
+pub mod head;
+pub mod hyper;
+pub mod moe;
 pub mod params;
+pub mod ple;
+pub mod qsa;
 
 use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
 use params::{
@@ -425,7 +432,7 @@ mod tests {
 
         #[test]
         fn asserts_every_field_offset_and_struct_size() {
-            for layout in params::STRUCTS {
+            for layout in params::FAMILIES.iter().copied().flatten() {
                 let size = format!("sizeof({}) == {}", layout.name, layout.size);
                 assert!(GENERATED_HEADER.contains(&size), "missing {size}");
                 for field in layout.fields {
