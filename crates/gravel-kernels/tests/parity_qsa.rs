@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::{Rng, bf16_bits_to_f32, f32_to_bf16_bits};
-use gravel_kernels::qsa::{BUDGET, INPUT_ROWS, Limits, State};
+use gravel_kernels::qsa::{BUDGET, INPUT_ROWS, Limits, State, Window};
 use gravel_model::reference::{QsaState, bf16_round};
 use qsa_support::{
     CELL, Expected, Fixture, HIDDEN, INDEX_DIM, Sequence, cards, parallel, read, ulps, upload,
@@ -414,10 +414,11 @@ fn compare_run(
         .sum();
     let (mean, worst) = mean_and_worst(&distances);
     println!(
-        "{} layer {} positions {start} to {total}: {accounts}; output rows differ by {mean:.1e} on average \
+        "{} layer {} in {:?}, positions {start} to {total}: {accounts}; output rows differ by {mean:.1e} on average \
          and {worst:.1e} at most, rows with other cells by {:.1e} at most, {equal} of {} values equal",
         sequence.card.name,
         fixture.index,
+        fixture.format,
         mean_and_worst(&reselected).1,
         records.len() * HIDDEN
     );
@@ -429,11 +430,10 @@ fn compare_run(
 ///
 /// The bound is one FP32 rounding of the total magnitude for each of the 128 steps of 16 columns and for
 /// the 18 additions inside a step. It exceeds one BF16 step only where the terms nearly cancel.
-fn projection_slack((weights, input): (&[u8], &[f32])) -> f64 {
+fn projection_slack((weights, input): (&[f32], &[f32])) -> f64 {
     let (mut sum, mut mass) = (0.0f64, 0.0f64);
-    for (pair, value) in weights.as_chunks::<2>().0.iter().zip(input) {
-        let weight = bf16_bits_to_f32(u16::from_le_bytes(*pair));
-        let product = f64::from(weight) * f64::from(*value);
+    for (weight, value) in weights.iter().zip(input) {
+        let product = f64::from(*weight) * f64::from(*value);
         sum += product;
         mass += product.abs();
     }
@@ -531,13 +531,13 @@ fn compare_array((fixture, array, ours, theirs): (&Fixture, StateArray, &[u16], 
                 }
                 Some((tensor, heads)) => {
                     let row = head % heads * dim + at;
-                    let weights = &fixture.raw[tensor][row * HIDDEN * 2..][..HIDDEN * 2];
+                    let weights = fixture.weights((tensor, row));
                     let input = fixture.input(head / heads);
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "a bound needs no precision"
                     )]
-                    let slack = projection_slack((weights, input)) as f32;
+                    let slack = projection_slack((&weights, input)) as f32;
                     // The slack, then one BF16 rounding before the norm and one after.
                     theirs[at].abs() * (slack + 1.0 / 64.0)
                 }
@@ -638,7 +638,7 @@ fn attention_matches_exact_sums_over_its_own_inputs() {
     for index in [3, 39] {
         let fixture = Fixture::load((index, TOKENS));
         for card in cards() {
-            let layer = fixture.upload((&card, WeightFormat::Bf16));
+            let layer = fixture.upload(&card);
             let limits = Limits {
                 rows: 300,
                 context: TOKENS,
@@ -679,6 +679,18 @@ const WINDOWS_TOKENS: usize = 420;
 /// Tokens of the run that has far more groups than a row may select.
 const LONG_TOKENS: usize = 5000;
 
+/// The layers of that run: three in BF16, and one of them in int8 too.
+fn windows_fixtures() -> Vec<Fixture> {
+    [
+        (3, WeightFormat::Bf16),
+        (19, WeightFormat::Bf16),
+        (39, WeightFormat::Bf16),
+        (39, WeightFormat::Int8Rows),
+    ]
+    .map(|(index, format)| Fixture::load_as((index, WINDOWS_TOKENS, format)))
+    .into()
+}
+
 /// The reference over [`LONG_TOKENS`] tokens of two layers.
 fn long_runs() -> Vec<(Fixture, Expected)> {
     parallel((&[3usize, 39][..], |index: &usize| {
@@ -691,8 +703,7 @@ fn long_runs() -> Vec<(Fixture, Expected)> {
 #[test]
 #[ignore = "needs the checkpoint; run it alone and without a card before the others, about 3 minutes"]
 fn reference_runs_are_prepared() {
-    for index in [3, 19, 39] {
-        let fixture = Fixture::load((index, WINDOWS_TOKENS));
+    for fixture in windows_fixtures() {
         fixture.run((QsaState::default(), WINDOWS_TOKENS));
     }
 
@@ -703,11 +714,10 @@ fn reference_runs_are_prepared() {
 #[test]
 #[ignore = "needs both cards and the checkpoint"]
 fn windows_of_every_size_match_the_reference() {
-    for index in [3, 19, 39] {
-        let fixture = Fixture::load((index, WINDOWS_TOKENS));
+    for fixture in windows_fixtures() {
         let expected = fixture.run((QsaState::default(), WINDOWS_TOKENS));
         for card in cards() {
-            let layer = fixture.upload((&card, WeightFormat::Bf16));
+            let layer = fixture.upload(&card);
             let limits = Limits {
                 rows: 64,
                 context: 512,
@@ -724,7 +734,7 @@ fn selection_matches_the_reference_over_5000_tokens() {
     let runs = long_runs();
     for card in cards() {
         for (fixture, expected) in &runs {
-            let layer = fixture.upload((&card, WeightFormat::Bf16));
+            let layer = fixture.upload(&card);
             let limits = Limits {
                 rows: 1024,
                 context: LONG_TOKENS,
@@ -798,7 +808,7 @@ fn stretched_runs() -> Vec<(Fixture, QsaState, Expected)> {
 fn selection_matches_the_reference_at_long_contexts() {
     for (fixture, start, expected) in stretched_runs() {
         for card in cards() {
-            let layer = fixture.upload((&card, WeightFormat::Bf16));
+            let layer = fixture.upload(&card);
             let limits = Limits {
                 rows: 8,
                 context: start.count + 64,
@@ -833,7 +843,7 @@ fn commit_of_any_count_equals_single_steps() {
     const TOKENS: usize = 2600;
     let fixture = Fixture::load((3, TOKENS));
     for card in cards() {
-        let layer = fixture.upload((&card, WeightFormat::Bf16));
+        let layer = fixture.upload(&card);
         for start in [0usize, 1800] {
             let limits = Limits {
                 rows: 900,
@@ -888,7 +898,7 @@ fn truncated_sequences_repeat_the_same_outputs() {
     const TOKENS: usize = 3000;
     let fixture = Fixture::load((3, TOKENS));
     for card in cards() {
-        let layer = fixture.upload((&card, WeightFormat::Bf16));
+        let layer = fixture.upload(&card);
         let limits = Limits {
             rows: 8,
             context: TOKENS,
@@ -915,5 +925,56 @@ fn truncated_sequences_repeat_the_same_outputs() {
         }
 
         assert!(!State::can_truncate((950, TOKENS)));
+    }
+}
+
+#[test]
+#[ignore = "needs both cards and the checkpoint"]
+fn a_captured_graph_repeats_the_direct_launches() {
+    const TOKENS: usize = 2600;
+    const START: usize = 1800;
+    let fixture = Fixture::load((3, TOKENS));
+    for card in cards() {
+        let layer = fixture.upload(&card);
+        let limits = Limits {
+            rows: 900,
+            context: TOKENS,
+        };
+        let mut direct = Sequence::new((&card, &layer, limits));
+        let mut captured = Sequence::new((&card, &layer, limits));
+        for sequence in [&mut direct, &mut captured] {
+            while sequence.count < START {
+                sequence.run(&fixture.inputs[sequence.count..sequence.count + 900]);
+                sequence.count += 900;
+            }
+        }
+
+        // One graph for every position: only the bound has to cover the longest one.
+        let window = Window {
+            bound: TOKENS,
+            ..captured.window(8)
+        };
+        let stream = &card.stream;
+        let capture = stream.begin_capture().unwrap();
+        card.kernels.rotations((stream, &window)).unwrap();
+        card.kernels.forward((stream, &window)).unwrap();
+        let graph = capture.end().unwrap().instantiate().unwrap();
+        // Steps of 5 rows start windows at every position of a group, across the first contested row.
+        while direct.count + 8 < TOKENS {
+            let rows = &fixture.inputs[direct.count..direct.count + 8];
+            let expected = direct.run(rows);
+            captured.load(rows);
+            stream.launch_graph(&graph).unwrap();
+            assert!(
+                captured.outputs(8) == expected,
+                "{} at {}",
+                card.name,
+                direct.count
+            );
+            direct.count += 5;
+            captured.count += 5;
+        }
+
+        assert_same_state((&direct, &captured));
     }
 }

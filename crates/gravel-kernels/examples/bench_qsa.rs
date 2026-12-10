@@ -176,11 +176,11 @@ fn main() {
         contexts = vec![8 << 10, 64 << 10, 256 << 10];
     }
 
-    let fixture = Fixture::load((3, INPUTS));
+    let fixture = Fixture::load_as((3, INPUTS, format));
     let rows = inputs(&fixture);
     let nvml = Nvml::init().unwrap();
     for card in cards() {
-        let layers = [(); 2].map(|()| fixture.upload((&card, format)));
+        let layers = [(); 2].map(|()| fixture.upload(&card));
         for context in &contexts {
             let limits = Limits {
                 rows: 1024,

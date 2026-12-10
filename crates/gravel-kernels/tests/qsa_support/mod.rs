@@ -18,8 +18,8 @@ use gravel_kernels::qsa::{
     BUDGET, Layer, Limits, QsaKernels, RAW_RING, State, Target, Tensors, Window, Workspace,
 };
 use gravel_model::reference::{
-    GatedResidual, Matrix, Nvfp4Weights, Precision, Qsa, QsaState, RmsNorm, Rope, Rotation, Shape,
-    Weights,
+    Error, ExpertWeights, GatedResidual, Matrix, Nvfp4Weights, Precision, Qsa, QsaState, RmsNorm,
+    Rope, Rotation, Shape, Tensor, Weights,
 };
 use gravel_model::safetensors::SafetensorsIndex;
 use gravel_sys::cuda::{Context, Device, DeviceBuffer, Pod, Stream};
@@ -137,10 +137,63 @@ pub fn checkpoint() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/Qwen4-35B-A3B-NVFP4")
 }
 
+/// The values of little-endian BF16 bytes.
+pub fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| bf16_bits_to_f32(u16::from_le_bytes(*pair)))
+        .collect()
+}
+
+/// Rounds one weight row to int8 codes times its scale, as `WeightFormat::Int8Rows` does.
+fn round_to_int8(row: &mut [f32]) {
+    let scale = row.iter().fold(0.0f32, |most, value| most.max(value.abs())) / 127.0;
+    if scale > 0.0 {
+        for value in row {
+            *value = (*value / scale).round_ties_even().clamp(-127.0, 127.0) * scale;
+        }
+    }
+}
+
+/// A checkpoint whose attention projections are rounded to int8 rows.
+struct RoundedWeights<'a>(&'a Nvfp4Weights);
+
+impl Weights for RoundedWeights<'_> {
+    fn tensor(&self, name: &str) -> Result<Tensor, Error> {
+        let mut tensor = self.0.tensor(name)?;
+        if name.contains(".self_attn.") && name.ends_with("_proj.weight") {
+            let cols = tensor.shape[1];
+            tensor.data.chunks_exact_mut(cols).for_each(round_to_int8);
+        }
+
+        Ok(tensor)
+    }
+
+    fn integers(&self, name: &str) -> Result<Vec<i64>, Error> {
+        self.0.integers(name)
+    }
+
+    fn row(&self, target: (&str, usize, &mut [f32])) -> Result<(), Error> {
+        self.0.row(target)
+    }
+
+    fn ngram_row(&self, target: (usize, &mut [f32])) -> Result<(), Error> {
+        self.0.ngram_row(target)
+    }
+
+    fn expert(&self, id: (usize, usize)) -> Result<ExpertWeights, Error> {
+        self.0.expert(id)
+    }
+}
+
 /// One QSA layer of the checkpoint, with inputs for it.
 pub struct Fixture {
     /// The layer's index.
     pub index: usize,
+    /// The format of both projections, on the card and in the reference.
+    pub format: WeightFormat,
     /// The reference block.
     pub reference: Qsa,
     /// The rotary embedding.
@@ -201,14 +254,25 @@ pub fn parallel<T: Sync, R: Send>((items, work): (&[T], impl Fn(&T) -> R + Sync)
 }
 
 impl Fixture {
-    /// Loads layer `index` and computes inputs for `count` tokens.
+    /// Loads layer `index` in BF16 and computes inputs for `count` tokens.
     pub fn load((index, count): (usize, usize)) -> Self {
+        Self::load_as((index, count, WeightFormat::Bf16))
+    }
+
+    /// Loads layer `index` with its projections in a format. For int8 the reference gets the rounded
+    /// weights, so it shows what the kernels should compute from them.
+    pub fn load_as((index, count, format): (usize, usize, WeightFormat)) -> Self {
         let root = checkpoint();
         let shape = Shape::from_dir(&root).unwrap();
         let weights = Nvfp4Weights::open((&root, &shape)).unwrap();
         let module = format!("model.language_model.layers.{index}");
         let source: &dyn Weights = &weights;
-        let reference = Qsa::load((source, &format!("{module}.self_attn"), &shape)).unwrap();
+        let rounded = RoundedWeights(&weights);
+        let projections: &dyn Weights = match format {
+            WeightFormat::Bf16 => source,
+            WeightFormat::Int8Rows => &rounded,
+        };
+        let reference = Qsa::load((projections, &format!("{module}.self_attn"), &shape)).unwrap();
         let mix = format!("{module}.attn_hyper_connection");
         let mix = GatedResidual::load((source, &mix, &shape, true)).unwrap();
         let rows: Vec<Vec<f32>> = text_tokens(count)
@@ -245,6 +309,7 @@ impl Fixture {
             .collect();
         Self {
             index,
+            format,
             reference,
             rope: Rope::new((shape.rope_theta, shape.rope_dim, Precision::Bf16)),
             raw,
@@ -253,8 +318,19 @@ impl Fixture {
     }
 
     /// Uploads the weights.
-    pub fn upload(&self, (card, format): (&Card, WeightFormat)) -> Layer {
-        upload((card, format, &self.raw))
+    pub fn upload(&self, card: &Card) -> Layer {
+        upload((card, self.format, &self.raw))
+    }
+
+    /// One row of a projection, by its index in [`TENSORS`], as the reference has it.
+    pub fn weights(&self, (tensor, row): (usize, usize)) -> Vec<f32> {
+        let bytes = &self.raw[tensor][row * HIDDEN * 2..][..HIDDEN * 2];
+        let mut values = floats(bytes);
+        if self.format == WeightFormat::Int8Rows {
+            round_to_int8(&mut values);
+        }
+
+        values
     }
 }
 
@@ -322,7 +398,7 @@ impl Fixture {
         let mut hasher = DefaultHasher::new();
         bits(&start.compressed).hash(&mut hasher);
         self.inputs.len().hash(&mut hasher);
-        let name = format!("run-{}-{first}-{count}", self.index);
+        let name = format!("run-{}-{:?}-{first}-{count}", self.index, self.format);
         let stored = cached((&name, hasher.finish(), || self.compute((&start, count))));
         let mut parts = Reader(&stored);
         let outputs = (0..count).map(|_| values(parts.take(HIDDEN))).collect();
@@ -419,19 +495,13 @@ struct IndexQueries {
 impl IndexQueries {
     /// Takes the weights of a layer.
     fn new(fixture: &Fixture) -> Self {
-        let floats = |bytes: &[u8]| -> Vec<f32> {
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| bf16_bits_to_f32(u16::from_le_bytes(*pair)))
-                .collect()
-        };
         Self {
             weights: Matrix {
                 rows: 4 * INDEX_DIM,
                 cols: HIDDEN,
-                data: floats(&fixture.raw[3][..4 * INDEX_DIM * HIDDEN * 2]),
+                data: (0..4 * INDEX_DIM)
+                    .flat_map(|row| fixture.weights((3, row)))
+                    .collect(),
             },
             norm: RmsNorm {
                 weight: floats(&fixture.raw[7]),
@@ -537,17 +607,30 @@ impl<'a> Sequence<'a> {
         kernels.forward((stream, &window)).unwrap();
     }
 
-    /// Runs a window without committing it. Returns the output rows.
-    pub fn run(&self, rows: &[Vec<f32>]) -> Vec<Vec<u16>> {
+    /// Writes the input rows and the position of the next window.
+    pub fn load(&self, rows: &[Vec<f32>]) {
         let flat: Vec<u16> = rows.iter().flat_map(|row| bits(row)).collect();
-        self.submit((&flat, rows.len()));
+        self.input.write((0, &flat)).unwrap();
+        let position = u32::try_from(self.count).unwrap();
+        self.position.write((0, &[position])).unwrap();
+    }
+
+    /// Waits for the last window and reads its output rows.
+    pub fn outputs(&self, count: usize) -> Vec<Vec<u16>> {
         self.card.stream.sync().unwrap();
-        read::<u16>((&self.output, 0, rows.len() * HIDDEN))
+        read::<u16>((&self.output, 0, count * HIDDEN))
             .as_chunks::<HIDDEN>()
             .0
             .iter()
             .map(|row| row.to_vec())
             .collect()
+    }
+
+    /// Runs a window without committing it. Returns the output rows.
+    pub fn run(&self, rows: &[Vec<f32>]) -> Vec<Vec<u16>> {
+        let flat: Vec<u16> = rows.iter().flat_map(|row| bits(row)).collect();
+        self.submit((&flat, rows.len()));
+        self.outputs(rows.len())
     }
 
     /// The cells each row of the last window attended to.
