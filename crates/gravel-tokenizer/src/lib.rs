@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod bpe;
+mod call_stream;
 mod chat;
 mod json;
 mod parser;

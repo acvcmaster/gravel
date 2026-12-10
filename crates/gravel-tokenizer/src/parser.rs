@@ -7,11 +7,15 @@
 //! `qwen4_detector.py`. Where they differ on a call (schema typing, stripping the name, malformed
 //! calls), the detector decides: a malformed call is dropped and parsing goes on.
 //!
+//! A stream announces a tool call before it can know the call is valid, so an aborted call keeps
+//! its index, and the streamed indexes of valid calls can have gaps. [`ParsedResponse`] has none.
+//!
 //! Adapted from `encoding_qwen4.py` and `qwen4_detector.py` of `RadixArk/Qwen4-35B-A3B-NVFP4`,
 //! Apache-2.0: rewritten in Rust, with the changes listed in `notices/gravel-tokenizer.md`.
 
 use std::sync::Arc;
 
+use crate::call_stream::CallStream;
 use crate::chat::ResponseStart;
 use crate::json::{JsonValue, is_python_space, unique_entries};
 use crate::tokenizer::{StreamDecoder, Tokenizer, TokenizerError, ids};
@@ -33,14 +37,22 @@ pub enum ParseIssue {
     /// The response ended inside a tool call, which is dropped. This is the raw text of it.
     UnterminatedToolCall(String),
     /// The text between two tool call tokens is not a valid call, or has an empty name. It is
-    /// dropped, and takes no tool index. This is the raw text.
+    /// dropped, and takes no tool index unless it had already started. This is the raw text.
     MalformedToolCall(String),
+    /// The call is valid as a whole, but its final arguments contradict the JSON already streamed.
+    /// This happens when a parameter repeats with another value, because the last value goes in
+    /// the first position, or when a streamed string value never gets its closing tag, because
+    /// such a parameter does not count. Only streams report this: [`ParsedResponse`] keeps the
+    /// call. This is the raw text.
+    StreamedArgumentsRevised(String),
 }
 
 /// A complete tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedToolCall {
-    /// Position among the valid calls of this response, from zero.
+    /// In [`ParsedResponse`], the position among the valid calls, from zero, without gaps. In
+    /// [`ParseEvent::ToolCallEnd`], the index of [`ParseEvent::ToolCallStart`], which has a gap
+    /// wherever an earlier call was aborted.
     pub index: usize,
     /// The function name, stripped.
     pub name: String,
@@ -57,9 +69,35 @@ pub enum ParseEvent {
     Reasoning(String),
     /// More final text.
     Content(String),
-    /// A complete tool call. Calls are emitted whole, as by the official detector: a value can be
-    /// typed only when complete, and a call that turns out malformed cannot be taken back.
-    ToolCall(ParsedToolCall),
+    /// A tool call has a complete, non-empty name. It will get exactly one
+    /// [`ParseEvent::ToolCallEnd`] or [`ParseEvent::ToolCallAborted`].
+    ToolCallStart {
+        /// Position among the started calls of this stream, from zero. An aborted call keeps its
+        /// index, so the valid calls of a stream can have gaps that [`ParsedResponse`] does not.
+        index: usize,
+        /// The function name, stripped. The tools of the request are not consulted, as in the
+        /// official detector.
+        name: String,
+    },
+    /// More of the arguments JSON of a started call. Joined, the fragments of a call that ends are
+    /// byte-identical to [`ParsedToolCall::arguments_json`]. Fragments end on character
+    /// boundaries, but not on JSON boundaries.
+    ToolCallDelta {
+        /// The index of the call.
+        index: usize,
+        /// The next fragment.
+        json: String,
+    },
+    /// A started call is complete and valid. Its fragments are all out.
+    ToolCallEnd(ParsedToolCall),
+    /// A started call is void: consumers must discard its name and fragments.
+    ToolCallAborted {
+        /// The index of the call, which no other call takes.
+        index: usize,
+        /// Why: [`ParseIssue::MalformedToolCall`], [`ParseIssue::UnterminatedToolCall`] or
+        /// [`ParseIssue::StreamedArgumentsRevised`].
+        issue: ParseIssue,
+    },
     /// A problem in the output.
     Issue(ParseIssue),
     /// The end of the response. Nothing follows.
@@ -103,16 +141,24 @@ pub struct ResponseParser {
     /// The decoder of the current text region. Each region decodes on its own, so a sequence
     /// split by a control token becomes U+FFFD, as in the official code.
     decoder: StreamDecoder,
-    /// The raw bytes of the current tool call.
-    call: Vec<u8>,
-    /// The index of the next valid call.
+    /// The current tool call.
+    call: CallStream,
+    /// The index of the next call.
     next_index: usize,
+    /// Whether tool calls stream. False only for [`ParsedResponse`], which needs no prefix and so
+    /// has no call that a stream would have to abort.
+    streaming: bool,
 }
 
 impl ResponseParser {
     /// Creates a parser for one response.
     #[must_use]
     pub fn new(tokenizer: Arc<Tokenizer>, config: ParserConfig) -> Self {
+        Self::with_mode(tokenizer, (config, true))
+    }
+
+    /// Creates a parser that streams tool calls, or that gives each only when complete.
+    fn with_mode(tokenizer: Arc<Tokenizer>, (config, streaming): (ParserConfig, bool)) -> Self {
         let state = match config.start {
             ResponseStart::InThinking => State::Thinking,
             ResponseStart::AfterThinking => State::Content,
@@ -123,8 +169,9 @@ impl ResponseParser {
             tools: config.tools,
             state,
             decoder: StreamDecoder::new(),
-            call: Vec::new(),
+            call: CallStream::new(0, streaming),
             next_index: 0,
+            streaming,
         }
     }
 
@@ -172,9 +219,8 @@ impl ResponseParser {
             State::InCall if id == ids::TOOL_CALL_CLOSE => Ok(self.close_call()),
             State::InCall => {
                 let bytes = self.tokenizer.token_bytes(id);
-                self.call
-                    .extend_from_slice(bytes.ok_or(TokenizerError::UnknownToken(id))?);
-                Ok(Vec::new())
+                let bytes = bytes.ok_or(TokenizerError::UnknownToken(id))?;
+                Ok(self.call.push((bytes, &self.tools)))
             }
             State::Done => Ok(Vec::new()),
         }
@@ -203,23 +249,56 @@ impl ResponseParser {
 
     /// Starts collecting a tool call.
     fn open_call(&mut self) {
-        self.call.clear();
+        self.call = CallStream::new(self.next_index, self.streaming);
         self.state = State::InCall;
     }
 
     /// Finishes a tool call at its closing token.
     fn close_call(&mut self) -> Vec<ParseEvent> {
         self.state = State::BetweenCalls;
-        let raw = String::from_utf8_lossy(&self.call);
+        let raw = self.call.finish();
+        let index = self.call.index();
+        let started = self.call.started();
         let call = split_call(&raw)
-            .and_then(|(name, body)| decode_call((name, body), (&self.tools, self.next_index)));
+            .and_then(|(name, body)| decode_call((name, body), (&self.tools, index)));
         let Some(call) = call else {
-            return vec![ParseEvent::Issue(ParseIssue::MalformedToolCall(
-                raw.into_owned(),
-            ))];
+            self.next_index = index + usize::from(started);
+            let issue = ParseIssue::MalformedToolCall(raw);
+            return vec![voided(started, (index, issue))];
         };
-        self.next_index += 1;
-        vec![ParseEvent::ToolCall(call)]
+        self.next_index = index + 1;
+        if !self.streaming {
+            return vec![ParseEvent::ToolCallEnd(call)];
+        }
+
+        // The whole-call parse decides. What was streamed has to be a prefix of its result.
+        let Some(rest) = call.arguments_json.strip_prefix(self.call.emitted()) else {
+            let issue = ParseIssue::StreamedArgumentsRevised(raw);
+            return vec![voided(started, (index, issue))];
+        };
+        let mut events = Vec::with_capacity(3);
+        if !started {
+            events.push(ParseEvent::ToolCallStart {
+                index,
+                name: call.name.clone(),
+            });
+        }
+
+        if !rest.is_empty() {
+            events.push(ParseEvent::ToolCallDelta {
+                index,
+                json: rest.to_owned(),
+            });
+        }
+
+        events.push(ParseEvent::ToolCallEnd(call));
+        events
+    }
+
+    /// Adds part of a token to the current call, for tests that split tokens at any byte.
+    #[cfg(test)]
+    fn push_call_bytes(&mut self, bytes: &[u8]) -> Vec<ParseEvent> {
+        self.call.push((bytes, &self.tools))
     }
 
     /// Emits what the decoder still holds for the region that ends.
@@ -235,8 +314,8 @@ impl ResponseParser {
         match state {
             State::Thinking => events.push(ParseEvent::Issue(ParseIssue::UnterminatedThinking)),
             State::InCall => {
-                let raw = String::from_utf8_lossy(&self.call).into_owned();
-                events.push(ParseEvent::Issue(ParseIssue::UnterminatedToolCall(raw)));
+                let issue = ParseIssue::UnterminatedToolCall(self.call.finish());
+                events.push(voided(self.call.started(), (self.call.index(), issue)));
             }
             State::BodyStart | State::Content | State::BetweenCalls | State::Done => {}
         }
@@ -244,6 +323,15 @@ impl ResponseParser {
         events.push(ParseEvent::End(reason));
         events
     }
+}
+
+/// Reports a call that will not end: an abort if it was announced, otherwise a plain issue.
+fn voided(started: bool, (index, issue): (usize, ParseIssue)) -> ParseEvent {
+    if started {
+        return ParseEvent::ToolCallAborted { index, issue };
+    }
+
+    ParseEvent::Issue(issue)
 }
 
 /// Wraps text of a region in its event, if there is any.
@@ -286,7 +374,7 @@ impl ParsedResponse {
     ) -> Result<Self, TokenizerError> {
         let thinks =
             config.start != ResponseStart::BodyStart || tokens.first() == Some(&ids::THINK_OPEN);
-        let mut parser = ResponseParser::new(tokenizer, config);
+        let mut parser = ResponseParser::with_mode(tokenizer, (config, false));
         let mut out = Self {
             reasoning: thinks.then(String::new),
             ..Self::default()
@@ -312,15 +400,18 @@ impl ParsedResponse {
                 self.reasoning.get_or_insert_default().push_str(&text);
             }
             ParseEvent::Content(text) => self.content.get_or_insert_default().push_str(&text),
-            ParseEvent::ToolCall(call) => self.tool_calls.push(call),
-            ParseEvent::Issue(issue) => self.issues.push(issue),
+            ParseEvent::ToolCallEnd(call) => self.tool_calls.push(call),
+            ParseEvent::Issue(issue) | ParseEvent::ToolCallAborted { issue, .. } => {
+                self.issues.push(issue);
+            }
+            ParseEvent::ToolCallStart { .. } | ParseEvent::ToolCallDelta { .. } => {}
             ParseEvent::End(reason) => self.end = Some(reason),
         }
     }
 }
 
 /// Strips `\r?\n` from the start.
-fn strip_leading_newline(text: &str) -> Option<&str> {
+pub(crate) fn strip_leading_newline(text: &str) -> Option<&str> {
     text.strip_prefix('\n')
         .or_else(|| text.strip_prefix("\r\n"))
 }
@@ -446,7 +537,7 @@ fn decode_call(
 }
 
 /// Finds the `properties` object of the first tool of this name, per `_properties`.
-fn tool_properties<'a>(tools: &'a [JsonValue], name: &str) -> Option<&'a JsonValue> {
+pub(crate) fn tool_properties<'a>(tools: &'a [JsonValue], name: &str) -> Option<&'a JsonValue> {
     let function = tools
         .iter()
         .filter(|tool| tool.get("type").and_then(JsonValue::as_str) == Some("function"))
@@ -459,7 +550,7 @@ fn tool_properties<'a>(tools: &'a [JsonValue], name: &str) -> Option<&'a JsonVal
 }
 
 /// The type a JSON schema implies, per `_schema_type`. Unknown names stay as they are.
-fn schema_type(schema: &JsonValue) -> Option<String> {
+pub(crate) fn schema_type(schema: &JsonValue) -> Option<String> {
     let JsonValue::Object(_) = schema else {
         return None;
     };
@@ -519,7 +610,7 @@ fn enum_type(values: &[JsonValue]) -> Option<String> {
 
 /// Decodes a raw parameter value, per `_decode_value`: the schema type decides, and a value that
 /// does not fit stays the raw string.
-fn decode_value(raw: &str, schema: Option<&JsonValue>) -> JsonValue {
+pub(crate) fn decode_value(raw: &str, schema: Option<&JsonValue>) -> JsonValue {
     let kind = schema.and_then(schema_type);
     let text = || JsonValue::String(raw.to_owned());
     if kind.as_deref() == Some("string") {
@@ -555,6 +646,165 @@ fn decode_value(raw: &str, schema: Option<&JsonValue>) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod chunking {
+        use std::sync::OnceLock;
+
+        use super::*;
+        use crate::tokenizer::TokenizerAssets;
+
+        /// Returns the tokenizer on the fixture vocabulary.
+        fn tokenizer() -> Arc<Tokenizer> {
+            static TOKENIZER: OnceLock<Arc<Tokenizer>> = OnceLock::new();
+            Arc::clone(TOKENIZER.get_or_init(|| {
+                let assets = TokenizerAssets {
+                    tiktoken_model: include_bytes!("../tests/fixtures/mini_vocab.tiktoken"),
+                    tokenizer_config: include_bytes!("../tests/fixtures/tokenizer_config.json"),
+                };
+                Arc::new(Tokenizer::load_subset(assets).unwrap())
+            }))
+        }
+
+        /// One fixture.
+        struct Case {
+            /// Its name.
+            name: String,
+            /// The generated tokens.
+            tokens: Vec<u32>,
+            /// The parser settings.
+            config: ParserConfig,
+        }
+
+        /// Reads all fixtures.
+        fn cases() -> Vec<Case> {
+            let fixture = JsonValue::parse(include_str!("../tests/fixtures/parse.json")).unwrap();
+            let JsonValue::Array(cases) = fixture.get("cases").unwrap() else {
+                panic!("cases");
+            };
+            cases
+                .iter()
+                .map(|case| {
+                    let JsonValue::Array(tokens) = case.get("ids").unwrap() else {
+                        panic!("ids");
+                    };
+                    let start = match case.get("start").unwrap().as_str().unwrap() {
+                        "thinking" => ResponseStart::InThinking,
+                        "after" => ResponseStart::AfterThinking,
+                        _ => ResponseStart::BodyStart,
+                    };
+                    let tools = match case.get("tools").unwrap() {
+                        JsonValue::Array(tools) => tools.clone(),
+                        _ => Vec::new(),
+                    };
+                    Case {
+                        name: case.get("name").unwrap().as_str().unwrap().to_owned(),
+                        tokens: tokens
+                            .iter()
+                            .map(|id| id.dumps().parse().unwrap())
+                            .collect(),
+                        config: ParserConfig {
+                            start,
+                            tools: tools.into(),
+                        },
+                    }
+                })
+                .collect()
+        }
+
+        /// What a stream says about each call: its name, joined fragments and outcome.
+        fn outcome(events: &[ParseEvent]) -> Vec<(usize, String, String, bool)> {
+            let mut out: Vec<(usize, String, String, bool)> = Vec::new();
+            for event in events {
+                match event {
+                    ParseEvent::ToolCallStart { index, name } => {
+                        out.push((*index, name.clone(), String::new(), false));
+                    }
+                    ParseEvent::ToolCallDelta { index, json } => {
+                        let call = out.last_mut().unwrap();
+                        assert_eq!(call.0, *index);
+                        call.2.push_str(json);
+                    }
+                    ParseEvent::ToolCallEnd(call) => {
+                        let last = out.last_mut().unwrap();
+                        assert_eq!(last.0, call.index);
+                        assert_eq!(last.1, call.name);
+                        assert_eq!(last.2, call.arguments_json);
+                        last.3 = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            out
+        }
+
+        /// Runs a case, cutting each token inside a call into the pieces `split` gives.
+        fn run<'a>(case: &Case, split: impl Fn(&'a [u8]) -> Vec<&'a [u8]>) -> Vec<ParseEvent> {
+            /// The ids that do not add text to a call.
+            const STRUCTURAL: [u32; 3] = [ids::TOOL_CALL_CLOSE, ids::IM_END, ids::END_OF_TEXT];
+            static HOLDER: OnceLock<Arc<Tokenizer>> = OnceLock::new();
+            let tokenizer: &'static Arc<Tokenizer> = HOLDER.get_or_init(tokenizer);
+            let mut parser = ResponseParser::new(Arc::clone(tokenizer), case.config.clone());
+            let mut events = Vec::new();
+            for &id in &case.tokens {
+                if parser.state == State::InCall && !STRUCTURAL.contains(&id) {
+                    for piece in split(tokenizer.token_bytes(id).unwrap()) {
+                        events.extend(parser.push_call_bytes(piece));
+                    }
+
+                    continue;
+                }
+
+                events.extend(parser.feed(id).unwrap());
+            }
+
+            events.extend(parser.finish());
+            events
+        }
+
+        #[test]
+        fn single_byte_chunks_give_the_same_calls_as_whole_tokens() {
+            for case in cases() {
+                let whole = outcome(&run(&case, |bytes| vec![bytes]));
+                let bytes = outcome(&run(&case, |bytes| bytes.chunks(1).collect()));
+                assert_eq!(whole, bytes, "{}", case.name);
+            }
+        }
+
+        #[test]
+        fn a_cut_at_any_byte_of_every_token_gives_the_same_calls() {
+            for case in cases() {
+                let whole = outcome(&run(&case, |bytes| vec![bytes]));
+                for cut in 1..32 {
+                    let got = outcome(&run(&case, |bytes| {
+                        let (head, tail) = bytes.split_at(cut.min(bytes.len()));
+                        vec![head, tail]
+                    }));
+                    assert_eq!(whole, got, "{} cut at {cut}", case.name);
+                }
+            }
+        }
+
+        #[test]
+        fn fixtures_have_characters_straddling_tokens_inside_a_value() {
+            let cases = cases();
+            let case = cases
+                .iter()
+                .find(|case| case.name == "stream_unicode_split")
+                .unwrap();
+            let tokenizer = tokenizer();
+            let split = case
+                .tokens
+                .iter()
+                .filter_map(|&id| tokenizer.token_bytes(id))
+                .filter(|bytes| std::str::from_utf8(bytes).is_err())
+                .count();
+            assert!(
+                split > 0,
+                "the fixture must split a character across tokens"
+            );
+        }
+    }
 
     mod split_call {
         use super::super::split_call;

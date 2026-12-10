@@ -133,8 +133,15 @@ pub(crate) fn is_python_space(c: char) -> bool {
 }
 
 /// Writes a string with the escapes of `json.dumps(ensure_ascii=False)`.
-fn write_string(out: &mut String, text: &str) {
+pub(crate) fn write_string(out: &mut String, text: &str) {
     out.push('"');
+    write_string_body(out, text);
+    out.push('"');
+}
+
+/// Writes text with the escapes of a JSON string, without the quotes. Each character escapes on
+/// its own, so a string can be written in any number of pieces.
+pub(crate) fn write_string_body(out: &mut String, text: &str) {
     let mut rest = text;
     while let Some(at) = rest.find(|c: char| c < ' ' || c == '"' || c == '\\') {
         out.push_str(&rest[..at]);
@@ -156,7 +163,6 @@ fn write_string(out: &mut String, text: &str) {
     }
 
     out.push_str(rest);
-    out.push('"');
 }
 
 /// Writes a float as Python's `float.__repr__` does, with the names `json.dumps` uses.

@@ -462,6 +462,10 @@ mod response {
             }
 
             events.extend(parser.finish());
+            let aborted = events
+                .iter()
+                .filter(|event| matches!(event, ParseEvent::ToolCallAborted { .. }))
+                .count();
             let ends = events
                 .iter()
                 .filter(|event| matches!(event, ParseEvent::End(_)))
@@ -472,8 +476,12 @@ mod response {
                 match event {
                     ParseEvent::Reasoning(text) => reasoning.push_str(&text),
                     ParseEvent::Content(text) => content.push_str(&text),
-                    ParseEvent::ToolCall(call) => calls.push(call),
-                    ParseEvent::Issue(_) | ParseEvent::End(_) => {}
+                    ParseEvent::ToolCallEnd(call) => calls.push(call),
+                    ParseEvent::ToolCallStart { .. }
+                    | ParseEvent::ToolCallDelta { .. }
+                    | ParseEvent::ToolCallAborted { .. }
+                    | ParseEvent::Issue(_)
+                    | ParseEvent::End(_) => {}
                 }
             }
 
@@ -485,10 +493,17 @@ mod response {
                     .map(|call| format!("{} {}", call.name, call.arguments_json))
                     .collect()
             };
-            assert_eq!(json(&calls), json(&whole.tool_calls), "{name}");
+            if aborted == 0 {
+                assert_eq!(json(&calls), json(&whole.tool_calls), "{name}");
+            }
+
             assert!(
-                calls.iter().enumerate().all(|(at, call)| call.index == at),
-                "{name}"
+                whole
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .all(|(at, call)| call.index == at),
+                "{name}: whole-response indexes have no gaps"
             );
         }
     }
@@ -557,6 +572,367 @@ mod response {
                 parser.finish();
             }
         }
+    }
+}
+
+mod streaming {
+    use super::*;
+
+    /// What a stream said about its calls.
+    #[derive(Default)]
+    struct Observed {
+        /// `(index, name, arguments_json)` of the calls that ended.
+        ended: Vec<(usize, String, String)>,
+        /// The index and issue of the aborted calls.
+        aborted: Vec<(usize, ParseIssue)>,
+    }
+
+    /// Checks the event grammar of a stream, and gathers its calls.
+    fn check_events(events: &[ParseEvent], label: &str) -> Observed {
+        let mut observed = Observed::default();
+        let mut open: Option<(usize, String, String)> = None;
+        let mut next_index = 0;
+        for event in events {
+            match event {
+                ParseEvent::ToolCallStart { index, name } => {
+                    assert!(open.is_none(), "{label}: Start inside a call");
+                    assert_eq!(
+                        *index, next_index,
+                        "{label}: every start takes the next index"
+                    );
+                    assert!(!name.is_empty(), "{label}: empty name");
+                    next_index += 1;
+                    open = Some((*index, name.clone(), String::new()));
+                }
+                ParseEvent::ToolCallDelta { index, json } => {
+                    let (at, _, joined) = open.as_mut().unwrap();
+                    assert_eq!(at, index, "{label}");
+                    assert!(!json.is_empty(), "{label}: empty delta");
+                    joined.push_str(json);
+                }
+                ParseEvent::ToolCallEnd(call) => {
+                    let (at, name, joined) = open.take().unwrap();
+                    assert_eq!(at, call.index, "{label}");
+                    assert_eq!(name, call.name, "{label}");
+                    assert_eq!(joined, call.arguments_json, "{label}");
+                    assert_eq!(call.arguments.dumps(), call.arguments_json, "{label}");
+                    observed.ended.push((at, name, joined));
+                }
+                ParseEvent::ToolCallAborted { index, issue } => {
+                    let (at, _, _) = open.take().unwrap();
+                    assert_eq!(at, *index, "{label}");
+                    observed.aborted.push((at, issue.clone()));
+                }
+                ParseEvent::End(_) => {
+                    assert!(open.is_none(), "{label}: End with an open call");
+                }
+                ParseEvent::Reasoning(_) | ParseEvent::Content(_) | ParseEvent::Issue(_) => {
+                    assert!(open.is_none(), "{label}: other output inside a call");
+                }
+            }
+        }
+
+        assert!(open.is_none(), "{label}: a Start without an End or Aborted");
+        observed
+    }
+
+    /// Streams tokens through the parser. Unknown ids are skipped: they are errors, not text.
+    fn stream(tokens: &[u32], config: ParserConfig) -> Vec<ParseEvent> {
+        let mut parser = ResponseParser::new(mini_tokenizer(), config);
+        let mut events = Vec::new();
+        for &id in tokens {
+            if let Ok(step) = parser.feed(id) {
+                events.extend(step);
+            }
+        }
+
+        events.extend(parser.finish());
+        events
+    }
+
+    /// Checks a stream against the whole-response parse of the same tokens.
+    fn check_against_whole(tokens: &[u32], (config, label): (&ParserConfig, &str)) -> Observed {
+        let tokens: Vec<u32> = tokens
+            .iter()
+            .copied()
+            .filter(|&id| mini_tokenizer().token_bytes(id).is_some())
+            .collect();
+        let observed = check_events(&stream(&tokens, config.clone()), label);
+        let whole = ParsedResponse::parse(mini_tokenizer(), (&tokens, config.clone())).unwrap();
+        let whole_calls: Vec<(&str, &str)> = whole
+            .tool_calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.arguments_json.as_str()))
+            .collect();
+        // Each ended call is in the whole result, in order, and only revised calls are missing.
+        let mut rest = whole_calls.iter();
+        for (_, name, json) in &observed.ended {
+            assert!(
+                rest.any(|call| *call == (name.as_str(), json.as_str())),
+                "{label}: {name} {json} is not in {whole_calls:?}"
+            );
+        }
+
+        let revised = observed
+            .aborted
+            .iter()
+            .filter(|(_, issue)| matches!(issue, ParseIssue::StreamedArgumentsRevised(_)))
+            .count();
+        assert_eq!(observed.ended.len() + revised, whole_calls.len(), "{label}");
+        if revised == 0 {
+            let ended: Vec<(&str, &str)> = observed
+                .ended
+                .iter()
+                .map(|(_, name, json)| (name.as_str(), json.as_str()))
+                .collect();
+            assert_eq!(ended, whole_calls, "{label}");
+            if observed.aborted.is_empty() {
+                let indexes: Vec<usize> = whole.tool_calls.iter().map(|call| call.index).collect();
+                let streamed: Vec<usize> = observed.ended.iter().map(|call| call.0).collect();
+                assert_eq!(streamed, indexes, "{label}");
+            }
+        }
+
+        observed
+    }
+
+    #[test]
+    fn every_fixture_keeps_the_grammar_and_agrees_with_the_whole_response() {
+        let fixture = fixture("parse.json");
+        for case in array(field(&fixture, "cases")) {
+            let tokens = id_list(field(case, "ids"));
+            check_against_whole(&tokens, (&parser_config(case), text(case, "name")));
+        }
+    }
+
+    #[test]
+    fn exactly_the_expected_fixtures_diverge_from_the_whole_response() {
+        let fixture = fixture("parse.json");
+        let mut revised = Vec::new();
+        let mut aborted_malformed = Vec::new();
+        let mut ended_with_deltas = 0;
+        for case in array(field(&fixture, "cases")) {
+            let tokens = id_list(field(case, "ids"));
+            let name = text(case, "name");
+            let observed = check_against_whole(&tokens, (&parser_config(case), name));
+            ended_with_deltas += observed.ended.len();
+            for (_, issue) in observed.aborted {
+                match issue {
+                    ParseIssue::StreamedArgumentsRevised(_) => revised.push(name),
+                    ParseIssue::MalformedToolCall(_) => aborted_malformed.push(name),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(
+            revised,
+            [
+                "dup_params",
+                "stream_dup_string",
+                "stream_dup_buffered",
+                "stream_unclosed_string",
+                "stream_unclosed_string_after_good",
+            ]
+        );
+        assert_eq!(
+            aborted_malformed,
+            [
+                "malformed_no_close_fn",
+                "malformed_no_trailing_nl",
+                "stream_name_in_suffix",
+                "stream_no_close_fn_after_value",
+                "stream_abort_then_good",
+            ]
+        );
+        assert!(
+            ended_with_deltas > 40,
+            "only {ended_with_deltas} calls ended"
+        );
+    }
+
+    #[test]
+    fn string_values_arrive_before_the_call_ends() {
+        let fixture = fixture("parse.json");
+        let case = array(field(&fixture, "cases"))
+            .iter()
+            .find(|case| text(case, "name") == "stream_string")
+            .unwrap();
+        let events = stream(&id_list(field(case, "ids")), parser_config(case));
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ParseEvent::ToolCallDelta { json, .. } => Some(json.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(deltas.len() > 10, "{deltas:?}");
+        assert!(deltas[0].starts_with("{\"path\": \""), "{deltas:?}");
+    }
+
+    #[test]
+    fn an_aborted_call_keeps_its_index_only_in_the_stream() {
+        let fixture = fixture("parse.json");
+        let case = array(field(&fixture, "cases"))
+            .iter()
+            .find(|case| text(case, "name") == "stream_abort_then_good")
+            .unwrap();
+        let tokens = id_list(field(case, "ids"));
+        let observed = check_events(&stream(&tokens, parser_config(case)), "gap");
+        assert_eq!(observed.aborted[0].0, 0);
+        assert_eq!(observed.ended[0].0, 1);
+        let whole =
+            ParsedResponse::parse(mini_tokenizer(), (&tokens, parser_config(case))).unwrap();
+        assert_eq!(whole.tool_calls[0].index, 0);
+    }
+
+    /// A small seeded generator.
+    struct Random(u64);
+
+    impl Random {
+        /// Returns a number below `limit`.
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % limit.max(1) as u64).unwrap()
+        }
+    }
+
+    #[test]
+    fn mutated_streams_keep_the_invariants() {
+        let fixture = fixture("parse.json");
+        let cases: Vec<&JsonValue> = array(field(&fixture, "cases"))
+            .iter()
+            .filter(|case| id_list(field(case, "ids")).contains(&ids::TOOL_CALL_OPEN))
+            .collect();
+        let controls = [
+            ids::TOOL_CALL_OPEN,
+            ids::TOOL_CALL_CLOSE,
+            ids::THINK_OPEN,
+            ids::THINK_CLOSE,
+            ids::IM_START,
+            ids::IM_END,
+            ids::END_OF_TEXT,
+            198,
+        ];
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let (mut runs, mut ended, mut aborted) = (0, 0, 0);
+        for round in 0..20_000 {
+            let case = cases[random.below(cases.len())];
+            let mut tokens = id_list(field(case, "ids"));
+            let pool = tokens.clone();
+            for _ in 0..=random.below(4) {
+                let at = random.below(tokens.len());
+                match random.below(6) {
+                    0 => tokens.truncate(at),
+                    1 if !tokens.is_empty() => {
+                        tokens.remove(at);
+                    }
+                    2 => tokens.insert(at, controls[random.below(controls.len())]),
+                    3 => tokens.insert(at, pool[random.below(pool.len())]),
+                    4 if !tokens.is_empty() => tokens[at] = pool[random.below(pool.len())],
+                    5 if at + 1 < tokens.len() => tokens.swap(at, at + 1),
+                    _ => {}
+                }
+            }
+
+            let label = format!("round {round} of {}", text(case, "name"));
+            let observed = check_against_whole(&tokens, (&parser_config(case), &label));
+            runs += 1;
+            ended += observed.ended.len();
+            aborted += observed.aborted.len();
+        }
+
+        println!("mutated streams: {runs} runs, {ended} calls ended, {aborted} calls aborted");
+        assert!(
+            ended > 1_000 && aborted > 500,
+            "ended {ended}, aborted {aborted}"
+        );
+    }
+
+    #[test]
+    fn a_long_string_value_arrives_within_a_token_of_its_text() {
+        /// What the arguments have before the text of the value.
+        const PREFIX: &str = "{\"content\": \"";
+
+        let tokenizer = mini_tokenizer();
+        let fixture = fixture("parse.json");
+        let case = array(field(&fixture, "cases"))
+            .iter()
+            .find(|case| text(case, "name") == "stream_long")
+            .unwrap();
+        let tokens = id_list(field(case, "ids"));
+        let mut parser = ResponseParser::new(Arc::clone(&tokenizer), parser_config(case));
+
+        // Where the value starts and ends, in bytes after the call opens.
+        let open = tokens
+            .iter()
+            .position(|&id| id == ids::TOOL_CALL_OPEN)
+            .unwrap();
+        let close = tokens
+            .iter()
+            .position(|&id| id == ids::TOOL_CALL_CLOSE)
+            .unwrap();
+        let body = tokenizer.decode_bytes(&tokens[open + 1..close]).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        let marker = "<parameter=content>\n";
+        let value_start = body.find(marker).unwrap() + marker.len();
+        let value_end = body[value_start..].find("\n</parameter>").unwrap() + value_start;
+
+        let mut consumed = 0;
+        let mut first_value_token = None;
+        let mut last_value_token = None;
+        let mut joined = String::new();
+        let mut emitted_at: Vec<usize> = Vec::new();
+        for (at, &id) in tokens.iter().enumerate() {
+            for event in parser.feed(id).unwrap() {
+                if let ParseEvent::ToolCallDelta { json, .. } = event {
+                    joined.push_str(&json);
+                    if joined.len() > PREFIX.len() {
+                        emitted_at.push(at);
+                    }
+                }
+            }
+
+            if at > open && at < close {
+                consumed += tokenizer.token_bytes(id).unwrap().len();
+                if consumed > value_start && first_value_token.is_none() {
+                    first_value_token = Some(at);
+                }
+
+                if consumed <= value_end {
+                    last_value_token = Some(at);
+                }
+            }
+        }
+
+        let first_token = first_value_token.unwrap();
+        let last_token = last_value_token.unwrap();
+        let first_latency = emitted_at[0] - first_token;
+        let inside: Vec<usize> = emitted_at
+            .iter()
+            .copied()
+            .filter(|&at| at <= last_token)
+            .collect();
+        let largest_gap = inside
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .max()
+            .unwrap();
+        let tail_lag = last_token - inside.last().copied().unwrap();
+        println!(
+            "stream_long: {} value tokens, {} value deltas, first delta after {first_latency} \
+             tokens, largest gap between deltas {largest_gap} tokens, end lag {tail_lag} tokens",
+            last_token - first_token + 1,
+            inside.len(),
+        );
+        assert!(
+            first_latency <= 1,
+            "first delta after {first_latency} tokens"
+        );
+        assert!(largest_gap <= 3, "gap of {largest_gap} tokens");
+        assert!(last_token - first_token > 200, "the value must be long");
     }
 }
 
