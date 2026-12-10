@@ -1,13 +1,10 @@
 //! Benchmarks of the n-gram SSD path on real checkpoint shards, read with `O_DIRECT`.
 //!
-//! `cargo run --release -p gravel-cpu --example direct_io_bench -- [closed|paced|idle] [dir]`.
-//!
-//! This example compiles `gravel-sys/src/direct_io.rs` directly, so that it does not need the rest
-//! of `gravel-sys`.
+//! `cargo run --release -p gravel-sys --example direct_io_bench -- [closed|paced|idle] [dir]`.
 
 #![allow(
     unsafe_code,
-    reason = "this crate may hold unsafe code, and the module included below needs it"
+    reason = "this crate may hold unsafe code, and the benchmark reads CPU time and pins itself"
 )]
 #![allow(
     clippy::cast_possible_truncation,
@@ -19,11 +16,9 @@
     reason = "a benchmark tool, not engine code"
 )]
 
-#[allow(dead_code, reason = "the benchmark does not use the whole API")]
-#[path = "../../gravel-sys/src/direct_io.rs"]
-mod direct_io;
-
-use direct_io::{Completion, DirectFile, PageRead, PageReader, UringMode, WaitFor};
+use gravel_sys::direct_io::{
+    Completion, DirectFile, PageRead, PageReader, ReadStatus, UringMode, WaitFor,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -193,7 +188,7 @@ fn closed_loop(
                 pending.swap_remove(at);
             }
 
-            assert!(matches!(completion.status, direct_io::ReadStatus::Complete));
+            assert!(matches!(completion.status, ReadStatus::Complete));
             reader.release(completion.slot);
         }
 
