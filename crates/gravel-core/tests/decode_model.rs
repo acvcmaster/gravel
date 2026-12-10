@@ -27,7 +27,7 @@
 
 mod decode_support;
 
-use decode_support::{Reference, TOKENS, WIDTH, distance, models, tokens};
+use decode_support::{Reference, TOKENS, WIDTH, distance, models, tokenizer, tokens};
 use gravel_core::decode::{
     Choose, Engine, EngineConfig, HostRequest, HostWeights, WindowRequest, open_card,
 };
@@ -408,4 +408,163 @@ fn window_sizes_agree_and_rejected_rows_leave_no_trace() {
 
     println!("{:?}", engine.expert_counters());
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Tokens of the long answer that is compared with the reference, and the prompt it answers.
+const ANSWER_TOKENS: usize = 560;
+const QUESTION: &str = "Write a Python function that returns the longest palindromic substring of a string, \
+with a docstring and three example calls. Then explain its running time.";
+
+/// Where the engine's answer is kept for the reference: the tokens, then the logits.
+fn answer_files() -> [std::path::PathBuf; 2] {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    [
+        root.join("greedy_answer.u32"),
+        root.join("greedy_answer.bf16"),
+    ]
+}
+
+/// Lets the engine answer greedily, one token per window after the prompt, and keeps its tokens and logits. The
+/// first logits are those of the prompt's last token.
+#[test]
+#[ignore = "needs a GPU, the pack and 18 GB of RAM"]
+fn write_a_greedy_answer() {
+    let _guard = guard();
+    let conversation = gravel_tokenizer::Conversation {
+        messages: vec![gravel_tokenizer::Message::text(
+            gravel_tokenizer::Role::User,
+            QUESTION,
+        )],
+        reasoning_effort: Some(gravel_tokenizer::ReasoningEffort::Off),
+        ..gravel_tokenizer::Conversation::default()
+    };
+    let prompt = tokenizer().render_prompt(&conversation).unwrap().ids;
+    let mut engine = engine(&config());
+    engine.begin_sequence().unwrap();
+    let mut tokens = prompt.clone();
+    let mut logits: Vec<u8> = Vec::new();
+    let mut next = 0;
+    while next < tokens.len() && tokens.len() - prompt.len() < ANSWER_TOKENS {
+        let rows = (tokens.len() - next).min(8);
+        let last = next + rows == tokens.len();
+        let output = engine
+            .window(&WindowRequest {
+                tokens: &tokens[next..next + rows],
+                choose: if last { Choose::Last } else { Choose::None },
+                sampling: Sampling::GREEDY,
+                uniforms: &[],
+            })
+            .unwrap();
+        if last {
+            logits.extend(
+                engine
+                    .logits(0)
+                    .unwrap()
+                    .iter()
+                    .flat_map(|bits| bits.to_le_bytes()),
+            );
+        }
+
+        engine.commit(rows).unwrap();
+        next += rows;
+        if let Some(token) = output.tokens.first() {
+            tokens.push(*token);
+        }
+    }
+
+    let ids: Vec<u8> = std::iter::once(prompt.len() as u32)
+        .chain(tokens.iter().copied())
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let [tokens_file, logits_file] = answer_files();
+    std::fs::write(tokens_file, ids).unwrap();
+    std::fs::write(logits_file, logits).unwrap();
+    println!("{}", tokenizer().decode(&tokens[prompt.len()..]).unwrap());
+}
+
+/// Feeds the engine's answer to the reference, and compares at every step what both would say next. It takes
+/// about a second per token and 10 GB of RAM, but no GPU. Differences are printed, not judged.
+#[test]
+#[ignore = "needs the checkpoint, 10 GB of RAM and 10 minutes"]
+fn the_reference_on_the_engines_answer() {
+    let [tokens_file, logits_file] = answer_files();
+    let ids: Vec<u32> = std::fs::read(tokens_file)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect();
+    let (prompt, tokens) = (ids[0] as usize, &ids[1..]);
+    let logits = std::fs::read(logits_file).unwrap();
+    let root = models().join("Qwen4-35B-A3B-NVFP4");
+    let shape = gravel_model::reference::Shape::from_dir(&root).unwrap();
+    let weights = gravel_model::reference::Nvfp4Weights::open((&root, &shape)).unwrap();
+    let model = gravel_model::reference::ReferenceModel::load((Box::new(weights), shape)).unwrap();
+    let tokenizer = tokenizer();
+    let mut state = model.new_state();
+    let mut all: Vec<(f64, bool)> = Vec::new();
+    for (position, token) in tokens[..tokens.len() - 1].iter().enumerate() {
+        let theirs = model.step((&mut state, *token)).unwrap();
+        let Some(step) = (position + 1).checked_sub(prompt) else {
+            continue;
+        };
+        let (pairs, _) = logits[step * VOCAB * 2..][..VOCAB * 2].as_chunks::<2>();
+        let ours: Vec<f32> = pairs
+            .iter()
+            .map(|pair| bf16_bits_to_f32(u16::from_le_bytes(*pair)))
+            .collect();
+        let (mine, reference) = (best(&ours), best(&theirs));
+        assert_eq!(mine as u32, tokens[position + 1], "the files do not match");
+        all.push((kld((&theirs, &ours)), mine == reference));
+        if mine != reference {
+            let text = |id: usize| tokenizer.decode(&[id as u32]).unwrap();
+            println!(
+                "step {step}: engine {:?}, reference {:?}; the reference's lead {:.3}, the engine's lead {:.3}, \
+                 after {:?}",
+                text(mine),
+                text(reference),
+                theirs[reference] - theirs[mine],
+                ours[mine] - ours[reference],
+                tokenizer
+                    .decode(&tokens[(position + 1).saturating_sub(8)..=position])
+                    .unwrap()
+            );
+        }
+
+        // The line that the example gets wrong.
+        let tail = tokenizer
+            .decode(&tokens[(position + 1).saturating_sub(6)..=position])
+            .unwrap();
+        if tail.ends_with("[start:end") {
+            let mut ranked: Vec<usize> = (0..VOCAB).collect();
+            ranked.sort_by(|a, b| theirs[*b].total_cmp(&theirs[*a]));
+            let top: Vec<String> = ranked[..4]
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{:?} {:.2} (engine {:.2})",
+                        tokenizer.decode(&[*id as u32]).unwrap(),
+                        theirs[*id],
+                        ours[*id]
+                    )
+                })
+                .collect();
+            println!("step {step}, after {tail:?}: the reference's best {top:?}");
+        }
+
+        if step % 80 == 79 {
+            let recent = &all[all.len() - 80..];
+            let mean = recent.iter().map(|(kld, _)| kld).sum::<f64>() / 80.0;
+            let same = recent.iter().filter(|(_, same)| *same).count();
+            println!(
+                "steps {} to {step}: KLD mean {mean:.2e}, top-1 {same} of 80",
+                step - 79
+            );
+        }
+    }
+
+    let same = all.iter().filter(|(_, same)| *same).count();
+    let mean = all.iter().map(|(kld, _)| kld).sum::<f64>() / all.len() as f64;
+    println!("{} steps: KLD mean {mean:.2e}, top-1 {same}", all.len());
 }
