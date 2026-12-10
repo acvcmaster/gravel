@@ -6,11 +6,10 @@
 //! reduction follows. Hidden values are rounded to BF16 where the cards and the reference round them, so
 //! that a row's output does not depend on the tier that holds its experts. Experts are added in the order given, so a sum does not depend on the threads.
 
-use crate::avx2;
-use crate::expert::{ExpertError, Hidden, KernelVariant, TokenInputs, check_len};
+use crate::error::{ExpertError, check_len};
 use crate::format::{BLOCK_BYTES, DOWN_BLOCKS, DOWN_ROWS, GATE_UP_BLOCKS, GATE_UP_ROWS};
 use crate::pool::{Item, WorkerPool};
-use crate::tiled::{self, STEP_BYTES, StepInput, TILE_ROWS, TileJob, TileOut};
+use crate::tiled::{self, Hidden, STEP_BYTES, StepInput, TILE_ROWS, TileJob, TileOut};
 use gravel_model::geometry::{EXPERT_INTERMEDIATE, HIDDEN};
 use std::iter::zip;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +30,50 @@ const GATE_UP_ITEMS: usize = GATE_UP_TILES / GATE_UP_ITEM_TILES;
 const DOWN_TOKENS: usize = 8;
 
 const _: () = assert!(TILED_MATRIX_BYTES == DOWN_TILES * DOWN_BLOCKS * STEP_BYTES);
+
+/// The instruction sets of the byte dot product. Both give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelVariant {
+    /// `vpmaddubsw` and `vpmaddwd`.
+    Avx2,
+    /// `vpdpbusd` of AVX-VNNI.
+    AvxVnni,
+}
+
+impl KernelVariant {
+    /// Whether this CPU can run it.
+    #[must_use]
+    pub fn is_supported(self) -> bool {
+        let avx2 = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c");
+        match self {
+            Self::Avx2 => avx2,
+            Self::AvxVnni => avx2 && std::arch::is_x86_feature_detected!("avxvnni"),
+        }
+    }
+}
+
+/// A matrix of input activations, `[rows, 2048]`.
+#[derive(Clone, Copy)]
+pub enum TokenInputs<'a> {
+    /// `f32` activations.
+    F32(&'a [f32]),
+    /// BF16 activations, as their bit patterns.
+    Bf16(&'a [u16]),
+}
+
+impl TokenInputs<'_> {
+    /// Number of rows in the matrix.
+    fn rows(&self) -> Result<usize, ExpertError> {
+        let len = match self {
+            TokenInputs::F32(values) => values.len(),
+            TokenInputs::Bf16(values) => values.len(),
+        };
+        check_len(("inputs", len), len.next_multiple_of(HIDDEN))?;
+        Ok(len / HIDDEN)
+    }
+}
 
 /// One expert in the layout of a VRAM slot.
 #[derive(Clone, Copy, Debug)]
@@ -185,11 +228,10 @@ impl PartialExecutor {
     pub fn new(
         (pool, variant, max_rows): (WorkerPool, KernelVariant, usize),
     ) -> Result<Self, ExpertError> {
-        if !matches!(variant, KernelVariant::Avx2 | KernelVariant::AvxVnni) {
+        if !variant.is_supported() {
             return Err(ExpertError::Unsupported(variant));
         }
 
-        crate::expert::Kernel::with_variant(variant)?;
         let max_pairs = max_rows * gravel_model::geometry::EXPERTS_PER_TOKEN;
         Ok(Self {
             pool,
@@ -216,9 +258,10 @@ impl PartialExecutor {
     /// # Errors
     /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C.
     pub fn detect((pool, max_rows): (WorkerPool, usize)) -> Result<Self, ExpertError> {
-        let variant = match crate::expert::Kernel::with_variant(KernelVariant::AvxVnni) {
-            Ok(kernel) => kernel.variant(),
-            Err(_) => KernelVariant::Avx2,
+        let variant = if KernelVariant::AvxVnni.is_supported() {
+            KernelVariant::AvxVnni
+        } else {
+            KernelVariant::Avx2
         };
         Self::new((pool, variant, max_rows))
     }
@@ -236,7 +279,7 @@ impl PartialExecutor {
 
     /// Checks a job's shapes, fills `starts` and returns its rows and pairs.
     fn check(&mut self, job: &PartialJob<'_>) -> Result<(usize, usize), ExpertError> {
-        let rows = job.inputs.tokens()?;
+        let rows = job.inputs.rows()?;
         if rows > self.max_rows {
             return Err(ExpertError::TooManyTokens {
                 tokens: rows,
@@ -307,11 +350,6 @@ impl PartialExecutor {
             let floats = &mut self.input_floats[columns.clone()];
             let source: &[f32] = match inputs {
                 TokenInputs::F32(values) => &values[columns],
-                TokenInputs::F16(values) => {
-                    // SAFETY: `new` checked for F16C.
-                    unsafe { avx2::halves_to_f32((&values[columns], &mut *floats)) };
-                    floats
-                }
                 TokenInputs::Bf16(values) => {
                     // SAFETY: `new` checked for AVX2.
                     unsafe { tiled::bf16_to_f32((&values[columns], &mut *floats)) };

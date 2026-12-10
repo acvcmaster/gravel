@@ -165,7 +165,7 @@ fn run(
 ) -> Vec<f32> {
     let rows = match inputs {
         TokenInputs::F32(values) => values.len(),
-        TokenInputs::F16(values) | TokenInputs::Bf16(values) => values.len(),
+        TokenInputs::Bf16(values) => values.len(),
     } / 2048;
     let groups: Vec<ExpertRows<'_>> = experts
         .iter()

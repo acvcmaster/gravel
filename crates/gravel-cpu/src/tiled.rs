@@ -27,8 +27,6 @@
     reason = "this module uses dozens of intrinsics"
 )]
 
-use crate::avx2::{exp_lanes, load_floats, peak, store_floats};
-use crate::expert::Hidden;
 use crate::format::E2M1_DOUBLED;
 use std::arch::x86_64::*;
 use std::iter::zip;
@@ -92,6 +90,74 @@ pub struct TileJob<'a> {
     pub tokens: &'a [u32],
     /// One result per token in `tokens`, before any token or global factor.
     pub out: &'a mut [TileOut],
+}
+
+/// Loads eight floats from an array.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn load_floats(values: &[f32; 8]) -> __m256 {
+    // SAFETY: the array holds the eight values read.
+    unsafe { _mm256_loadu_ps(values.as_ptr()) }
+}
+
+/// Stores eight floats to an array.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn store_floats((values, out): (__m256, &mut [f32; 8])) {
+    // SAFETY: the array holds the eight values written.
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), values) };
+}
+
+/// `e^x` of each lane, with a relative error near `2e-7` and arguments clamped to `f32`'s range.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn exp_lanes(x: __m256) -> __m256 {
+    let x = _mm256_max_ps(
+        _mm256_min_ps(x, _mm256_set1_ps(88.0)),
+        _mm256_set1_ps(-87.0),
+    );
+    let whole = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)),
+    );
+    let r = _mm256_fnmadd_ps(whole, _mm256_set1_ps(0.693_359_4), x);
+    let r = _mm256_fnmadd_ps(whole, _mm256_set1_ps(-2.121_944_4e-4), r);
+    let mut poly = _mm256_set1_ps(1.0 / 5040.0);
+    for coefficient in [
+        1.0 / 720.0,
+        1.0 / 120.0,
+        1.0 / 24.0,
+        1.0 / 6.0,
+        0.5,
+        1.0,
+        1.0,
+    ] {
+        poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(coefficient));
+    }
+
+    let exponent = _mm256_add_epi32(_mm256_cvtps_epi32(whole), _mm256_set1_epi32(127));
+    _mm256_mul_ps(poly, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(exponent)))
+}
+
+/// The largest magnitude of a vector, or `None` if a value is not finite.
+#[target_feature(enable = "avx2,fma,f16c")]
+fn peak(values: &[f32]) -> Option<f32> {
+    let sign = _mm256_set1_ps(-0.0);
+    let infinity = _mm256_set1_ps(f32::INFINITY);
+    let mut largest = _mm256_setzero_ps();
+    let mut bad = _mm256_setzero_ps();
+    for chunk in values.as_chunks::<8>().0 {
+        let magnitude = _mm256_andnot_ps(sign, load_floats(chunk));
+        bad = _mm256_or_ps(bad, _mm256_cmp_ps::<_CMP_NLT_UQ>(magnitude, infinity));
+        largest = _mm256_max_ps(largest, magnitude);
+    }
+
+    if _mm256_movemask_ps(bad) != 0 {
+        return None;
+    }
+
+    let mut lanes = [0.0; 8];
+    store_floats((largest, &mut lanes));
+    Some(lanes.into_iter().fold(0.0, f32::max))
 }
 
 /// Loads 16 bytes into both halves of a vector.
@@ -352,6 +418,16 @@ fn round_bf16(values: __m256) -> __m256 {
     let odd = _mm256_and_si256(_mm256_srli_epi32::<16>(bits), _mm256_set1_epi32(1));
     let raised = _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7fff)), odd);
     _mm256_castsi256_ps(_mm256_and_si256(raised, _mm256_set1_epi32(!0xffff)))
+}
+
+/// What [`hidden_bf16`] works on, element by element.
+pub struct Hidden<'a> {
+    /// The gate results.
+    pub gate: &'a [f32],
+    /// The up results.
+    pub up: &'a [f32],
+    /// The hidden values.
+    pub out: &'a mut [f32],
 }
 
 /// `silu(gate) * up` with gate, up, silu and the product each rounded to BF16. The reference rounds
