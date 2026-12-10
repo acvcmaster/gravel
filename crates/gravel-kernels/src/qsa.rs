@@ -51,8 +51,6 @@ pub const RAW_RING: usize = 2048;
 const SELECT_BATCH: usize = 64;
 /// Rows attended in one launch, which bounds the attention scratch.
 const ATTEND_BATCH: usize = 256;
-/// Attention cells per head in the plain version.
-const ATTENTION_CELLS: usize = 2064;
 /// Values of one lane's partial result, `QSA_PARTIAL` in the kernels.
 const PARTIAL_VALUES: usize = 2064;
 /// Lane warps per KV head times rows that a batch aims for.
@@ -63,6 +61,10 @@ const MAX_LANES: usize = 32;
 const WARP: u32 = 32;
 /// Threads of a selection block.
 const SELECT_THREADS: u32 = 512;
+/// Shared words of a selection block for its sums and candidates.
+const SELECT_WORDS: usize = 32 + 2 * 1984;
+/// Shared words of its histogram, which the bitmap of selected groups replaces at the end.
+const SELECT_BINS: usize = 2048;
 /// Groups one scoring warp covers.
 const SCORE_CHUNK: usize = 64;
 /// Warps per row of `qsa_prepare`.
@@ -270,8 +272,6 @@ pub struct Workspace {
     pub selected: DeviceBuffer,
     /// Selected groups per row.
     pub selected_count: DeviceBuffer,
-    /// Attention matrix of the plain version.
-    attention: DeviceBuffer,
     /// Lane results.
     partial: DeviceBuffer,
     /// Gated attention output.
@@ -325,20 +325,10 @@ impl Workspace {
             scores: context.alloc(scored * 4)?,
             selected: context.alloc(rows * BUDGET * 4)?,
             selected_count: context.alloc(rows * 4)?,
-            attention: context.alloc(attended * HEADS * ATTENTION_CELLS * 2)?,
             partial: context.alloc(attended.max(LANE_BUDGET) * 2 * PARTIAL_VALUES * 4)?,
             gated: context.alloc(rows * GATED * 2)?,
         })
     }
-}
-
-/// The version of the attention kernels, while both exist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attention {
-    /// The attention matrix goes through memory.
-    Plain,
-    /// One pass with an online softmax.
-    Flash,
 }
 
 /// One layer over one window.
@@ -361,8 +351,6 @@ pub struct Window<'a> {
     pub input: DevicePtr,
     /// BF16 output, `[rows, 2048]`.
     pub output: DevicePtr,
-    /// The attention version.
-    pub attention: Attention,
 }
 
 /// A part of the forward pass, in order, for measurements.
@@ -404,14 +392,6 @@ pub struct QsaKernels {
     score: Function,
     /// `qsa_select`.
     select: Function,
-    /// `qsa_scores`.
-    scores: Function,
-    /// `qsa_softmax`.
-    softmax: Function,
-    /// `qsa_mix`.
-    mix: Function,
-    /// `qsa_gate`.
-    gate: Function,
     /// `qsa_flash`.
     flash: Function,
     /// `qsa_merge`.
@@ -487,7 +467,6 @@ impl Window<'_> {
             scores: workspace.scores.ptr().0,
             selected: workspace.selected.ptr().0,
             selected_count: workspace.selected_count.ptr().0,
-            attention: workspace.attention.ptr().0,
             partial: workspace.partial.ptr().0,
             gated: workspace.gated.ptr().0,
             rows: small(self.rows)?,
@@ -516,10 +495,6 @@ impl QsaKernels {
             prepare: state.function("qsa_prepare")?,
             score: select.function("qsa_score")?,
             select: select.function("qsa_select")?,
-            scores: attend.function("qsa_scores")?,
-            softmax: attend.function("qsa_softmax")?,
-            mix: attend.function("qsa_mix")?,
-            gate: attend.function("qsa_gate")?,
             flash: attend.function("qsa_flash")?,
             merge: attend.function("qsa_merge")?,
         })
@@ -533,10 +508,6 @@ impl QsaKernels {
             &self.prepare,
             &self.score,
             &self.select,
-            &self.scores,
-            &self.softmax,
-            &self.mix,
-            &self.gate,
             &self.flash,
             &self.merge,
         ]
@@ -636,7 +607,7 @@ impl QsaKernels {
         let dims = Dims {
             blocks: small(count)?,
             threads: SELECT_THREADS,
-            shared_bytes: small((2048 + 32 + words) * 4)?,
+            shared_bytes: small((SELECT_WORDS + words.max(SELECT_BINS)) * 4)?,
         };
         Ok(stream.launch((&self.select, dims, &params))?)
     }
@@ -648,20 +619,8 @@ impl QsaKernels {
     ) -> Result<()> {
         let lanes = lanes(count);
         let params = window.params((first, count, lanes))?;
-        let lane_dims = warps(count * 2 * lanes)?;
-        let head_dims = warps(count * HEADS)?;
-        let steps: &[(&Function, Dims)] = match window.attention {
-            Attention::Plain => &[
-                (&self.scores, lane_dims),
-                (&self.softmax, head_dims),
-                (&self.mix, lane_dims),
-                (&self.gate, head_dims),
-            ],
-            Attention::Flash => &[(&self.flash, lane_dims), (&self.merge, head_dims)],
-        };
-        steps
-            .iter()
-            .try_for_each(|(function, dims)| Ok(stream.launch((function, *dims, &params))?))
+        stream.launch((&self.flash, warps(count * 2 * lanes)?, &params))?;
+        Ok(stream.launch((&self.merge, warps(count * HEADS)?, &params))?)
     }
 
     /// Queues the output projection.

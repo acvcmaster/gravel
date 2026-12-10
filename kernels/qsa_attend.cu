@@ -1,11 +1,8 @@
 // Sparse attention over the selected cells, and the gate.
 //
-// Two versions, to compare:
-//   plain: the attention matrix goes through memory. `qsa_scores`, `qsa_softmax`, `qsa_mix`, `qsa_gate`.
-//   flash: one pass over the cells with an online softmax. `qsa_flash`, `qsa_merge`.
-//
-// Both split the cells of one row and KV head over `lanes` warps. A lane takes every lanes-th tile of 16
-// cells and writes a partial result.
+// `qsa_flash` goes over the cells once with an online softmax, so the attention matrix never reaches
+// memory. The cells of one row and KV head are split over `lanes` warps: a lane takes every lanes-th tile of
+// 16 cells and writes a partial result, and `qsa_merge` combines them.
 #include "qsa.cuh"
 
 /// What a lane block works on.
@@ -33,119 +30,7 @@ __device__ __forceinline__ float *lane_partial(const QsaParams &p, const Lane &a
   return p.partial + static_cast<unsigned long long>(index) * QSA_PARTIAL;
 }
 
-/// The first attention score or weight of one query head: its cells are contiguous.
-__device__ __forceinline__ unsigned short *head_cells(const QsaParams &p, unsigned batch_row,
-                                                      unsigned head) {
-  return p.attention +
-         (static_cast<unsigned long long>(batch_row) * QSA_HEADS + head) * QSA_CELLS;
-}
-
-/// Plain, step 1: BF16 scores of a lane's cells. Cells the row does not attend to get -infinity.
-extern "C" __global__ void qsa_scores(QsaParams p) {
-  const Lane at = this_lane(p);
-  const unsigned g = threadIdx.x / 4;
-  const unsigned x = threadIdx.x % 4;
-  const RowCells cells = row_cells(p, at.row);
-  QueryShare queries;
-  load_queries(queries, p, at.row, at.kv_head);
-  unsigned short *head =
-      head_cells(p, at.batch_row, at.kv_head * QSA_HEADS_PER_KV + x * 2) + g * 2;
-  const unsigned tiles = QSA_CELLS / 16;
-  for (unsigned tile = at.lane; tile < tiles; tile += p.lanes) {
-    const unsigned entry = tile * 4 + g / 2;
-    float scores[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    if (tile * 4 < cells.entries()) {
-      const Tile dots = score_cells(p, queries, cells.group(entry), at.kv_head);
-      const unsigned slot = (g % 2) * 2;
-      const unsigned raw[4] = {dots.d0, dots.d2, dots.d1, dots.d3};
-#pragma unroll
-      for (unsigned i = 0; i < 4; ++i) {
-        if (cells.attended(entry, slot + i % 2)) {
-          scores[i] = round_bf16(acc_to_f32(raw[i])) * 0.0625f;
-        }
-      }
-    }
-
-    unsigned short *to = head + tile * 16;
-    *reinterpret_cast<unsigned *>(to) =
-        f32x2_to_bf16x2(scores[0], scores[1]);
-    *reinterpret_cast<unsigned *>(to + QSA_CELLS) =
-        f32x2_to_bf16x2(scores[2], scores[3]);
-  }
-}
-
-/// Plain, step 2: the softmax of one head, in FP32, rounded to BF16 in place.
-extern "C" __global__ void qsa_softmax(QsaParams p) {
-  const unsigned t = threadIdx.x;
-  unsigned short *head =
-      head_cells(p, blockIdx.x / QSA_HEADS, blockIdx.x % QSA_HEADS) + t * 4;
-  // 2,064 cells are 16 runs of 128 and a half run of 16.
-  uint2 loaded[17];
-#pragma unroll
-  for (unsigned run = 0; run < 17; ++run) {
-    loaded[run] = make_uint2(0xff80ff80u, 0xff80ff80u);
-    if (run < 16 || t < 4) {
-      loaded[run] = *reinterpret_cast<const uint2 *>(head + run * 128);
-    }
-  }
-
-  float largest = -INFINITY;
-#pragma unroll
-  for (unsigned run = 0; run < 17; ++run) {
-    largest = fmaxf(largest, fmaxf(bf16_to_f32(loaded[run].x), bf16_to_f32(loaded[run].x >> 16)));
-    largest = fmaxf(largest, fmaxf(bf16_to_f32(loaded[run].y), bf16_to_f32(loaded[run].y >> 16)));
-  }
-
-#pragma unroll
-  for (int lane = 16; lane > 0; lane /= 2) {
-    largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, lane));
-  }
-
-  float powers[17][4];
-  float sum = 0.0f;
-#pragma unroll
-  for (unsigned run = 0; run < 17; ++run) {
-    powers[run][0] = expf(bf16_to_f32(loaded[run].x) - largest);
-    powers[run][1] = expf(bf16_to_f32(loaded[run].x >> 16) - largest);
-    powers[run][2] = expf(bf16_to_f32(loaded[run].y) - largest);
-    powers[run][3] = expf(bf16_to_f32(loaded[run].y >> 16) - largest);
-    sum += (powers[run][0] + powers[run][1]) + (powers[run][2] + powers[run][3]);
-  }
-
-#pragma unroll
-  for (int lane = 16; lane > 0; lane /= 2) {
-    sum += __shfl_xor_sync(0xffffffffu, sum, lane);
-  }
-
-#pragma unroll
-  for (unsigned run = 0; run < 17; ++run) {
-    if (run < 16 || t < 4) {
-      const unsigned low = f32x2_to_bf16x2(powers[run][0] / sum, powers[run][1] / sum);
-      const unsigned high = f32x2_to_bf16x2(powers[run][2] / sum, powers[run][3] / sum);
-      *reinterpret_cast<uint2 *>(head + run * 128) = make_uint2(low, high);
-    }
-  }
-}
-
-/// Plain, step 3: a lane's share of the weighted sum of the values.
-extern "C" __global__ void qsa_mix(QsaParams p) {
-  const Lane at = this_lane(p);
-  const unsigned g = threadIdx.x / 4;
-  const unsigned x = threadIdx.x % 4;
-  const RowCells cells = row_cells(p, at.row);
-  const unsigned short *head =
-      head_cells(p, at.batch_row, at.kv_head * QSA_HEADS_PER_KV + g) + x * 4;
-  const unsigned tiles = (cells.entries() + 3) / 4;
-  Tile sums[16] = {};
-  for (unsigned tile = at.lane; tile < tiles; tile += p.lanes) {
-    const uint2 weights = *reinterpret_cast<const uint2 *>(head + tile * 16);
-    mix_cells(sums, p, cells.group(tile * 4 + x), at.kv_head, weights, cells.mask(tile * 4 + x));
-  }
-
-  store_sums(lane_partial(p, at, at.lane), sums);
-}
-
-/// Flash: scores, online softmax and weighted sum of a lane's cells in one pass.
+/// Scores, softmax and weighted sum of a lane's cells in one pass.
 ///
 /// Weights are relative to the largest score so far, `exp(score - largest)`. When a tile raises that
 /// maximum, the sums so far are scaled down to match.
@@ -264,21 +149,7 @@ __device__ __forceinline__ void add_lane(float values[8], const float *sums, flo
   values[7] += high.w * factor;
 }
 
-/// Plain, step 4: adds the lanes of one head, then gates. One warp per head.
-extern "C" __global__ void qsa_gate(QsaParams p) {
-  const unsigned head = blockIdx.x % QSA_HEADS;
-  const unsigned batch_row = blockIdx.x / QSA_HEADS;
-  const Lane at{p.first_row + batch_row, batch_row, head / QSA_HEADS_PER_KV, 0};
-  const unsigned offset = (head % QSA_HEADS_PER_KV) * QSA_HEAD_DIM + threadIdx.x * 8;
-  float values[8] = {};
-  for (unsigned lane = 0; lane < p.lanes; ++lane) {
-    add_lane(values, lane_partial(p, at, lane) + offset, 1.0f);
-  }
-
-  gate_and_store(p, at.row, head, values);
-}
-
-/// Flash, second step: merges the lanes of one head, then gates. One warp per head.
+/// Merges the lanes of one head, then gates. One warp per head.
 extern "C" __global__ void qsa_merge(QsaParams p) {
   const unsigned head = blockIdx.x % QSA_HEADS;
   const unsigned batch_row = blockIdx.x / QSA_HEADS;

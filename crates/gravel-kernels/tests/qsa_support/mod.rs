@@ -15,8 +15,7 @@ use std::thread;
 use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::fixture::{bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::qsa::{
-    Attention, BUDGET, Layer, Limits, QsaKernels, RAW_RING, State, Target, Tensors, Window,
-    Workspace,
+    BUDGET, Layer, Limits, QsaKernels, RAW_RING, State, Target, Tensors, Window, Workspace,
 };
 use gravel_model::reference::{
     GatedResidual, Matrix, Nvfp4Weights, Precision, Qsa, QsaState, RmsNorm, Rope, Rotation, Shape,
@@ -32,8 +31,6 @@ pub const HIDDEN: usize = 2048;
 pub const CELL: usize = 512;
 /// Dimensions of an indexer key.
 pub const INDEX_DIM: usize = 128;
-/// Both versions of attention.
-pub const VERSIONS: [Attention; 2] = [Attention::Plain, Attention::Flash];
 
 /// A card with the kernels loaded.
 pub struct Card {
@@ -479,8 +476,6 @@ pub struct Sequence<'a> {
     pub output: DeviceBuffer,
     /// The committed count, as the host knows it.
     pub count: usize,
-    /// The attention version.
-    pub attention: Attention,
 }
 
 impl<'a> Sequence<'a> {
@@ -514,7 +509,6 @@ impl<'a> Sequence<'a> {
             input: context.alloc(limits.rows * HIDDEN * 2).unwrap(),
             output: context.alloc(limits.rows * HIDDEN * 2).unwrap(),
             count: 0,
-            attention: Attention::Flash,
         }
     }
 
@@ -529,7 +523,6 @@ impl<'a> Sequence<'a> {
             bound: self.count + rows,
             input: self.input.ptr(),
             output: self.output.ptr(),
-            attention: self.attention,
         }
     }
 

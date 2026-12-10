@@ -1,7 +1,7 @@
 //! Times the sparse attention block of one real layer, stage by stage, on both cards.
 //!
-//! `cargo run --release -p gravel-kernels --example bench_qsa -- MODE FORMAT [CONTEXT...]`, where MODE is
-//! `attention` (the two versions, A-B-B-A) or `stages`, and FORMAT is `bf16` or `int8`. The sequence is
+//! `cargo run --release -p gravel-kernels --example bench_qsa -- FORMAT [CONTEXT...]`, where
+//! FORMAT is `bf16` or `int8`. The sequence is
 //! filled by running the block over real text inputs, repeated with noise, so the indexer selects as it
 //! would on such a text. Two copies of the weights are used in turn: in BF16 they are 114 MB, so neither
 //! weights nor cells stay in the L2 from one window to the next.
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::{Rng, bf16_bits_to_f32, f32_to_bf16_bits};
-use gravel_kernels::qsa::{Attention, Layer, Limits, Stage};
+use gravel_kernels::qsa::{Layer, Limits, Stage};
 use gravel_sys::cuda::Event;
 use gravel_sys::nvml::Nvml;
 use qsa_support::{Card, Fixture, HIDDEN, Sequence, cards};
@@ -145,30 +145,8 @@ fn conditions((card, nvml): (&Card, &Nvml)) {
     say!("{}: {:?}", card.name, gpu.sample().unwrap());
 }
 
-/// Compares the attention versions.
-fn attention((sequence, layers, rows): (&mut Sequence<'_>, &[Layer; 2], usize)) {
-    let mut times = [Vec::new(), Vec::new()];
-    for _ in 0..SAMPLES / 2 {
-        for version in [0, 1, 1, 0] {
-            sequence.attention = [Attention::Plain, Attention::Flash][version];
-            times[version].push(sample((sequence, layers, rows))[4]);
-        }
-    }
-
-    let (plain, flash) = (summary(&times[0]), summary(&times[1]));
-    say!(
-        "T={rows:4}: plain {:8.1} us (spread {:4.1}%), flash {:8.1} us (spread {:4.1}%), {:.2}x",
-        plain.0,
-        plain.1,
-        flash.0,
-        flash.1,
-        plain.0 / flash.0
-    );
-}
-
 /// Prints every stage.
-fn stages((sequence, layers, rows): (&mut Sequence<'_>, &[Layer; 2], usize)) {
-    sequence.attention = Attention::Flash;
+fn stages((sequence, layers, rows): (&Sequence<'_>, &[Layer; 2], usize)) {
     let samples: Vec<[f64; 7]> = (0..SAMPLES)
         .map(|_| sample((sequence, layers, rows)))
         .collect();
@@ -188,7 +166,6 @@ fn stages((sequence, layers, rows): (&mut Sequence<'_>, &[Layer; 2], usize)) {
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
-    let mode = arguments.next().unwrap();
     let format = match arguments.next().as_deref() {
         Some("bf16") => WeightFormat::Bf16,
         Some("int8") => WeightFormat::Int8Rows,
@@ -218,10 +195,7 @@ fn main() {
                 start.elapsed()
             );
             for window in WINDOWS {
-                match mode.as_str() {
-                    "attention" => attention((&mut sequence, &layers, window)),
-                    _ => stages((&mut sequence, &layers, window)),
-                }
+                stages((&sequence, &layers, window));
             }
         }
 

@@ -43,8 +43,6 @@
 #define QSA_OFFSET_V 8704u
 /// First value of `index_qk_proj` in a projected row.
 #define QSA_OFFSET_INDEX 9216u
-/// Attention cells per head, rounded up to whole tiles of 16: 513 groups.
-#define QSA_CELLS 2064u
 /// Values of one lane's partial result: 8 heads of 256, then 8 maxima and 8 sums.
 #define QSA_PARTIAL 2064u
 

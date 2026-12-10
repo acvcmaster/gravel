@@ -34,8 +34,6 @@ param_structs! {
         selected: u64 => "unsigned *",
         /// Selected groups per row, `[rows]`.
         selected_count: u64 => "unsigned *",
-        /// BF16 attention scores, `[batch, 16, 2064]`.
-        attention: u64 => "unsigned short *",
         /// FP32 partial attention results.
         partial: u64 => "float *",
         /// BF16 gated attention output, `[rows, 4096]`.
