@@ -19,8 +19,8 @@ use gravel_kernels::gdn::{
 };
 use gravel_model::geometry;
 use gravel_model::reference::{
-    Error, ExpertWeights, GatedResidual, Gdn, Nvfp4Weights, Ple, ReferenceModel, Shape, Tensor,
-    Weights,
+    Error, ExpertWeights, GatedResidual, Gdn, Nvfp4Weights, Ple, Precision, ReferenceModel, Shape,
+    Tensor, Weights, bf16_round,
 };
 use gravel_model::safetensors::SafetensorsIndex;
 use gravel_sys::cuda::{Context, Device, DeviceBuffer, Pod, Stream};
@@ -372,8 +372,6 @@ struct Difference {
     differ: usize,
     /// Values more than one ulp apart.
     beyond_one: usize,
-    /// Values more than 2 ulps apart that are not tiny, meaning above 1e-4 of the row's root mean square.
-    far: usize,
     /// The sum of squared errors.
     squared_error: f64,
     /// The sum of squared reference values.
@@ -383,11 +381,6 @@ struct Difference {
 impl Difference {
     /// Adds one row.
     fn add(&mut self, (actual, expected): (&[u16], &[u16])) {
-        let squares: f64 = expected
-            .iter()
-            .map(|bits| f64::from(bf16_bits_to_f32(*bits)).powi(2))
-            .sum();
-        let rms = (squares / expected.len() as f64).sqrt();
         for (a, e) in actual.iter().zip(expected) {
             let ulps = (ordered(*a) - ordered(*e)).abs();
             self.count += 1;
@@ -397,7 +390,6 @@ impl Difference {
                 f64::from(bf16_bits_to_f32(*a)),
                 f64::from(bf16_bits_to_f32(*e)),
             );
-            self.far += usize::from(ulps > 2 && e.abs() > 1e-4 * rms);
             self.squared_error += (a - e) * (a - e);
             self.squared_norm += e * e;
         }
@@ -413,12 +405,11 @@ impl std::fmt::Display for Difference {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "relative {:.2e}, {} of {} differ, {} by more than 1 ulp, {} by more than 2 and not tiny",
+            "relative {:.2e}, {} of {} differ, {} by more than 1 ulp",
             self.relative(),
             self.differ,
             self.count,
-            self.beyond_one,
-            self.far
+            self.beyond_one
         )
     }
 }
@@ -485,13 +476,196 @@ fn check_product((matrix, inputs, actual): (&Tensor, &[Vec<u16>], &[Vec<u16>])) 
     (flipped, count)
 }
 
+/// The unit roundoff of FP32.
+const ROUNDOFF: f64 = 1.0 / 16_777_216.0;
+
+/// Rounds to the nearest BF16 value without passing through FP32.
+fn to_bf16(value: f64) -> f64 {
+    f64::from(Precision::Bf16.round_exact(value))
+}
+
+/// The values a BF16 rounding can give when its input is off by FP32 error.
+#[derive(Clone, Copy, Debug)]
+struct Range {
+    /// The smallest.
+    low: f64,
+    /// The largest.
+    high: f64,
+}
+
+impl Range {
+    /// Rounds a product with a factor in `[factor.low, factor.high]`, both positive or both the same
+    /// value, whose own rounding error is `error` of the result.
+    fn times(self, (factor, error): (Self, f64)) -> Self {
+        let corners = [
+            self.low * factor.low,
+            self.low * factor.high,
+            self.high * factor.low,
+            self.high * factor.high,
+        ];
+        let low = corners.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = corners.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Self {
+            low: to_bf16(low - low.abs() * error),
+            high: to_bf16(high + high.abs() * error),
+        }
+    }
+
+    /// A factor without error.
+    fn exactly(value: f64) -> Self {
+        Self {
+            low: value,
+            high: value,
+        }
+    }
+}
+
+/// The block between the projections in `f64`, from the card's projections. FP32 error is charged per
+/// operation on `S` and on the read, at the magnitude of the terms, and followed through the roundings.
+/// The activations go through FP32 to BF16, which is what the model defines: rounding their exact values
+/// once gives another BF16 value next to a midpoint.
+struct Replay {
+    /// The convolution, `[8192, 4]`.
+    conv: Vec<f32>,
+    /// `exp(A_log)`.
+    rates: Vec<f64>,
+    /// `dt_bias`.
+    dt_bias: Vec<f32>,
+    /// The weight of the gated norm.
+    norm: Vec<f32>,
+    /// `S`.
+    state: Vec<f64>,
+    /// The last 4 projected rows, oldest first.
+    past: Vec<Vec<u16>>,
+    /// Rows so far.
+    rows: u32,
+}
+
+impl Replay {
+    /// Loads the small tensors of a layer.
+    fn new((weights, layer): (&Nvfp4Weights, usize)) -> Self {
+        let tensor = |name: &str| {
+            let name = format!("{PREFIX}.layers.{layer}.linear_attn.{name}");
+            weights.tensor(&name).unwrap().data
+        };
+        Self {
+            conv: tensor("conv1d.weight"),
+            rates: tensor("A_log")
+                .iter()
+                .map(|a| f64::from(*a).exp())
+                .collect(),
+            dt_bias: tensor("dt_bias"),
+            norm: tensor("norm.weight"),
+            state: vec![0.0; HEADS * HEAD_DIM * HEAD_DIM],
+            past: vec![vec![0; PROJECTED]; HISTORY_ROWS + 1],
+            rows: 0,
+        }
+    }
+
+    /// One convolved and activated head, starting at a channel.
+    fn head(&self, first: usize) -> Vec<f64> {
+        (first..first + HEAD_DIM)
+            .map(|channel| {
+                let sum: f64 = self
+                    .past
+                    .iter()
+                    .zip(&self.conv[channel * 4..channel * 4 + 4])
+                    .map(|(row, weight)| {
+                        f64::from(bf16_bits_to_f32(row[channel])) * f64::from(*weight)
+                    })
+                    .sum();
+                let x = bf16_round(sum as f32);
+                f64::from(bf16_round(x / (1.0 + (-x).exp())))
+            })
+            .collect()
+    }
+
+    /// Runs one row and returns the range of every gated value.
+    fn step(&mut self, row: &[u16]) -> Vec<Range> {
+        self.past.remove(0);
+        self.past.push(row.to_vec());
+        self.rows += 1;
+        (0..HEADS).flat_map(|head| self.step_head(head)).collect()
+    }
+
+    /// Runs one row of one value head.
+    fn step_head(&mut self, head: usize) -> Vec<Range> {
+        let row = &self.past[HISTORY_ROWS];
+        let projected = |at: usize| f64::from(bf16_bits_to_f32(row[at]));
+        let z: Vec<f64> = (0..HEAD_DIM)
+            .map(|c| 1.0 / (1.0 + (-projected(CHANNELS + head * HEAD_DIM + c)).exp()))
+            .collect();
+        let b = bf16_bits_to_f32(row[CHANNELS + GATED + head]);
+        let beta = f64::from(bf16_round(1.0 / (1.0 + (-b).exp())));
+        let shifted = projected(CHANNELS + GATED + HEADS + head) + f64::from(self.dt_bias[head]);
+        let decay = f64::from((-self.rates[head] * shifted.exp().ln_1p()).exp() as f32);
+        let normalize = |values: Vec<f64>| {
+            let scale = 1.0 / (values.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
+            values.into_iter().map(|v| v * scale).collect::<Vec<f64>>()
+        };
+        let source = head / 2 * HEAD_DIM;
+        let root = (HEAD_DIM as f64).sqrt();
+        let query = normalize(self.head(source));
+        let key = normalize(self.head(CHANNELS / 4 + source));
+        let value = self.head(CHANNELS / 2 + head * HEAD_DIM);
+
+        let state = &mut self.state[head * HEAD_DIM * HEAD_DIM..][..HEAD_DIM * HEAD_DIM];
+        let operations = 24.0 + 3.0 * f64::from(self.rows);
+        let reads: Vec<Range> = (0..HEAD_DIM)
+            .map(|c| {
+                let cells = || (0..HEAD_DIM).map(move |i| i * HEAD_DIM + c);
+                cells().for_each(|at| state[at] *= decay);
+                let recalled: f64 = cells().zip(&key).map(|(at, k)| state[at] * k).sum();
+                let change = (value[c] - recalled) * beta;
+                cells()
+                    .zip(&key)
+                    .for_each(|(at, k)| state[at] += k * change);
+                let (sum, mass) = cells()
+                    .zip(&query)
+                    .map(|(at, q)| state[at] * q / root)
+                    .fold((0.0, 0.0), |(sum, mass), term| {
+                        (sum + term, mass + f64::abs(term))
+                    });
+                let error = operations * ROUNDOFF * mass;
+                Range {
+                    low: to_bf16(sum - error),
+                    high: to_bf16(sum + error),
+                }
+            })
+            .collect();
+
+        // The norm's scale depends on every read of the head, so it gets a range too.
+        let smallest = |read: &Range| {
+            if read.low <= 0.0 && read.high >= 0.0 {
+                return 0.0;
+            }
+
+            read.low.abs().min(read.high.abs()).powi(2)
+        };
+        let largest = |read: &Range| read.low.abs().max(read.high.abs()).powi(2);
+        let scale = |squares: f64| 1.0 / (squares / HEAD_DIM as f64 + 1e-6).sqrt();
+        let error = 24.0 * ROUNDOFF;
+        let scales = Range {
+            low: scale(reads.iter().map(largest).sum()) * (1.0 - error),
+            high: scale(reads.iter().map(smallest).sum()) * (1.0 + error),
+        };
+        reads
+            .into_iter()
+            .enumerate()
+            .map(|(c, read)| {
+                read.times((scales, 2.0 * ROUNDOFF))
+                    .times((Range::exactly(f64::from(self.norm[c])), 0.0))
+                    .times((Range::exactly(z[c]), 8.0 * ROUNDOFF))
+            })
+            .collect()
+    }
+}
+
 /// Each stage alone on identical inputs: both products against exact sums, and the convolution, the
 /// recurrence and the gated norm against the reference started from the card's own projections.
 ///
-/// The read `o` is an FP32 sum rounded to BF16, so it can land on the other side of a midpoint. The norm,
-/// its weight and the gate then each round again, and a step of one ulp near the top of a binade is two
-/// ulps near the bottom of the next, so one flip of `o` can show as 2 ulps here. Beyond that only tiny
-/// values may differ, where the terms of `o` cancel and its FP32 error spans several BF16 ulps.
+/// The gated values are also checked one by one against [`Replay`], which knows how far FP32 can move each
+/// BF16 rounding.
 #[test]
 #[ignore = "needs both GPUs and the checkpoint; the first run takes minutes and 10 GB of RAM"]
 fn stages_match_on_identical_inputs() {
@@ -512,7 +686,8 @@ fn stages_match_on_identical_inputs() {
         for ordinal in 0..2 {
             let runner = Runner::new((ordinal, layer, 8));
             let mut state = rule.new_state();
-            let mut gated = Difference::default();
+            let mut replay = Replay::new((&weights, layer));
+            let (mut gated, mut outside, mut open) = (Difference::default(), 0, 0);
             let (mut flipped_in, mut flipped_out, mut count_in, mut count_out) = (0, 0, 0, 0);
             for rows in inputs.as_chunks::<8>().0 {
                 let output = runner.window(rows);
@@ -532,6 +707,11 @@ fn stages_match_on_identical_inputs() {
                 for (row, actual) in projected.iter().zip(&actual) {
                     let expected = rule.forward((&mut state, &widen(row)));
                     gated.add((actual, &to_bits(&expected[..GATED])));
+                    for (value, range) in actual.iter().zip(replay.step(row)) {
+                        let value = f64::from(bf16_bits_to_f32(*value));
+                        open += usize::from(range.low < range.high);
+                        outside += usize::from(!(range.low..=range.high).contains(&value));
+                    }
                 }
             }
 
@@ -539,12 +719,15 @@ fn stages_match_on_identical_inputs() {
             let (relative, worst) = state_difference((&recurrent, &state.recurrent));
             println!(
                 "{} layer {layer}: in_proj {flipped_in} of {count_in} and out_proj {flipped_out} of \
-                 {count_out} on the other side of a midpoint; gated {gated}; S relative {relative:.2e}, \
-                 worst {worst:.2e}",
+                 {count_out} on the other side of a midpoint; gated {gated}; against the f64 \
+                 replay {outside} outside the range FP32 error allows, {open} ranges wider than one value; \
+                 S relative {relative:.2e}, worst {worst:.2e}",
                 runner.name,
             );
+            assert_eq!(outside, 0, "gated values the replay cannot explain");
+            // A check on the check: at least 95% of the ranges must hold a single value.
+            assert!(open * 20 < gated.count, "{open} ranges are too wide");
             assert!(gated.differ * 1_000 < gated.count, "gated: {gated}");
-            assert_eq!(gated.far, 0, "gated: {gated}");
             assert!(relative < 2e-6, "S: {relative:e}");
         }
     }
@@ -619,6 +802,32 @@ fn decays_are_correctly_rounded_where_memory_is_long() {
             );
             assert!(wrong_long * 20 < count_long, "{wrong_long} of {count_long}");
         }
+    }
+}
+
+/// A window far longer than decoding uses gives the bits of windows of 8, and so does its commit.
+#[test]
+#[ignore = "needs both GPUs and the checkpoint"]
+fn a_window_of_1024_rows_equals_windows_of_8() {
+    const ROWS: usize = 1_024;
+    let inputs = first_layer_inputs(ROWS);
+    for ordinal in 0..2 {
+        let long = Runner::new((ordinal, 0, ROWS));
+        let short = Runner::new((ordinal, 0, 8));
+        let actual = long.window(&inputs);
+        long.commit(ROWS);
+        let expected: Vec<u16> = inputs
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|rows| {
+                let output = short.window(rows);
+                short.commit(8);
+                output
+            })
+            .collect();
+        assert!(actual == expected, "{}: y differs", long.name);
+        assert!(long.bits() == short.bits(), "{}: state differs", long.name);
     }
 }
 
