@@ -234,6 +234,20 @@ pub struct Collected {
     pub cases: Vec<Case>,
     /// Each hyper-connection's name and the streams it reads, `[TOKENS, WIDTH]`.
     pub hyper: Vec<(String, Vec<f32>)>,
+    /// The attention block's residual, if this is a layer.
+    pub residual: Option<BlockResidual>,
+}
+
+/// A block's output on its way back into the streams.
+pub struct BlockResidual {
+    /// The streams before it, `[TOKENS, WIDTH]`.
+    pub streams: Vec<f32>,
+    /// The block's output, `[TOKENS, HIDDEN]`.
+    pub output: Vec<f32>,
+    /// The injection weights, `[TOKENS, 4]`.
+    pub injection: Vec<f32>,
+    /// What the reference makes of them, `[TOKENS, WIDTH]`.
+    pub updated: Vec<f32>,
 }
 
 impl Collected {
@@ -411,12 +425,18 @@ pub fn collect_layer(layer: usize) -> Collected {
     let name = format!("layers.{layer}.attn_hyper_connection");
     let (block, mixed, injection) = found.add_hyper((name, streams.clone(), true));
     let output = found.add_attention((layer, &mixed));
-    let streams = vectors((&streams, WIDTH))
+    let updated: Vec<f32> = vectors((&streams, WIDTH))
         .zip(vectors((&output, HIDDEN)).zip(&injection))
         .flat_map(|(token, (output, weights))| block.inject((token, output, weights)))
         .collect();
+    found.residual = Some(BlockResidual {
+        streams,
+        output,
+        injection: injection.concat(),
+        updated: updated.clone(),
+    });
     let name = format!("layers.{layer}.mlp_hyper_connection");
-    let (_, mixed, _) = found.add_hyper((name, streams, true));
+    let (_, mixed, _) = found.add_hyper((name, updated, true));
     found.add_moe((layer, &mixed));
     found
 }
