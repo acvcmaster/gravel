@@ -20,7 +20,8 @@ formats from the start, and kernels are written so the format is a load-time cho
 ### Measured so far
 
 8 rows, cold weights, all experts resident, in ms per window. Each part was measured alone and multiplied by its layer count where
-needed, so this is a sum of parts and not a measured window. QSA, drafting and the waits for the host and SSD are missing.
+needed, so this is a sum of parts and not a measured window. Drafting and the waits for the host and SSD are missing. QSA grows with
+the context: at 262K, ten BF16 layers take 2.0 ms on the 5070 and 3.0 ms on the 5060 Ti.
 
 | Part | 5070 BF16 | 5070 int8 | 5060 Ti BF16 | 5060 Ti int8 |
 |---|---|---|---|---|
@@ -29,7 +30,8 @@ needed, so this is a sum of parts and not a measured window. QSA, drafting and t
 | GDN with commit | 3.27 | 2.00 | 4.75 | 2.84 |
 | Expert block (routed experts are NVFP4 in both columns) | 4.28 | 4.11 | 6.16 | 5.91 |
 | N-gram block (projections not yet switched to `dense`) | 0.22 | 0.22 | 0.29 | 0.29 |
-| **Sum** | **10.4** | **8.0** | **14.9** | **11.3** |
+| QSA at 8K context | 1.39 | 0.94 | 2.11 | 1.55 |
+| **Sum** | **11.8** | **9.0** | **17.1** | **12.8** |
 
 The budget above uses one acceptance for every workload. With the acceptance others report per workload (about 2.8 tokens per
 window for prose, 3.9 for code and 7 for structured output), the three targets allow about 10 to 11 ms.
@@ -70,7 +72,9 @@ M7 without changing them.
 - **`commit(n)`** applies the first `n` rows, 0 to `T`. After it, the state is what `n` single steps would give, for every `n`.
 - **GDN:** `S` FP32 `[32, 128, 128]` per layer, and the last 3 convolution inputs.
 - **QSA:** K and V cells are appended at the window's positions and rejected ones are overwritten later. The indexer's incomplete
-  group needs its raw keys kept, because they can't be rebuilt from the cells.
+  group needs its raw keys kept, because they can't be rebuilt from the cells. The committed count is one `u32` in device memory, so
+  one captured graph works at every position. The engine must check the capacity before each window, because a device count past it
+  would write out of bounds and the kernels don't check it.
 - **PLE:** the last 9 rows of normalized `G`.
 
 ## Experts

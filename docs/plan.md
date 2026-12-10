@@ -236,6 +236,9 @@ From `docs/spec/kernel-measurements.md`, in order of measured benefit:
 
 ### FlashAttention in the QSA kernel (M3 option)
 
+**Result:** the FlashAttention-style kernel was kept. It is faster for windows of 1 to 8 rows on both cards (1.02 to 1.53x, a few µs per layer) and for prompt chunks on the 5070 (1.22 to 1.54x), but 6 to 18% slower for prompt chunks on the 5060 Ti. It is also further from the BF16 reference per row, 0.29 to 0.38% against 0.05 to 0.08% for plain attention. The plain kernel is in commit `7017984`. **Revisit it** if the whole-model KLD points at attention, and in M4 for prompts on the 5060 Ti. The text below is the original plan.
+
+
 Build the QSA kernel with a plain attention baseline first, then a FlashAttention-style tiled version, and keep whichever the measurements support. AGENTS.md's single-target approach means only one survives.
 
 - **Why it may gain little:** QSA attends to at most 2,051 cells per query, so the matrix is already small in decode.
