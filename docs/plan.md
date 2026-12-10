@@ -223,6 +223,8 @@ The real model is sensitive to harmless rounding: one softmax rounding fix moved
 - **Report:** mean, median, p99 and worst KLD per token, and top-1 agreement, for each variation, with prose and code separate. Break top-1 changes down by the reference's margin between its first two tokens.
 - **Size:** the reference takes about 10 s per token, so start with about 128 tokens each of prose and code, and state the uncertainty. Extend it once a verified GPU path is fast enough.
 - **Use:** fix the M3 pass limits from this baseline and write them here before looking at any kernel's result. A kernel above the limits is treated as a bug until explained.
+- **Seeds, fixed before any rounding result existed:** 5 per text to start. That is enough if the 95% interval of the mean KLD over seeds is within ±25% of the mean, for prose and code separately. Otherwise add seeds up to 10 and report the interval reached. The limits are checked against the 1,024-token runs too, because two texts of 128 tokens are a small sample.
+- **What the limits cover:** the mean KLD and top-1 agreement first. p99 is a looser check, because it rests on about 6 values here. They come from the rounding variations only; the tie-order variation is reported separately, since a kernel that breaks ties differently has a bug.
 - **It does not replace per-operation checks.** Noise can hide a small bug in a whole run, so each kernel is still compared with the reference on identical inputs, allowing one BF16 step next to a midpoint.
 - **It is not a quality measure.** It says how far apart two correct runs can be, not how close NVFP4 is to the BF16 model.
 
