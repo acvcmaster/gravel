@@ -240,24 +240,6 @@ param_structs! {
         tokens: u32 => "unsigned",
     }
 
-    /// A dense BF16 product.
-    struct GemmBf16Params {
-        /// BF16 weights, `[rows, cols]`.
-        weights: u64 => "const unsigned short *",
-        /// BF16 inputs, `[tokens, cols]`.
-        inputs: u64 => "const unsigned short *",
-        /// FP32 output, `[tokens, rows]`.
-        output: u64 => "float *",
-        /// Rows of the weight matrix.
-        rows: u32 => "unsigned",
-        /// Columns of the weight matrix, a multiple of 16.
-        cols: u32 => "unsigned",
-        /// Tokens in the batch.
-        tokens: u32 => "unsigned",
-        /// Padding.
-        reserved: u32 => "unsigned",
-    }
-
     /// One launch over many experts: a device table of the per-expert parameter struct.
     struct GroupParams {
         /// The table of per-expert parameters.

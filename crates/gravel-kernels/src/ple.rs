@@ -1,6 +1,6 @@
 //! The kernels of the n-gram embedding. See `docs/spec/decode-contract.md`.
 //!
-//! A window runs as `rows`, the key and value projections, `gate` and `conv`, all queued by
+//! A window runs as `rows`, the two projections, `gate` and `conv`, all queued by
 //! [`PleKernels::forward`]. The first kernel waits for the host to deliver the rows to a [`RowMailbox`],
 //! so the window can be launched, or be a captured graph, before the drive has answered.
 //!
@@ -8,19 +8,22 @@
 //! The scale has 5 significant bits and FP8 has 4, so the scaled value needs up to 9 and BF16 has 8. The
 //! unscaled one fits exactly, and the reference does not round here either.
 //!
-//! The BF16 projections start on `gemm_bf16`, loaded from its own module, until the `dense` family
-//! offers a linear layer that keeps FP32 outputs.
+//! The key and value projections read the same embedding, so they are stacked into one weight of the
+//! `dense` family and run in one launch, in either weight format. That is 1.5 to 2 us faster than two.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gravel_sys::cuda::{
-    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Module, Pod, Stream,
+    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Module, Stream,
 };
 
-use crate::params::GemmBf16Params;
+use crate::dense::{
+    Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
+    WeightFormat,
+};
 use crate::params::ple::{PleCommitParams, PleConvParams, PleGateParams, PleRowsParams};
-use crate::{DENSE_BF16_IMAGE, KernelError, Result, tile_blocks, tile_dims};
+use crate::{KernelError, Result, width};
 
 /// The compiled kernels.
 const PLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ple.cubin"));
@@ -29,6 +32,8 @@ const PLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ple.cubin"));
 const HIDDEN: usize = 2048;
 /// Values of one token's streams.
 const WIDTH: usize = 4 * HIDDEN;
+/// Outputs of the stacked projections: the keys, then the values.
+pub const PROJECTED: usize = WIDTH + HIDDEN;
 /// Positions of history the convolution needs.
 pub const HISTORY_ROWS: usize = 9;
 /// The longest window the kernels take.
@@ -146,32 +151,46 @@ impl RowMailbox {
     }
 }
 
-/// The tensors of `model.language_model.layers.1.ple`, as BF16 bits in the checkpoint's order.
+/// The tensors of `model.language_model.layers.1.ple`, as little-endian BF16 bytes in the checkpoint's
+/// order.
 #[derive(Clone, Copy, Debug)]
 pub struct PleTensors<'a> {
     /// `key_proj.weight`, `[8192, 2048]`.
-    pub key_proj: &'a [u16],
+    pub key_proj: &'a [u8],
     /// `value_proj.weight`, `[2048, 2048]`.
-    pub value_proj: &'a [u16],
+    pub value_proj: &'a [u8],
     /// `norm_key.weight`, `[8192]`.
-    pub norm_key: &'a [u16],
+    pub norm_key: &'a [u8],
     /// `norm_query.weight`, `[8192]`.
-    pub norm_query: &'a [u16],
+    pub norm_query: &'a [u8],
     /// `norm_conv.weight`, `[8192]`.
-    pub norm_conv: &'a [u16],
+    pub norm_conv: &'a [u8],
     /// `conv1d.weight`, `[8192, 1, 4]`.
-    pub conv: &'a [u16],
+    pub conv: &'a [u8],
     /// The n-gram table's scale.
     pub scale: f32,
 }
 
-/// The weights on one card: 42 MB.
+/// What an upload needs besides the tensors.
+#[derive(Clone, Copy, Debug)]
+pub struct PleUpload<'a> {
+    /// The card.
+    pub context: &'a Context,
+    /// Where the projections are packed. Uploads wait for it.
+    pub stream: &'a Stream,
+    /// Packs the projections.
+    pub uploader: &'a Uploader,
+    /// How to store the projections. The norms and the convolution stay in BF16.
+    pub format: WeightFormat,
+}
+
+/// The weights on one card: 42 MB in BF16, 21 MB with int8 projections.
 #[derive(Debug)]
 pub struct PleWeights {
-    /// `key_proj`.
-    key_proj: DeviceBuffer,
-    /// `value_proj`.
-    value_proj: DeviceBuffer,
+    /// `key_proj` and then `value_proj`, `[10240, 2048]`.
+    projections: Linear,
+    /// The memory of `projections`.
+    _memory: DeviceBuffer,
     /// `norm_key`.
     norm_key: DeviceBuffer,
     /// `norm_query`.
@@ -184,38 +203,55 @@ pub struct PleWeights {
     scale: f32,
 }
 
-/// Uploads one tensor after checking its size.
-fn upload<T: Pod>(
-    context: &Context,
-    (name, values, expected): (&str, &[T], usize),
-) -> Result<DeviceBuffer> {
-    if values.len() != expected {
-        return Err(KernelError::Invalid {
-            kernel: "ple",
-            reason: format!("{name} has {} values, expected {expected}", values.len()),
-        });
+/// Checks the number of BF16 values in a tensor.
+fn check_tensor((name, bytes, values): (&str, &[u8], usize)) -> Result<()> {
+    if bytes.len() == values * 2 {
+        return Ok(());
     }
 
-    let buffer = context.alloc(size_of_val(values))?;
-    buffer.write((0, values))?;
-    Ok(buffer)
+    Err(KernelError::Invalid {
+        kernel: "ple",
+        reason: format!("{name} has {} B, expected {}", bytes.len(), values * 2),
+    })
 }
 
 impl PleWeights {
-    /// Uploads the weights.
+    /// Uploads the weights, rounding the projections to the format asked for.
     ///
     /// # Errors
     ///
     /// Fails if a tensor has the wrong size or the card has no room.
-    pub fn upload((context, tensors): (&Context, &PleTensors<'_>)) -> Result<Self> {
-        let up = |name, values, expected| upload(context, (name, values, expected));
+    pub fn upload((to, tensors): (PleUpload<'_>, &PleTensors<'_>)) -> Result<Self> {
+        check_tensor(("key_proj", tensors.key_proj, WIDTH * HIDDEN))?;
+        check_tensor(("value_proj", tensors.value_proj, HIDDEN * HIDDEN))?;
+        let shape = LinearShape {
+            rows: width(PROJECTED),
+            cols: width(HIDDEN),
+        };
+        let memory = to.context.alloc(shape.device_bytes(to.format))?;
+        let projections = Linear::at((memory.ptr(), shape, to.format))?;
+        for (first_row, bytes) in [(0, tensors.key_proj), (WIDTH, tensors.value_proj)] {
+            let range = RowRange {
+                weight: projections,
+                first_row: width(first_row),
+                bytes,
+            };
+            to.uploader.upload((to.stream, &range))?;
+        }
+
+        let small = |name, bytes: &[u8], values| {
+            check_tensor((name, bytes, values))?;
+            let buffer = to.context.alloc(bytes.len())?;
+            buffer.write((0, bytes))?;
+            Ok::<DeviceBuffer, KernelError>(buffer)
+        };
         Ok(Self {
-            key_proj: up("key_proj", tensors.key_proj, WIDTH * HIDDEN)?,
-            value_proj: up("value_proj", tensors.value_proj, HIDDEN * HIDDEN)?,
-            norm_key: up("norm_key", tensors.norm_key, WIDTH)?,
-            norm_query: up("norm_query", tensors.norm_query, WIDTH)?,
-            norm_conv: up("norm_conv", tensors.norm_conv, WIDTH)?,
-            conv: up("conv1d", tensors.conv, WIDTH * 4)?,
+            projections,
+            _memory: memory,
+            norm_key: small("norm_key", tensors.norm_key, WIDTH)?,
+            norm_query: small("norm_query", tensors.norm_query, WIDTH)?,
+            norm_conv: small("norm_conv", tensors.norm_conv, WIDTH)?,
+            conv: small("conv1d", tensors.conv, WIDTH * 4)?,
             scale: tensors.scale,
         })
     }
@@ -265,10 +301,8 @@ impl PleState {
 pub struct PleWindow {
     /// BF16 embedding without its scale, `[capacity, 2048]`.
     embedding: DeviceBuffer,
-    /// FP32 keys, `[capacity, 8192]`.
-    keys: DeviceBuffer,
-    /// FP32 values, `[capacity, 2048]`.
-    values: DeviceBuffer,
+    /// FP32 keys and values, `[capacity, 10240]`.
+    projected: DeviceBuffer,
     /// BF16 gated values, `[capacity, 8192]`.
     gated: DeviceBuffer,
     /// BF16 normalized gated values, `[capacity, 8192]`.
@@ -287,8 +321,7 @@ impl PleWindow {
         check_tokens(("a PLE window", capacity, MAX_TOKENS))?;
         Ok(Self {
             embedding: context.alloc(capacity * HIDDEN * 2)?,
-            keys: context.alloc(capacity * WIDTH * 4)?,
-            values: context.alloc(capacity * HIDDEN * 4)?,
+            projected: context.alloc(capacity * PROJECTED * 4)?,
             gated: context.alloc(capacity * WIDTH * 2)?,
             normed: context.alloc(capacity * WIDTH * 2)?,
             capacity,
@@ -301,11 +334,11 @@ impl PleWindow {
         &self.normed
     }
 
-    /// The FP32 key and value projections, `[tokens, 8192]` and `[tokens, 2048]`, without the table's
-    /// scale. For checking each stage on its own.
+    /// The FP32 projections without the table's scale, `[tokens, 10240]`: 8,192 keys, then 2,048 values.
+    /// For checking each stage on its own.
     #[must_use]
-    pub fn projections(&self) -> (&DeviceBuffer, &DeviceBuffer) {
-        (&self.keys, &self.values)
+    pub fn projected(&self) -> &DeviceBuffer {
+        &self.projected
     }
 }
 
@@ -348,8 +381,8 @@ pub struct PleKernels {
     context: Context,
     /// `ple_rows`.
     rows: Function,
-    /// `gemm_bf16`.
-    gemm: Function,
+    /// The projections' kernels.
+    dense: DenseKernels,
     /// `ple_gate`.
     gate: Function,
     /// `ple_conv`.
@@ -389,20 +422,19 @@ impl PleKernels {
         Ok(Self {
             context: context.clone(),
             rows: ple.function("ple_rows")?,
-            gemm: Module::load(context, DENSE_BF16_IMAGE)?.function("gemm_bf16")?,
+            dense: DenseKernels::load(context)?,
             gate: ple.function("ple_gate")?,
             conv: ple.function("ple_conv")?,
             commit: ple.function("ple_commit")?,
         })
     }
 
-    /// Returns every kernel with the size of its Rust parameter struct, to check against the sizes the
+    /// Returns this family's own kernels, each with the size of its Rust parameter struct, to check against the sizes the
     /// driver reads from the compiled images.
     #[must_use]
     pub fn param_sizes(&self) -> Vec<(&Function, usize)> {
         vec![
             (&self.rows, size_of::<PleRowsParams>()),
-            (&self.gemm, size_of::<GemmBf16Params>()),
             (&self.gate, size_of::<PleGateParams>()),
             (&self.conv, size_of::<PleConvParams>()),
             (&self.commit, size_of::<PleCommitParams>()),
@@ -419,29 +451,17 @@ impl PleKernels {
         let tokens = check_tokens(("a window", run.tokens, limit))?;
         self.queue_rows((stream, run, tokens))?;
         let window = run.window;
-        let gemm = |weights: &DeviceBuffer, output: &DeviceBuffer, rows: u32| {
-            let params = GemmBf16Params {
-                weights: weights.ptr().0,
-                inputs: window.embedding.ptr().0,
-                output: output.ptr().0,
-                rows,
-                cols: crate::width(HIDDEN),
-                tokens,
-                reserved: 0,
-            };
-            stream.launch((&self.gemm, tile_dims(tile_blocks((rows, tokens))), &params))
+        let product = Product {
+            weight: run.weights.projections,
+            inputs: Activations::Bf16(window.embedding.ptr()),
+            output: Output::F32(window.projected.ptr()),
+            tokens,
         };
-        gemm(&run.weights.key_proj, &window.keys, crate::width(WIDTH))?;
-        gemm(
-            &run.weights.value_proj,
-            &window.values,
-            crate::width(HIDDEN),
-        )?;
+        self.dense.product((stream, &product))?;
 
         let gate = PleGateParams {
             streams: run.streams.0,
-            keys: window.keys.ptr().0,
-            values: window.values.ptr().0,
+            projected: window.projected.ptr().0,
             norm_key: run.weights.norm_key.ptr().0,
             norm_query: run.weights.norm_query.ptr().0,
             norm_conv: run.weights.norm_conv.ptr().0,

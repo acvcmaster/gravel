@@ -5,7 +5,10 @@
 //!
 //! # What is compared
 //!
-//! - The two projections against exact sums, within the FP32 accumulation bound of `parity.rs`.
+//! All of this in both weight formats, except that the end-to-end comparison of int8 is a figure to
+//! report: int8 projections are another model.
+//!
+//! - The two projections against exact sums over the weights of the format, within the FP32 accumulation bound of `parity.rs`.
 //! - Everything after them, bit for bit, against the reference's arithmetic on the projections the card
 //!   computed.
 //! - The block's output and the normalized values it keeps, end to end against the reference. Here an
@@ -20,10 +23,11 @@
 #![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 #![allow(clippy::print_stdout, reason = "tests report their measured errors")]
 
+use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::fixture::{bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::ple::{
-    HISTORY_ROWS, PleCommit, PleForward, PleKernels, PleState, PleTensors, PleWeights, PleWindow,
-    RowMailbox,
+    HISTORY_ROWS, PROJECTED, PleCommit, PleForward, PleKernels, PleState, PleTensors, PleUpload,
+    PleWeights, PleWindow, RowMailbox,
 };
 use gravel_model::nvfp4::decode_e4m3;
 use gravel_model::pack::{Pack, SectionKind};
@@ -41,6 +45,13 @@ const WIDTH: usize = 8192;
 const ROW_BYTES: usize = 2048;
 /// The end-of-sequence token.
 const EOS: u32 = 248_044;
+/// Every card with every format.
+const RIGS: [(u32, WeightFormat); 4] = [
+    (0, WeightFormat::Bf16),
+    (0, WeightFormat::Int8Rows),
+    (1, WeightFormat::Bf16),
+    (1, WeightFormat::Int8Rows),
+];
 /// The text of the test: prose, then code after an end of sequence.
 const TEXTS: [&str; 2] = [
     "The old miller walked up from the lower fields, and the water was already across the road.",
@@ -71,6 +82,8 @@ fn tokens(dir: &Path) -> Vec<u32> {
 struct Expected {
     /// The streams before the block.
     streams: Vec<u16>,
+    /// What it adds to them.
+    addition: Vec<u16>,
     /// The streams after it.
     output: Vec<u16>,
     /// The normalized gated values the block keeps.
@@ -155,6 +168,7 @@ fn reference_run(dir: &Path, (pack, tokens): (&Pack, &[u32])) -> Vec<Expected> {
                 .unwrap();
             Expected {
                 output: to_bits(&ple.sum((&streams, &addition))),
+                addition: to_bits(&addition),
                 streams: to_bits(&streams),
                 normed: to_bits(ple_state.history.back().unwrap()),
                 rows,
@@ -200,6 +214,8 @@ impl Fixture {
 
 /// One card with the block loaded.
 struct Rig {
+    /// How the projections are stored.
+    format: WeightFormat,
     /// The card's name.
     name: String,
     /// The context.
@@ -227,10 +243,26 @@ fn read((buffer, count): (&DeviceBuffer, usize)) -> Vec<u16> {
 
 impl Rig {
     /// Loads a card for windows of at most `capacity` tokens.
-    fn open((ordinal, fixture, capacity): (u32, &Fixture, usize)) -> Self {
+    fn open(
+        ((ordinal, format), fixture, capacity): ((u32, WeightFormat), &Fixture, usize),
+    ) -> Self {
         let device = Device::get(ordinal).unwrap();
         let context = Context::new(&device).unwrap();
-        let [key_proj, value_proj, norm_key, norm_query, norm_conv, conv] = &fixture.tensors;
+        let stream = context.stream().unwrap();
+        let dense = DenseKernels::load(&context).unwrap();
+        // The staging buffer is small, so that the upload takes many parts.
+        let uploader = Uploader::new((&context, &dense, 3 << 20)).unwrap();
+        let bytes = fixture.tensors.each_ref().map(|tensor| {
+            let bytes = tensor.iter().flat_map(|bits| bits.to_le_bytes());
+            bytes.collect::<Vec<u8>>()
+        });
+        let [key_proj, value_proj, norm_key, norm_query, norm_conv, conv] = &bytes;
+        let to = PleUpload {
+            context: &context,
+            stream: &stream,
+            uploader: &uploader,
+            format,
+        };
         let tensors = PleTensors {
             key_proj,
             value_proj,
@@ -241,13 +273,14 @@ impl Rig {
             scale: fixture.scale,
         };
         Self {
-            name: device.name().unwrap(),
-            stream: context.stream().unwrap(),
+            format,
+            name: format!("{} {format:?}", device.name().unwrap()),
             kernels: PleKernels::load(&context).unwrap(),
-            weights: PleWeights::upload((&context, &tensors)).unwrap(),
+            weights: PleWeights::upload((to, &tensors)).unwrap(),
             mailbox: RowMailbox::new((&context, capacity)).unwrap(),
             window: PleWindow::new((&context, capacity)).unwrap(),
             streams: context.alloc(capacity * WIDTH * 2).unwrap(),
+            stream,
             context,
         }
     }
@@ -353,14 +386,6 @@ struct Stages {
     scale: f32,
 }
 
-/// One token's projections as a card computed them.
-struct Projections {
-    /// `[8192]`.
-    keys: Vec<f32>,
-    /// `[2048]`.
-    values: Vec<f32>,
-}
-
 /// Widens BF16 bits.
 fn to_floats(bits: &[u16]) -> Vec<f32> {
     bits.iter().map(|bits| bf16_bits_to_f32(*bits)).collect()
@@ -398,9 +423,9 @@ impl Stages {
     /// the normalized values before it, oldest first.
     fn expected(
         &self,
-        (streams, projections, history): (&[u16], &Projections, &[Vec<f32>]),
+        (streams, projected, history): (&[u16], &[f32], &[Vec<f32>]),
     ) -> (Vec<u16>, Vec<u16>) {
-        let Projections { keys, values } = projections;
+        let (keys, values) = projected.split_at(WIDTH);
         let precision = Precision::Bf16;
         let scale = self.scale;
         let streams = to_floats(streams);
@@ -456,27 +481,90 @@ impl Stages {
     }
 }
 
-/// The worst error of a projection, as a fraction of the bound for FP32 accumulation over 128 steps.
-fn projection_error((weights, rows, actual): (&[u16], &[u8], &[f32])) -> f64 {
-    let input: Vec<f64> = rows
-        .iter()
-        .map(|byte| f64::from(decode_e4m3(*byte)))
-        .collect();
+/// The matrix a format multiplies by: values, and one factor per row.
+struct Multiplied {
+    /// The weights, or their int8 codes, `[10240, 2048]`.
+    values: Vec<f32>,
+    /// 1, or the scale of each row's codes.
+    factors: Vec<f32>,
+}
+
+impl Multiplied {
+    /// Stacks the key and value projections and rounds them as the format says.
+    fn new((fixture, format): (&Fixture, WeightFormat)) -> Self {
+        let mut values = to_floats(&fixture.tensors[0]);
+        values.extend(to_floats(&fixture.tensors[1]));
+        let mut factors = vec![1.0; PROJECTED];
+        if format == WeightFormat::Int8Rows {
+            let (rows, _) = values.as_chunks_mut::<2048>();
+            for (row, factor) in rows.iter_mut().zip(&mut factors) {
+                *factor = row.iter().fold(0f32, |most, value| most.max(value.abs())) / 127.0;
+                for value in row {
+                    *value = (*value / *factor).round_ties_even().clamp(-127.0, 127.0);
+                }
+            }
+        }
+
+        Self { values, factors }
+    }
+
+    /// The exact projections of one token's FP8 rows, and the summed magnitudes of their terms.
+    fn exact(&self, rows: &[u8]) -> Vec<(f64, f64)> {
+        let input: Vec<f64> = rows
+            .iter()
+            .map(|byte| f64::from(decode_e4m3(*byte)))
+            .collect();
+        let (matrix, _) = self.values.as_chunks::<2048>();
+        matrix
+            .iter()
+            .zip(&self.factors)
+            .map(|(row, factor)| {
+                let (sum, mass) = row
+                    .iter()
+                    .zip(&input)
+                    .fold((0.0, 0.0), |(sum, mass), (w, x)| {
+                        let product = f64::from(*w) * x;
+                        (sum + product, mass + product.abs())
+                    });
+                (sum * f64::from(*factor), mass * f64::from(*factor))
+            })
+            .collect()
+    }
+}
+
+/// The worst error of the projections, as a fraction of the bound for FP32 accumulation over 128 steps.
+fn projection_error((exact, actual): (&[(f64, f64)], &[f32])) -> f64 {
+    assert_eq!(exact.len(), actual.len());
     actual
         .iter()
-        .zip(weights.as_chunks::<2048>().0)
-        .map(|(value, row)| {
-            let (sum, mass) = row
-                .iter()
-                .zip(&input)
-                .fold((0.0, 0.0), |(sum, mass), (w, x)| {
-                    let product = f64::from(bf16_bits_to_f32(*w)) * x;
-                    (sum + product, mass + product.abs())
-                });
+        .zip(exact)
+        .map(|(value, (sum, mass))| {
             let bound = (128.0 + 18.0) * mass / 16_777_216.0;
             (f64::from(*value) - sum).abs() / bound
         })
         .fold(0.0, f64::max)
+}
+
+/// Relative errors, as the root of the summed squares of the differences over that of the values.
+#[derive(Default)]
+struct Relative {
+    /// Summed squares of the differences.
+    error: f64,
+    /// Summed squares of what they are measured against.
+    size: f64,
+}
+
+impl Relative {
+    /// Adds one difference and the value it is measured against.
+    fn add(&mut self, (difference, against): (f64, f64)) {
+        self.error += difference * difference;
+        self.size += against * against;
+    }
+
+    /// The error in percent.
+    fn percent(&self) -> f64 {
+        100.0 * (self.error / self.size).sqrt()
+    }
 }
 
 #[test]
@@ -485,34 +573,23 @@ fn each_stage_matches_the_reference_arithmetic_on_the_same_inputs() {
     let fixture = Fixture::load();
     let stages = Stages::new(&fixture);
     let small = near_zero_queries(&fixture);
-    for ordinal in 0..2 {
-        let rig = Rig::open((ordinal, &fixture, 1));
+    for rig in RIGS {
+        let multiplied = Multiplied::new((&fixture, rig.1));
+        let rig = Rig::open((rig, &fixture, 1));
         let state = PleState::new(&rig.context).unwrap();
         let mut history: Vec<Vec<f32>> = Vec::new();
         let mut worst = 0f64;
         let mut different = [0usize; 2];
         for token in fixture.tokens.iter().chain(&small) {
             let (output, normed) = rig.forward((&state, &[token]));
-            let (keys, values) = rig.window.projections();
-            let mut projections = Projections {
-                keys: vec![0.0; WIDTH],
-                values: vec![0.0; 2048],
-            };
-            keys.read((0, projections.keys.as_mut_slice())).unwrap();
-            values.read((0, projections.values.as_mut_slice())).unwrap();
-            worst = worst
-                .max(projection_error((
-                    &fixture.tensors[0],
-                    &token.rows,
-                    &projections.keys,
-                )))
-                .max(projection_error((
-                    &fixture.tensors[1],
-                    &token.rows,
-                    &projections.values,
-                )));
-
-            let expected = stages.expected((&token.streams, &projections, &history));
+            let mut projected = vec![0f32; PROJECTED];
+            let buffer = rig.window.projected();
+            buffer.read((0, projected.as_mut_slice())).unwrap();
+            worst = worst.max(projection_error((
+                &multiplied.exact(&token.rows),
+                &projected,
+            )));
+            let expected = stages.expected((&token.streams, &projected, &history));
             let count = |left: &[u16], right: &[u16]| {
                 left.iter().zip(right).filter(|(a, b)| a != b).count()
             };
@@ -550,6 +627,7 @@ fn near_zero_queries(fixture: &Fixture) -> Vec<Expected> {
                     .map(|value| value * factor)
                     .collect::<Vec<f32>>(),
             ),
+            addition: Vec::new(),
             output: Vec::new(),
             normed: Vec::new(),
             rows: token.rows.clone(),
@@ -557,8 +635,36 @@ fn near_zero_queries(fixture: &Fixture) -> Vec<Expected> {
         .collect()
 }
 
-/// Runs the tokens one at a time, committing each. Returns every output, normalized value and history.
-fn single_steps((rig, fixture): (&Rig, &Fixture)) -> Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+/// One step's output, normalized values and the history after it.
+type Step = (Vec<u16>, Vec<u16>, Vec<u16>);
+
+/// Compares single steps in BF16 with the reference.
+fn check_end_to_end((rig, fixture, singles): (&Rig, &Fixture, &[Step])) {
+    let (mut output, mut normed) = (Difference::default(), Difference::default());
+    for (single, expected) in singles.iter().zip(&fixture.tokens) {
+        output.add((&single.0, &expected.output));
+        normed.add((&single.1, &expected.normed));
+    }
+
+    for (what, found) in [("output", &output), ("normalized", &normed)] {
+        println!(
+            "{}: {what}, {} tokens: steps 0/1/2/3+ {:?}, worst {:.2e} of the token's largest",
+            rig.name,
+            singles.len(),
+            found.counts,
+            found.relative
+        );
+        let moved: usize = found.counts[1..].iter().sum();
+        assert!(
+            moved * 1000 < singles.len() * WIDTH,
+            "{moved} values differ"
+        );
+        assert!(found.relative < 5e-3);
+    }
+}
+
+/// Runs the tokens one at a time, committing each.
+fn single_steps((rig, fixture): (&Rig, &Fixture)) -> Vec<Step> {
     let state = PleState::new(&rig.context).unwrap();
     fixture
         .tokens
@@ -576,23 +682,11 @@ fn single_steps((rig, fixture): (&Rig, &Fixture)) -> Vec<(Vec<u16>, Vec<u16>, Ve
 fn matches_the_reference_and_windows_match_single_steps() {
     let fixture = Fixture::load();
     let count = fixture.tokens.len();
-    for ordinal in 0..2 {
-        let rig = Rig::open((ordinal, &fixture, count));
+    for rig in RIGS {
+        let rig = Rig::open((rig, &fixture, count));
         let singles = single_steps((&rig, &fixture));
-        let (mut output, mut normed) = (Difference::default(), Difference::default());
-        for (single, expected) in singles.iter().zip(&fixture.tokens) {
-            output.add((&single.0, &expected.output));
-            normed.add((&single.1, &expected.normed));
-        }
-
-        for (what, found) in [("output", &output), ("normalized", &normed)] {
-            println!(
-                "{}: {what}, {count} tokens: steps 0/1/2/3+ {:?}, worst {:.2e} of the token's largest",
-                rig.name, found.counts, found.relative
-            );
-            let moved: usize = found.counts[1..].iter().sum();
-            assert!(moved * 1000 < count * WIDTH, "{moved} values differ");
-            assert!(found.relative < 5e-3);
+        if rig.format == WeightFormat::Bf16 {
+            check_end_to_end((&rig, &fixture, &singles));
         }
 
         // Windows of every length from 1 to 8, then everything at once, from an empty state.
@@ -615,13 +709,73 @@ fn matches_the_reference_and_windows_match_single_steps() {
     }
 }
 
+/// What int8 projections cost the block, next to what BF16 arithmetic costs, both against the reference
+/// in BF16. The output's error is also given against the size of what the block adds, because the
+/// streams it is added to are not affected.
+#[test]
+#[ignore = "needs both GPUs, the checkpoint and the pack"]
+fn int8_projections_report_their_effect() {
+    let fixture = Fixture::load();
+    let exact = Multiplied::new((&fixture, WeightFormat::Bf16));
+    let exact: Vec<Vec<(f64, f64)>> = fixture
+        .tokens
+        .iter()
+        .map(|token| exact.exact(&token.rows))
+        .collect();
+    for rig in RIGS {
+        let rig = Rig::open((rig, &fixture, 1));
+        let state = PleState::new(&rig.context).unwrap();
+        let mut keys = Relative::default();
+        let mut values = Relative::default();
+        let mut normed = Relative::default();
+        let mut added = Relative::default();
+        let mut output = Relative::default();
+        for (token, exact) in fixture.tokens.iter().zip(&exact) {
+            let (actual, kept) = rig.forward((&state, &[token]));
+            let mut projected = vec![0f32; PROJECTED];
+            let buffer = rig.window.projected();
+            buffer.read((0, projected.as_mut_slice())).unwrap();
+            for (index, (value, (sum, _))) in projected.iter().zip(exact).enumerate() {
+                let part = if index < WIDTH {
+                    &mut keys
+                } else {
+                    &mut values
+                };
+                part.add((f64::from(*value) - sum, *sum));
+            }
+
+            for channel in 0..WIDTH {
+                let wide = |bits: &[u16]| f64::from(bf16_bits_to_f32(bits[channel]));
+                let error = wide(&actual) - wide(&token.output);
+                added.add((error, wide(&token.addition)));
+                output.add((error, wide(&token.output)));
+                normed.add((wide(&kept) - wide(&token.normed), wide(&token.normed)));
+            }
+
+            rig.commit((&state, 1));
+        }
+
+        println!(
+            "{}: relative error in percent: keys {:.3}, values {:.3}, normalized {:.3}, \
+             output over the addition {:.3}, output over itself {:.3}",
+            rig.name,
+            keys.percent(),
+            values.percent(),
+            normed.percent(),
+            added.percent(),
+            output.percent()
+        );
+        assert!(added.percent() < 10.0, "int8 is broken");
+    }
+}
+
 #[test]
 #[ignore = "needs both GPUs, the checkpoint and the pack"]
 fn the_longest_window_matches_windows_of_eight() {
     let fixture = Fixture::load();
     let long: Vec<&Expected> = fixture.tokens.iter().cycle().take(1024).collect();
-    for ordinal in 0..2 {
-        let rig = Rig::open((ordinal, &fixture, 1024));
+    for rig in RIGS {
+        let rig = Rig::open((rig, &fixture, 1024));
         let whole = PleState::new(&rig.context).unwrap();
         let (output, _) = rig.forward((&whole, &long));
         let history = rig.commit((&whole, 1024));
@@ -642,8 +796,8 @@ fn the_longest_window_matches_windows_of_eight() {
 fn commits_any_number_of_rows_and_ignores_the_rejected_ones() {
     let fixture = Fixture::load();
     let count = fixture.tokens.len();
-    for ordinal in 0..2 {
-        let rig = Rig::open((ordinal, &fixture, 12));
+    for rig in RIGS {
+        let rig = Rig::open((rig, &fixture, 12));
         let singles = single_steps((&rig, &fixture));
         for length in [1, 2, 3, 5, 8, 12] {
             for accepted in 0..=length {
@@ -690,8 +844,8 @@ fn commits_any_number_of_rows_and_ignores_the_rejected_ones() {
 fn gives_up_with_nan_when_rows_fail_or_never_come() {
     let fixture = Fixture::load();
     let expected: Vec<&Expected> = fixture.tokens[..4].iter().collect();
-    for ordinal in 0..2 {
-        let rig = Rig::open((ordinal, &fixture, 4));
+    for rig in RIGS {
+        let rig = Rig::open((rig, &fixture, 4));
         let state = PleState::new(&rig.context).unwrap();
         for failed in [true, false] {
             let streams: Vec<u16> = expected.iter().flat_map(|t| t.streams.clone()).collect();

@@ -9,6 +9,8 @@
 #define PLE_HIDDEN 2048
 /// Values of one token's streams, and channels of the convolution.
 #define PLE_WIDTH 8192
+/// Outputs of the stacked projections per token: the keys of every stream, then the values.
+#define PLE_PROJECTED (PLE_WIDTH + PLE_HIDDEN)
 /// Positions of history.
 #define PLE_HISTORY 9
 /// Distance between the convolution's taps.
@@ -130,7 +132,9 @@ extern "C" __global__ void ple_gate(PleGateParams p) {
   const unsigned in_stream = stream * PLE_HIDDEN + first;
   const unsigned long long in_window =
       static_cast<unsigned long long>(token) * PLE_WIDTH + in_stream;
-  const unsigned long long in_values = static_cast<unsigned long long>(token) * PLE_HIDDEN + first;
+  const float *projected = p.projected + static_cast<unsigned long long>(token) * PLE_PROJECTED;
+  const float *keys = projected + in_stream;
+  const float *values = projected + PLE_WIDTH + first;
 
   float key[GATE_VALUES];
   float query[GATE_VALUES];
@@ -138,7 +142,7 @@ extern "C" __global__ void ple_gate(PleGateParams p) {
   double query_squares = 0.0;
   for (unsigned i = 0; i < GATE_VALUES; ++i) {
     // The projection of the unscaled embedding times the scale is the projection of the embedding.
-    key[i] = rounded(p.keys[in_window + i] * p.scale);
+    key[i] = rounded(keys[i] * p.scale);
     query[i] = widen(p.streams[in_window + i]);
     key_squares += static_cast<double>(key[i]) * key[i];
     query_squares += static_cast<double>(query[i]) * query[i];
@@ -162,7 +166,7 @@ extern "C" __global__ void ple_gate(PleGateParams p) {
   float gated[GATE_VALUES];
   double gated_squares = 0.0;
   for (unsigned i = 0; i < GATE_VALUES; ++i) {
-    gated[i] = rounded(gate * rounded(p.values[in_values + i] * p.scale));
+    gated[i] = rounded(gate * rounded(values[i] * p.scale));
     p.gated[in_window + i] = narrow(gated[i]);
     gated_squares += static_cast<double>(gated[i]) * gated[i];
   }
