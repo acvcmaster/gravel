@@ -8,8 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gravel-cpu.workspace = true
+gravel-kernels.workspace = true
+gravel-model.workspace = true
 gravel-server.workspace = true
+gravel-sys.workspace = true
 gravel-tokenizer.workspace = true
+libc.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
