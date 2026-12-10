@@ -60,7 +60,9 @@ pub struct CardSetup<'a> {
     /// Slots in VRAM, spares included.
     pub slots: usize,
     /// Copies started per window at most. Twice as many slots stay spare, because a swap keeps one busy
-    /// for about two windows.
+    /// for about two windows. More than the link moves in a window only takes slots away: by replay, 32 is right
+    /// for the 5060 Ti, whose link lands 31 in 8 ms. The 5070 could land 114. There, 64 is within 7% of the best
+    /// limit and leaves half of the link to the mailboxes.
     pub copies_per_window: usize,
     /// How experts are ranked.
     pub policy: Policy,

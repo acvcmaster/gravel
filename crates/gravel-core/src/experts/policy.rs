@@ -31,11 +31,12 @@ pub enum Policy {
 }
 
 impl Policy {
-    /// The policy to start from, chosen by replaying one text of 1,024 tokens of prose, so it is provisional.
-    /// On its last 768 tokens, with 8-row windows, 3,400 slots and up to 32 copies per window, it left 6.3% of
-    /// evaluations to the host, against 32.0% for [`Policy::Lru`], and no policy tried did better with fewer
-    /// copies. See `examples/policy_replay.rs`.
-    pub const DEFAULT: Self = Self::Decayed { half_life: 256.0 };
+    /// The policy to start from. It comes from replaying 1,024 tokens of prose and 2,560 of code one after the
+    /// other, in both orders, so that each change of text counts too. Judged by the experts left to the host,
+    /// with 8-row windows it is the best of the half-lives from 16 to 256 rows on the 5070 and 3.4% from the best
+    /// on the 5060 Ti. With single rows it is 8.6% and 1.0% from the best, which is 32. Two texts do not settle
+    /// it. See `examples/policy_replay.rs`.
+    pub const DEFAULT: Self = Self::Decayed { half_life: 64.0 };
 }
 
 /// A count per expert that halves over time. Instead of shrinking every count, later uses weigh more.
