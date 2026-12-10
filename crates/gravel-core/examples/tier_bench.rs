@@ -1,9 +1,10 @@
 //! Measures the host side of the experts: loading the store, swaps, boundaries and the miss service.
 //!
-//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|serve]...`
+//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|serve|device]...`
 //!
 //! 40 layers pin 16.9 GiB. `serve` plays the device with a host thread, so it measures everything of a
-//! round trip except `PCIe` and the device's own polling.
+//! round trip except `PCIe` and the device's own polling. `device` runs the real expert block of layer 1
+//! with some of its experts missing, so the difference to none missing is the price of the misses.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -15,14 +16,17 @@
 )]
 
 use gravel_core::experts::ExpertId;
-use gravel_core::experts::card::{CardSetup, CardTier};
+use gravel_core::experts::card::{CardSetup, CardTier, RouteReport};
 use gravel_core::experts::policy::Policy;
-use gravel_core::experts::service::MissService;
+use gravel_core::experts::service::{MissService, decode_pool};
 use gravel_core::experts::store::{HostStore, LoadRequest};
 use gravel_cpu::{PartialExecutor, PoolConfig, Topology, WorkerPool};
-use gravel_kernels::moe::SLOT_STRIDE;
-use gravel_model::pack::Pack;
-use gravel_sys::cuda::{Context, Device, device_count, init};
+use gravel_kernels::moe::mailbox::Mailbox;
+use gravel_kernels::moe::{
+    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, SLOT_STRIDE,
+};
+use gravel_model::pack::{Pack, SectionKind};
+use gravel_sys::cuda::{Context, Device, DevicePtr, device_count, init};
 use gravel_sys::pinned::PinPool;
 use std::io::Write;
 use std::path::Path;
@@ -270,6 +274,185 @@ fn serve((context, store): (&Context, &Arc<HostStore>)) {
     say!("{:?}", service.counters());
 }
 
+/// The dense weights of a layer's expert block on a card.
+fn dense_layer((pack, context, layer): (&Pack, &Context, u32)) -> MoeLayer {
+    let tensor = |suffix: &str| {
+        let name = format!("model.language_model.layers.{layer}.mlp.{suffix}.weight");
+        let location = pack.tensor((SectionKind::Dense, &name)).unwrap();
+        let mut bytes = vec![0u8; location.range.length as usize];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
+    let [router, gate, up, down, switch] = [
+        "gate",
+        "shared_expert.gate_proj",
+        "shared_expert.up_proj",
+        "shared_expert.down_proj",
+        "shared_expert_gate",
+    ]
+    .map(tensor);
+    let weights = MoeWeights {
+        router: &router,
+        shared_gate: &gate,
+        shared_up: &up,
+        shared_down: &down,
+        shared_switch: &switch,
+    };
+    MoeLayer::upload((context, layer, &weights)).unwrap()
+}
+
+/// The expert block of layer 1 on one card, for windows of one size.
+struct Block<'a> {
+    /// The card.
+    context: &'a Context,
+    /// Where the experts come from.
+    store: &'a Arc<HostStore>,
+    /// The layer.
+    dense: &'a MoeLayer,
+    /// Rows of a window.
+    rows: usize,
+    /// The block's inputs, BF16.
+    inputs: &'a [u16],
+}
+
+/// Runs windows of the block with some experts missing. Returns the microseconds from launch to idle, the
+/// host's own microseconds per request, and the routes of the last window.
+fn run_block(
+    (block, service, missing): (&Block<'_>, &mut MissService, &[u16]),
+) -> (Vec<f64>, f64, Vec<u16>) {
+    let Block {
+        context,
+        store,
+        dense,
+        rows,
+        inputs,
+    } = *block;
+    let order: Vec<ExpertId> = (0..256u16)
+        .filter(|expert| !missing.contains(expert))
+        .map(|expert| ExpertId::new((1, usize::from(expert))).unwrap())
+        .collect();
+    let mut card = CardTier::new(&CardSetup {
+        context,
+        store,
+        slots: order.len() + 2,
+        copies_per_window: 1,
+        policy: Policy::Lru,
+        order: &order,
+    })
+    .unwrap();
+    let kernels = MoeKernels::load(context).unwrap();
+    let scratch = MoeScratch::new(context, rows).unwrap();
+    let (stream, number) = (context.stream().unwrap(), context.alloc(4).unwrap());
+    let (x, y) = (
+        context.alloc(rows * 4096).unwrap(),
+        context.alloc(rows * 4096).unwrap(),
+    );
+    x.write((0, &inputs[..rows * 2048])).unwrap();
+    let mut report = RouteReport::new(rows);
+    let routes = context.alloc_mapped_host(report.bytes()).unwrap();
+    let layout = service.layout();
+    let mailboxes = context.alloc_mapped_host(40 * layout.stride()).unwrap();
+    for memory in [&routes, &mailboxes] {
+        let zeros = vec![0u8; memory.view().len()];
+        memory.view().write((0, zeros.as_slice())).unwrap();
+    }
+
+    let tier = MoeTier {
+        slots: card.slots(),
+        residency: card.table(),
+        window: &number,
+        mailboxes: context.device_pointer(mailboxes.view()).unwrap(),
+        layout,
+        timeout_ns: 1_000_000_000,
+    };
+    let window = MoeWindow {
+        x: x.ptr(),
+        y: y.ptr(),
+        report: context
+            .device_pointer(routes.view())
+            .unwrap()
+            .offset(report.stride()),
+        partial: DevicePtr::NULL,
+        rows: rows as u32,
+    };
+    let params = MoeKernels::params((dense, &scratch, &tier, &window)).unwrap();
+    let before = service.counters();
+    let mut samples = Vec::new();
+    for window in 1..=2000u32 {
+        card.begin_window(&stream).unwrap();
+        stream.write((&number, 0, &[window])).unwrap();
+        stream.sync().unwrap();
+        let start = Instant::now();
+        kernels.forward((&stream, &params)).unwrap();
+        let served = service
+            .serve((mailboxes.view(), window, &mut || stream.is_idle()))
+            .unwrap();
+        // The first windows load kernels and caches.
+        if window > 200 {
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+
+        assert_eq!(served.failure, None);
+        assert_eq!(served.requests, u32::from(!missing.is_empty()));
+        assert!(
+            Mailbox::new((mailboxes.view(), layout, 1))
+                .fault(window)
+                .is_none()
+        );
+    }
+
+    let after = service.counters();
+    let requests = (after.requests - before.requests).max(1) as f64;
+    let busy = after.busy.saturating_sub(before.busy).as_secs_f64() * 1e6 / requests;
+    let routes = report.read((routes.view(), rows)).unwrap();
+    let per_layer = rows * 8;
+    (samples, busy, routes[per_layer..2 * per_layer].to_vec())
+}
+
+/// What misses cost a window of the real expert block.
+fn device((pack, contexts, store): (&Pack, &[Context], &Arc<HostStore>)) {
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let executor = PartialExecutor::detect((pool, 8)).unwrap();
+    let mut service = MissService::new((Arc::clone(store), executor, 8));
+    let mut state = 0x7777_5555_3333_1111u64;
+    let inputs: Vec<u16> = (0..8 * 2048)
+        .map(|_| ((next(&mut state) as f32 % 4096.0 / 4096.0 - 0.5).to_bits() >> 16) as u16)
+        .collect();
+    say!(
+        "expert block of layer 1, synthetic inputs, host on 8 P-cores with warm weights, load average {}",
+        load_average().trim()
+    );
+    for context in contexts {
+        let name = context.device().name().unwrap();
+        let dense = dense_layer((pack, context, 1));
+        for rows in [1usize, 8] {
+            let block = Block {
+                context,
+                store,
+                dense: &dense,
+                rows,
+                inputs: &inputs,
+            };
+            let (_, _, mut chosen) = run_block((&block, &mut service, &[]));
+            chosen.sort_unstable();
+            chosen.dedup();
+            let counts = [0usize, 1, 2, 4, 8, 16];
+            for pass in ["first", "second"] {
+                for missing in counts.into_iter().filter(|count| *count <= chosen.len()) {
+                    let (mut samples, busy, _) =
+                        run_block((&block, &mut service, &chosen[..missing]));
+                    say!(
+                        "{name}, {rows} rows, {} experts, {missing:>2} missing, {pass}: window us {}, \
+                         host busy {busy:.1} per request",
+                        chosen.len(),
+                        summary(&mut samples)
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pack = Pack::open(Path::new(&args[0])).unwrap();
@@ -285,10 +468,14 @@ fn main() {
         }
     }
 
-    if wants("swap") || wants("serve") {
+    if wants("swap") || wants("serve") || wants("device") {
         let store = load((&pack, &contexts[0], layers, 8));
         if wants("swap") {
             swap((&contexts, &store));
+        }
+
+        if wants("device") {
+            device((&pack, &contexts, &store));
         }
 
         if wants("serve") {
