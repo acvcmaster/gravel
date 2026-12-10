@@ -1,4 +1,4 @@
-// The expert block of one layer: route, plan, gate+up, down, combine.
+// The expert block of one layer: logits, route, plan, gate+up, down, combine.
 //
 // Every kernel takes the same parameter struct and runs on a grid fixed at load, so a window can be
 // captured as a graph. How much work there is comes from device memory: block b of an expert kernel
@@ -40,36 +40,41 @@ __device__ __forceinline__ float round_bf16_once(double value) {
 }
 
 /// Router steps loaded ahead of the tensor core.
-#define ROUTE_BATCH 8u
+#define LOGIT_BATCH 8u
+/// Warps sharing the columns of one tile of logits.
+#define LOGIT_SLICES 8u
+/// Steps each of them computes.
+#define LOGIT_STEPS (GRAVEL_EXPERT_INPUT / 16 / LOGIT_SLICES)
 
-/// Picks each row's experts. One block of 16 warps serves 8 rows; each warp computes 16 logits.
-extern "C" __global__ void moe_route(MoeParams p) {
-  __shared__ __align__(16) unsigned keys[MOE_JOB_ROWS][MOE_EXPERTS];
-  __shared__ unsigned picked[MOE_JOB_ROWS][MOE_PER_ROW];
-  __shared__ double exponentials[MOE_JOB_ROWS][MOE_PER_ROW];
+/// Computes router logits. One block of 8 warps covers 16 experts and 8 rows, each warp an eighth of
+/// the columns. The megabyte of weights is read by 16 blocks, because one SM alone takes several times
+/// as long to load it.
+extern "C" __global__ void moe_logits(MoeParams p) {
+  __shared__ float parts[LOGIT_SLICES][GRAVEL_WARP][4];
   const unsigned t = threadIdx.x % GRAVEL_WARP;
-  const unsigned tile = threadIdx.x / GRAVEL_WARP;
+  const unsigned slice = threadIdx.x / GRAVEL_WARP;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
-  const unsigned first = blockIdx.x * MOE_JOB_ROWS;
-  const unsigned r0 = tile * GRAVEL_TILE_ROWS + g * 2;
+  const unsigned tiles = MOE_EXPERTS / GRAVEL_TILE_ROWS;
+  const unsigned first = blockIdx.x / tiles * MOE_JOB_ROWS;
+  const unsigned r0 = blockIdx.x % tiles * GRAVEL_TILE_ROWS + g * 2;
   const bool valid = first + g < p.rows;
-  const unsigned short *row0 = p.router + r0 * GRAVEL_EXPERT_INPUT + x * 4;
+  const unsigned offset = slice * LOGIT_STEPS * 16 + x * 4;
+  const unsigned short *row0 = p.router + r0 * GRAVEL_EXPERT_INPUT + offset;
   const unsigned short *row1 = row0 + GRAVEL_EXPERT_INPUT;
-  const unsigned short *input = p.x + (first + g) * GRAVEL_EXPERT_INPUT + x * 4;
-
+  const unsigned short *input = p.x + (first + g) * GRAVEL_EXPERT_INPUT + offset;
   Tile acc{0, 0, 0, 0};
-  for (unsigned step = 0; step < GRAVEL_EXPERT_INPUT / 16; step += ROUTE_BATCH) {
-    unsigned long long w0[ROUTE_BATCH], w1[ROUTE_BATCH], v[ROUTE_BATCH];
+  for (unsigned step = 0; step < LOGIT_STEPS; step += LOGIT_BATCH) {
+    unsigned long long w0[LOGIT_BATCH], w1[LOGIT_BATCH], v[LOGIT_BATCH];
 #pragma unroll
-    for (unsigned i = 0; i < ROUTE_BATCH; ++i) {
+    for (unsigned i = 0; i < LOGIT_BATCH; ++i) {
       w0[i] = *reinterpret_cast<const unsigned long long *>(row0 + (step + i) * 16);
       w1[i] = *reinterpret_cast<const unsigned long long *>(row1 + (step + i) * 16);
       v[i] = valid ? *reinterpret_cast<const unsigned long long *>(input + (step + i) * 16) : 0ull;
     }
 
 #pragma unroll
-    for (unsigned i = 0; i < ROUTE_BATCH; ++i) {
+    for (unsigned i = 0; i < LOGIT_BATCH; ++i) {
       const unsigned a[4] = {static_cast<unsigned>(w0[i]), static_cast<unsigned>(w1[i]),
                              static_cast<unsigned>(w0[i] >> 32), static_cast<unsigned>(w1[i] >> 32)};
       const unsigned b[2] = {static_cast<unsigned>(v[i]), static_cast<unsigned>(v[i] >> 32)};
@@ -77,15 +82,48 @@ extern "C" __global__ void moe_route(MoeParams p) {
     }
   }
 
-  const unsigned column = x * 2;
-  keys[column][r0] = routing_key(f32_to_bf16(acc_to_f32(acc.d0)), r0);
-  keys[column + 1][r0] = routing_key(f32_to_bf16(acc_to_f32(acc.d1)), r0);
-  keys[column][r0 + 1] = routing_key(f32_to_bf16(acc_to_f32(acc.d2)), r0 + 1);
-  keys[column + 1][r0 + 1] = routing_key(f32_to_bf16(acc_to_f32(acc.d3)), r0 + 1);
+  float *part = parts[slice][t];
+  part[0] = acc_to_f32(acc.d0);
+  part[1] = acc_to_f32(acc.d1);
+  part[2] = acc_to_f32(acc.d2);
+  part[3] = acc_to_f32(acc.d3);
+  BARRIER();
+  if (slice != 0) {
+    return;
+  }
+
+  float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (unsigned from = 0; from < LOGIT_SLICES; ++from) {
+    for (unsigned i = 0; i < 4; ++i) {
+      sum[i] += parts[from][t][i];
+    }
+  }
+
+  for (unsigned i = 0; i < 2; ++i) {
+    const unsigned row = first + x * 2 + i;
+    if (row < p.rows) {
+      *reinterpret_cast<unsigned *>(p.logits + row * MOE_EXPERTS + r0) =
+          f32_to_bf16(sum[i]) | static_cast<unsigned>(f32_to_bf16(sum[2 + i])) << 16;
+    }
+  }
+}
+
+/// Picks each row's experts from its logits. One block serves 8 rows.
+extern "C" __global__ void moe_route(MoeParams p) {
+  __shared__ __align__(16) unsigned keys[MOE_JOB_ROWS][MOE_EXPERTS];
+  __shared__ unsigned picked[MOE_JOB_ROWS][MOE_PER_ROW];
+  __shared__ double exponentials[MOE_JOB_ROWS][MOE_PER_ROW];
+  const unsigned first = blockIdx.x * MOE_JOB_ROWS;
+  const unsigned columns = p.rows - first < MOE_JOB_ROWS ? p.rows - first : MOE_JOB_ROWS;
+  for (unsigned i = threadIdx.x; i < columns * MOE_EXPERTS; i += blockDim.x) {
+    keys[i / MOE_EXPERTS][i % MOE_EXPERTS] =
+        routing_key(p.logits[first * MOE_EXPERTS + i], i % MOE_EXPERTS);
+  }
+
   BARRIER();
 
   // A key's rank is the number of larger keys; keys are distinct. Each thread ranks 4 of them.
-  for (unsigned i = threadIdx.x; i < MOE_JOB_ROWS * MOE_EXPERTS; i += blockDim.x) {
+  for (unsigned i = threadIdx.x; i < columns * MOE_EXPERTS; i += blockDim.x) {
     const unsigned c = i / MOE_EXPERTS;
     const unsigned mine = keys[c][i % MOE_EXPERTS];
     unsigned rank = 0;
@@ -105,7 +143,7 @@ extern "C" __global__ void moe_route(MoeParams p) {
   const unsigned c = threadIdx.x / MOE_PER_ROW;
   const unsigned rank = threadIdx.x % MOE_PER_ROW;
   const unsigned row = first + c;
-  const bool selects = c < MOE_JOB_ROWS && row < p.rows;
+  const bool selects = c < columns;
   if (selects) {
     exponentials[c][rank] = exp(static_cast<double>(key_logit(picked[c][rank])) -
                                 static_cast<double>(key_logit(picked[c][0])));

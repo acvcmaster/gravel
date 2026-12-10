@@ -97,6 +97,8 @@ param_structs! {
         shared_hidden: u64 => "unsigned short *",
         /// Scratch: the shared expert's output before its switch, FP32 `[rows, 2048]`.
         shared_output: u64 => "float *",
+        /// Scratch: router logits, BF16 `[rows, 256]`.
+        logits: u64 => "unsigned short *",
         /// The layer's miss mailbox.
         mailbox: MailboxAddresses => "MailboxAddresses",
         /// Longest wait for the host in nanoseconds.

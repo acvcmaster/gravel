@@ -877,9 +877,10 @@ fn the_router_agrees_with_the_reference_on_every_layer() {
             let block = rig.load_dense((&pack, layer));
             let rows = &inputs[layer * ROWS * HIDDEN..(layer + 1) * ROWS * HIDDEN];
             let params = rig.window((&block, rows, 1, PATIENT_NS));
-            rig.kernels
-                .stage((&rig.stream, &params, Stage::Route))
-                .unwrap();
+            for stage in [Stage::Logits, Stage::Route] {
+                rig.kernels.stage((&rig.stream, &params, stage)).unwrap();
+            }
+
             rig.stream.sync().unwrap();
             let mut report = vec![0u16; ROWS * 8];
             rig.report.view().read((0, report.as_mut_slice())).unwrap();

@@ -1,6 +1,6 @@
 //! The kernels of the expert block. See `docs/spec/decode-contract.md`.
 //!
-//! A layer is five launches on grids fixed at load: route, plan, gate+up, down and combine. The plan
+//! A layer is six launches on grids fixed at load: logits, route, plan, gate+up, down and combine. The plan
 //! groups the window's selections by expert on the device and posts the misses to the layer's
 //! [`mailbox`], the two expert kernels run every resident expert and the shared expert together, and
 //! the combine waits for the host only for rows with misses. Nothing is read back, so a window can be
@@ -143,7 +143,7 @@ pub struct MoeScratch {
 
 impl MoeScratch {
     /// The size of each array for a number of rows, in the order of [`Self::addresses`].
-    fn sizes(rows: usize) -> [usize; 10] {
+    fn sizes(rows: usize) -> [usize; 11] {
         [
             rows * PER_ROW * 2,
             rows * PER_ROW * 4,
@@ -155,6 +155,7 @@ impl MoeScratch {
             rows * PER_ROW * EXPERT_INPUT * 4,
             rows * EXPERT_HIDDEN * 2,
             rows * EXPERT_INPUT * 4,
+            rows * EXPERTS * 2,
         ]
     }
 
@@ -236,7 +237,7 @@ impl MoeScratch {
     }
 
     /// Returns the address of each array.
-    fn addresses(&self) -> [u64; 10] {
+    fn addresses(&self) -> [u64; 11] {
         let mut next = self.buffer.ptr().0;
         Self::sizes(self.rows).map(|size| {
             let at = next;
@@ -292,6 +293,8 @@ pub struct MoeWindow {
 /// One launch of the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    /// Computes the router logits.
+    Logits,
     /// Picks each row's experts and their weights.
     Route,
     /// Groups them by expert and posts the misses.
@@ -306,7 +309,8 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Logits,
         Self::Route,
         Self::Plan,
         Self::GateUp,
@@ -318,6 +322,8 @@ impl Stage {
 /// The expert block's kernels, loaded on one context.
 #[derive(Clone, Debug)]
 pub struct MoeKernels {
+    /// `moe_logits`.
+    logits: Function,
     /// `moe_route`.
     route: Function,
     /// `moe_plan`.
@@ -344,6 +350,7 @@ impl MoeKernels {
         let moe = Module::load(context, MOE_IMAGE)?;
         let slots = Module::load(context, MOE_SLOTS_IMAGE)?;
         Ok(Self {
+            logits: moe.function("moe_logits")?,
             route: moe.function("moe_route")?,
             plan: moe.function("moe_plan")?,
             gate_up: moe.function("moe_gate_up")?,
@@ -359,6 +366,7 @@ impl MoeKernels {
     pub fn param_sizes(&self) -> Vec<(&Function, usize)> {
         let block = size_of::<MoeParams>();
         vec![
+            (&self.logits, block),
             (&self.route, block),
             (&self.plan, block),
             (&self.gate_up, block),
@@ -409,6 +417,7 @@ impl MoeKernels {
             outputs,
             shared_hidden,
             shared_output,
+            logits,
         ] = scratch.addresses();
         Ok(MoeParams {
             x: window.x.0,
@@ -433,6 +442,7 @@ impl MoeKernels {
             outputs,
             shared_hidden,
             shared_output,
+            logits,
             mailbox: tier.layout.addresses((tier.mailboxes, index)),
             timeout_ns: tier.timeout_ns,
             rows: window.rows,
@@ -442,7 +452,7 @@ impl MoeKernels {
         })
     }
 
-    /// Queues the whole block: route, plan, gate+up, down, combine.
+    /// Queues the whole block: logits, route, plan, gate+up, down, combine.
     ///
     /// # Errors
     ///
@@ -462,6 +472,7 @@ impl MoeKernels {
     pub fn stage(&self, (stream, params, stage): (&Stream, &MoeParams, Stage)) -> Result<()> {
         let rows = params.rows;
         let (function, threads, blocks) = match stage {
+            Stage::Logits => (&self.logits, 256, 16 * rows.div_ceil(8)),
             Stage::Route => (&self.route, 512, rows.div_ceil(8)),
             Stage::Plan => (&self.plan, 256, 1),
             Stage::GateUp => (&self.gate_up, 128, self.expert_blocks(rows)),
