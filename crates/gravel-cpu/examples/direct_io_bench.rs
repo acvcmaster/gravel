@@ -23,7 +23,7 @@
 #[path = "../../gravel-sys/src/direct_io.rs"]
 mod direct_io;
 
-use direct_io::{Backend, Completion, DirectFile, PageRead, PageReader, UringMode, WaitFor};
+use direct_io::{Completion, DirectFile, PageRead, PageReader, UringMode, WaitFor};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,8 +32,6 @@ use std::time::{Duration, Instant};
 const PAGES_PER_TOKEN: usize = 16;
 /// The logical CPU of the collecting thread, a P-core.
 const COLLECTOR_CPU: usize = 6;
-/// The E-cores, on which `pread` threads run so that they stay off the P-cores of the experts.
-const E_CORES: [usize; 8] = [16, 17, 18, 19, 20, 21, 22, 23];
 
 /// Writes one line to stdout.
 macro_rules! say {
@@ -95,12 +93,12 @@ fn shards(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Opens a reader on all shards.
-fn open_reader((paths, depth, backend): (&[PathBuf], usize, Backend)) -> PageReader {
+fn open_reader((paths, depth, mode): (&[PathBuf], usize, UringMode)) -> PageReader {
     let files = paths
         .iter()
         .map(|path| DirectFile::open(path).unwrap())
         .collect();
-    PageReader::new((files, depth, backend)).unwrap()
+    PageReader::new((files, depth, mode)).unwrap()
 }
 
 /// The page lookup of a reader.
@@ -115,41 +113,11 @@ fn pages_of(reader: &PageReader, count: u32) -> Pages {
     Pages { cumulative }
 }
 
-/// The CPUs of `pread` threads: the E-cores, or all CPUs with `GRAVEL_BENCH_UNPINNED` set.
-fn pread_cpus() -> Vec<usize> {
-    if std::env::var_os("GRAVEL_BENCH_UNPINNED").is_some() {
-        return Vec::new();
-    }
-
-    E_CORES.to_vec()
-}
-
-/// The backends compared, by name, for a queue depth.
-fn backends(depth: usize) -> Vec<(String, Backend)> {
-    vec![
-        (
-            format!("pread/{depth}thr"),
-            Backend::Pread {
-                threads: depth,
-                cpus: pread_cpus(),
-                spin: Duration::ZERO,
-            },
-        ),
-        (
-            format!("pread/{depth}thr+spin"),
-            Backend::Pread {
-                threads: depth,
-                cpus: pread_cpus(),
-                spin: Duration::from_micros(100),
-            },
-        ),
-        ("uring".to_owned(), Backend::Uring(UringMode::Interrupt)),
-        (
-            "uring+defer".to_owned(),
-            Backend::Uring(UringMode::DeferTaskrun),
-        ),
-    ]
-}
+/// The ring modes compared, by name.
+const MODES: [(&str, UringMode); 2] = [
+    ("uring", UringMode::Interrupt),
+    ("uring+defer", UringMode::DeferTaskrun),
+];
 
 /// CPU seconds used by the process so far, user and system.
 fn cpu_seconds() -> (f64, f64) {
@@ -329,7 +297,7 @@ fn say_row((name, depth): (&str, &str), outcome: &Outcome) {
 fn say_header() {
     say!(
         "{:<20} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>7}",
-        "backend",
+        "mode",
         "depth",
         "batch/s",
         "p50us",
@@ -343,18 +311,15 @@ fn say_header() {
     );
 }
 
-/// Saturating closed-loop runs in the A-B-B-A order of backends.
+/// Saturating closed-loop runs in the A-B-B-A order of modes.
 fn run_closed(paths: &[PathBuf]) {
     say!("\n## closed loop: 16 random pages per batch, spinning collector, per-run 5 s");
     for depth in [16, 64, 256] {
         say_header();
-        let list = backends(depth);
-        let forward: Vec<usize> = (0..list.len()).collect();
-        let backward: Vec<usize> = (0..list.len()).rev().collect();
-        for order in [&forward, &backward] {
+        for order in [[0, 1], [1, 0]] {
             for which in order {
-                let (name, backend) = &list[*which];
-                let mut reader = open_reader((paths, depth, backend.clone()));
+                let (name, mode) = MODES[which];
+                let mut reader = open_reader((paths, depth, mode));
                 let pages = pages_of(&reader, paths.len() as u32);
                 let outcome = closed_loop((&mut reader, &pages), (depth, Duration::from_secs(5)));
                 say_row((name, &depth.to_string()), &outcome);
@@ -371,13 +336,10 @@ fn run_paced(paths: &[PathBuf]) {
     for rate in [268.0, 630.0, 1000.0] {
         say!("-- {rate} tokens/s");
         say_header();
-        let list = backends(16);
-        let forward: Vec<usize> = (0..list.len()).collect();
-        let backward: Vec<usize> = (0..list.len()).rev().collect();
-        for order in [&forward, &backward] {
+        for order in [[0, 1], [1, 0]] {
             for which in order {
-                let (name, backend) = &list[*which];
-                let mut reader = open_reader((paths, 16, backend.clone()));
+                let (name, mode) = MODES[which];
+                let mut reader = open_reader((paths, 16, mode));
                 let pages = pages_of(&reader, paths.len() as u32);
                 let outcome = paced_loop((&mut reader, &pages), (rate, Duration::from_secs(6)));
                 say_row((name, "16"), &outcome);
@@ -395,34 +357,23 @@ enum Pause {
     Spin,
 }
 
-/// Idle-wake latency: pause, then one batch, cycling through backends so they share conditions.
+/// Idle-wake latency: pause, then one batch, cycling through modes so they share conditions.
 fn run_idle(paths: &[PathBuf], pauses: &[(Duration, usize)]) {
-    say!("\n## idle wake: first 16-page batch after a pause; backends take turns");
+    say!("\n## idle wake: first 16-page batch after a pause; modes take turns");
     say!(
         "{:<12} {:<6} {:<20} {:>6} {:>8} {:>8} {:>8} {:>8}",
         "pause",
         "kind",
-        "backend",
+        "mode",
         "n",
         "p50us",
         "p90us",
         "maxus",
         "minus"
     );
-    let list = [
-        (
-            "pread/16thr".to_owned(),
-            Backend::Pread {
-                threads: 16,
-                cpus: pread_cpus(),
-                spin: Duration::ZERO,
-            },
-        ),
-        ("uring".to_owned(), Backend::Uring(UringMode::Interrupt)),
-    ];
-    let mut readers: Vec<PageReader> = list
+    let mut readers: Vec<PageReader> = MODES
         .iter()
-        .map(|(_, backend)| open_reader((paths, 16, backend.clone())))
+        .map(|(_, mode)| open_reader((paths, 16, *mode)))
         .collect();
     let pages = pages_of(&readers[0], paths.len() as u32);
     let mut rng = Rng(0x7777_1111_3333_5555);
@@ -475,7 +426,7 @@ fn run_idle(paths: &[PathBuf], pauses: &[(Duration, usize)]) {
                     } else {
                         "spin"
                     },
-                    list[which].0,
+                    MODES[which].0,
                     sorted.len(),
                     percentile(sorted, 0.5),
                     percentile(sorted, 0.9),

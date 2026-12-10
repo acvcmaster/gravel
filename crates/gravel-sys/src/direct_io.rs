@@ -1,9 +1,11 @@
 //! Page-aligned `O_DIRECT` reads of the n-gram table, submitted in batches and collected later.
 //!
-//! [`PageReader`] owns its page buffers and has two backends behind one API: a pool of threads
-//! blocking in `pread`, and `io_uring` with fixed files and registered buffers, through raw system
-//! calls. A completion carries the caller's tag and a [`BufferSlot`], which holds the page until
-//! it is released. The set-associative row cache of `gravel-core` sits above this.
+//! [`PageReader`] owns its page buffers and runs on `io_uring` with fixed files and registered
+//! buffers, through raw system calls. It replaced a pool of blocking `pread` threads (still in commit
+//! `1d4028f`), which on this machine matched it under steady load, but took about 2.3 times as long
+//! for the first batch after an idle pause and about twice the CPU per batch, with one thread per
+//! read in flight. A completion carries the caller's tag and a [`BufferSlot`], which holds the page
+//! until it is released. The set-associative row cache of `gravel-core` sits above this.
 //!
 //! [`DirectFile::open`] refuses a file on a rotational disk, or on a device it cannot identify.
 
@@ -18,9 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The size of one read, and the alignment of offsets and buffers.
@@ -302,22 +302,6 @@ pub enum UringMode {
     DeferTaskrun,
 }
 
-/// The backend of a reader.
-#[derive(Clone, Debug)]
-pub enum Backend {
-    /// A pool of threads blocking in `pread`.
-    Pread {
-        /// Threads, which set the queue depth actually reachable.
-        threads: usize,
-        /// Logical CPUs that the threads are confined to; empty leaves them free.
-        cpus: Vec<usize>,
-        /// How long an idle thread spins before it sleeps.
-        spin: Duration,
-    },
-    /// `io_uring` with fixed files and registered buffers.
-    Uring(UringMode),
-}
-
 /// How [`PageReader::wait`] waits.
 pub struct WaitFor<'a> {
     /// Receives completions.
@@ -330,8 +314,8 @@ pub struct WaitFor<'a> {
 
 /// An `O_DIRECT` reader with a fixed set of page buffers, one per possible read in flight.
 pub struct PageReader {
-    /// The running backend.
-    backend: BackendState,
+    /// The ring.
+    ring: UringRing,
     /// The files, in the order of [`PageRead::file`].
     files: Vec<DirectFile>,
     /// The page buffers.
@@ -346,22 +330,14 @@ pub struct PageReader {
     id: u64,
 }
 
-/// The two backends.
-enum BackendState {
-    /// See [`PreadPool`].
-    Pread(PreadPool),
-    /// See [`UringRing`].
-    Uring(UringRing),
-}
-
 impl PageReader {
     /// Starts a reader with room for `queue_depth` pages between submission and release.
     ///
     /// # Errors
-    /// [`DirectIoError::BadConfig`] on empty settings, and a failure to set up the backend. A
-    /// failing registration of buffers usually means `RLIMIT_MEMLOCK` is below `queue_depth` pages.
+    /// [`DirectIoError::BadConfig`] on empty settings, and a failure to set up the ring. A failing
+    /// registration of buffers usually means `RLIMIT_MEMLOCK` is below `queue_depth` pages.
     pub fn new(
-        (files, queue_depth, backend): (Vec<DirectFile>, usize, Backend),
+        (files, queue_depth, mode): (Vec<DirectFile>, usize, UringMode),
     ) -> Result<Self, DirectIoError> {
         /// Identities of readers.
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -375,28 +351,9 @@ impl PageReader {
 
         let buffers = PageBuffers::new(queue_depth)?;
         let fds: Vec<RawFd> = files.iter().map(|file| file.file.as_raw_fd()).collect();
-        let backend = match backend {
-            Backend::Pread {
-                threads,
-                cpus,
-                spin,
-            } => {
-                if threads == 0 {
-                    return Err(DirectIoError::BadConfig("a pool of zero threads"));
-                }
-
-                BackendState::Pread(PreadPool::new(PreadSetup {
-                    fds,
-                    buffers: &buffers,
-                    threads,
-                    cpus,
-                    spin,
-                })?)
-            }
-            Backend::Uring(mode) => BackendState::Uring(UringRing::new((&fds, &buffers), mode)?),
-        };
+        let ring = UringRing::new((&fds, &buffers), mode)?;
         Ok(Self {
-            backend,
+            ring,
             files,
             free: (0..queue_depth as u32).rev().collect(),
             tags: vec![0; queue_depth],
@@ -448,11 +405,7 @@ impl PageReader {
             self.tags[*slot as usize] = read.tag;
         }
 
-        match &mut self.backend {
-            BackendState::Pread(pool) => pool.submit((accepted_reads, slots)),
-            BackendState::Uring(ring) => ring.submit((accepted_reads, slots, &self.buffers))?,
-        }
-
+        self.ring.submit((accepted_reads, slots, &self.buffers))?;
         self.free.truncate(start);
         self.in_flight += accepted;
         Ok(accepted)
@@ -464,7 +417,7 @@ impl PageReader {
     /// A failure of the kernel call that flushes deferred completions.
     pub fn poll(&mut self, out: &mut Vec<Completion>) -> Result<usize, DirectIoError> {
         let Self {
-            backend,
+            ring,
             tags,
             in_flight,
             id,
@@ -476,11 +429,7 @@ impl PageReader {
             owner: *id,
             count: 0,
         };
-        match backend {
-            BackendState::Pread(pool) => pool.collect(&mut sink),
-            BackendState::Uring(ring) => ring.collect(&mut sink)?,
-        }
-
+        ring.collect(&mut sink)?;
         let count = sink.count;
         *in_flight -= count;
         Ok(count)
@@ -513,11 +462,7 @@ impl PageReader {
 
         while total < target {
             let remaining = target - total;
-            match &self.backend {
-                BackendState::Pread(pool) => pool.block_for_completion(),
-                BackendState::Uring(ring) => ring.block_for((remaining, self.in_flight))?,
-            }
-
+            self.ring.block_for((remaining, self.in_flight))?;
             total += self.poll(out)?;
         }
 
@@ -555,11 +500,7 @@ impl PageReader {
 impl Drop for PageReader {
     fn drop(&mut self) {
         let mut sink_out = Vec::with_capacity(self.in_flight);
-        let drained = match &self.backend {
-            BackendState::Pread(_) => true,
-            BackendState::Uring(ring) => ring.quiesce(self.in_flight),
-        };
-        if !drained {
+        if !self.ring.quiesce(self.in_flight) {
             // The kernel may still write to these pages, so they must never return to the allocator.
             self.buffers.leak();
         }
@@ -568,7 +509,7 @@ impl Drop for PageReader {
     }
 }
 
-/// Where a backend delivers completions.
+/// Where the ring delivers completions.
 struct Sink<'a> {
     /// The caller's vector.
     out: &'a mut Vec<Completion>,
@@ -611,7 +552,7 @@ struct PageBuffers {
 }
 
 // SAFETY: this is plain memory. Each page is accessed by one party at a time, under the protocol of
-// `PageReader`: by the backend from submission to completion, by the caller after that.
+// `PageReader`: by the kernel from submission to completion, by the caller after that.
 unsafe impl Send for PageBuffers {}
 
 impl PageBuffers {
@@ -658,341 +599,6 @@ impl Drop for PageBuffers {
             // SAFETY: `start` came from `alloc_zeroed` with this same layout.
             unsafe { std::alloc::dealloc(self.start, layout) };
         }
-    }
-}
-
-/// A word futex wait, with `expected` compared by the kernel.
-fn futex_wait((word, expected): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call, and the kernel only reads it. A null timeout waits until a
-    // wake, a signal or a value mismatch, all of which the callers' loops handle.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            std::ptr::null::<libc::timespec>(),
-        )
-    };
-}
-
-/// Wakes up to `count` waiters of a word.
-fn futex_wake((word, count): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call. A wake uses its address only as a key.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-        )
-    };
-}
-
-/// A bounded multi-producer multi-consumer queue of buffer indexes (Vyukov's design).
-struct SlotQueue {
-    /// For each cell, its sequence number and its value.
-    cells: Vec<(AtomicU64, AtomicU32)>,
-    /// `cells.len() - 1`.
-    mask: u64,
-    /// The next position to write.
-    head: AtomicU64,
-    /// The next position to read.
-    tail: AtomicU64,
-}
-
-impl SlotQueue {
-    /// A queue for at least `capacity` values.
-    fn new(capacity: usize) -> Self {
-        let size = capacity.next_power_of_two().max(2);
-        Self {
-            cells: (0..size as u64)
-                .map(|sequence| (AtomicU64::new(sequence), AtomicU32::new(0)))
-                .collect(),
-            mask: size as u64 - 1,
-            head: AtomicU64::new(0),
-            tail: AtomicU64::new(0),
-        }
-    }
-
-    /// Adds a value. Buffers limit what is in flight to the capacity, so this always finds room,
-    /// waiting at most for a consumer that is between its claim and its release of a cell.
-    fn push(&self, value: u32) {
-        let position = self.head.fetch_add(1, Ordering::Relaxed);
-        let cell = &self.cells[(position & self.mask) as usize];
-        while cell.0.load(Ordering::Acquire) != position {
-            std::hint::spin_loop();
-        }
-
-        cell.1.store(value, Ordering::Relaxed);
-        cell.0.store(position + 1, Ordering::Release);
-    }
-
-    /// Takes a value, if one is ready.
-    fn pop(&self) -> Option<u32> {
-        let mut position = self.tail.load(Ordering::Relaxed);
-        loop {
-            let cell = &self.cells[(position & self.mask) as usize];
-            let sequence = cell.0.load(Ordering::Acquire);
-            match sequence.cmp(&(position + 1)) {
-                std::cmp::Ordering::Equal => {
-                    match self.tail.compare_exchange_weak(
-                        position,
-                        position + 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => {
-                            let value = cell.1.load(Ordering::Relaxed);
-                            cell.0.store(position + self.mask + 1, Ordering::Release);
-                            return Some(value);
-                        }
-                        Err(actual) => position = actual,
-                    }
-                }
-                std::cmp::Ordering::Less => return None,
-                std::cmp::Ordering::Greater => position = self.tail.load(Ordering::Relaxed),
-            }
-        }
-    }
-}
-
-/// What a `pread` pool needs to start.
-struct PreadSetup<'a> {
-    /// The open files.
-    fds: Vec<RawFd>,
-    /// The page buffers.
-    buffers: &'a PageBuffers,
-    /// Threads to start.
-    threads: usize,
-    /// CPUs they are confined to.
-    cpus: Vec<usize>,
-    /// Their idle spin.
-    spin: Duration,
-}
-
-/// The state shared with `pread` threads.
-struct PreadShared {
-    /// Buffers with a read to do.
-    tasks: SlotQueue,
-    /// Buffers with a finished read.
-    finished: SlotQueue,
-    /// The file and page of each buffer.
-    targets: Vec<(AtomicU32, AtomicU64)>,
-    /// The result of the read of each buffer.
-    results: Vec<AtomicI32>,
-    /// The files.
-    fds: Vec<RawFd>,
-    /// The first page buffer, as an address.
-    base: usize,
-    /// Futex word bumped when tasks are added.
-    task_generation: AtomicU32,
-    /// Threads asleep or on their way there.
-    sleepers: AtomicU32,
-    /// Futex word bumped when a read finishes.
-    finish_generation: AtomicU32,
-    /// True while the collector is asleep or on its way there.
-    collector_asleep: AtomicU32,
-    /// Threads should exit.
-    shutdown: AtomicBool,
-    /// How long a thread spins before it sleeps.
-    spin: Duration,
-}
-
-/// A pool of threads that block in `pread`.
-struct PreadPool {
-    /// State shared with the threads.
-    shared: Arc<PreadShared>,
-    /// The threads.
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl PreadPool {
-    /// Starts the threads.
-    fn new(setup: PreadSetup<'_>) -> Result<Self, DirectIoError> {
-        let PreadSetup {
-            fds,
-            buffers,
-            threads,
-            cpus,
-            spin,
-        } = setup;
-        let slots = buffers.pages;
-        let shared = Arc::new(PreadShared {
-            tasks: SlotQueue::new(slots),
-            finished: SlotQueue::new(slots),
-            targets: (0..slots)
-                .map(|_| (AtomicU32::new(0), AtomicU64::new(0)))
-                .collect(),
-            results: (0..slots).map(|_| AtomicI32::new(0)).collect(),
-            fds,
-            base: buffers.start as usize,
-            task_generation: AtomicU32::new(0),
-            sleepers: AtomicU32::new(0),
-            finish_generation: AtomicU32::new(0),
-            collector_asleep: AtomicU32::new(0),
-            shutdown: AtomicBool::new(false),
-            spin,
-        });
-        let mut pool = Self {
-            shared,
-            handles: Vec::with_capacity(threads),
-        };
-        for thread in 0..threads {
-            let shared = Arc::clone(&pool.shared);
-            let allowed = cpus.clone();
-            let handle = std::thread::Builder::new()
-                .name(format!("gravel-pread-{thread}"))
-                .spawn(move || {
-                    confine_to(&allowed);
-                    pread_worker(&shared);
-                })
-                .map_err(|source| DirectIoError::Io {
-                    what: "start a pread thread".to_owned(),
-                    source,
-                })?;
-            pool.handles.push(handle);
-        }
-
-        Ok(pool)
-    }
-
-    /// Hands reads to the threads.
-    fn submit(&self, (reads, slots): (&[PageRead], &[u32])) {
-        let shared = &*self.shared;
-        for (read, slot) in reads.iter().zip(slots) {
-            let target = &shared.targets[*slot as usize];
-            target.0.store(read.file, Ordering::Relaxed);
-            target.1.store(read.page, Ordering::Relaxed);
-            shared.tasks.push(*slot);
-        }
-
-        shared.task_generation.fetch_add(1, Ordering::SeqCst);
-        let sleeping = shared.sleepers.load(Ordering::SeqCst);
-        if sleeping != 0 {
-            let wanted = u32::try_from(reads.len()).unwrap_or(u32::MAX).min(sleeping);
-            futex_wake((&shared.task_generation, wanted));
-        }
-    }
-
-    /// Delivers finished reads.
-    fn collect(&self, sink: &mut Sink<'_>) {
-        while let Some(slot) = self.shared.finished.pop() {
-            let result = self.shared.results[slot as usize].load(Ordering::Acquire);
-            sink.deliver((slot, result));
-        }
-    }
-
-    /// Sleeps until a read finishes after this call began, or one already has.
-    fn block_for_completion(&self) {
-        let shared = &*self.shared;
-        let generation = shared.finish_generation.load(Ordering::SeqCst);
-        shared.collector_asleep.store(1, Ordering::SeqCst);
-        let head = shared.finished.tail.load(Ordering::SeqCst);
-        let cell = &shared.finished.cells[(head & shared.finished.mask) as usize];
-        if cell.0.load(Ordering::SeqCst) != head + 1 {
-            futex_wait((&shared.finish_generation, generation));
-        }
-
-        shared.collector_asleep.store(0, Ordering::SeqCst);
-    }
-}
-
-impl Drop for PreadPool {
-    fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.task_generation.fetch_add(1, Ordering::SeqCst);
-        futex_wake((&self.shared.task_generation, u32::MAX >> 1));
-        for handle in self.handles.drain(..) {
-            drop(handle.join());
-        }
-    }
-}
-
-/// Confines the calling thread to a set of CPUs. An impossible set leaves it unconfined.
-fn confine_to(cpus: &[usize]) {
-    if cpus.is_empty() {
-        return;
-    }
-
-    // SAFETY: an all-zero `cpu_set_t` is a valid empty set.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for cpu in cpus {
-        // SAFETY: `CPU_SET` checks the index against the size of the set and writes inside it.
-        unsafe { libc::CPU_SET(*cpu, &mut set) };
-    }
-
-    // SAFETY: the pointer and size describe the local set, and pid 0 is the calling thread.
-    unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set) };
-}
-
-/// The body of a `pread` thread. It drains every task before it exits, so a reader's drop
-/// finishes all reads in flight before their buffers go away.
-fn pread_worker(shared: &PreadShared) {
-    loop {
-        if let Some(slot) = shared.tasks.pop() {
-            run_read(shared, slot);
-            continue;
-        }
-
-        if shared.shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-
-        let begin = Instant::now();
-        let mut found = false;
-        while !found && begin.elapsed() < shared.spin {
-            std::hint::spin_loop();
-            found = task_ready(&shared.tasks);
-        }
-
-        if found {
-            continue;
-        }
-
-        let generation = shared.task_generation.load(Ordering::SeqCst);
-        shared.sleepers.fetch_add(1, Ordering::SeqCst);
-        if !task_ready(&shared.tasks) && !shared.shutdown.load(Ordering::SeqCst) {
-            futex_wait((&shared.task_generation, generation));
-        }
-
-        shared.sleepers.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// True if the next cell of the queue holds a value.
-fn task_ready(queue: &SlotQueue) -> bool {
-    let position = queue.tail.load(Ordering::SeqCst);
-    let cell = &queue.cells[(position & queue.mask) as usize];
-    cell.0.load(Ordering::SeqCst) == position + 1
-}
-
-/// Performs one read and reports it.
-fn run_read(shared: &PreadShared, slot: u32) {
-    let target = &shared.targets[slot as usize];
-    let fd = shared.fds[target.0.load(Ordering::Relaxed) as usize];
-    let offset = target.1.load(Ordering::Relaxed) * PAGE_BYTES;
-    let buffer = (shared.base + slot as usize * PAGE_SIZE) as *mut libc::c_void;
-    let result = loop {
-        // SAFETY: the buffer is one page of memory that the reader keeps alive until this thread
-        // has been joined, and this slot's page belongs to this read alone until it is reported.
-        let count = unsafe { libc::pread(fd, buffer, PAGE_SIZE, offset.cast_signed()) };
-        if count >= 0 {
-            break i32::try_from(count).unwrap_or(i32::MAX);
-        }
-
-        let error = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if error != libc::EINTR {
-            break -error;
-        }
-    };
-    shared.results[slot as usize].store(result, Ordering::Release);
-    shared.finished.push(slot);
-    shared.finish_generation.fetch_add(1, Ordering::SeqCst);
-    if shared.collector_asleep.load(Ordering::SeqCst) != 0 {
-        futex_wake((&shared.finish_generation, 1));
     }
 }
 
@@ -1512,12 +1118,11 @@ impl Drop for FdGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, Completion, DirectFile, DirectIoError, PAGE_SIZE, PageRead, PageReader,
-        ReadStatus, SlotQueue, SysBlock, UringMode, WaitFor, ensure_not_rotational, mount_source,
+        Completion, DirectFile, DirectIoError, PAGE_SIZE, PageRead, PageReader, ReadStatus,
+        SysBlock, UringMode, WaitFor, ensure_not_rotational, mount_source,
     };
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     /// A directory under the workspace's `target`, which is on a real disk unlike `/tmp` here.
     fn test_dir(name: &str) -> PathBuf {
@@ -1546,23 +1151,8 @@ mod tests {
         path
     }
 
-    /// The backends under test.
-    fn backends() -> [Backend; 4] {
-        [
-            Backend::Pread {
-                threads: 4,
-                cpus: Vec::new(),
-                spin: Duration::ZERO,
-            },
-            Backend::Pread {
-                threads: 8,
-                cpus: Vec::new(),
-                spin: Duration::from_micros(50),
-            },
-            Backend::Uring(UringMode::Interrupt),
-            Backend::Uring(UringMode::DeferTaskrun),
-        ]
-    }
+    /// The ring modes under test.
+    const MODES: [UringMode; 2] = [UringMode::Interrupt, UringMode::DeferTaskrun];
 
     /// Checks a completion's page against its tag, then releases it.
     fn check_and_release(reader: &mut PageReader, completion: Completion) {
@@ -1695,53 +1285,10 @@ mod tests {
         }
     }
 
-    mod slot_queue {
-        use super::SlotQueue;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        #[test]
-        fn hands_each_value_to_one_consumer_under_contention() {
-            let queue = Arc::new(SlotQueue::new(64));
-            let sum = Arc::new(AtomicU64::new(0));
-            let taken = Arc::new(AtomicU64::new(0));
-            let total = 400_000u64;
-            std::thread::scope(|scope| {
-                for _ in 0..3 {
-                    let (queue, sum, taken) = (&queue, &sum, &taken);
-                    scope.spawn(move || {
-                        while taken.load(Ordering::Relaxed) < total {
-                            if let Some(value) = queue.pop() {
-                                sum.fetch_add(u64::from(value), Ordering::Relaxed);
-                                taken.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                }
-
-                for producer in 0..2u32 {
-                    let (queue, taken) = (&queue, &taken);
-                    scope.spawn(move || {
-                        for value in 0..(total / 2) as u32 {
-                            while u64::from(value) * 2 > taken.load(Ordering::Relaxed) + 32 {
-                                std::hint::spin_loop();
-                            }
-
-                            queue.push(value + producer);
-                        }
-                    });
-                }
-            });
-            let half = total / 2;
-            let expected = half * (half - 1) + half;
-            assert_eq!(sum.load(Ordering::Relaxed), expected);
-        }
-    }
-
     mod page_reader {
         use super::{
-            Backend, DirectFile, DirectIoError, PAGE_SIZE, PageRead, PageReader, Path, ReadStatus,
-            UringMode, WaitFor, backends, check_and_release, numbered_file, test_dir,
+            DirectFile, DirectIoError, MODES, PAGE_SIZE, PageRead, PageReader, Path, ReadStatus,
+            UringMode, WaitFor, check_and_release, numbered_file, test_dir,
         };
         use std::time::Duration;
 
@@ -1754,18 +1301,18 @@ mod tests {
         }
 
         /// A reader over one numbered file.
-        fn reader(path: &Path, (depth, backend): (usize, Backend)) -> PageReader {
+        fn reader(path: &Path, (depth, mode): (usize, UringMode)) -> PageReader {
             let file = DirectFile::open(path).unwrap();
-            PageReader::new((vec![file], depth, backend)).unwrap()
+            PageReader::new((vec![file], depth, mode)).unwrap()
         }
 
         #[test]
-        fn every_backend_returns_the_right_pages_under_random_batches() {
+        fn every_mode_returns_the_right_pages_under_random_batches() {
             let dir = test_dir("random-batches");
             let pages = 512u32;
             let path = numbered_file(&dir, pages);
-            for backend in backends() {
-                let mut reader = reader(&path, (64, backend.clone()));
+            for mode in MODES {
+                let mut reader = reader(&path, (64, mode));
                 let mut state = 0x1234_5678_9abc_def1u64;
                 let mut out = Vec::with_capacity(64);
                 for round in 0..200 {
@@ -1830,8 +1377,8 @@ mod tests {
         fn submit_accepts_only_what_fits_and_makes_room_after_release() {
             let dir = test_dir("queue-full");
             let path = numbered_file(&dir, 32);
-            for backend in backends() {
-                let mut reader = reader(&path, (4, backend));
+            for mode in MODES {
+                let mut reader = reader(&path, (4, mode));
                 let batch: Vec<PageRead> = (0..6)
                     .map(|page| PageRead {
                         file: 0,
@@ -1875,8 +1422,8 @@ mod tests {
             let dir = test_dir("range");
             let path = dir.join("partial.bin");
             std::fs::write(&path, vec![0u8; PAGE_SIZE + 100]).unwrap();
-            for backend in backends() {
-                let mut reader = reader(&path, (2, backend));
+            for mode in MODES {
+                let mut reader = reader(&path, (2, mode));
                 let read = PageRead {
                     file: 0,
                     page: 1,
@@ -1896,8 +1443,8 @@ mod tests {
         fn wakes_a_blocking_collector_for_every_batch() {
             let dir = test_dir("blocking");
             let path = numbered_file(&dir, 64);
-            for backend in backends() {
-                let mut reader = reader(&path, (8, backend));
+            for mode in MODES {
+                let mut reader = reader(&path, (8, mode));
                 let mut out = Vec::new();
                 for round in 0..2000u64 {
                     let read = PageRead {
@@ -1926,8 +1473,8 @@ mod tests {
         fn polling_alone_collects_every_read_without_ever_blocking() {
             let dir = test_dir("poll-only");
             let path = numbered_file(&dir, 64);
-            for backend in backends() {
-                let mut reader = reader(&path, (16, backend));
+            for mode in MODES {
+                let mut reader = reader(&path, (16, mode));
                 let batch: Vec<PageRead> = (0..16)
                     .map(|page| PageRead {
                         file: 0,
@@ -1957,9 +1504,9 @@ mod tests {
         fn drops_cleanly_with_reads_in_flight() {
             let dir = test_dir("drop");
             let path = numbered_file(&dir, 64);
-            for backend in backends() {
+            for mode in MODES {
                 for _ in 0..20 {
-                    let mut reader = reader(&path, (16, backend.clone()));
+                    let mut reader = reader(&path, (16, mode));
                     let batch: Vec<PageRead> = (0..16)
                         .map(|page| PageRead {
                             file: 0,
@@ -1979,9 +1526,9 @@ mod tests {
         fn refuses_a_slot_from_another_reader() {
             let dir = test_dir("foreign-slot");
             let path = numbered_file(&dir, 4);
-            let backend = Backend::Uring(UringMode::Interrupt);
-            let mut first = reader(&path, (2, backend.clone()));
-            let second = reader(&path, (2, backend));
+            let mode = UringMode::Interrupt;
+            let mut first = reader(&path, (2, mode));
+            let second = reader(&path, (2, mode));
             let read = PageRead {
                 file: 0,
                 page: 0,
@@ -2007,8 +1554,8 @@ mod tests {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../models/Qwen4-35B-A3B-NVFP4/model-00011-of-00011.safetensors");
             let buffered = std::fs::File::open(&path).unwrap();
-            for backend in backends() {
-                let mut reader = reader(&path, (16, backend));
+            for mode in MODES {
+                let mut reader = reader(&path, (16, mode));
                 let pages = reader.file_pages(0).unwrap();
                 let mut out = Vec::new();
                 let mut state = 0x1357_9bdf_0246_8ace_u64;
