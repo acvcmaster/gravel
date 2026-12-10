@@ -5,7 +5,9 @@
 //! from `models/Qwen4-35B-A3B-NVFP4`.
 //!
 //! "cold" draws each expert at random from a pool far larger than the 30 MiB L3, so its weights
-//! come from RAM. "warm" repeats a single expert per thread, which stays in L2 and L3.
+//! come from RAM. "warm" repeats a single expert per thread, which stays in L2 and L3. All experts
+//! share one 2 MiB-aligned arena, as a pack mapping would, unless `--no-arena` keeps them in separate
+//! allocations of small pages.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -35,6 +37,8 @@ const MODEL_DIR: &str = "models/Qwen4-35B-A3B-NVFP4";
 const RUN: Duration = Duration::from_millis(150);
 /// Repeats of each cell, half in each direction of the A-B-B-A order.
 const REPEATS: usize = 5;
+/// The alignment of the arena, for transparent huge pages.
+const HUGE: usize = 2 << 20;
 /// The per-layer budget: 3 ms per token over 40 layers.
 const LAYER_BUDGET_US: f64 = 75.0;
 
@@ -171,6 +175,68 @@ fn view(data: &ExpertData) -> ExpertWeights<'_> {
         down_global: data.down.2,
     })
     .unwrap()
+}
+
+/// Sequential bytes of an expert for the arena, and their position in it.
+fn arena_len(data: &[ExpertData]) -> usize {
+    data.iter()
+        .map(|expert| {
+            expert.gate.0.len()
+                + expert.gate.1.len()
+                + expert.up.0.len()
+                + expert.up.1.len()
+                + expert.down.0.len()
+                + expert.down.1.len()
+        })
+        .sum()
+}
+
+/// Copies experts into one buffer and views them there.
+fn view_in_arena<'a>((data, arena): (&[ExpertData], &'a mut [u8])) -> Vec<ExpertWeights<'a>> {
+    let mut cursor = 0;
+    for expert in data {
+        for tensor in [
+            &expert.gate.0,
+            &expert.gate.1,
+            &expert.up.0,
+            &expert.up.1,
+            &expert.down.0,
+            &expert.down.1,
+        ] {
+            arena[cursor..cursor + tensor.len()].copy_from_slice(tensor);
+            cursor += tensor.len();
+        }
+    }
+
+    let arena: &'a [u8] = arena;
+    let mut views = Vec::with_capacity(data.len());
+    let mut cursor = 0;
+    let mut take = |len: usize| {
+        let part = &arena[cursor..cursor + len];
+        cursor += len;
+        part
+    };
+    for expert in data {
+        let (gate_codes, gate_scales) = (take(expert.gate.0.len()), take(expert.gate.1.len()));
+        let (up_codes, up_scales) = (take(expert.up.0.len()), take(expert.up.1.len()));
+        let (down_codes, down_scales) = (take(expert.down.0.len()), take(expert.down.1.len()));
+        views.push(
+            ExpertWeights::new(ExpertParts {
+                gate_codes,
+                gate_scales,
+                gate_global: expert.gate.2,
+                up_codes,
+                up_scales,
+                up_global: expert.up.2,
+                down_codes,
+                down_scales,
+                down_global: expert.down.2,
+            })
+            .unwrap(),
+        );
+    }
+
+    views
 }
 
 /// Activations of about unit variance with a heavier tail than a Gaussian.
@@ -396,7 +462,7 @@ fn bench_split(experts: &[ExpertWeights<'_>], (inputs, topology): (&[f32], &Topo
     for name in ["P1", "P4", "P8", "P8+SMT=16", "P8+E8=16", "all=24"] {
         let cpus = placement(topology, name);
         let mut executor = executor((cpus, KernelVariant::Avx2, Duration::from_micros(100)), 64);
-        for tokens in [1, 8, 64] {
+        for tokens in [1, 2, 4, 8, 64] {
             for cold in [false, true] {
                 let mut rng = Rng(11);
                 let mut out = vec![0.0; tokens * 2048];
@@ -437,23 +503,25 @@ fn bench_split(experts: &[ExpertWeights<'_>], (inputs, topology): (&[f32], &Topo
 /// The key scenario: `count` random cold experts per layer, one token each, with a gap between
 /// layers in which workers spin or sleep as they would while the GPU runs.
 fn bench_layer(experts: &[ExpertWeights<'_>], (inputs, topology): (&[f32], &Topology)) {
-    say_load("decode layer: K cold experts, one token each, 75 us gap between layers");
-    say!("placement  K   variant   p50 us   p99 us  p99.9 us  budget-share-of-75us(p50)");
+    say_load("decode layer: K cold experts of T tokens each, 75 us gap between layers");
+    say!("placement   K  T variant   p50 us   p99 us  p99.9 us  budget-share-of-75us*T (p50)");
     for name in ["P4", "P8", "P8+E8=16", "P8+SMT=16", "all=24"] {
-        for variant in [KernelVariant::Avx2, KernelVariant::AvxVnni] {
-            let cpus = placement(topology, name);
-            let mut executor = executor((cpus, variant, Duration::from_micros(200)), 1);
-            let mut rng = Rng(21);
+        let cpus = placement(topology, name);
+        let mut executor = executor((cpus, KernelVariant::Avx2, Duration::from_micros(200)), 8);
+        let mut rng = Rng(21);
+        let variant = KernelVariant::Avx2;
+        for tokens in [1usize, 2, 4, 8] {
             for count in [1, 2, 3, 4, 6, 8, 16] {
-                let picks = [0u32];
-                let mut out = vec![0.0; count * 2048];
+                let picks: Vec<u32> = (0..tokens as u32).collect();
+                let picks = &picks[..];
+                let mut out = vec![0.0; count * tokens * 2048];
                 let mut samples = Vec::new();
                 let begin = Instant::now();
                 while begin.elapsed() < Duration::from_millis(600) {
                     let tasks: Vec<ExpertTask<'_>> = (0..count)
                         .map(|_| ExpertTask {
                             expert: (rng.next() as usize % experts.len()) as u32,
-                            tokens: &picks,
+                            tokens: picks,
                         })
                         .collect();
                     let gap = Instant::now();
@@ -476,14 +544,15 @@ fn bench_layer(experts: &[ExpertWeights<'_>], (inputs, topology): (&[f32], &Topo
                 samples.sort_by(f64::total_cmp);
                 let median = percentile(&samples, 0.5);
                 say!(
-                    "{:<10} {:>2}  {:<8} {:>7.1} {:>8.1} {:>9.1}  {:>6.0}%",
+                    "{:<10} {:>2} {:>2} {:<8} {:>7.1} {:>8.1} {:>9.1}  {:>6.0}%",
                     name,
                     count,
+                    tokens,
                     format!("{variant:?}"),
                     median,
                     percentile(&samples, 0.99),
                     percentile(&samples, 0.999),
-                    median / LAYER_BUDGET_US * 100.0
+                    median / (LAYER_BUDGET_US * tokens as f64) * 100.0
                 );
             }
         }
@@ -620,6 +689,7 @@ fn main() {
             .any(|arg| !arg.starts_with("--") && arg.parse::<usize>().is_err());
         !named || args.iter().any(|arg| arg == section)
     };
+    let use_arena = !args.iter().any(|arg| arg == "--no-arena");
     let count = args
         .iter()
         .position(|arg| arg == "--experts")
@@ -660,8 +730,18 @@ fn main() {
 
     let start = Instant::now();
     let data = Checkpoint::open().experts(count);
-    let experts: Vec<ExpertWeights<'_>> = data.iter().map(view).collect();
-    say!("loaded {count} real experts in {:.1?}", start.elapsed());
+    let mut arena_store = vec![0u8; arena_len(&data) + HUGE];
+    let misalignment = arena_store.as_ptr() as usize % HUGE;
+    let arena = &mut arena_store[(HUGE - misalignment) % HUGE..];
+    let experts: Vec<ExpertWeights<'_>> = if use_arena {
+        view_in_arena((&data, arena))
+    } else {
+        data.iter().map(view).collect()
+    };
+    say!(
+        "loaded {count} real experts in {:.1?}, arena: {use_arena}",
+        start.elapsed()
+    );
     if wants("kernel") {
         bench_kernel(&experts, &inputs);
     }

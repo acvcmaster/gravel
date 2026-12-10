@@ -186,15 +186,19 @@ pub struct Kernel {
 
 impl Kernel {
     /// The production variant for this CPU, detected once and then cached.
+    ///
+    /// This is [`KernelVariant::Avx2`] even on a CPU with AVX-VNNI. On an i9-12900KS the VNNI path
+    /// is equal for one token and 1 to 5% slower for more, on both core types, because `vpdpwssd`
+    /// has a longer latency through its accumulator than `vpaddd`. Choose it with [`Self::with_variant`].
     #[must_use]
     pub fn detect() -> Self {
         /// The cached result of the first detection.
         static DETECTED: OnceLock<Kernel> = OnceLock::new();
         *DETECTED.get_or_init(|| {
-            let variant = match (avx2_supported(), vnni_supported()) {
-                (true, true) => KernelVariant::AvxVnni,
-                (true, false) => KernelVariant::Avx2,
-                (false, _) => KernelVariant::Scalar,
+            let variant = if avx2_supported() {
+                KernelVariant::Avx2
+            } else {
+                KernelVariant::Scalar
             };
             Self { variant }
         })
@@ -698,7 +702,8 @@ impl Executor {
         &mut self.pool
     }
 
-    /// Runs a layer's experts with one expert per pool item. The caller joins the work.
+    /// Runs a layer's experts. The caller joins the work. With at least two threads per expert, each
+    /// expert's rows spread over the pool in turn; otherwise each expert is one pool item.
     ///
     /// # Errors
     /// A shape or index problem found before anything runs, or the first non-finite value met.
@@ -725,6 +730,22 @@ impl Executor {
         }
 
         check_len(("layer output", out.len()), total)?;
+        if tasks.len() * 2 <= self.pool.threads() {
+            let mut rest = out;
+            for task in tasks {
+                let (first, others) = rest.split_at_mut(task.tokens.len() * HIDDEN);
+                self.run_split(SplitJob {
+                    weights: &weights[task.expert as usize],
+                    inputs,
+                    tokens: Some(task.tokens),
+                    out: first,
+                })?;
+                rest = others;
+            }
+
+            return Ok(());
+        }
+
         let shared = SharedSlice::new(out);
         let failure: Mutex<Option<ExpertError>> = Mutex::new(None);
         let (kernel, scratches, offsets) = (self.kernel, &self.scratches, &self.offsets);

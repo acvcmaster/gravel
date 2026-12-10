@@ -499,6 +499,55 @@ fn a_layer_on_the_pool_equals_each_expert_run_alone() {
 }
 
 #[test]
+fn a_small_layer_splits_its_experts_and_equals_each_run_alone() {
+    let mut rng = Rng(0x2b2b_2b2b_2b2b_2b21);
+    let tensors: Vec<Tensors> = (0..2)
+        .map(|_| random_tensors(&mut rng, Scales::Realistic))
+        .collect();
+    let experts: Vec<ExpertWeights<'_>> = tensors.iter().map(weights).collect();
+    let inputs = random_inputs(&mut rng, 3);
+    let routes: [&[u32]; 2] = [&[0, 2], &[1]];
+    let tasks = [
+        ExpertTask {
+            expert: 1,
+            tokens: routes[0],
+        },
+        ExpertTask {
+            expert: 0,
+            tokens: routes[1],
+        },
+    ];
+    let mut executor = executor(KernelVariant::Avx2, 6);
+    let mut out = vec![0.0; 3 * 2048];
+    executor
+        .run_layer(LayerJob {
+            weights: &experts,
+            inputs: TokenInputs::F32(&inputs),
+            tasks: &tasks,
+            out: &mut out,
+        })
+        .unwrap();
+    let mut position = 0;
+    for task in &tasks {
+        let count = task.tokens.len();
+        let mut alone = vec![0.0; count * 2048];
+        let mut scratch = ExpertScratch::new(count);
+        executor
+            .kernel()
+            .forward(ExpertJob {
+                weights: &experts[task.expert as usize],
+                inputs: TokenInputs::F32(&inputs),
+                tokens: Some(task.tokens),
+                out: &mut alone,
+                scratch: &mut scratch,
+            })
+            .unwrap();
+        assert_eq!(&out[position..position + alone.len()], &alone[..]);
+        position += alone.len();
+    }
+}
+
+#[test]
 fn a_split_expert_equals_the_same_expert_run_alone() {
     let mut rng = Rng(0xc3c3_c3c3_c3c3_c3c1);
     let tensors = random_tensors(&mut rng, Scales::Realistic);
