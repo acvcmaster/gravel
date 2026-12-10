@@ -59,12 +59,18 @@ param_structs! {
         y: u64 => "unsigned short *",
         /// Router weights, BF16 `[256, 2048]`, row-major.
         router: u64 => "const unsigned short *",
-        /// Shared expert gate, tile-major BF16.
+        /// Shared expert gate, tile-major as in `kernels/dense_tile.cuh`, BF16 or int8.
         shared_gate_weights: u64 => "const unsigned char *",
-        /// Shared expert up, tile-major BF16.
+        /// Shared expert up, in the same format.
         shared_up_weights: u64 => "const unsigned char *",
-        /// Shared expert down, tile-major BF16.
+        /// Shared expert down, in the same format.
         shared_down_weights: u64 => "const unsigned char *",
+        /// Row scales of the int8 gate, `[512]`; 0 says that the shared expert is BF16.
+        shared_gate_scales: u64 => "const float *",
+        /// Row scales of the int8 up, `[512]`.
+        shared_up_scales: u64 => "const float *",
+        /// Row scales of the int8 down, `[2048]`.
+        shared_down_scales: u64 => "const float *",
         /// Weights of the shared expert's switch, BF16 `[2048]`.
         shared_switch: u64 => "const unsigned short *",
         /// The expert slots.

@@ -1,6 +1,7 @@
 // Shared pieces of the expert block: BF16 conversions, the weight loaders and the work table.
 #pragma once
 
+#include "dense_tile.cuh"
 #include "gravel_params.h"
 #include "tensor_core.cuh"
 
@@ -20,20 +21,8 @@
 #define MOE_SLOT_STRIDE 1773568ull
 /// Rows a window may have. Same as `moe::MAX_ROWS`.
 #define MOE_MAX_ROWS 1024u
-/// Bytes of one step of tile-major BF16 weights: 16 bytes for each of 32 threads.
-#define MOE_BF16_STEP_BYTES 512u
-
-/// Rounds to BF16, to nearest with ties to even.
-__device__ __forceinline__ unsigned short f32_to_bf16(float value) {
-  unsigned short bits;
-  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(value));
-  return bits;
-}
-
-/// Widens BF16 to FP32.
-__device__ __forceinline__ float bf16_to_f32(unsigned short bits) {
-  return acc_to_f32(static_cast<unsigned>(bits) << 16);
-}
+/// Bytes of one step of the shared expert's BF16 weights, which are a `dense_tile.cuh` chunk.
+#define MOE_BF16_STEP_BYTES DENSE_CHUNK_BYTES
 
 /// Rounds to BF16 and back.
 __device__ __forceinline__ float round_bf16(float value) { return bf16_to_f32(f32_to_bf16(value)); }

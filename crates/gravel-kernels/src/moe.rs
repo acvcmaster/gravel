@@ -15,6 +15,7 @@
 
 pub mod mailbox;
 
+use crate::dense::{Linear, LinearShape, RowRange, Uploader, WeightFormat};
 use crate::expert::TILED_STEP_BYTES;
 use crate::params::moe::{MoeJob, MoeParams, MoePlan, MoeRun, MoeTileParams};
 use crate::params::{EXPERT_HIDDEN, EXPERT_INPUT};
@@ -89,27 +90,101 @@ pub fn tile_bf16((weights, cols): (&[u8], usize)) -> Vec<u8> {
 /// One layer's dense weights on the card.
 #[derive(Debug)]
 pub struct MoeLayer {
-    /// Router, shared gate, up, down and switch, in this order.
+    /// Router, switch, shared gate, up and down, in this order.
     buffer: DeviceBuffer,
+    /// The shared expert's gate, up and down in that buffer.
+    shared: [Linear; 3],
     /// The layer's index.
     layer: u32,
 }
 
+/// Bytes of the router and the switch, which stay BF16 in every format.
+const ROUTER_BYTES: usize = EXPERTS * EXPERT_INPUT * 2;
+/// Bytes of the shared expert's switch.
+const SWITCH_BYTES: usize = EXPERT_INPUT * 2;
+/// The shapes of the shared expert's gate, up and down.
+const SHARED_SHAPES: [LinearShape; 3] = [
+    LinearShape {
+        rows: 512,
+        cols: 2048,
+    },
+    LinearShape {
+        rows: 512,
+        cols: 2048,
+    },
+    LinearShape {
+        rows: 2048,
+        cols: 512,
+    },
+];
+
+/// What [`MoeLayer::upload_as`] works with.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeUpload<'a> {
+    /// The card.
+    pub context: &'a Context,
+    /// The stream the weights are rearranged on.
+    pub stream: &'a Stream,
+    /// Stores the shared expert's weights.
+    pub uploader: &'a Uploader,
+    /// The shared expert's format. The router and the switch are BF16 in both.
+    pub format: WeightFormat,
+}
+
 impl MoeLayer {
-    /// Uploads a layer's weights.
+    /// Uploads a layer's weights, with the shared expert in BF16.
     ///
     /// # Errors
     ///
     /// Fails if a tensor has the wrong size, or the card has no room.
     pub fn upload((context, layer, weights): (&Context, u32, &MoeWeights<'_>)) -> Result<Self> {
-        let router_bytes = EXPERTS * EXPERT_INPUT * 2;
+        let placed = Self::place((context, layer, weights, WeightFormat::Bf16))?;
+        let sources = [weights.shared_gate, weights.shared_up, weights.shared_down];
+        for ((source, shape), linear) in sources.iter().zip(SHARED_SHAPES).zip(placed.shared) {
+            let offset = placed.offset_of(linear);
+            let tiled = tile_bf16((source, shape.cols as usize));
+            placed.buffer.write((offset, tiled.as_slice()))?;
+        }
+
+        Ok(placed)
+    }
+
+    /// Uploads a layer's weights with the shared expert in either format. Int8 is rounded on the card,
+    /// once, by the rule every dense weight follows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a tensor has the wrong size, the uploader's staging buffer is too small, or the card
+    /// has no room.
+    pub fn upload_as(
+        upload: &MoeUpload<'_>,
+        (layer, weights): (u32, &MoeWeights<'_>),
+    ) -> Result<Self> {
+        let placed = Self::place((upload.context, layer, weights, upload.format))?;
+        let sources = [weights.shared_gate, weights.shared_up, weights.shared_down];
+        for (bytes, weight) in sources.into_iter().zip(placed.shared) {
+            let range = RowRange {
+                weight,
+                first_row: 0,
+                bytes,
+            };
+            upload.uploader.upload((upload.stream, &range))?;
+        }
+
+        Ok(placed)
+    }
+
+    /// Checks the tensors, allocates a layer and stores what does not depend on the format.
+    fn place(
+        (context, layer, weights, format): (&Context, u32, &MoeWeights<'_>, WeightFormat),
+    ) -> Result<Self> {
         let matrix_bytes = EXPERT_HIDDEN * EXPERT_INPUT * 2;
         let sizes = [
-            (weights.router.len(), router_bytes),
+            (weights.router.len(), ROUTER_BYTES),
             (weights.shared_gate.len(), matrix_bytes),
             (weights.shared_up.len(), matrix_bytes),
             (weights.shared_down.len(), matrix_bytes),
-            (weights.shared_switch.len(), EXPERT_INPUT * 2),
+            (weights.shared_switch.len(), SWITCH_BYTES),
         ];
         if let Some((actual, expected)) = sizes.iter().find(|(actual, expected)| actual != expected)
         {
@@ -119,16 +194,37 @@ impl MoeLayer {
             });
         }
 
-        let buffer = context.alloc(sizes.iter().map(|(_, expected)| expected).sum())?;
+        let shared_bytes: usize = SHARED_SHAPES
+            .iter()
+            .map(|shape| shape.device_bytes(format))
+            .sum();
+        let buffer = context.alloc(ROUTER_BYTES + SWITCH_BYTES + shared_bytes)?;
         buffer.write((0, weights.router))?;
-        let gate = tile_bf16((weights.shared_gate, EXPERT_INPUT));
-        buffer.write((router_bytes, gate.as_slice()))?;
-        let up = tile_bf16((weights.shared_up, EXPERT_INPUT));
-        buffer.write((router_bytes + matrix_bytes, up.as_slice()))?;
-        let down = tile_bf16((weights.shared_down, EXPERT_HIDDEN));
-        buffer.write((router_bytes + 2 * matrix_bytes, down.as_slice()))?;
-        buffer.write((router_bytes + 3 * matrix_bytes, weights.shared_switch))?;
-        Ok(Self { buffer, layer })
+        buffer.write((ROUTER_BYTES, weights.shared_switch))?;
+        let [gate, up, down] = SHARED_SHAPES;
+        let first = buffer.ptr().offset(ROUTER_BYTES + SWITCH_BYTES);
+        let second = first.offset(gate.device_bytes(format));
+        let third = second.offset(up.device_bytes(format));
+        Ok(Self {
+            shared: [
+                Linear::at((first, gate, format))?,
+                Linear::at((second, up, format))?,
+                Linear::at((third, down, format))?,
+            ],
+            buffer,
+            layer,
+        })
+    }
+
+    /// Returns where one of the shared expert's weights starts in the buffer.
+    fn offset_of(&self, linear: Linear) -> usize {
+        usize::try_from(linear.tiles().0 - self.buffer.ptr().0).unwrap_or(usize::MAX)
+    }
+
+    /// The shared expert's format.
+    #[must_use]
+    pub fn format(&self) -> WeightFormat {
+        self.shared[0].format()
     }
 }
 
@@ -404,8 +500,7 @@ impl MoeKernels {
 
         let slot_count = tier.slots.len() / SLOT_STRIDE;
         let dense = layer.buffer.ptr();
-        let router_bytes = EXPERTS * EXPERT_INPUT * 2;
-        let matrix_bytes = EXPERT_HIDDEN * EXPERT_INPUT * 2;
+        let [gate, up, down] = layer.shared;
         let [
             experts,
             weights,
@@ -423,10 +518,13 @@ impl MoeKernels {
             x: window.x.0,
             y: window.y.0,
             router: dense.0,
-            shared_gate_weights: dense.offset(router_bytes).0,
-            shared_up_weights: dense.offset(router_bytes + matrix_bytes).0,
-            shared_down_weights: dense.offset(router_bytes + 2 * matrix_bytes).0,
-            shared_switch: dense.offset(router_bytes + 3 * matrix_bytes).0,
+            shared_gate_weights: gate.tiles().0,
+            shared_up_weights: up.tiles().0,
+            shared_down_weights: down.tiles().0,
+            shared_gate_scales: gate.scales().0,
+            shared_up_scales: up.scales().0,
+            shared_down_scales: down.scales().0,
+            shared_switch: dense.offset(ROUTER_BYTES).0,
             slots: tier.slots.ptr().0,
             residency: tier.residency.ptr().offset(residency.0).0,
             window: tier.window.ptr().0,

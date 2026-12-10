@@ -372,6 +372,19 @@ __device__ __forceinline__ void gate_up_slice(Tile &gate, Tile &up, const unsign
   }
 }
 
+/// Reads this thread's 4 activations of a row from column `k` on, or zeros for a missing row.
+struct RowInput {
+  /// The row.
+  const unsigned short *row;
+  /// Whether it exists.
+  bool valid;
+
+  /// Reads them.
+  __device__ __forceinline__ uint2 operator()(unsigned k) const {
+    return valid ? *reinterpret_cast<const uint2 *>(row + k) : uint2{0, 0};
+  }
+};
+
 /// The hidden value as the reference rounds it: gate, up, silu and the product each to BF16.
 __device__ __forceinline__ unsigned hidden_value(float gate, float up) {
   return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
@@ -395,7 +408,17 @@ extern "C" __global__ void moe_gate_up(MoeParams p) {
         p.x + row * GRAVEL_EXPERT_INPUT + slice * GATE_UP_STEPS * 16 + x * 4;
     Tile gate{0, 0, 0, 0};
     Tile up{0, 0, 0, 0};
-    if (work.shared) {
+    const bool int8 = work.shared && p.shared_gate_scales != nullptr;
+    if (int8) {
+      // Two of the 16-column steps make an int8 chunk.
+      const unsigned chunks = GATE_UP_STEPS / WeightInt8::STEPS;
+      const unsigned tile_bytes = work.part * 64 * DENSE_CHUNK_BYTES;
+      const RowInput values{p.x + row * GRAVEL_EXPERT_INPUT, valid};
+      dense_accumulate<WeightInt8, ActivationBf16>(gate, p.shared_gate_weights + tile_bytes, t, true,
+                                                   slice * chunks, chunks, values);
+      dense_accumulate<WeightInt8, ActivationBf16>(up, p.shared_up_weights + tile_bytes, t, true,
+                                                   slice * chunks, chunks, values);
+    } else if (work.shared) {
       const unsigned offset = (work.part * 128 + slice * GATE_UP_STEPS) * MOE_BF16_STEP_BYTES;
       gate_up_slice<true>(gate, up, p.shared_gate_weights + offset, p.shared_up_weights + offset,
                           input, valid, t);
@@ -417,22 +440,33 @@ extern "C" __global__ void moe_gate_up(MoeParams p) {
     BARRIER();
     if (slice == 0) {
       const float *scalars = reinterpret_cast<const float *>(slot + 3 * MOE_MATRIX_BYTES);
-      const float gate_global = work.shared ? 1.0f : scalars[0];
-      const float up_global = work.shared ? 1.0f : scalars[2];
+      const unsigned r0 = work.part * GRAVEL_TILE_ROWS + g * 2;
+      // One factor for each of this thread's two rows: int8 weights have a scale per row.
+      float gate_factor[2] = {1.0f, 1.0f};
+      float up_factor[2] = {1.0f, 1.0f};
+      for (unsigned i = 0; i < 2; ++i) {
+        if (int8) {
+          gate_factor[i] = p.shared_gate_scales[r0 + i];
+          up_factor[i] = p.shared_up_scales[r0 + i];
+        } else if (!work.shared) {
+          gate_factor[i] = scalars[0];
+          up_factor[i] = scalars[2];
+        }
+      }
+
       float sum[8];
       for (unsigned i = 0; i < 8; ++i) {
         sum[i] = ((parts[0][t][i] + parts[1][t][i]) + parts[2][t][i]) + parts[3][t][i];
       }
 
-      const unsigned r0 = work.part * GRAVEL_TILE_ROWS + g * 2;
       for (unsigned i = 0; i < 2; ++i) {
         const unsigned column = x * 2 + i;
         if (column >= work.rows) {
           continue;
         }
 
-        const unsigned low = hidden_value(sum[i] * gate_global, sum[4 + i] * up_global);
-        const unsigned high = hidden_value(sum[2 + i] * gate_global, sum[6 + i] * up_global);
+        const unsigned low = hidden_value(sum[i] * gate_factor[0], sum[4 + i] * up_factor[0]);
+        const unsigned high = hidden_value(sum[2 + i] * gate_factor[1], sum[6 + i] * up_factor[1]);
         unsigned short *hidden = work.shared
                                      ? p.shared_hidden + (work.first + column) * GRAVEL_EXPERT_HIDDEN
                                      : p.hidden + (work.job.first + column) * GRAVEL_EXPERT_HIDDEN;
@@ -498,7 +532,12 @@ extern "C" __global__ void moe_down(MoeParams p) {
         work.shared ? p.shared_hidden + (work.first + g) * GRAVEL_EXPERT_HIDDEN
                     : p.hidden + (work.job.first + g) * GRAVEL_EXPERT_HIDDEN;
     Tile out{0, 0, 0, 0};
-    if (work.shared) {
+    const bool int8 = work.shared && p.shared_down_scales != nullptr;
+    if (int8) {
+      dense_accumulate<WeightInt8, ActivationBf16>(
+          out, p.shared_down_weights + tile * 16 * DENSE_CHUNK_BYTES, t, true, 0, 16,
+          RowInput{hidden, valid});
+    } else if (work.shared) {
       down_tile<true>(out, p.shared_down_weights + tile * 32 * MOE_BF16_STEP_BYTES, hidden + x * 4,
                       valid, t);
     } else {
@@ -506,9 +545,16 @@ extern "C" __global__ void moe_down(MoeParams p) {
                        valid, t);
     }
 
-    const float global =
-        work.shared ? 1.0f : reinterpret_cast<const float *>(slot + 3 * MOE_MATRIX_BYTES)[4];
     const unsigned r0 = tile * GRAVEL_TILE_ROWS + g * 2;
+    float factor[2] = {1.0f, 1.0f};
+    if (int8) {
+      factor[0] = p.shared_down_scales[r0];
+      factor[1] = p.shared_down_scales[r0 + 1];
+    } else if (!work.shared) {
+      factor[0] = reinterpret_cast<const float *>(slot + 3 * MOE_MATRIX_BYTES)[4];
+      factor[1] = factor[0];
+    }
+
     const float low[2] = {acc_to_f32(out.d0), acc_to_f32(out.d1)};
     const float high[2] = {acc_to_f32(out.d2), acc_to_f32(out.d3)};
     for (unsigned i = 0; i < 2; ++i) {
@@ -518,17 +564,17 @@ extern "C" __global__ void moe_down(MoeParams p) {
       }
 
       float *to;
-      float scale = global;
+      float weight = 1.0f;
       if (work.shared) {
         to = p.shared_output + (work.first + column) * GRAVEL_EXPERT_INPUT;
       } else {
         const MoeRun run = p.runs[work.job.first + column];
         to = p.outputs + (run.row * MOE_PER_ROW + run.rank) * GRAVEL_EXPERT_INPUT;
-        scale *= run.weight;
+        weight = run.weight;
       }
 
-      to[r0] = low[i] * scale;
-      to[r0 + 1] = high[i] * scale;
+      to[r0] = low[i] * (factor[0] * weight);
+      to[r0 + 1] = high[i] * (factor[1] * weight);
     }
   }
 }
