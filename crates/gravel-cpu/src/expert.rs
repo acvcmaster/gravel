@@ -13,10 +13,11 @@
 
 use crate::format::{
     Block16, DOWN_BLOCKS, DOWN_CODE_BYTES, DOWN_ROWS, DOWN_SCALE_BYTES, GATE_UP_BLOCKS,
-    GATE_UP_CODE_BYTES, GATE_UP_ROWS, GATE_UP_SCALE_BYTES, HIDDEN,
+    GATE_UP_CODE_BYTES, GATE_UP_ROWS, GATE_UP_SCALE_BYTES,
 };
 use crate::pool::{Item, WorkerPool};
 use crate::{avx2, scalar};
+use gravel_model::geometry::HIDDEN;
 use std::cell::UnsafeCell;
 use std::iter::zip;
 use std::ops::Range;

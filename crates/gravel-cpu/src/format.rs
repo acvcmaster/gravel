@@ -16,12 +16,8 @@
     reason = "const tables built from small integers, in `const fn`s where `From` is unavailable"
 )]
 
-/// Hidden size of the text decoder. A test checks it against `gravel_model::geometry`.
-pub const HIDDEN: usize = 2048;
-/// Width of an expert's intermediate layer. A test checks it against `gravel_model::geometry`.
-pub const EXPERT_INTERMEDIATE: usize = 512;
-/// Values sharing one block scale. A test checks it against `gravel_model::nvfp4`.
-pub const BLOCK_VALUES: usize = 16;
+use gravel_model::geometry::{EXPERT_INTERMEDIATE, HIDDEN};
+use gravel_model::nvfp4::BLOCK_VALUES;
 
 /// Rows of the gate and up matrices.
 pub const GATE_UP_ROWS: usize = EXPERT_INTERMEDIATE;
@@ -131,33 +127,9 @@ pub struct Block16(pub [i16; 16]);
 pub struct F32x8(pub [f32; 8]);
 
 #[cfg(test)]
-#[allow(dead_code, reason = "the tests use only a few constants")]
-#[path = "../../gravel-model/src/geometry.rs"]
-mod model_geometry;
-
-#[cfg(test)]
-#[allow(dead_code, reason = "the tests use only the decoders")]
-#[path = "../../gravel-model/src/nvfp4.rs"]
-mod model_nvfp4;
-
-#[cfg(test)]
 mod tests {
-    use super::model_nvfp4::{decode_e2m1, decode_e4m3};
-    use super::{
-        BLOCK_VALUES, E2M1_DOUBLED, E4M3_VALUES, EXPERT_INTERMEDIATE, GROUP_FACTOR, HIDDEN,
-        SCALE_FOLDED, model_geometry, model_nvfp4,
-    };
-
-    mod shapes {
-        use super::{BLOCK_VALUES, EXPERT_INTERMEDIATE, HIDDEN, model_geometry, model_nvfp4};
-
-        #[test]
-        fn match_the_model_crate() {
-            assert_eq!(HIDDEN, model_geometry::HIDDEN);
-            assert_eq!(EXPERT_INTERMEDIATE, model_geometry::EXPERT_INTERMEDIATE);
-            assert_eq!(BLOCK_VALUES, model_nvfp4::BLOCK_VALUES);
-        }
-    }
+    use super::{E2M1_DOUBLED, E4M3_VALUES, GROUP_FACTOR, SCALE_FOLDED};
+    use gravel_model::nvfp4::{decode_e2m1, decode_e4m3};
 
     mod tables {
         use super::{

@@ -164,6 +164,7 @@ dependencies = [
 name = "gravel-cpu"
 version = "0.1.0"
 dependencies = [
+ "gravel-model",
  "libc",
  "thiserror",
 ]

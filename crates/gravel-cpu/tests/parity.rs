@@ -27,12 +27,7 @@ use gravel_cpu::{
     Executor, ExpertError, ExpertJob, ExpertParts, ExpertScratch, ExpertTask, ExpertWeights,
     Kernel, KernelVariant, LayerJob, PoolConfig, SplitJob, TokenInputs, WorkerPool,
 };
-
-#[allow(dead_code, reason = "the tests use only the decoders")]
-#[path = "../../gravel-model/src/nvfp4.rs"]
-mod model_nvfp4;
-
-use model_nvfp4::{decode_e2m1, decode_e4m3};
+use gravel_model::nvfp4::{decode_e2m1, decode_e4m3};
 use std::time::Duration;
 
 /// The tolerance stated at the top of this file.
