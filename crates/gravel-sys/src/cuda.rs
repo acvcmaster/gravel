@@ -568,6 +568,18 @@ macro_rules! impl_pod {
 
 impl_pod!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
 
+/// Waits for the current context's default stream, on which the blocking copies run.
+///
+/// `cuMemcpyHtoD` from pageable memory may return once the bytes are staged, before the DMA to the
+/// device finishes. [`Stream`]s do not synchronize with the default stream, so without this wait a
+/// kernel launched right after an upload reads the old bytes: measured on a 16 KiB upload, in two
+/// launches out of three.
+fn wait_for_default_stream() -> Result<()> {
+    // SAFETY: a null handle names the default stream of the current context.
+    let code = unsafe { ffi::cuStreamSynchronize(ptr::null_mut()) };
+    check(("cuStreamSynchronize", code))
+}
+
 /// Device memory, freed on drop.
 #[derive(Debug)]
 pub struct DeviceBuffer {
@@ -628,7 +640,27 @@ impl DeviceBuffer {
         let code = unsafe {
             ffi::cuMemcpyHtoD_v2(self.pointer.0 + offset as u64, data.as_ptr().cast(), bytes)
         };
-        check(("cuMemcpyHtoD", code))
+        check(("cuMemcpyHtoD", code))?;
+        wait_for_default_stream()
+    }
+
+    /// Copies parameter structs to this buffer at byte `offset`, waiting until they land. This is for
+    /// tables that kernels read, so unlike [`Self::write`] it takes any `Copy` type: the bytes only
+    /// leave the host, and the driver copies them as opaque memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the range does not fit or the driver reports a copy failure.
+    pub fn write_structs<T: Copy>(&self, (offset, data): (usize, &[T])) -> Result<()> {
+        let bytes = size_of_val(data);
+        self.check_range((offset, bytes))?;
+        self.context.make_current()?;
+        // SAFETY: the source is valid for `bytes`, and the range was checked against this buffer.
+        let code = unsafe {
+            ffi::cuMemcpyHtoD_v2(self.pointer.0 + offset as u64, data.as_ptr().cast(), bytes)
+        };
+        check(("cuMemcpyHtoD", code))?;
+        wait_for_default_stream()
     }
 
     /// Copies from this buffer at byte `offset` to `data`, waiting until it lands.
