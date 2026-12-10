@@ -25,10 +25,9 @@ param_structs! {
     struct PleGateParams {
         /// BF16 streams, `[tokens, 4, 2048]`.
         streams: u64 => "const unsigned short *",
-        /// FP32 key projection, `[tokens, 4, 2048]`, without the table's scale.
-        keys: u64 => "const float *",
-        /// FP32 value projection, `[tokens, 2048]`, without the table's scale.
-        values: u64 => "const float *",
+        /// FP32 projections without the table's scale, `[tokens, 10240]`: the keys, `[4, 2048]`, then the
+        /// values, `[2048]`.
+        projected: u64 => "const float *",
         /// BF16 weight of `norm_key`, `[4, 2048]`.
         norm_key: u64 => "const unsigned short *",
         /// BF16 weight of `norm_query`, `[4, 2048]`.

@@ -1,5 +1,5 @@
-//! Times the n-gram embedding's kernels on both cards, with real weights and the rows already in mapped
-//! memory.
+//! Times the n-gram embedding's kernels on both cards, with real weights in both formats, and the rows
+//! already in mapped memory.
 //!
 //! `cargo run --release -p gravel-kernels --example bench_ple`. The windows cycle over copies of the
 //! weights that together are far larger than any L2, because in the engine the other layers evict them.
@@ -12,9 +12,11 @@
     reason = "a small count in a printed average"
 )]
 
+use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::fixture::{Rng, f32_to_bf16_bits};
 use gravel_kernels::ple::{
-    PleCommit, PleForward, PleKernels, PleState, PleTensors, PleWeights, PleWindow, RowMailbox,
+    PleCommit, PleForward, PleKernels, PleState, PleTensors, PleUpload, PleWeights, PleWindow,
+    RowMailbox,
 };
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::{Context, Device, Event, Stream};
@@ -22,7 +24,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-/// Copies of the weights, 42 MB each.
+/// Copies of the weights, 42 MB each in BF16 and 21 MB in int8.
 const COPIES: usize = 8;
 /// Windows per sample.
 const WINDOWS: usize = 256;
@@ -39,17 +41,12 @@ macro_rules! say {
 }
 
 /// Reads one of the block's BF16 tensors.
-fn tensor((pack, name): (&Pack, &str)) -> Vec<u16> {
+fn tensor((pack, name): (&Pack, &str)) -> Vec<u8> {
     let name = format!("model.language_model.layers.1.ple.{name}.weight");
     let location = pack.tensor((SectionKind::Dense, &name)).unwrap();
     let mut bytes = vec![0u8; usize::try_from(location.range.length).unwrap()];
     pack.read((location.range.offset, &mut bytes)).unwrap();
     bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect()
 }
 
 /// Queues work between two events several times, and returns the sorted microseconds per window.
@@ -105,13 +102,20 @@ fn main() {
         "microseconds per window, median of {SAMPLES} samples of {WINDOWS} windows and their spread"
     );
     say!(
-        "{:<24} {:>4} {:>16} {:>16}",
+        "{:<24} {:<8} {:>4} {:>16} {:>16}",
         "card",
+        "format",
         "T",
         "forward",
         "commit(T)"
     );
-    for ordinal in 0..2 {
+    let formats = [
+        WeightFormat::Bf16,
+        WeightFormat::Int8Rows,
+        WeightFormat::Int8Rows,
+        WeightFormat::Bf16,
+    ];
+    for (ordinal, format) in (0..2).flat_map(|card| formats.map(|format| (card, format))) {
         let device = Device::get(ordinal).unwrap();
         let context = Context::new(&device).unwrap();
         let stream = context.stream().unwrap();
@@ -124,8 +128,16 @@ fn main() {
         let streams = context.alloc(capacity * 8192 * 2).unwrap();
         streams.write((0, values.as_slice())).unwrap();
         let output = context.alloc(capacity * 8192 * 2).unwrap();
+        let dense = DenseKernels::load(&context).unwrap();
+        let uploader = Uploader::new((&context, &dense, 16 << 20)).unwrap();
+        let to = PleUpload {
+            context: &context,
+            stream: &stream,
+            uploader: &uploader,
+            format,
+        };
         let weights: Vec<PleWeights> = (0..COPIES)
-            .map(|_| PleWeights::upload((&context, &tensors)).unwrap())
+            .map(|_| PleWeights::upload((to, &tensors)).unwrap())
             .collect();
         let state = PleState::new(&context).unwrap();
         let window = PleWindow::new((&context, capacity)).unwrap();
@@ -158,8 +170,9 @@ fn main() {
                 kernels.commit((&stream, &commit)).unwrap();
             });
             say!(
-                "{:<24} {tokens:>4} {:>16} {:>16}",
+                "{:<24} {:<8} {tokens:>4} {:>16} {:>16}",
                 device.name().unwrap(),
+                format!("{format:?}"),
                 summary(&forward),
                 summary(&commit)
             );
