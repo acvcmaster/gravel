@@ -79,6 +79,7 @@ These are the v1 acceptance targets, on the NVFP4 quant:
 | Decode, code | **350 tok/s** |
 
 **Assumed conditions (correct these if you meant something else):**
+- **Memory overclock:** both cards run their memory at about 34 Gbps instead of the stock 28, deliberately (the owner's choice). The targets and every measurement in this repository assume it. At stock clocks, bandwidth-bound work would be about 18% slower.
 - **Hardware:** peer mode on this machine, on the best-performing card order and `--peer-alloc`, with the 250 W and 180 W stock power limits.
 - **Decode:** DFlash 2 on, one request at a time, default sampling (T=1.0, top-p 0.95, top-k 20), n-gram table on SSD.
 - **Prefill:** cold 64K-token prompt, one request.

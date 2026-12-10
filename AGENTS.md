@@ -100,4 +100,7 @@ gitignored.
   arrays). Use quotes or explicit names.
 - A mechanical rename can break Rust identifiers. Compile the tests after any `replace`.
 - Keep packs on an NVMe drive, never on a rotational disk.
+- The memory of both cards is overclocked on purpose, to about 34 Gbps (`nvidia-smi` shows about 17,000 MHz). Record the memory
+  clock under load with every benchmark, and compare only runs at the same clock. If a result is wrong once and can't be
+  reproduced, repeat it at stock memory clocks before looking for a kernel bug; changing clocks is the owner's to do.
 - `nvidia-smi` reports PCIe generation at idle (Gen 1). Read link speed under load before drawing conclusions.
