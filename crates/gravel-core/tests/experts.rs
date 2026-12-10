@@ -198,7 +198,7 @@ fn the_route_report_skips_the_spacing_between_layers() {
 /// Reads the table as the device has it and compares a sample of the slots it names with the store.
 fn check_device_slots((card, store, state): (&CardTier, &HostStore, &mut u64)) -> usize {
     let table = card.read_table().unwrap();
-    assert_eq!(table, card.residency().table());
+    assert_eq!(table, card.published());
     let named: Vec<ExpertId> = ExpertId::all()
         .filter(|id| table[id.index()] != NOT_RESIDENT)
         .collect();

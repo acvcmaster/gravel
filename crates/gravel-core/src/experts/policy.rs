@@ -121,6 +121,27 @@ impl Heat {
         Self { state, clock: 1.0 }
     }
 
+    /// Gives every expert of an initial placement a score far below one use, higher for the more wanted. Until
+    /// they are used, the least wanted are then evicted first, and any expert that was used beats them.
+    #[must_use]
+    pub fn with_order(mut self, order: &[ExpertId]) -> Self {
+        #[allow(clippy::cast_precision_loss, reason = "there are 10,240 experts")]
+        let step = 1e-3 / order.len().max(1) as f64;
+        let mut score = 1e-3;
+        for id in order {
+            match &mut self.state {
+                State::Lru(last) => last[id.index()] = score,
+                State::Decayed(decay) | State::Mixed([decay, _], _) => {
+                    decay.counts[id.index()] = score;
+                }
+            }
+
+            score -= step;
+        }
+
+        self
+    }
+
     /// Lets a window of `rows` rows pass. Call it before counting that window's uses.
     pub fn advance(&mut self, rows: usize) {
         #[allow(
@@ -194,6 +215,18 @@ mod tests {
             }
 
             assert!((heat.score(id(1)) - 0.5).abs() < 1e-12);
+        }
+
+        #[test]
+        fn an_order_ranks_unused_experts_below_any_used_one() {
+            for policy in [Policy::Lru, Policy::DEFAULT] {
+                let mut heat = Heat::new(policy).with_order(&[id(5), id(3)]);
+                heat.advance(8);
+                heat.touch(id(9));
+                assert!(heat.score(id(9)) > heat.score(id(5)));
+                assert!(heat.score(id(5)) > heat.score(id(3)));
+                assert!(heat.score(id(3)) > heat.score(id(4)));
+            }
         }
 
         #[test]

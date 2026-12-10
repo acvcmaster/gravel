@@ -3,7 +3,7 @@
 //! - [`store`]: all 10,240 experts in pinned RAM, laid out as VRAM slots.
 //! - [`residency`]: which expert sits in which slot of one card, and the table the device reads.
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
-//! - [`card`]: one card's slots, its swaps on their own stream, and its table upload.
+//! - [`card`]: one card's slots, its swaps on their own thread and stream, and its table upload.
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
 //! - [`counters`]: what happened, for the metrics.
 //!
@@ -20,6 +20,7 @@ pub mod policy;
 pub mod residency;
 pub mod service;
 pub mod store;
+mod swapper;
 
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS};
 
