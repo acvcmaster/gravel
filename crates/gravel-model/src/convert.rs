@@ -757,17 +757,27 @@ fn describe((dtype, shape): (Dtype, &[usize])) -> String {
     format!("{} {shape:?}", dtype.name())
 }
 
-/// Reads a small `I64` tensor if the header says it has the expected dtype and length.
-fn read_i64s(index: &SafetensorsIndex, (name, len): (&str, usize)) -> Option<Vec<u64>> {
+/// Reads a small tensor if the header says it has the expected dtype and length in bytes.
+///
+/// A wrong dtype or size returns `None` because `check_tensors` reports it; a failed read is a
+/// problem of its own, so values that could not be read never pass as valid.
+fn read_small(
+    index: &SafetensorsIndex,
+    (name, dtype, byte_len, problems): (&str, Dtype, usize, &mut Vec<String>),
+) -> Option<Vec<u8>> {
     let info = index.tensor(name)?;
-    if info.dtype != Dtype::I64 || info.shape != [len] {
+    if info.dtype != dtype || info.byte_len != byte_len {
         return None;
     }
 
-    let mut bytes = vec![0u8; info.byte_len];
-    index.read((name, &mut bytes)).ok()?;
-    let (words, _) = bytes.as_chunks::<8>();
-    Some(words.iter().map(|word| u64::from_le_bytes(*word)).collect())
+    let mut bytes = vec![0u8; byte_len];
+    match index.read((name, &mut bytes)) {
+        Ok(()) => Some(bytes),
+        Err(error) => {
+            problems.push(format!("{name}: expected readable values, found {error}"));
+            None
+        }
+    }
 }
 
 /// Checks the values of the n-gram hash buffers and scale against the model's constants.
@@ -787,10 +797,12 @@ fn check_ngram_values(index: &SafetensorsIndex, problems: &mut Vec<String>) {
         (vocab_sizes.name, NGRAM_HEAD_SIZES.to_vec()),
     ];
     for (name, expected) in checks {
-        // A wrong dtype or shape is already reported by `check_tensors`.
-        let Some(actual) = read_i64s(index, (&name, expected.len())) else {
+        let byte_len = expected.len() * Dtype::I64.size();
+        let Some(bytes) = read_small(index, (&name, Dtype::I64, byte_len, &mut *problems)) else {
             continue;
         };
+        let (words, _) = bytes.as_chunks::<8>();
+        let actual: Vec<u64> = words.iter().map(|word| u64::from_le_bytes(*word)).collect();
         if actual != expected {
             problems.push(format!(
                 "{name}: expected values {expected:?}, found {actual:?}"
@@ -799,12 +811,10 @@ fn check_ngram_values(index: &SafetensorsIndex, problems: &mut Vec<String>) {
     }
 
     let name = ngram_scale_name();
-    let is_f32 = index
-        .tensor(&name)
-        .is_some_and(|info| info.dtype == Dtype::F32 && info.byte_len == 4);
-    let mut scale = [0u8; 4];
-    if is_f32 && index.read((&name, &mut scale)).is_ok() {
-        let value = f32::from_le_bytes(scale);
+    if let Some(bytes) = read_small(index, (&name, Dtype::F32, 4, &mut *problems)) {
+        let value = bytes
+            .first_chunk::<4>()
+            .map_or(f32::NAN, |word| f32::from_le_bytes(*word));
         if !value.is_finite() || value <= 0.0 {
             problems.push(format!(
                 "{name}: expected a finite positive scale, found {value}"
@@ -1659,6 +1669,19 @@ mod tests {
                 .unwrap();
             tensor.3[8] ^= 1;
             fixture.assert_refused("ngram_heads_offsets: expected values");
+        }
+
+        #[test]
+        fn refuses_a_zero_ngram_scale() {
+            let mut fixture = Fixture::new("refuse-scale");
+            let name = ngram_scale_name();
+            let tensor = fixture
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.0 == name)
+                .unwrap();
+            tensor.3 = 0f32.to_le_bytes().to_vec();
+            fixture.assert_refused("expected a finite positive scale, found 0");
         }
 
         #[test]

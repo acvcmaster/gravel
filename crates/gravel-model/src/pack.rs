@@ -559,7 +559,9 @@ pub struct PackWriter {
     directory: Vec<DirectoryEntry>,
     /// The section being written.
     open: Option<OpenSection>,
-    /// Bytes owed to the tensor being written, if one is open.
+    /// Whether writes belong to a named tensor, and so are bounded by `tensor_remaining`.
+    in_tensor: bool,
+    /// Bytes owed to the tensor being written.
     tensor_remaining: u64,
 }
 
@@ -579,6 +581,7 @@ impl PackWriter {
             sections: Vec::new(),
             directory: Vec::new(),
             open: None,
+            in_tensor: false,
             tensor_remaining: 0,
         })
     }
@@ -631,6 +634,7 @@ impl PackWriter {
             return Err(pack_error(&self.path, reason));
         }
 
+        self.in_tensor = false;
         let padding = page_padding(self.position);
         self.write(&[0; PAGE_USIZE][..padding])?;
         let Some(open) = &self.open else {
@@ -654,6 +658,7 @@ impl PackWriter {
             offset: self.position - open.start,
             length,
         });
+        self.in_tensor = true;
         self.tensor_remaining = length;
         Ok(())
     }
@@ -668,7 +673,7 @@ impl PackWriter {
             return Err(pack_error(&self.path, "write outside a section".to_owned()));
         };
         let length = bytes.len() as u64;
-        if open.kind != SectionKind::Experts && self.tensor_remaining > 0 {
+        if self.in_tensor {
             if length > self.tensor_remaining {
                 return Err(pack_error(
                     &self.path,
@@ -699,6 +704,7 @@ impl PackWriter {
         let Some(open) = self.open.take() else {
             return Err(pack_error(&self.path, "end outside a section".to_owned()));
         };
+        self.in_tensor = false;
         self.sections.push(Section {
             kind: open.kind,
             offset: open.start,
@@ -1651,6 +1657,27 @@ mod tests {
             assert!(
                 writer
                     .write(&[0; 2])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overruns")
+            );
+        }
+
+        #[test]
+        fn refuses_bytes_after_a_complete_tensor() {
+            let dir = TestDir::new("writer-extra");
+            let spec = TensorSpec {
+                name: "t",
+                dtype: Dtype::U8,
+                shape: &[4],
+            };
+            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            writer.begin_section(SectionKind::Dense).unwrap();
+            writer.begin_tensor(spec).unwrap();
+            writer.write(&[0; 4]).unwrap();
+            assert!(
+                writer
+                    .write(&[0; 1])
                     .unwrap_err()
                     .to_string()
                     .contains("overruns")
