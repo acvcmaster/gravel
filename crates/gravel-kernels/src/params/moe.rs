@@ -18,4 +18,104 @@ param_structs! {
         /// The host's partial sums.
         partial: u64 => "const float *",
     }
+
+    /// One evaluation of a resident expert for one row.
+    struct MoeRun {
+        /// The window row.
+        row: u32 => "unsigned",
+        /// The expert's place among the row's experts in ascending order, 0 to 7.
+        rank: u32 => "unsigned",
+        /// The router's weight.
+        weight: f32 => "float",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Up to 8 runs of one resident expert: what one set of tiles computes.
+    struct MoeJob {
+        /// The expert's slot.
+        slot: u32 => "unsigned",
+        /// The first run.
+        first: u32 => "unsigned",
+        /// Runs, 1 to 8.
+        rows: u32 => "unsigned",
+        /// The expert within the layer, for debugging.
+        expert: u32 => "unsigned",
+    }
+
+    /// What the plan found.
+    struct MoePlan {
+        /// Jobs on this card.
+        jobs: u32 => "unsigned",
+        /// Evaluations posted to the host.
+        misses: u32 => "unsigned",
+    }
+
+    /// One layer's expert block. Every kernel of the block takes this struct.
+    struct MoeParams {
+        /// Block input, BF16 `[rows, 2048]`.
+        x: u64 => "const unsigned short *",
+        /// Block output, BF16 `[rows, 2048]`.
+        y: u64 => "unsigned short *",
+        /// Router weights, BF16 `[256, 2048]`, row-major.
+        router: u64 => "const unsigned short *",
+        /// Shared expert gate, tile-major BF16.
+        shared_gate_weights: u64 => "const unsigned char *",
+        /// Shared expert up, tile-major BF16.
+        shared_up_weights: u64 => "const unsigned char *",
+        /// Shared expert down, tile-major BF16.
+        shared_down_weights: u64 => "const unsigned char *",
+        /// Weights of the shared expert's switch, BF16 `[2048]`.
+        shared_switch: u64 => "const unsigned short *",
+        /// The expert slots.
+        slots: u64 => "const unsigned char *",
+        /// This layer's residency row, `[256]`.
+        residency: u64 => "const unsigned *",
+        /// The window number.
+        window: u64 => "const unsigned *",
+        /// Optional mapped host memory for the chosen experts, `u16 [rows, 8]`; 0 for none.
+        report: u64 => "unsigned short *",
+        /// Optional FP32 copy of this card's partial sum, `[rows, 2048]`; 0 for none.
+        partial: u64 => "float *",
+        /// Scratch: chosen experts in ascending order, `[rows, 8]`.
+        experts: u64 => "unsigned short *",
+        /// Scratch: their weights, `[rows, 8]`.
+        weights: u64 => "float *",
+        /// Scratch: bit `r` of a row is set if its expert of rank `r` runs on this card, `[rows]`.
+        resident: u64 => "unsigned *",
+        /// Scratch: what the plan found.
+        plan: u64 => "MoePlan *",
+        /// Scratch: jobs.
+        jobs: u64 => "MoeJob *",
+        /// Scratch: runs, grouped by expert, `[rows * 8]`.
+        runs: u64 => "MoeRun *",
+        /// Scratch: gated hidden values of each run, BF16 `[rows * 8, 512]`.
+        hidden: u64 => "unsigned short *",
+        /// Scratch: weighted expert outputs, FP32 `[rows, 8, 2048]`.
+        outputs: u64 => "float *",
+        /// Scratch: the shared expert's hidden values, BF16 `[rows, 512]`.
+        shared_hidden: u64 => "unsigned short *",
+        /// Scratch: the shared expert's output before its switch, FP32 `[rows, 2048]`.
+        shared_output: u64 => "float *",
+        /// The layer's miss mailbox.
+        mailbox: MailboxAddresses => "MailboxAddresses",
+        /// Longest wait for the host in nanoseconds.
+        timeout_ns: u64 => "unsigned long long",
+        /// Rows in the window.
+        rows: u32 => "unsigned",
+        /// The layer, for the host.
+        layer: u32 => "unsigned",
+        /// Slots in `slots`; a residency entry at or above this is a miss.
+        slot_count: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Rearranging one expert into a slot.
+    struct MoeTileParams {
+        /// The expert as in the pack: codes, scales and scalars, in device memory.
+        payload: u64 => "const unsigned char *",
+        /// The slot.
+        slot: u64 => "unsigned char *",
+    }
 }
