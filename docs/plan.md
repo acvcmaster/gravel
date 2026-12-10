@@ -1,0 +1,256 @@
+# Gravel: a Qwen4-35B-A3B inference engine for Blackwell
+
+## Context
+
+Build `gravel`, a from-scratch Rust inference engine for one model only: **Qwen4-35B-A3B** with the NVFP4 quant `RadixArk/Qwen4-35B-A3B-NVFP4`, on **Blackwell (sm_120)**. Supporting only one model and one architecture lets us drop the generality that makes Basalt complicated. Basalt is the reference for ideas, not code to fork.
+
+The repository starts empty. AGENTS.md comes first.
+
+### Decisions
+
+| Topic | Decision |
+|---|---|
+| Inference modes | Single GPU with expert offload, and peer mode, in v1. Full-fit single GPU is **deferred**. |
+| Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
+| Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
+| N-gram table | Always on SSD, in every mode |
+| Drafting | **DFlash 2** as primary, MTP as second option |
+| Other v1 features | Continuous batching, images, tool calling |
+| Later | Video (interfaces reserved), full-fit mode |
+| APIs | OpenAI, Anthropic, Prometheus `/metrics`, detailed console metrics |
+| `unsafe` | Forbidden except in `gravel-sys` and `gravel-cpu`, with a `// SAFETY:` comment on every block |
+| Licence | **MIT**. No personal name: the notice reads `Copyright (c) 2026 The Gravel Engine contributors`. |
+| Toolchain | Pinned to the latest stable, **Rust 1.100.1** |
+
+### Measured facts this plan relies on
+
+**Machine**
+
+| Item | Value |
+|---|---|
+| GPU 0 | RTX 5070, 12 GB, PCIe x16 |
+| GPU 1 | RTX 5060 Ti, 16 GB, **reads x4 of a possible x8** (idle reading, recheck under load) |
+| GPU peer-to-peer | **Not supported** (`topo -p2p` = NS), so peer traffic must go through host memory |
+| BAR1 | 16 GiB on both cards |
+| CPU | i9-12900KS with AVX2 and AVX-VNNI, **no AVX-512** |
+| RAM | 31 GB |
+| Storage | NVMe. A rotational disk must be refused for the n-gram table |
+| Toolchain | CUDA 13.5, nvcc |
+
+**Checkpoint** (from the safetensors headers; 46.86 GB total)
+
+| Component | Size | Format |
+|---|---|---|
+| Routed experts (10,240) | 16.875 GiB, 1.6875 MiB each | NVFP4 codes + E4M3 scales + F32 `input_scale` |
+| GDN | 1.884 GiB | BF16 |
+| Embeddings / output head | 0.947 GiB each | BF16 |
+| Hyper-connections | 0.639 GiB | BF16 |
+| QSA | 0.532 GiB | BF16 |
+| Shared expert, router, PLE (non-table) | 0.313 GiB | BF16 |
+| **Dense total** | **about 4.62 GiB** | |
+| MTP | 1.599 GiB | BF16 |
+| Vision | 0.832 GiB | BF16 |
+| N-gram table | about 20.5 GB (160,003,584 rows × 128 values) | FP8, one F32 scale |
+| DFlash 2 (separate repo) | 0.74 GiB | BF16 |
+
+Each token reads 16 n-gram rows of 128 bytes.
+
+### Estimated capacity
+
+These are calculated, not measured. They reserve about 1 GiB for KV and scratch at small contexts.
+
+| Configuration | Experts in VRAM |
+|---|---|
+| Offload, 5060 Ti alone | about 6,000 (59%); the other 4,240 or so use about 7 GiB of pinned RAM |
+| Offload, 5070 alone | about 3,400 (33%) |
+| Peer, either card order, default allocation | all 10,240, so RAM spillover only happens here if `--peer-alloc` asks for it |
+
+## Performance targets
+
+These are the v1 acceptance targets, on the NVFP4 quant:
+
+| Workload | Target |
+|---|---|
+| Prefill | **16,500 tok/s** |
+| Decode, prose | **268 tok/s** |
+| Decode, structured output | **630 tok/s** |
+| Decode, code | **350 tok/s** |
+
+**Assumed conditions (correct these if you meant something else):**
+- **Hardware:** peer mode on this machine, on the best-performing card order and `--peer-alloc`, with the 250 W and 180 W stock power limits.
+- **Decode:** DFlash 2 on, one request at a time, default sampling (T=1.0, top-p 0.95, top-k 20), n-gram table on SSD.
+- **Prefill:** cold 64K-token prompt, one request.
+- **Result:** median of A-B-B-A runs from a fixed prompt set that we check into the repo. The code workload is new, since Basalt's suite has conversation, structured and prose but no code test.
+
+**How far these are from existing numbers.** Basalt community runs on one 5060 Ti (mixed versions, some overclocked) reached:
+
+| Workload | Basalt, one 5060 Ti | Our target |
+|---|---|---|
+| Prefill, 64K | 3,984–10,542 | 16,500 |
+| Prose | 113–174 | 268 |
+| Structured | 308–461 | 630 |
+| Code | not measured | 350 |
+
+Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s prefill and lower decode than one card. Published Basalt speeds also mostly read the n-gram table from RAM, while we always use SSD. So these targets require real gains over the current state of the art on similar cards, and nothing here shows yet that they are reachable.
+
+**Tracking:** `gravel bench` prints each workload against its target from M3 onward. If projections at M3/M4 show a target is out of reach, I'll report that with the measured bottleneck rather than wait until M8. Int8 dense rows (non-expert weights only) are the first lever to try, along with KV format and the window policy.
+
+## Peer allocation
+
+`--peer-alloc MAIN,PEER` (also in the config file) sets the percentage of the 10,240 routed experts held by each card, for example `--peer-alloc 35,65`.
+
+- **Placement:** the hottest experts go to the main card, the next hottest to the peer, and any remainder to RAM. So `30,50` puts the remaining 20% in RAM.
+- **Fixed counts:** adaptive swaps change which experts sit on each card, never how many.
+- **Validation:** totals over 100, or a share that doesn't fit its card after dense weights, KV and scratch, are refused at start with the numbers. Nothing is adjusted silently.
+- **Default when unset:** the main card fills first, then the peer, then RAM.
+- **Visibility:** the start line prints the percentage, count and GiB per tier, and `/metrics` exposes the same as gauges.
+- **Reduced testing need:** this flag replaces any test-only cap, because RAM spillover can be exercised directly.
+- **Benchmarks:** `gravel bench` can sweep allocations to find the best split for a given card order.
+
+## Architecture
+
+```
+crates/
+  gravel-sys        CUDA driver API, NVML, mmap, pinning, O_DIRECT/io_uring (unsafe allowed)
+  gravel-cpu        AVX2/VNNI NVFP4 kernels, worker pool (unsafe allowed)
+  gravel-kernels    build.rs runs nvcc on kernels/*.cu and embeds the binaries
+  gravel-model      constants, .gravel pack format, converter, CPU reference model
+  gravel-tokenizer  tiktoken BPE, Qwen4 chat protocol, think/tool-call parsing
+  gravel-core       sessions, decode and prompt pipelines, tiers, drafters, sampling, slots
+  gravel-metrics    lock-free counters and histograms, console and Prometheus output
+  gravel-server     HTTP/1.1, OpenAI, Anthropic, /metrics
+  gravel            binary: convert, serve, bench, doctor
+kernels/            CUDA C++ with inline PTX
+tests/golden/       reference vectors
+```
+
+- **Kernels are not Rust.** PTX tensor-core instructions need `asm!` on nvptx, which is nightly-only and conflicts with a pinned stable toolchain. So kernels are CUDA C++ compiled by nvcc for `sm_120a`, loaded through the driver API. The host engine is all Rust. `#[repr(C)]` parameter structs generate the kernel header, and a test catches any drift.
+- **One compile-time shape.** Dimensions are constants (40 layers, H=2048, 256 experts, top 8), with no generic paths to dispatch through.
+- **HTTP is synchronous**, thread per connection, using `httparse`. This gives exact control over SSE flushing and client-disconnect detection, without an async runtime.
+- **`.gravel` pack**, built by `gravel convert`: one file containing the 124,267 source tensors in page-aligned sections with checksums, and the n-gram table merged from 128 shards into one array. Expert codes and scales are preserved byte for byte.
+
+## Basalt ideas: what we adopt and where we aim to improve
+
+| Area | Adopt | Improve (evidence) |
+|---|---|---|
+| Kernel structure | Captured graphs, dependent launches, device-side routing | Single-shape kernels instead of an 86 KB multi-shape MoE tail. Basalt's own comments there have gone stale. |
+| Expert math | Decode: E2M1 decoded in registers with FP16 activations. Long prompts: native FP4 tensor core (`mxf4nvf4`) | Measure the crossover on our hardware instead of copying the 1,024-token threshold, which Basalt doesn't explain |
+| Dense weights | | Start with the checkpoint's BF16 weights. Add int8 rows (Basalt's approach) only if measured speed justifies the precision cost. |
+| N-gram table | `O_DIRECT`, issuing reads as soon as the token is known, a set-associative row cache | Keep the checkpoint's FP8 rows rather than IQ4_NL, with no second rounding. Benchmark `pread` against io_uring and keep the winner. |
+| Tiers | Ranked placement, decayed heat, async swaps | Explicit pinned-memory accounting that reports or refuses at start (Basalt #2166: pinned tier varied from 8.5 to 24.5 GiB on identical flags). Tune swap constants by measurement, since Basalt's own defaults conflict between code and docs. |
+| Peer mode | Mapped ring buffers with doorbells, deadlines, overflow to CPU | **Main performance goal.** Community runs put Basalt peer on 2×5060 Ti at 180 tok/s against 228–339 for one card, on mixed versions. Batch per window to reduce round trips. |
+| GDN state | Keep committed state untouched during speculation; replay accepted tokens on commit | Same design, with layout tailored to this model's fixed shape |
+| Batching | Slots, admission by memory, preemption by moving cells to RAM | Per-slot RNG isolation tests (Basalt #2155: wrong tokens with temperature above 0 in batches). No assumptions about SM count (Basalt #2174: pruning collapses below 64 blocks, and the 5060 Ti has 36 SMs). |
+
+We write our own code. Several Basalt kernels derive from Apache-2.0 projects (Infernix, NInfer). If anything is ever adapted, its notice goes in `notices/`.
+
+## Drafting
+
+- **DFlash 2:** 5 causal layers with a sliding window of 2,048 tokens, fed by target layers 19, 23, 27, 31 and 35. It proposes 7 tokens per pass. RadixArk reports a pooled acceptance length of 4.35 at T=1 and 4.66 greedy.
+- **MTP:** one QSA layer using the 8192-wide hidden state before the mixer. Selectable as an alternative.
+- **Window sizing:** DFlash 2 has **no confidence head**, which I checked in its tensor list. So we take DSpark's scheduling idea and feed it from data: an online table of acceptance by proposal position and selector margin, combined with measured round time per window size, picks the window (1–8 tokens) with the highest expected tokens per millisecond.
+- **Correctness:** greedy output must be bitwise identical with drafting on or off. Sampled output must keep the model's distribution, checked statistically.
+- **DSpark later:** no public Qwen4 DSpark checkpoint exists today. The `Drafter` interface leaves room for one.
+
+## Metrics
+
+**Console:** a placement summary at start, a line per request, and a periodic summary covering:
+- tok/s (decode and prompt), time to first token
+- acceptance rate and average accepted tokens per window
+- tier hit rates, swaps, n-gram latency and cache hits
+- slot usage, GPU power, clock and memory
+
+**`GET /metrics`** (Prometheus text format, `gravel_*` names, bounded label sets):
+
+| Group | Metrics |
+|---|---|
+| Requests | Counts by API and outcome, tokens, queue time, TTFT, inter-token latency |
+| Pipeline | Prompt and decode throughput, window duration by size, per-stage histograms |
+| Drafting | Proposed and accepted tokens, by position, by drafter |
+| Experts | Hits by tier (main, peer, RAM), swaps, bytes moved, deadline misses, peer round-trip time |
+| N-gram | Read latency, IOPS, queue depth, cache hit rate |
+| Memory | VRAM by purpose, pinned RAM, KV cells, prefix-cache hits |
+| GPU (NVML) | Utilization, power, clocks, temperature, PCIe throughput |
+
+Always-on counters must cost under 1%, measured with metrics on and off. Per-layer GPU timing changes the timing it measures, so it runs only under `--profile`.
+
+## Milestones
+
+Each one has a gate that must pass before the next begins.
+
+| # | Work | Gate |
+|---|---|---|
+| **M0** | AGENTS.md, CLAUDE.md, LICENSE, `git init`, install rustup, workspace lints, download checkpoints | Empty workspace passes `build`, `test`, `clippy -D warnings`, `fmt --check` |
+| **M1** | Pack converter and scalar CPU reference model from the forward-pass spec | Matches golden logits from HF transformers on a tiny random-weight model; real-checkpoint comparison below |
+| **M2** | `gravel-sys`, kernel build, `gravel-metrics`, FP4 and E2M1 primitives | Each kernel matches the CPU reference on both cards; microbenchmarks recorded |
+| **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps | Top-1 and KLD against the reference; tok/s compared with Basalt on this machine in A-B-B-A runs |
+| **M4** | Fast prompt path, FP4 crossover measurement, checkpoints and prefix reuse | Prefix-reuse output is bitwise equal to a cold run; prompt speed recorded |
+| **M5** | Tokenizer, chat protocol, OpenAI and Anthropic endpoints with streaming and tools, `/metrics`, console | Official OpenAI and Anthropic SDKs work end to end, including tool calls and client disconnect |
+| **M6** | DFlash 2 (first read its exact forward pass in SGLang), MTP, window policy | Greedy output bitwise identical with drafting on or off; distribution test passes; acceptance near RadixArk's figures on comparable prompts |
+| **M7** | Continuous batching | Greedy batch output equals solo output when placement is frozen; temperature above 0 clean across slots; load test up to the slot limit |
+| **M8** | Peer mode, in both card orders, `--peer-alloc`, RAM spillover, allocation sweep | Each peer expert's rows match the main card's bitwise; greedy output identical with placement frozen; compared with offload mode on the same main card; **all four performance targets measured and reported** |
+| **M9** | Images: vision tower and preprocessor, loaded on demand | Golden embeddings match; OpenAI and Anthropic image requests work |
+
+If peer mode doesn't beat offload mode, we report that plainly and don't make it the default.
+
+## AGENTS.md
+
+**Translated to English and kept:**
+- Permissive-only third-party rule, with notices in `notices/`
+- No secrets in commits; never print tokens
+- No push, publish or deploy without an explicit request; commit only when asked
+- Rust edition 2024, pinned toolchain, clippy `pedantic` plus `unwrap_used`, `expect_used`, `print_stdout`, `missing_docs_in_private_items`
+- `too-many-arguments-threshold = 2` with `self` counted, using tuples or parameter structs
+- Doc comments on every item, including private ones
+- No `else if`, early returns, iterators over manual loops, blank line after a block
+- `anyhow` only in the command layer, `thiserror` elsewhere
+- stdout through `writeln!`, logs through `tracing` on stderr
+- Unit tests at the end of each file, one `mod` per function tested; tests never use the network
+- Conventional Commits in English, title line only, no `Co-Authored-By` trailer
+- The "verify before saying you're done" section, rewritten with this project's commands
+- Still-relevant pitfalls: moved-repo fixture paths, zsh quirks, compiling tests after mechanical renames
+
+**Changed:**
+- All documentation and conversation in English
+- The MIT licence and the contributors notice above
+- `unsafe` exception for the two named crates
+
+**Removed:** everything that only concerns other projects.
+
+**Added, short and specific:**
+- Target model and architecture only
+- Kernel parameter-struct rule, since C++ kernels sit outside Clippy
+- Performance claims need A-B-B-A evidence, and odd numbers get flagged
+- `.gravel` format changes bump its version
+- Gitignored locations for checkpoints
+
+`CLAUDE.md` will contain exactly `@AGENTS.md`.
+
+## Verification
+
+```sh
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+gravel doctor                                    # cards, driver, kernels, pack checksums, SSD, memory
+gravel bench --mode offload --gpu 1              # also on GPU 0
+gravel bench --mode peer --gpu 0,1 --peer-alloc 35,65   # also 1,0 and other splits; prints results against targets
+gravel serve --mode offload --gpu 1 --pack models/qwen4-35b-a3b.gravel
+curl -s 127.0.0.1:8080/metrics
+```
+
+**Correctness comes from three references:**
+1. HF transformers golden logits on a tiny random model, which is quick and runs in the test suite.
+2. The Rust CPU reference on the real NVFP4 weights.
+3. HF transformers on the real BF16 weights for a short prompt, used for KLD. Whether this fits in 31 GB of RAM via lazy loading is unproven, and Basalt's published KLD figures are the fallback for comparison.
+
+Benchmarks record the commit, power limit, clocks, context size and prompts, and report run-to-run spread.
+
+## Known risks
+
+- **Bandwidth for peer mode:** routing about half of the experts to the peer could mean about 2.5 MB per token across PCIe (my estimate), or about 320 µs at x4. That is significant against a budget of about 3 ms per token, and it's why M8 batches per window and may not beat offload.
+- **Dense BF16 speed:** keeping the checkpoint's BF16 dense weights may be slower than Basalt's int8 rows. M3 will show the difference.
+- **Basalt comparisons aren't like for like:** its pack uses different dense and n-gram formats, so speed and KLD have to be compared together.
+- **Not yet read:** DFlash 2's exact forward pass (M6), and the vision preprocessing details (M9). The text-decoder spec is from transformers source, but its multi-token GDN form is only inferred to match single-step GDN mathematically, not bitwise.
+- **Scale:** this is a large build, and M3 is the point where real feasibility and speed become known.
