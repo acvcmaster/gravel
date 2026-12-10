@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, reason = "a measurement tool fails by panicking")]
 
-use gravel_model::reference::{Nvfp4Weights, ReferenceModel, Shape, State, Variation};
+use gravel_model::reference::{Nvfp4Weights, ReferenceModel, Shape, State, Trace, Variation};
 use gravel_model::safetensors::SafetensorsIndex;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -306,7 +306,113 @@ fn base(run: &Run) {
     let _ = std::fs::remove_file(session.saved);
 }
 
-/// A varied run: compares each token's logits with the unchanged run's.
+/// The bytes of one token's streams after every layer, in BF16.
+fn streams_bytes(model: &ReferenceModel) -> usize {
+    model.shape().layers() * model.shape().stream_width() * 2
+}
+
+/// The unchanged run again, storing the streams after every layer as BF16 `[tokens, layers, width]`.
+fn streams(run: &Run) {
+    let stem = format!("{}-streams", run.base());
+    let Some((part, path)) = run.pending(&format!("{stem}.bf16")) else {
+        return;
+    };
+    let mut session = Session::open((run, &stem, Variation::default()));
+    session.state.enable_trace();
+    let start = session.state.position();
+    let mut output = continue_file((&part, (start * streams_bytes(&session.model)) as u64));
+    for token in run.tokens.iter().skip(start) {
+        session.stop_if_late();
+        session.model.step((&mut session.state, *token)).unwrap();
+        let layers = &session.state.trace().unwrap().layer_outputs;
+        let bytes: Vec<u8> = layers
+            .iter()
+            .flatten()
+            .flat_map(|value| {
+                assert!(
+                    value.to_bits().trailing_zeros() >= 16,
+                    "streams are not BF16"
+                );
+                let [_, _, low, high] = value.to_le_bytes();
+                [low, high]
+            })
+            .collect();
+        output.write_all(&bytes).unwrap();
+    }
+
+    std::fs::rename(part, path).unwrap();
+    let _ = std::fs::remove_file(session.saved);
+}
+
+/// What [`streams`] and [`base`] stored about the unchanged run's layers.
+struct Layers {
+    /// The stored streams.
+    streams: File,
+    /// Each token's expert set per layer, in ascending order.
+    experts: Vec<Vec<Vec<u64>>>,
+}
+
+impl Layers {
+    /// Opens the stored layers at a position, or returns `None` if [`streams`] has not run.
+    fn open((run, position, model): (&Run, usize, &ReferenceModel)) -> Option<Self> {
+        let path = run.output.join(format!("{}-streams.bf16", run.base()));
+        let mut streams = File::open(path).ok()?;
+        streams
+            .seek(SeekFrom::Start((position * streams_bytes(model)) as u64))
+            .unwrap();
+        let routing = run.output.join(format!("{}.routing.jsonl", run.base()));
+        let experts = std::fs::read_to_string(routing)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let layers: Vec<Vec<(u64, f32)>> =
+                    serde_json::from_value(row["routing"].clone()).unwrap();
+                layers
+                    .iter()
+                    .map(|layer| layer.iter().map(|(expert, _)| *expert).collect())
+                    .collect()
+            })
+            .collect();
+        Some(Self { streams, experts })
+    }
+
+    /// For each layer, `|varied - reference| / |reference|` over all stream values, and whether the
+    /// layer chose another expert set.
+    fn compare(&mut self, (position, trace): (usize, &Trace)) -> (Vec<f64>, Vec<bool>) {
+        let drift = trace
+            .layer_outputs
+            .iter()
+            .map(|varied| {
+                let mut bytes = vec![0; varied.len() * 2];
+                self.streams.read_exact(&mut bytes).unwrap();
+                let (mut difference, mut norm) = (0.0, 0.0);
+                for (pair, value) in bytes.as_chunks::<2>().0.iter().zip(varied) {
+                    let reference = f64::from(f32::from_le_bytes([0, 0, pair[0], pair[1]]));
+                    difference += (f64::from(*value) - reference).powi(2);
+                    norm += reference.powi(2);
+                }
+
+                (difference / norm).sqrt()
+            })
+            .collect();
+        let changed = trace
+            .routing
+            .iter()
+            .zip(&self.experts[position])
+            .map(|(varied, reference)| {
+                !varied
+                    .iter()
+                    .map(|(expert, _)| *expert as u64)
+                    .eq(reference.iter().copied())
+            })
+            .collect();
+        (drift, changed)
+    }
+}
+
+/// A varied run: compares each token's logits with the unchanged run's, and its layers too if
+/// [`streams`] has stored them.
 fn vary((run, name, seed): (&Run, &str, u64)) {
     let stem = format!("{name}-{seed}-{}-{}", run.text, run.tokens.len());
     let Some((part, path)) = run.pending(&format!("{stem}.jsonl")) else {
@@ -320,6 +426,11 @@ fn vary((run, name, seed): (&Run, &str, u64)) {
         .seek(SeekFrom::Start((start * bytes.len()) as u64))
         .unwrap();
     let mut output = continue_file((&part, length_of_lines((&part, start))));
+    let mut layers = Layers::open((run, start, &session.model));
+    if layers.is_some() {
+        session.state.enable_trace();
+    }
+
     for (position, token) in run.tokens.iter().enumerate().skip(start) {
         session.stop_if_late();
         let varied = session.model.step((&mut session.state, *token)).unwrap();
@@ -330,7 +441,14 @@ fn vary((run, name, seed): (&Run, &str, u64)) {
             .iter()
             .map(|pair| f32::from_le_bytes([0, 0, pair[0], pair[1]]))
             .collect();
-        writeln!(output, "{}", compare((position, &reference, &varied))).unwrap();
+        let mut line = compare((position, &reference, &varied));
+        if let Some(layers) = &mut layers {
+            let (drift, changed) = layers.compare((position, session.state.trace().unwrap()));
+            line["drift"] = serde_json::json!(drift);
+            line["experts_changed"] = serde_json::json!(changed);
+        }
+
+        writeln!(output, "{line}").unwrap();
     }
 
     std::fs::rename(part, path).unwrap();
@@ -355,7 +473,8 @@ fn compare((position, reference, varied): (usize, &[f32], &[f32])) -> serde_json
 
 /// `verify [STEPS]` compares with the stored real logits.
 ///
-/// `base TEXT TOKENS OUTPUT_DIR` runs the unchanged reference, and
+/// `base TEXT TOKENS OUTPUT_DIR` runs the unchanged reference, `streams TEXT TOKENS OUTPUT_DIR` runs it
+/// again to store the streams after each layer, and
 /// `vary TEXT TOKENS OUTPUT_DIR VARIATION SEED` compares a variation with it. `VARIATION` is `ties`,
 /// `dots`, `order`, `partials`, `all` of them, `rounding` (all but `ties`, which kernels must not
 /// change) or `none`. Finished results are skipped. A run that takes more
@@ -366,11 +485,12 @@ fn main() {
     match arguments.first().map(String::as_str) {
         Some("verify") => verify(arguments.get(1).map_or(usize::MAX, |n| n.parse().unwrap())),
         Some("base") => base(&Run::parse(&arguments[1..])),
+        Some("streams") => streams(&Run::parse(&arguments[1..])),
         Some("vary") => vary((
             &Run::parse(&arguments[1..]),
             &arguments[4],
             arguments[5].parse().unwrap(),
         )),
-        _ => panic!("the first argument must be verify, base or vary"),
+        _ => panic!("the first argument must be verify, base, streams or vary"),
     }
 }

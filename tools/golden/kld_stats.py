@@ -42,6 +42,24 @@ def interval(values: numpy.ndarray, statistic) -> tuple[float, float]:
     return float(numpy.quantile(draws, 0.025)), float(numpy.quantile(draws, 0.975))
 
 
+def print_drift(runs, count: int) -> None:
+    """Prints each layer's relative stream error and expert-set changes over the first tokens."""
+    for (name, text), seeds in sorted(runs.items(), key=lambda item: (item[0][1], item[0][0])):
+        if "drift" not in seeds[0][0]:
+            continue
+
+        drift = numpy.array([[row["drift"] for row in rows[:count]] for rows in seeds])
+        changed = numpy.array([[row["experts_changed"] for row in rows[:count]] for rows in seeds])
+        drift, changed = (values.reshape(-1, values.shape[-1]) for values in (drift, changed))
+        print(f"\n{text}, {name}: first {count} tokens, {len(seeds)} seeds, {len(drift)} token steps")
+        print("| Layer | Median drift | p90 | Max | Steps with another expert set |")
+        print("|---|---|---|---|---|")
+        for layer in range(drift.shape[1]):
+            values = drift[:, layer]
+            print(f"| {layer} | {numpy.median(values):.2e} | {numpy.quantile(values, 0.9):.2e} |"
+                  f" {values.max():.2e} | {int(changed[:, layer].sum())} ({changed[:, layer].mean():.1%}) |")
+
+
 def main() -> None:
     runs = load(pathlib.Path(sys.argv[1]), int(sys.argv[2]))
     array = lambda seeds, field: numpy.array([[row[field] for row in rows] for rows in seeds], float)
@@ -86,6 +104,9 @@ def main() -> None:
         correlation = numpy.corrcoef(ranks, numpy.arange(len(ranks)))[0, 1] if mean.any() else float("nan")
         cells = [f"{part.mean():.2e}" for part in numpy.array_split(kld, parts, axis=1)]
         print(f"| {text} | {name} | " + " | ".join(cells) + f" | {correlation:+.2f} |")
+
+    for count in sorted({min(16, int(sys.argv[2])), int(sys.argv[2])}):
+        print_drift(runs, count)
 
 
 if __name__ == "__main__":
