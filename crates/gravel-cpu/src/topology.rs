@@ -107,7 +107,9 @@ impl Topology {
     pub fn engine(&self) -> EngineCpus {
         EngineCpus {
             pool: self.performance.clone(),
-            // The second thread of the last pool cores, as far from the window thread as possible.
+            // The second thread of the last pool cores. Measured with swaps running, it makes no difference to
+            // the window time whether they share a core with the window thread or with a worker, and a core of
+            // their own is worse, because the pool loses it.
             swap: self.siblings.iter().rev().copied().collect(),
             background: [self.reserved.clone(), self.efficiency.clone()].concat(),
         }
