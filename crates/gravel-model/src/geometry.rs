@@ -34,3 +34,44 @@ pub const NGRAM_ROW_VALUES: usize = 128;
 pub const NGRAM_ROWS: usize = 160_003_584;
 /// Native maximum context in tokens.
 pub const MAX_CONTEXT: usize = 1_048_576;
+/// Shards the checkpoint splits the n-gram table into (`split_ngram_parts`).
+pub const NGRAM_SHARDS: usize = 128;
+/// Rows in each n-gram shard.
+pub const NGRAM_SHARD_ROWS: usize = NGRAM_ROWS / NGRAM_SHARDS;
+/// The n-gram hash multipliers, for the current token and the tokens one and two back.
+pub const NGRAM_MULTIPLIERS: [u64; 3] = [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071];
+/// The prime size of each n-gram head.
+pub const NGRAM_HEAD_SIZES: [u64; NGRAM_HEADS] = [
+    10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169, 10_000_189,
+    10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271, 10_000_303, 10_000_339,
+];
+/// Rank of the hyper-connection gates.
+pub const HC_RANK: usize = 256;
+/// A layer is QSA when `(index + 1)` is a multiple of this; all others are GDN.
+pub const QSA_INTERVAL: usize = 4;
+/// Kernel size of the GDN and PLE causal convolutions.
+pub const CONV_KERNEL: usize = 4;
+/// GDN key heads.
+pub const GDN_KEY_HEADS: usize = 16;
+/// GDN value heads.
+pub const GDN_VALUE_HEADS: usize = 32;
+/// Width of one GDN head, and of one n-gram head.
+pub const GDN_HEAD_DIM: usize = 128;
+/// QSA query heads.
+pub const QSA_QUERY_HEADS: usize = 16;
+/// QSA key and value heads.
+pub const QSA_KV_HEADS: usize = 2;
+/// Width of one QSA head.
+pub const QSA_HEAD_DIM: usize = 256;
+/// Query heads of the QSA indexer.
+pub const INDEXER_QUERY_HEADS: usize = 4;
+/// Key heads of the QSA indexer.
+pub const INDEXER_KEY_HEADS: usize = 1;
+/// Width of one QSA indexer head.
+pub const INDEXER_HEAD_DIM: usize = 128;
+
+const _: () = {
+    assert!(NGRAM_SHARD_ROWS * NGRAM_SHARDS == NGRAM_ROWS);
+    assert!(GDN_LAYERS + QSA_LAYERS == LAYERS);
+    assert!(LAYERS / QSA_INTERVAL == QSA_LAYERS);
+};
