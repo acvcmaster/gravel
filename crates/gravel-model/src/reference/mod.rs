@@ -29,6 +29,7 @@ mod moe;
 mod ngram;
 mod ple;
 mod shape;
+mod variation;
 mod weights;
 
 #[cfg(test)]
@@ -45,4 +46,5 @@ pub use moe::{Moe, Routing};
 pub use ngram::NgramHash;
 pub use ple::{Ple, PleState};
 pub use shape::Shape;
+pub use variation::Variation;
 pub use weights::{ExpertWeights, Matrix, Nvfp4Weights, PlainWeights, Tensor, Weights};
