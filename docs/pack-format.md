@@ -143,8 +143,13 @@ It detects corruption, not tampering. A pack is as trustworthy as the disk it si
 | `convert::validate`, and `convert` before creating any file | Every expected tensor by name, dtype and shape, with none extra; total n-gram rows; values of the n-gram multipliers, head sizes, head offsets and scale; both `config.json` files against the constants; presence of every opaque file |
 | `Pack::open` | Magic, version, header checksum, validation record, one of each section, alignment and order, file size, expert and n-gram section sizes, directory checksum and every directory entry |
 | `Pack::verify` | Every section's checksum. This reads the whole file |
+| `Pack::scan_values`, `convert::scan_checkpoint`, and `convert` while copying | Every expert block scale, expert scalar and n-gram value, as described under [Value rules](#value-rules). This reads about 23 GB |
 
-`Pack::open` does not read tensor data, so it stays fast. Run `Pack::verify` to detect corruption in the data itself.
+`Pack::open` does not read tensor data, so it stays fast. Run `Pack::verify` to detect corruption in the data itself. A
+checksum only says the bytes have not changed since they were written, so `Pack::scan_values` is the check on what they
+mean.
+
+`convert::validate` stays header-only and takes well under a second, so `convert::scan_checkpoint` is a separate call.
 
 Validation takes its expected values from `gravel_model::geometry` and explicit tables in `convert.rs`, never from the
 checkpoint. The checkpoint's `config.json` files are only compared against those constants. Beyond headers and `config.json`,
@@ -152,6 +157,25 @@ it reads four small tensors, whose values define the n-gram hash: the three `I64
 
 The converter writes to `<output>.partial`, flushes, and renames only on success. It removes the partial file on failure and
 refuses an output that already exists.
+
+## Value rules
+
+The same E4M3 bit pattern is read two ways, so the rules differ by section.
+
+| Values | Format | Refused |
+|---|---|---|
+| Expert block scales | Unsigned UE4M3. The tensor core ignores the sign bit and reads `0x7f` as NaN | `0x7f` and every byte from `0x80` up. `0x00` to `0x7e` are accepted |
+| Expert `weight_scale_2` and `input_scale` | F32 | NaN, infinities, zero and negative values |
+| N-gram values | Signed FP8 E4M3. Negative values are legitimate | The NaN codes `0x7f` and `0xff` |
+| N-gram scale | F32 | NaN, infinities, zero and negative values |
+
+The converter scans these as it copies and refuses the conversion after the expert and n-gram sections if it finds any,
+naming each location and value up to the problem cap, and leaves no output. Rust decodes block scales with
+`nvfp4::decode_ue4m3`, which returns `None` for a refused byte, and n-gram values with `nvfp4::decode_e4m3`.
+
+These rules added no format change: the bytes on disk, `PACK_VERSION` and `MANIFEST_DIGEST` are unchanged. The validation record
+describes the header-level manifest only and does not say a value scan ran, so a pack written before these rules exists
+with the same record. Run `Pack::scan_values` to check any pack.
 
 ## History
 
