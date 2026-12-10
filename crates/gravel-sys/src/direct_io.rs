@@ -1,11 +1,13 @@
 //! Page-aligned `O_DIRECT` reads of the n-gram table, submitted in batches and collected later.
 //!
 //! [`PageReader`] owns its page buffers and runs on `io_uring` with fixed files and registered
-//! buffers, through raw system calls. It replaced a pool of blocking `pread` threads (still in commit
-//! `1d4028f`), which on this machine matched it under steady load, but took about 2.3 times as long
-//! for the first batch after an idle pause and about twice the CPU per batch, with one thread per
-//! read in flight. A completion carries the caller's tag and a [`BufferSlot`], which holds the page
-//! until it is released. The set-associative row cache of `gravel-core` sits above this.
+//! buffers, through raw system calls. It replaced a pool of 16 blocking `pread` threads (still in
+//! commit `1d4028f`). On this machine the pool had the same latency under saturating load, but about
+//! twice the latency for the first batch after an idle pause, and two to four times the process CPU
+//! time per batch at 268 to 1000 batches per second.
+//!
+//! A completion carries the caller's tag and a [`BufferSlot`], which holds the page until it is
+//! released. The set-associative row cache of `gravel-core` sits above this.
 //!
 //! [`DirectFile::open`] refuses a file on a rotational disk, or on a device it cannot identify.
 
@@ -67,6 +69,9 @@ pub enum DirectIoError {
         /// Complete pages in that file.
         pages: u64,
     },
+    /// An earlier submission failed partway, so the kernel may still own some buffers.
+    #[error("the reader stopped after a failed submission")]
+    Stopped,
     /// A reader needs a queue depth and at least one file and thread.
     #[error("invalid reader configuration: {0}")]
     BadConfig(&'static str),
@@ -328,6 +333,8 @@ pub struct PageReader {
     in_flight: usize,
     /// This reader's identity, carried by its slots.
     id: u64,
+    /// True after a failed submission, when it is unknown which buffers the kernel owns.
+    stopped: bool,
 }
 
 impl PageReader {
@@ -360,6 +367,7 @@ impl PageReader {
             buffers,
             in_flight: 0,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stopped: false,
         })
     }
 
@@ -384,8 +392,13 @@ impl PageReader {
     /// Submits as many reads as there are free buffers, in order, and returns how many.
     ///
     /// # Errors
-    /// [`DirectIoError::OutOfRange`] before anything is submitted, or a failure of the kernel call.
+    /// [`DirectIoError::OutOfRange`] before anything is submitted, or a failure of the kernel call,
+    /// after which every call returns [`DirectIoError::Stopped`] and the reader must be replaced.
     pub fn submit(&mut self, reads: &[PageRead]) -> Result<usize, DirectIoError> {
+        if self.stopped {
+            return Err(DirectIoError::Stopped);
+        }
+
         for read in reads {
             let pages = self.file_pages(read.file).unwrap_or(0);
             if read.page >= pages {
@@ -405,7 +418,12 @@ impl PageReader {
             self.tags[*slot as usize] = read.tag;
         }
 
-        self.ring.submit((accepted_reads, slots, &self.buffers))?;
+        let submitted = self.ring.submit((accepted_reads, slots, &self.buffers));
+        if submitted.is_err() {
+            self.stopped = true;
+        }
+
+        submitted?;
         self.free.truncate(start);
         self.in_flight += accepted;
         Ok(accepted)
@@ -416,6 +434,10 @@ impl PageReader {
     /// # Errors
     /// A failure of the kernel call that flushes deferred completions.
     pub fn poll(&mut self, out: &mut Vec<Completion>) -> Result<usize, DirectIoError> {
+        if self.stopped {
+            return Err(DirectIoError::Stopped);
+        }
+
         let Self {
             ring,
             tags,
@@ -500,7 +522,7 @@ impl PageReader {
 impl Drop for PageReader {
     fn drop(&mut self) {
         let mut sink_out = Vec::with_capacity(self.in_flight);
-        if !self.ring.quiesce(self.in_flight) {
+        if self.stopped || !self.ring.quiesce(self.in_flight) {
             // The kernel may still write to these pages, so they must never return to the allocator.
             self.buffers.leak();
         }
@@ -1497,6 +1519,38 @@ mod tests {
                 }
             }
 
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_failed_submission_stops_the_reader() {
+            let dir = test_dir("stopped");
+            let path = numbered_file(&dir, 4);
+            let mut reader = reader(&path, (2, UringMode::DeferTaskrun));
+            let read = PageRead {
+                file: 0,
+                page: 0,
+                tag: 0,
+            };
+            reader.submit(&[read]).unwrap();
+            // The ring belongs to this thread now, so the kernel refuses a submission from another.
+            let mut reader = std::thread::spawn(move || {
+                assert!(matches!(
+                    reader.submit(&[read]),
+                    Err(DirectIoError::Io { .. })
+                ));
+                reader
+            })
+            .join()
+            .unwrap();
+            assert!(matches!(
+                reader.submit(&[read]),
+                Err(DirectIoError::Stopped)
+            ));
+            assert!(matches!(
+                reader.poll(&mut Vec::new()),
+                Err(DirectIoError::Stopped)
+            ));
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
