@@ -1,0 +1,786 @@
+//! One card running one sequence, with the host's part of every window.
+
+use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
+use gravel_kernels::dense::{Uploader, WeightFormat};
+use gravel_kernels::head::{INVALID_TOKEN, Sampling};
+use gravel_kernels::moe::mailbox::Mailbox;
+use gravel_model::geometry::{LAYERS, STREAM_WIDTH, VOCAB};
+use gravel_model::pack::Pack;
+use gravel_sys::cuda::{Context, Device, init};
+use gravel_sys::nvml::Nvml;
+use gravel_sys::pinned::{PinPool, PinnedRegion};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::WINDOW_ROWS;
+use super::error::{DecodeError, Result};
+use super::plan::{MemoryPlan, PlanRequest};
+use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
+use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
+use crate::experts::ExpertId;
+use crate::experts::card::{CardSetup, CardTier, RouteReport};
+use crate::experts::counters::ExpertSnapshot;
+use crate::experts::policy::Policy;
+use crate::experts::service::{MissService, decode_pool};
+use crate::experts::store::{HostStore, LoadRequest};
+use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
+
+/// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
+/// as such and not as a kernel's timeout.
+const HOST_MARGIN: Duration = Duration::from_secs(5);
+/// Pinned memory is accounted in steps of this.
+const PIN_STEP: usize = 2 << 20;
+
+/// What stays in RAM: every routed expert, and the embedding table. Any number of cards can share it.
+pub struct HostWeights {
+    /// The experts.
+    store: Arc<HostStore>,
+    /// The embedding, BF16 `[248320, 2048]`, mapped for every card.
+    embedding: PinnedRegion,
+}
+
+/// How to fill [`HostWeights`].
+#[derive(Clone, Copy, Debug)]
+pub struct HostRequest<'a> {
+    /// The pack.
+    pub pack: &'a Pack,
+    /// Any live context.
+    pub context: &'a Context,
+    /// Bytes of RAM that must stay available.
+    pub keep_free: u64,
+    /// Threads reading the pack.
+    pub threads: usize,
+    /// Layers whose experts to load, from the first. All 40, except in tests.
+    pub layers: usize,
+}
+
+impl HostWeights {
+    /// Bytes it pins, for a number of layers.
+    #[must_use]
+    pub const fn bytes(layers: usize) -> usize {
+        HostStore::bytes(layers).next_multiple_of(PIN_STEP)
+            + EMBEDDING_BYTES.next_multiple_of(PIN_STEP)
+    }
+
+    /// Pins and fills the memory: 18.1 GB for the whole model.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the RAM does not suffice, with the numbers, or the pack cannot be read.
+    pub fn load(request: &HostRequest<'_>) -> Result<Self> {
+        let pool = PinPool::new(Self::bytes(request.layers));
+        let embedding = pool.pin((request.context, EMBEDDING_BYTES))?;
+        load_embedding((request.pack, embedding.view()))?;
+        let store = HostStore::load(&LoadRequest {
+            pack: request.pack,
+            context: request.context,
+            pool: &pool,
+            layers: request.layers,
+            keep_free: request.keep_free,
+            threads: request.threads,
+        })?;
+        Ok(Self {
+            store: Arc::new(store),
+            embedding,
+        })
+    }
+
+    /// The experts.
+    #[must_use]
+    pub fn store(&self) -> &Arc<HostStore> {
+        &self.store
+    }
+}
+
+/// How to run a card.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// How dense weights are stored. Routers, norms and convolutions are BF16 either way.
+    pub format: WeightFormat,
+    /// Tokens of context.
+    pub context: usize,
+    /// Bytes of the card to leave free.
+    pub reserve: usize,
+    /// Expert slots. `None` takes what is left.
+    pub slots: Option<usize>,
+    /// Experts copied into the card per window at most.
+    pub copies_per_window: usize,
+    /// How experts are ranked.
+    pub policy: Policy,
+    /// How n-gram rows are read.
+    pub ngram: NgramConfig,
+    /// Whether windows run as captured graphs.
+    pub graphs: bool,
+    /// Layers to run, from the first. All 40, except in tests.
+    pub layers: usize,
+}
+
+impl EngineConfig {
+    /// The defaults for a context of this many tokens. The reserve and the copies per window are starting
+    /// points that were not tuned.
+    #[must_use]
+    pub fn new(context: usize) -> Self {
+        Self {
+            format: WeightFormat::Bf16,
+            context,
+            reserve: 512 << 20,
+            slots: None,
+            copies_per_window: 32,
+            policy: Policy::DEFAULT,
+            ngram: NgramConfig::default(),
+            graphs: true,
+            layers: LAYERS,
+        }
+    }
+}
+
+/// Which rows of a window get a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choose {
+    /// None: the window only feeds the prompt.
+    None,
+    /// The last one.
+    Last,
+    /// Every one, as verifying drafts needs.
+    All,
+}
+
+impl Choose {
+    /// The first chosen row and how many there are, of a window of `rows`.
+    fn range(self, rows: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::None => None,
+            Self::Last => Some((rows - 1, 1)),
+            Self::All => Some((0, rows)),
+        }
+    }
+}
+
+/// One window.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowRequest<'a> {
+    /// Its tokens, 1 to [`WINDOW_ROWS`], which follow the committed ones.
+    pub tokens: &'a [u32],
+    /// Which rows get a token.
+    pub choose: Choose,
+    /// How to choose.
+    pub sampling: Sampling,
+    /// A random number in `[0, 1)` for each chosen row. Not read at temperature 0.
+    pub uniforms: &'a [f32],
+}
+
+/// Where a window's time went, as the host saw it. The parts follow each other and add up to the total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowTiming {
+    /// Starting the SSD reads, waking the workers and the swap boundary.
+    pub prepare: Duration,
+    /// Queuing the launches.
+    pub launch: Duration,
+    /// Waiting for the SSD, with the card already running.
+    pub ngram: Duration,
+    /// Waiting for the card and running its missing experts.
+    pub serve: Duration,
+    /// The part of `serve` spent running experts, from seeing a request to its reply.
+    pub experts: Duration,
+    /// Checking the window, reading its routes and starting swaps.
+    pub finish: Duration,
+}
+
+impl WindowTiming {
+    /// The whole window.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.prepare + self.launch + self.ngram + self.serve + self.finish
+    }
+}
+
+/// What a window gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowOutput {
+    /// The token of each chosen row: the one that follows that row's token.
+    pub tokens: Vec<u32>,
+    /// Where the time went.
+    pub timing: WindowTiming,
+}
+
+/// What can still be done with an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    /// Everything.
+    Ready,
+    /// Only starting a new sequence.
+    SequenceLost,
+    /// Nothing.
+    Broken,
+}
+
+/// One card running one sequence.
+pub struct Engine {
+    /// The memory plan it was loaded with.
+    plan: MemoryPlan,
+    /// The card's side of a window.
+    card: CardWindow,
+    /// The card's experts.
+    experts: CardTier,
+    /// Runs the experts the card lacks.
+    service: MissService,
+    /// Reads the routes.
+    report: RouteReport,
+    /// Reads n-gram rows.
+    ngram: NgramStore,
+    /// Limits the wait for a window.
+    limit: Duration,
+    /// What is left to do.
+    health: Health,
+    /// The number of the sequence.
+    sequence: u64,
+    /// The last window's number, never 0 once one ran.
+    window: u32,
+    /// Committed tokens.
+    position: usize,
+    /// The last committed tokens, for the n-gram hash.
+    context: NgramContext,
+    /// The tokens of a window that is not committed yet.
+    open: Option<Vec<u32>>,
+    /// RAM the kernels read. Last, so that it outlives everything that reads it.
+    host: Arc<HostWeights>,
+}
+
+/// Creates the context of a card.
+///
+/// # Errors
+///
+/// Fails if the card does not exist or the driver refuses.
+pub fn open_card(ordinal: u32) -> Result<Context> {
+    init()?;
+    Ok(Context::new(&Device::get(ordinal)?)?)
+}
+
+/// Bytes free on a card.
+fn free_bytes(context: &Context) -> Result<usize> {
+    let nvml = Nvml::init()?;
+    let sample = nvml.gpu(&context.device().pci_bus_id()?)?.sample()?;
+    let free = sample.memory_total.saturating_sub(sample.memory_used);
+    Ok(usize::try_from(free).unwrap_or(usize::MAX))
+}
+
+impl Engine {
+    /// Loads the dense weights onto a card, fills the rest of it with experts and captures the graphs.
+    /// This pins the calling thread to a core: see the module's documentation.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the numbers if the configuration does not fit the card, and reports any failure of the
+    /// pack, the drive or the driver.
+    pub fn load(
+        (context, pack, host, config): (&Context, &Pack, &Arc<HostWeights>, &EngineConfig),
+    ) -> Result<Self> {
+        if config.layers == 0 || config.layers > LAYERS {
+            return Err(DecodeError::Misuse("the model has 1 to 40 layers"));
+        }
+
+        let families = Families::load(context)?;
+        let spares = 2 * config.copies_per_window;
+        let plan = MemoryPlan::new(&PlanRequest {
+            free: free_bytes(context)?,
+            format: config.format,
+            context: config.context,
+            reserve: config.reserve,
+            slots: config.slots,
+            spares,
+            layers: config.layers,
+        })?;
+        let stream = context.stream()?;
+        let weights = {
+            let uploader = Uploader::new((context, &families.dense, STAGING_BYTES))?;
+            let target = Target {
+                pack,
+                context,
+                stream: &stream,
+                uploader: &uploader,
+                format: config.format,
+            };
+            DenseWeights::load((&target, config.layers))?
+        };
+        let experts = CardTier::new(&CardSetup {
+            context,
+            store: &host.store,
+            slots: plan.slots,
+            copies_per_window: config.copies_per_window,
+            policy: config.policy,
+            order: &ExpertId::interleaved(),
+        })?;
+        let pool = WorkerPool::new(&decode_pool(&Topology::detect()?))?;
+        let executor = PartialExecutor::detect((pool, WINDOW_ROWS))?;
+        let service = MissService::new((Arc::clone(&host.store), executor, WINDOW_ROWS));
+        let report = RouteReport::new(WINDOW_ROWS);
+        let limit = config.ngram.timeout + HOST_MARGIN;
+        let setup = WindowSetup {
+            context,
+            card: &experts,
+            layout: service.layout(),
+            report: &report,
+            embedding: host.embedding.view(),
+            limit,
+            capacity: config.context,
+        };
+        let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        if config.graphs {
+            card.capture()?;
+        }
+
+        Ok(Self {
+            plan,
+            card,
+            experts,
+            service,
+            report,
+            ngram: NgramStore::open((pack, config.ngram))?,
+            limit: limit * 2,
+            health: Health::Ready,
+            sequence: 0,
+            window: 0,
+            position: 0,
+            context: NgramContext::START,
+            open: None,
+            host: Arc::clone(host),
+        })
+    }
+
+    /// What went where in the card's memory.
+    #[must_use]
+    pub fn plan(&self) -> &MemoryPlan {
+        &self.plan
+    }
+
+    /// Tokens of context the engine has room for.
+    #[must_use]
+    pub fn context_limit(&self) -> usize {
+        self.plan.context
+    }
+
+    /// Committed tokens of the sequence.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// What happened to the experts so far.
+    #[must_use]
+    pub fn expert_counters(&self) -> ExpertSnapshot {
+        ExpertSnapshot {
+            card: self.experts.counters(),
+            host: self.service.counters(),
+        }
+    }
+
+    /// What happened to the n-gram rows, readable from any thread.
+    #[must_use]
+    pub fn ngram_counters(&self) -> Arc<NgramCounters> {
+        self.ngram.counters()
+    }
+
+    /// The RAM this engine reads.
+    #[must_use]
+    pub fn host(&self) -> &Arc<HostWeights> {
+        &self.host
+    }
+
+    /// Runs windows launch by launch from now on, which can be timed and compared with the graphs.
+    pub fn discard_graphs(&mut self) {
+        self.card.discard_graphs();
+    }
+
+    /// Drops the sequence and starts an empty one. Returns its number, which later calls can be checked
+    /// against.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the engine is broken or the driver refuses.
+    pub fn begin_sequence(&mut self) -> Result<u64> {
+        if self.health == Health::Broken {
+            return Err(DecodeError::Broken);
+        }
+
+        self.health = Health::Broken;
+        self.card.stream.sync()?;
+        self.card.reset()?;
+        self.health = Health::Ready;
+        self.sequence += 1;
+        self.position = 0;
+        self.context = NgramContext::START;
+        self.open = None;
+        Ok(self.sequence)
+    }
+
+    /// The number of the current sequence.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Starts reading the n-gram rows of tokens that may follow the committed ones, such as drafts. They
+    /// may turn out wrong: that costs only the reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a token is outside the vocabulary or the reader fails.
+    pub fn prefetch(&mut self, tokens: &[u32]) -> Result<()> {
+        let context = self.context;
+        self.ngram.request(NgramWindow { context, tokens })?;
+        Ok(())
+    }
+
+    /// Checks that a window may run now.
+    fn check(&self, tokens: &[u32]) -> Result<()> {
+        match self.health {
+            Health::Ready => {}
+            Health::SequenceLost => {
+                return Err(DecodeError::Misuse(
+                    "the sequence was lost to a failure: begin a new one",
+                ));
+            }
+            Health::Broken => return Err(DecodeError::Broken),
+        }
+
+        if self.open.is_some() {
+            return Err(DecodeError::Misuse("the last window is not committed"));
+        }
+
+        let rows = tokens.len();
+        if rows == 0 || rows > WINDOW_ROWS {
+            return Err(DecodeError::WindowSize {
+                rows,
+                limit: WINDOW_ROWS,
+            });
+        }
+
+        if let Some(token) = tokens.iter().find(|token| **token as usize >= VOCAB) {
+            return Err(DecodeError::Token(*token));
+        }
+
+        // The kernels do not check this, and would write cells out of bounds. It counts every row, drafts
+        // included, because they write cells before they are accepted or not.
+        let needed = self.position + rows;
+        if needed > self.plan.context {
+            return Err(DecodeError::ContextFull {
+                needed,
+                context: self.plan.context,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Runs a window after the committed tokens. Nothing is committed until [`Self::commit`], which must
+    /// follow before the next window.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a window that cannot run, which changes nothing. Any later failure loses the sequence,
+    /// and one of the driver breaks the engine.
+    pub fn window(&mut self, request: &WindowRequest<'_>) -> Result<WindowOutput> {
+        self.check(request.tokens)?;
+        request.sampling.check()?;
+        let chosen = request.choose.range(request.tokens.len());
+        let sampled = request.sampling.temperature > 0.0;
+        if sampled && chosen.is_some_and(|(_, count)| count != request.uniforms.len()) {
+            return Err(DecodeError::Misuse(
+                "a sampled window needs a random number per chosen row",
+            ));
+        }
+
+        let result = self.run((request, chosen));
+        self.note_failure(result.as_ref().err());
+        let output = result?;
+        self.open = Some(request.tokens.to_vec());
+        Ok(output)
+    }
+
+    /// Records what a failure leaves usable.
+    fn note_failure(&mut self, error: Option<&DecodeError>) {
+        self.health = match error {
+            None => return,
+            Some(
+                DecodeError::Ngram(_)
+                | DecodeError::NgramFault
+                | DecodeError::Experts { .. }
+                | DecodeError::Mailbox { .. }
+                | DecodeError::NotFinite { .. },
+            ) => Health::SequenceLost,
+            Some(_) => Health::Broken,
+        };
+    }
+
+    /// The next window number.
+    fn next_window(&mut self) -> u32 {
+        self.window = self.window.wrapping_add(1).max(1);
+        self.window
+    }
+
+    /// The control words of a window.
+    fn control(&self, request: &WindowRequest<'_>) -> Result<ControlWords> {
+        let mut words = ControlWords {
+            window: self.window,
+            position: u32::try_from(self.position).map_err(|_| DecodeError::ContextFull {
+                needed: self.position,
+                context: self.plan.context,
+            })?,
+            tokens: [0; WINDOW_ROWS],
+            uniforms: [0.0; WINDOW_ROWS],
+        };
+        words.tokens[..request.tokens.len()].copy_from_slice(request.tokens);
+        for (word, uniform) in words.uniforms.iter_mut().zip(request.uniforms) {
+            *word = *uniform;
+        }
+
+        Ok(words)
+    }
+
+    /// Runs a checked window.
+    fn run(
+        &mut self,
+        (request, chosen): (&WindowRequest<'_>, Option<(usize, usize)>),
+    ) -> Result<WindowOutput> {
+        let rows = request.tokens.len();
+        let grams = NgramWindow {
+            context: self.context,
+            tokens: request.tokens,
+        };
+        let start = Instant::now();
+        self.ngram.request(grams)?;
+        self.card.rows.begin();
+        self.service.warm_up();
+        self.experts.begin_window(&self.card.stream)?;
+        let prepared = Instant::now();
+        let window = self.next_window();
+        self.card.write_control(&self.control(request)?)?;
+        self.card.launch(rows)?;
+        if let Some((first, count)) = chosen {
+            self.card.choose(HeadRows {
+                first,
+                count,
+                sampling: request.sampling,
+            })?;
+        }
+
+        let launched = Instant::now();
+        // A failure is reported to the card as well, which then finishes the window with NaN.
+        let delivered = self.ngram.collect((grams, &self.card.rows));
+        let collected = Instant::now();
+        let busy = self.service.counters().busy;
+        let failure = self.serve(window)?;
+        let served = Instant::now();
+        let experts = self.service.counters().busy.saturating_sub(busy);
+        let routes = self.report.read((self.card.routes(), rows))?;
+        self.experts.end_window((routes, rows))?;
+        delivered?;
+        self.check_faults((window, failure))?;
+        let tokens = match chosen {
+            Some((first, count)) => self.read_tokens((first, count))?,
+            None => Vec::new(),
+        };
+        let timing = WindowTiming {
+            prepare: prepared - start,
+            launch: launched - prepared,
+            ngram: collected - launched,
+            serve: served - collected,
+            experts,
+            finish: served.elapsed(),
+        };
+        Ok(WindowOutput { tokens, timing })
+    }
+
+    /// Answers the card's misses until its stream is idle. Returns the first that failed.
+    fn serve(&mut self, window: u32) -> Result<Option<DecodeError>> {
+        let deadline = Instant::now() + self.limit;
+        let mut late = false;
+        let Self { card, service, .. } = self;
+        let mut done = || {
+            if card.stream.is_idle()? {
+                return Ok(true);
+            }
+
+            late = Instant::now() > deadline;
+            Ok(late)
+        };
+        let served = service.serve((card.mailboxes(), window, &mut done))?;
+        if late {
+            return Err(DecodeError::Stuck(self.limit));
+        }
+
+        Ok(served
+            .failure
+            .map(|(layer, status)| DecodeError::Experts { layer, status }))
+    }
+
+    /// Reports what the card or the host gave up on in a window whose stream is idle.
+    fn check_faults(&self, (window, failure): (u32, Option<DecodeError>)) -> Result<()> {
+        if self.card.rows.faulted() {
+            return Err(DecodeError::NgramFault);
+        }
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+
+        let (view, layout) = (self.card.mailboxes(), self.service.layout());
+        let fault = (0..LAYERS).find_map(|layer| {
+            let fault = Mailbox::new((view, layout, layer)).fault(window)?;
+            Some(DecodeError::Mailbox { layer, fault })
+        });
+        fault.map_or(Ok(()), Err)
+    }
+
+    /// Reads the chosen tokens and refuses those of broken logits.
+    fn read_tokens(&self, (first, count): (usize, usize)) -> Result<Vec<u32>> {
+        let tokens = self.card.chosen(count)?;
+        match tokens.iter().position(|token| *token == INVALID_TOKEN) {
+            None => Ok(tokens),
+            Some(index) => Err(DecodeError::NotFinite {
+                row: first + index,
+                position: self.position + first + index,
+            }),
+        }
+    }
+
+    /// Keeps the first `rows` tokens of the last window, and forgets the others as if they had never been
+    /// run. 0 forgets all of them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no window to commit or it had fewer rows, and if the driver refuses.
+    pub fn commit(&mut self, rows: usize) -> Result<()> {
+        if self.health == Health::Broken {
+            return Err(DecodeError::Broken);
+        }
+
+        let fits = self.open.as_ref().is_some_and(|open| rows <= open.len());
+        if !fits {
+            return Err(DecodeError::Misuse(
+                "a commit needs a window with at least as many rows",
+            ));
+        }
+
+        let committed = self.card.commit(rows);
+        self.note_failure(committed.as_ref().err());
+        committed?;
+        for token in self.open.take().iter().flatten().take(rows) {
+            self.context = self.context.then(*token);
+        }
+
+        self.position += rows;
+        Ok(())
+    }
+
+    /// The experts that the last window's rows chose, `[40][rows][8]` in ascending order within a row.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rows` is more than a window has.
+    pub fn routes(&mut self, rows: usize) -> Result<&[u16]> {
+        Ok(self.report.read((self.card.routes(), rows))?)
+    }
+
+    /// The logits of a chosen row of the last window, as BF16 bits. The first chosen row is 0.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the row is outside the window, or the copy fails.
+    pub fn logits(&self, row: usize) -> Result<Vec<u16>> {
+        if row >= WINDOW_ROWS {
+            return Err(DecodeError::WindowSize {
+                rows: row + 1,
+                limit: WINDOW_ROWS,
+            });
+        }
+
+        self.card.logits(row)
+    }
+
+    /// Runs a window one layer at a time and returns the streams after the embedding and after each layer,
+    /// as BF16 bits `[rows, 8192]`. This is for comparing the model with another one, not for speed. It
+    /// must be committed like any other window.
+    ///
+    /// With `inputs`, every layer reads the streams given for it instead of what the layer before it left,
+    /// so that its output shows only its own error. They have the same form as the result, without
+    /// the last one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::window`], but every failure after the first checks breaks the engine. Fails if `inputs` has
+    /// another form.
+    pub fn traced_window(
+        &mut self,
+        (tokens, inputs): (&[u32], Option<&[Vec<u16>]>),
+    ) -> Result<Vec<Vec<u16>>> {
+        self.check(tokens)?;
+        let width = tokens.len() * STREAM_WIDTH;
+        let fits = inputs.is_none_or(|inputs| {
+            inputs.len() == self.card.layers() && inputs.iter().all(|layer| layer.len() == width)
+        });
+        if !fits {
+            return Err(DecodeError::Misuse(
+                "the given inputs do not fit the window and the layers",
+            ));
+        }
+
+        // A trace that stops halfway never ends its window for the expert tier, whose counts are then wrong.
+        let healthy = std::mem::replace(&mut self.health, Health::Broken);
+        let streams = self.trace((tokens, inputs))?;
+        self.health = healthy;
+        self.open = Some(tokens.to_vec());
+        Ok(streams)
+    }
+
+    /// Runs a checked window layer by layer, with a window number for each, so that no layer sees
+    /// another's requests.
+    fn trace(&mut self, (tokens, inputs): (&[u32], Option<&[Vec<u16>]>)) -> Result<Vec<Vec<u16>>> {
+        let rows = tokens.len();
+        let request = WindowRequest {
+            tokens,
+            choose: Choose::None,
+            sampling: Sampling::GREEDY,
+            uniforms: &[],
+        };
+        let grams = NgramWindow {
+            context: self.context,
+            tokens,
+        };
+        self.card.rows.begin();
+        self.ngram.collect((grams, &self.card.rows))?;
+        self.experts.begin_window(&self.card.stream)?;
+        self.next_window();
+        self.card.write_control(&self.control(&request)?)?;
+        self.card.embed(rows)?;
+        self.card.stream.sync()?;
+        let mut streams = vec![self.card.streams(rows)?];
+        for layer in 0..self.card.layers() {
+            if let Some(inputs) = inputs {
+                self.card.set_streams(&inputs[layer])?;
+            }
+
+            let window = self.next_window();
+            self.card.write_control(&self.control(&request)?)?;
+            self.service.warm_up();
+            self.card.layer((layer, rows, false))?;
+            self.card.inject(rows)?;
+            let failure = self.serve(window)?;
+            self.check_faults((window, failure))?;
+            streams.push(self.card.streams(rows)?);
+        }
+
+        self.card.mix((rows, false))?;
+        self.card.stream.sync()?;
+        let routes = self.report.read((self.card.routes(), rows))?;
+        self.experts.end_window((routes, rows))?;
+        Ok(streams)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Kernels may still be reading memory that the fields free. Their waits are bounded.
+        let _ = self.card.stream.sync();
+    }
+}

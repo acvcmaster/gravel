@@ -1,0 +1,313 @@
+//! What goes where in the card's memory.
+//!
+//! Everything but the expert slots has a size known from the configuration, so the plan is made before
+//! anything is loaded, and a configuration that does not fit is refused with the numbers.
+
+use gravel_kernels::dense::{LinearShape, WeightFormat};
+use gravel_kernels::head::{HEAD_SHAPE, logits_bytes, scratch_bytes as head_scratch};
+use gravel_kernels::hyper::{HyperWeights, scratch_bytes as hyper_scratch};
+use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::{gdn, ple};
+use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, STREAM_WIDTH};
+use std::fmt;
+
+use super::WINDOW_ROWS;
+use super::weights::{Hyper, is_qsa};
+
+/// Bytes of one QSA layer's cells and compressed keys, per token of context.
+const QSA_TOKEN_BYTES: usize = 2 * 1024 + 64;
+/// Bytes of one QSA layer's ring of raw indexer keys.
+const QSA_RING_BYTES: usize = 2048 * 256;
+/// QSA rounds its capacity up to a multiple of this.
+const QSA_CAPACITY_STEP: usize = 64;
+
+/// What the plan depends on.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanRequest {
+    /// Bytes free on the card, with the driver context and the kernels already loaded.
+    pub free: usize,
+    /// How dense weights are stored.
+    pub format: WeightFormat,
+    /// Tokens of context.
+    pub context: usize,
+    /// Bytes to leave free.
+    pub reserve: usize,
+    /// Expert slots, or as many as fit.
+    pub slots: Option<usize>,
+    /// Slots that stay spare for copies. At least one more is needed.
+    pub spares: usize,
+    /// Layers, from the first.
+    pub layers: usize,
+}
+
+/// The sizes, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryPlan {
+    /// Bytes free before loading.
+    pub free: usize,
+    /// Dense weights, without the embedding, which stays in RAM.
+    pub dense: usize,
+    /// GDN and n-gram state.
+    pub state: usize,
+    /// Cells and indexer keys of the QSA layers.
+    pub kv: usize,
+    /// Window buffers.
+    pub window: usize,
+    /// Left free, for graphs, the rounding of allocations and other programs.
+    pub reserve: usize,
+    /// Expert slots, spares included.
+    pub slots: usize,
+    /// Tokens of context.
+    pub context: usize,
+}
+
+/// A configuration that does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the card has {free} B free, but needs {needed} B: {dense} B of dense weights, {state} B of state, \
+     {kv} B of KV for {context} tokens, {window} B of window buffers, {reserve} B of reserve and \
+     {slots} expert slots of {SLOT_STRIDE} B"
+)]
+pub struct PlanError {
+    /// Bytes free.
+    pub free: usize,
+    /// Bytes needed in all.
+    pub needed: usize,
+    /// Dense weights.
+    pub dense: usize,
+    /// GDN and n-gram state.
+    pub state: usize,
+    /// KV.
+    pub kv: usize,
+    /// Tokens of context.
+    pub context: usize,
+    /// Window buffers.
+    pub window: usize,
+    /// Reserve.
+    pub reserve: usize,
+    /// The slots asked for, or the fewest that work.
+    pub slots: usize,
+}
+
+/// Bytes of the dense weights of the first `layers` layers, the n-gram block, the mixer and the head.
+fn dense_bytes((format, layers): (WeightFormat, usize)) -> usize {
+    let linear = |rows, cols| LinearShape { rows, cols }.device_bytes(format);
+    let around = Hyper::device_bytes((HyperWeights::DOWN_AND_INJECT, format));
+    let experts = (256 + 1) * HIDDEN * 2 + 2 * linear(512, 2048) + linear(2048, 512);
+    let gdn = linear(12_352, 2048) + linear(2048, 4096) + (8192 * 4 + 32 + 32 + 128) * 2;
+    let qsa = linear(9856, 2048) + linear(2048, 4096) + (2 * 256 + 2 * 128) * 2;
+    let per_layer = (0..layers)
+        .map(|layer| 2 * around + experts + if is_qsa(layer) { qsa } else { gdn })
+        .sum::<usize>();
+    let ple = ((STREAM_WIDTH + HIDDEN) * HIDDEN + 3 * STREAM_WIDTH + STREAM_WIDTH * 4) * 2;
+    let mixer = Hyper::device_bytes((HyperWeights::DOWN_OF_MIXER, format));
+    per_layer + ple + mixer + HEAD_SHAPE.device_bytes(format)
+}
+
+/// Bytes of the buffers a window works in.
+fn window_bytes((context, layers): (usize, usize)) -> usize {
+    let rows = WINDOW_ROWS;
+    let count = u32::try_from(rows).unwrap_or(u32::MAX);
+    let gdn_layers = (0..layers).filter(|layer| !is_qsa(*layer)).count();
+    let qsa = if gdn_layers < layers {
+        4_230_000 + rows * 39_300 + rows * context
+    } else {
+        0
+    };
+    let blocks = rows * (STREAM_WIDTH * 2 + 2 * HIDDEN * 2 + 8);
+    let gdn_row = gdn::PROJECTED * 2 + gdn::GATED * 2 + gdn::GATED * 4 + gdn::HEADS * 4;
+    let ple_row = (HIDDEN + 2 * STREAM_WIDTH) * 2 + (STREAM_WIDTH + HIDDEN) * 4;
+    let moe_row = 8 * (2 + 4 + 16 + 16 + 512 * 2 + HIDDEN * 4) + 512 * 2 + HIDDEN * 4 + 512 + 4;
+    blocks
+        + logits_bytes(count)
+        + head_scratch(count)
+        + hyper_scratch(count)
+        + rows * gdn::GATED * 2
+        + gdn_layers * rows * gdn_row
+        + rows * (ple_row + moe_row)
+        + EXPERTS_TOTAL * 4
+        + qsa
+}
+
+impl MemoryPlan {
+    /// Makes the plan.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the sizes if the slots asked for, or the fewest that work, do not fit.
+    pub fn new(request: &PlanRequest) -> Result<Self, PlanError> {
+        let layers = request.layers;
+        let qsa_layers = (0..layers).filter(|layer| is_qsa(*layer)).count();
+        let cells = request.context.next_multiple_of(QSA_CAPACITY_STEP);
+        let dense = dense_bytes((request.format, layers));
+        let state = (layers - qsa_layers) * (gdn::STATE_BYTES + gdn::HISTORY_BYTES)
+            + ple::HISTORY_ROWS * STREAM_WIDTH * 2;
+        let kv = qsa_layers * (cells * QSA_TOKEN_BYTES + QSA_RING_BYTES);
+        let window = window_bytes((request.context, layers));
+        let fixed = dense + state + kv + window + request.reserve;
+        let wanted = request.slots.unwrap_or(request.spares + 1);
+        let needed = fixed + wanted * SLOT_STRIDE;
+        if needed > request.free || wanted <= request.spares {
+            return Err(PlanError {
+                free: request.free,
+                needed: needed.max(fixed + (request.spares + 1) * SLOT_STRIDE),
+                dense,
+                state,
+                kv,
+                context: request.context,
+                window,
+                reserve: request.reserve,
+                slots: wanted.max(request.spares + 1),
+            });
+        }
+
+        // More slots than experts and spares would never be used.
+        let fitting = (request.free - fixed) / SLOT_STRIDE;
+        let slots = request
+            .slots
+            .unwrap_or(fitting.min(EXPERTS_TOTAL + request.spares));
+        Ok(Self {
+            free: request.free,
+            dense,
+            state,
+            kv,
+            window,
+            reserve: request.reserve,
+            slots,
+            context: request.context,
+        })
+    }
+
+    /// Bytes of the expert slots.
+    #[must_use]
+    pub fn slot_bytes(&self) -> usize {
+        self.slots * SLOT_STRIDE
+    }
+
+    /// Bytes nothing is planned for: less than one slot, unless the slots were configured.
+    #[must_use]
+    pub fn unused(&self) -> usize {
+        self.free
+            - (self.dense + self.state + self.kv + self.window + self.reserve + self.slot_bytes())
+    }
+}
+
+impl fmt::Display for MemoryPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mib = |bytes: usize| {
+            #[expect(clippy::cast_precision_loss, reason = "far below 2^53")]
+            let bytes = bytes as f64;
+            bytes / f64::from(1 << 20)
+        };
+        writeln!(
+            formatter,
+            "free on the card     {:>9.1} MiB",
+            mib(self.free)
+        )?;
+        writeln!(
+            formatter,
+            "dense weights        {:>9.1} MiB",
+            mib(self.dense)
+        )?;
+        writeln!(
+            formatter,
+            "GDN and n-gram state {:>9.1} MiB",
+            mib(self.state)
+        )?;
+        writeln!(
+            formatter,
+            "KV                   {:>9.1} MiB for {} tokens",
+            mib(self.kv),
+            self.context
+        )?;
+        writeln!(
+            formatter,
+            "window buffers       {:>9.1} MiB",
+            mib(self.window)
+        )?;
+        writeln!(
+            formatter,
+            "reserve              {:>9.1} MiB",
+            mib(self.reserve)
+        )?;
+        #[expect(clippy::cast_precision_loss, reason = "at most 10,240 experts")]
+        let share = self.slots.min(EXPERTS_TOTAL) as f64 * 100.0 / EXPERTS_TOTAL as f64;
+        writeln!(
+            formatter,
+            "expert slots         {:>9.1} MiB, {} slots, {share:.1}% of the experts",
+            mib(self.slot_bytes()),
+            self.slots
+        )?;
+        write!(
+            formatter,
+            "unused               {:>9.1} MiB",
+            mib(self.unused())
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryPlan, PlanRequest, WeightFormat};
+
+    /// The 5060 Ti, whole model.
+    const REQUEST: PlanRequest = PlanRequest {
+        free: 15_700 << 20,
+        format: WeightFormat::Bf16,
+        context: 8192,
+        reserve: 512 << 20,
+        slots: None,
+        spares: 64,
+        layers: 40,
+    };
+
+    mod new {
+        use super::{MemoryPlan, PlanRequest, REQUEST, WeightFormat};
+        use gravel_kernels::moe::SLOT_STRIDE;
+
+        #[test]
+        fn dense_weights_match_the_contracts_budget() {
+            let bf16 = MemoryPlan::new(&REQUEST).unwrap().dense;
+            assert!((4_600_000_000..4_800_000_000).contains(&bf16), "{bf16}");
+            let int8 = PlanRequest {
+                format: WeightFormat::Int8Rows,
+                ..REQUEST
+            };
+            let int8 = MemoryPlan::new(&int8).unwrap().dense;
+            assert!((2_300_000_000..2_600_000_000).contains(&int8), "{int8}");
+        }
+
+        #[test]
+        fn slots_fill_what_is_left() {
+            let plan = MemoryPlan::new(&REQUEST).unwrap();
+            assert!(plan.unused() < SLOT_STRIDE);
+            assert!((5000..6500).contains(&plan.slots), "{}", plan.slots);
+        }
+
+        #[test]
+        fn a_configured_slot_count_is_kept_or_refused() {
+            let with = |slots| {
+                MemoryPlan::new(&PlanRequest {
+                    slots: Some(slots),
+                    ..REQUEST
+                })
+            };
+            assert_eq!(with(100).unwrap().slots, 100);
+            let refused = with(9000).unwrap_err();
+            assert_eq!(refused.slots, 9000);
+            assert!(refused.needed > refused.free);
+            assert!(with(64).is_err(), "no slot beside the spares");
+        }
+
+        #[test]
+        fn a_context_that_leaves_no_slots_is_refused_with_the_numbers() {
+            let error = MemoryPlan::new(&PlanRequest {
+                context: 1 << 20,
+                ..REQUEST
+            })
+            .unwrap_err();
+            assert!(error.kv > 20_000_000_000);
+            assert!(error.to_string().contains("1048576 tokens"), "{error}");
+        }
+    }
+}

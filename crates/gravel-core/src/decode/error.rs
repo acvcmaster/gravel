@@ -1,0 +1,125 @@
+//! What ends a generation.
+
+use crate::experts::card::CardError;
+use crate::experts::service::FailureStatus;
+use crate::experts::store::StoreError;
+use crate::ngram::NgramError;
+use gravel_cpu::{ExpertError, PoolError, TopologyError};
+use gravel_kernels::KernelError;
+use gravel_kernels::moe::mailbox::Fault;
+use gravel_sys::cuda::CudaError;
+use gravel_sys::nvml::NvmlError;
+use gravel_sys::pinned::PinError;
+use std::time::Duration;
+
+use super::plan::PlanError;
+
+/// A failure of the decode engine. Whatever it is, the window it happened in gave no tokens.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    /// The configuration does not fit the card.
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    /// The driver failed.
+    #[error(transparent)]
+    Cuda(#[from] CudaError),
+    /// A kernel refused a launch.
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+    /// The card's free memory could not be read.
+    #[error(transparent)]
+    Nvml(#[from] NvmlError),
+    /// The pack could not be read.
+    #[error(transparent)]
+    Pack(#[from] gravel_model::safetensors::Error),
+    /// The experts could not be loaded into RAM.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// RAM could not be pinned.
+    #[error(transparent)]
+    Pin(#[from] PinError),
+    /// The card's experts or their swaps failed.
+    #[error(transparent)]
+    Card(#[from] CardError),
+    /// The n-gram rows of a window did not arrive.
+    #[error(transparent)]
+    Ngram(#[from] NgramError),
+    /// The CPU layout is unknown.
+    #[error(transparent)]
+    Topology(#[from] TopologyError),
+    /// The CPU workers could not start.
+    #[error(transparent)]
+    Pool(#[from] PoolError),
+    /// This CPU cannot run experts.
+    #[error(transparent)]
+    Cpu(#[from] ExpertError),
+    /// A tensor is missing from the pack, or is not what the model needs.
+    #[error("tensor {name}: {reason}")]
+    Tensor {
+        /// The tensor.
+        name: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The CPU could not run the experts a layer asked for.
+    #[error("the CPU experts of layer {layer} failed: {status:?}")]
+    Experts {
+        /// The layer.
+        layer: usize,
+        /// Why.
+        status: FailureStatus,
+    },
+    /// The card gave up waiting for the CPU experts of a layer.
+    #[error("the card gave up on the CPU experts of layer {layer}: {fault:?}")]
+    Mailbox {
+        /// The layer.
+        layer: usize,
+        /// Why.
+        fault: Fault,
+    },
+    /// The card gave up waiting for n-gram rows.
+    #[error("the card gave up waiting for n-gram rows")]
+    NgramFault,
+    /// The card did not finish a window in time.
+    #[error("the card did not finish a window within {0:?}")]
+    Stuck(Duration),
+    /// A row's logits were not finite, so it has no token.
+    #[error("the logits of row {row} at position {position} are not finite")]
+    NotFinite {
+        /// The window row.
+        row: usize,
+        /// Its position in the sequence.
+        position: usize,
+    },
+    /// A window has too few or too many tokens.
+    #[error("a window of {rows} tokens, outside 1 to {limit}")]
+    WindowSize {
+        /// The window's tokens.
+        rows: usize,
+        /// The most.
+        limit: usize,
+    },
+    /// A token outside the vocabulary.
+    #[error("token {0} is outside the vocabulary")]
+    Token(u32),
+    /// The sequence does not fit the configured context.
+    #[error("{needed} tokens do not fit the context of {context}")]
+    ContextFull {
+        /// Tokens the sequence would have.
+        needed: usize,
+        /// Tokens there is room for.
+        context: usize,
+    },
+    /// A prompt without tokens.
+    #[error("the prompt is empty")]
+    EmptyPrompt,
+    /// A call in the wrong order, which is a bug of the caller.
+    #[error("{0}")]
+    Misuse(&'static str),
+    /// An earlier failure left the engine's memory unknown.
+    #[error("the engine failed earlier and has to be loaded again")]
+    Broken,
+}
+
+/// The result of an engine operation.
+pub type Result<T> = std::result::Result<T, DecodeError>;

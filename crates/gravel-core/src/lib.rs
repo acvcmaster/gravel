@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod decode;
 pub mod experts;
 pub mod ngram;
 pub mod response;
