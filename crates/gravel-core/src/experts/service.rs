@@ -11,15 +11,34 @@
 use super::ExpertId;
 use super::counters::HostCounters;
 use super::store::HostStore;
-use gravel_cpu::{ExpertError, ExpertRows, Item, PartialExecutor, PartialJob, TokenInputs};
+use gravel_cpu::{
+    ExpertError, ExpertRows, Item, PartialExecutor, PartialJob, PoolConfig, TokenInputs, Topology,
+};
 use gravel_kernels::moe::mailbox::{Mailbox, MailboxLayout, MissEntry, Request, STATUS_OK};
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, HIDDEN, LAYERS};
 use gravel_sys::cuda::{CudaError, HostView};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rounds over the request words between questions whether the window is done.
 const POLLS_PER_DONE_CHECK: u32 = 16;
+
+/// How long an idle worker spins before it parks: longer than a window, so that workers park only when
+/// the engine is idle.
+const SPIN: Duration = Duration::from_millis(20);
+
+/// The pool for the miss service: one thread on each P-core, the caller's first, kept awake between the
+/// layers of a window. Eight P-cores already take all of the RAM's bandwidth when the experts come from
+/// RAM, so the second hardware threads and the E-cores add nothing and stay free for other work.
+#[must_use]
+pub fn decode_pool(topology: &Topology) -> PoolConfig {
+    PoolConfig {
+        threads: topology.performance.len(),
+        cpus: topology.performance.clone(),
+        pin_caller: true,
+        spin: SPIN,
+    }
+}
 
 /// The nonzero status of a failed reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

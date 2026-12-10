@@ -15,7 +15,7 @@
 )]
 
 use gravel_core::experts::ExpertId;
-use gravel_core::experts::card::{CardSetup, CardTier};
+use gravel_core::experts::card::{CardSetup, CardTier, RouteReport};
 use gravel_core::experts::policy::Policy;
 use gravel_core::experts::service::{FailureStatus, MissService};
 use gravel_core::experts::store::{HostStore, LoadRequest, StoreError};
@@ -170,6 +170,22 @@ fn swaps_keep_every_resident_slot_correct_on_every_card() {
         assert_eq!(counters.evaluations, 120 * 2 * 320);
         assert!(card.end_window((&[0; 8], 2)).is_err());
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_route_report_skips_the_spacing_between_layers() {
+    let context = &contexts()[0];
+    let mut report = RouteReport::new(8);
+    assert_eq!((report.stride(), report.bytes()), (128, 5120));
+    let memory = context.alloc_mapped_host(report.bytes()).unwrap();
+    let written: Vec<u16> = (0..40 * 64).collect();
+    memory.view().write((0, &written)).unwrap();
+    let routes = report.read((memory.view(), 3)).unwrap();
+    assert_eq!(routes.len(), 40 * 3 * 8);
+    assert_eq!(routes[..24], written[..24]);
+    assert_eq!(routes[39 * 24..], written[39 * 64..][..24]);
+    assert!(report.read((memory.view(), 9)).is_err());
 }
 
 /// Reads the table as the device has it and compares a sample of the slots it names with the store.

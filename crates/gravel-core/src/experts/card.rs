@@ -11,7 +11,7 @@ use super::residency::{Load, Residency, SlotCountError};
 use super::store::HostStore;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
-use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, DevicePtr, Event, Stream};
+use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, DevicePtr, Event, HostView, Stream};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -70,6 +70,68 @@ pub struct SlotAddresses {
     pub stride: usize,
     /// The residency table, `u32 [40][256]`.
     pub table: DevicePtr,
+}
+
+/// The experts that the router chose, as the device reports them in mapped host memory: for each layer,
+/// `u16 [rows][8]` in ascending expert order, with layers spaced for the longest window.
+#[derive(Debug)]
+pub struct RouteReport {
+    /// The most rows of a window.
+    max_rows: usize,
+    /// The last window's routes without the spacing, `[40][rows][8]`.
+    routes: Vec<u16>,
+}
+
+impl RouteReport {
+    /// A report for windows of up to `max_rows` rows.
+    #[must_use]
+    pub fn new(max_rows: usize) -> Self {
+        Self {
+            max_rows,
+            routes: Vec::with_capacity(LAYERS * max_rows * EXPERTS_PER_TOKEN),
+        }
+    }
+
+    /// Bytes between two layers.
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.max_rows * EXPERTS_PER_TOKEN * size_of::<u16>()
+    }
+
+    /// Bytes of the mapped memory.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        LAYERS * self.stride()
+    }
+
+    /// Reads the routes of a window of `rows` rows, in the form [`CardTier::end_window`] takes. The
+    /// window's stream must be idle, because nothing else orders these words.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rows` is more than this report has room for, or `view` is too small.
+    pub fn read(&mut self, (view, rows): (&HostView, usize)) -> Result<&[u16], CudaError> {
+        let stride = self.stride();
+        let per_layer = rows * EXPERTS_PER_TOKEN;
+        if rows > self.max_rows {
+            return Err(CudaError::OutOfBounds {
+                offset: 0,
+                bytes: per_layer * size_of::<u16>(),
+                capacity: stride,
+            });
+        }
+
+        self.routes.resize(LAYERS * per_layer, 0);
+        if rows == 0 {
+            return Ok(&self.routes);
+        }
+
+        self.routes
+            .chunks_exact_mut(per_layer)
+            .enumerate()
+            .try_for_each(|(layer, routes)| view.read((layer * stride, routes)))?;
+        Ok(&self.routes)
+    }
 }
 
 /// A copy on the swap stream.
