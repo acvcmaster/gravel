@@ -2,6 +2,7 @@
 //!
 //! Tests and benchmarks use these so neither needs the checkpoint. Ranges come from sampling about
 //! 100 real experts: scale bytes 76 to 126, globals near 1e-4, `input_scale` near 0.002 to 0.007.
+//! A full header scan shows `input_scale` from 0.0016 to 0.077, one value per layer and projection.
 
 use std::cmp::Ordering;
 
@@ -115,19 +116,16 @@ fn projection(
 #[must_use]
 pub fn expert((seed, range): (u64, ScaleRange)) -> Expert {
     let mut rng = Rng::new(seed);
+    let gate_shape = (EXPERT_HIDDEN, GATE_ROW_BYTES, GATE_SCALE_BYTES, range);
+    let gate = projection(&mut rng, gate_shape);
+    let mut up = projection(&mut rng, gate_shape);
+    // In the checkpoint, every expert's gate and up share one `input_scale` per layer.
+    up.input_scale = gate.input_scale;
+    let down_shape = (EXPERT_INPUT, DOWN_ROW_BYTES, DOWN_SCALE_BYTES, range);
     Expert {
-        gate: projection(
-            &mut rng,
-            (EXPERT_HIDDEN, GATE_ROW_BYTES, GATE_SCALE_BYTES, range),
-        ),
-        up: projection(
-            &mut rng,
-            (EXPERT_HIDDEN, GATE_ROW_BYTES, GATE_SCALE_BYTES, range),
-        ),
-        down: projection(
-            &mut rng,
-            (EXPERT_INPUT, DOWN_ROW_BYTES, DOWN_SCALE_BYTES, range),
-        ),
+        gate,
+        up,
+        down: projection(&mut rng, down_shape),
     }
 }
 

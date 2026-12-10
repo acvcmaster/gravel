@@ -442,16 +442,19 @@ fn check_fp4(card: &Card, (expert, tokens, seed): (&Expert, usize, u64)) {
         gate_scales,
         "{label}: gate scales"
     );
-    assert_eq!(
-        read_all::<u8>(&batch.up_inputs),
-        up_codes,
-        "{label}: up codes"
-    );
-    assert_eq!(
-        read_all::<u8>(&batch.up_input_scales),
-        up_scales,
-        "{label}: up scales"
-    );
+    if expert.up.input_scale.to_bits() != expert.gate.input_scale.to_bits() {
+        assert_eq!(
+            read_all::<u8>(&batch.up_inputs),
+            up_codes,
+            "{label}: up codes"
+        );
+        assert_eq!(
+            read_all::<u8>(&batch.up_input_scales),
+            up_scales,
+            "{label}: up scales"
+        );
+    }
+
     println!(
         "{label} quantize: {} code bytes identical",
         gate_codes.len() + up_codes.len()
@@ -570,66 +573,15 @@ fn fp4_expert_handles_every_scale_byte() {
     }
 }
 
-/// W4A4 with gate and up sharing one `input_scale`, the common case in the checkpoint, which takes a
-/// different launch: one quantization instead of two.
+/// W4A4 with gate and up on different `input_scale`s, which the checkpoint never has but the two-scale
+/// quantization launch supports.
 #[test]
 #[ignore = "needs both GPUs"]
-fn fp4_expert_shares_quantized_inputs_when_scales_match() {
+fn fp4_expert_quantizes_two_scales_at_once() {
     let mut expert = fixture::expert((8, ScaleRange::CHECKPOINT));
-    expert.up.input_scale = expert.gate.input_scale;
+    expert.up.input_scale = expert.gate.input_scale * 1.5;
     for card in cards() {
-        // check_fp4 reads the up buffers, which a shared launch leaves unwritten, so this compares
-        // the shared buffers directly.
-        let activations = fixture::activations((81, 8));
-        let on_device = ExpertOnDevice::upload(&card.context, &expert).unwrap();
-        let batch = Batch::new(&card.context, &activations).unwrap();
-        card.kernels
-            .queue_expert_fp4((&card.stream, &on_device, &batch, Trace::Off))
-            .unwrap();
-        card.stream.sync().unwrap();
-        let widened: Vec<f32> = activations
-            .iter()
-            .map(|bits| f16_bits_to_f32(*bits))
-            .collect();
-        let (codes, scales) = quantize(&widened, expert.gate.input_scale);
-        assert_eq!(read_all::<u8>(&batch.gate_inputs), codes, "{}", card.name);
-        assert_eq!(
-            read_all::<u8>(&batch.gate_input_scales),
-            scales,
-            "{}",
-            card.name
-        );
-
-        let (gate, up, down) = decode_expert(&expert);
-        let inputs = decode_inputs((&codes, &scales));
-        let gate_factor = f64::from(expert.gate.global * expert.gate.input_scale);
-        let up_factor = f64::from(expert.up.global * expert.up.input_scale);
-        let hidden = read_all::<f32>(&batch.hidden_f32);
-        let mut worst = Worst::default();
-        for token in 0..8 {
-            let input = &inputs[token * EXPERT_INPUT..(token + 1) * EXPERT_INPUT];
-            for row in 0..EXPERT_HIDDEN {
-                let g_row = &gate.values[row * EXPERT_INPUT..(row + 1) * EXPERT_INPUT];
-                let u_row = &up.values[row * EXPERT_INPUT..(row + 1) * EXPERT_INPUT];
-                let g = dot(g_row, input).0 * gate_factor;
-                let u = dot(u_row, input).0 * up_factor;
-                let expected = gated(g, u);
-                worst.add((
-                    f64::from(hidden[token * EXPERT_HIDDEN + row]),
-                    expected,
-                    expected.abs() * 1e-3 + 1e-9,
-                ));
-            }
-        }
-        worst.finish(&format!("{} fp4 shared scale silu*up", card.name));
-
-        let (h_codes, h_scales) = quantize(&hidden, expert.down.input_scale);
-        let down_inputs = decode_inputs((&h_codes, &h_scales));
-        let down_factor = f64::from(expert.down.global * expert.down.input_scale);
-        let output = read_all::<f32>(&batch.output);
-        let mut worst = Worst::default();
-        compare_product(&mut worst, (&down, &down_inputs, down_factor, 8, &output));
-        worst.finish(&format!("{} fp4 shared scale down", card.name));
+        check_fp4(&card, (&expert, 8, 81));
     }
 }
 

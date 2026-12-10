@@ -247,6 +247,10 @@ param_structs! {
         sink_words: u32 => "unsigned",
         /// Nonzero to write the region instead of reading it.
         write: u32 => "unsigned",
+        /// Bytes per access: 4, 8 or 16.
+        access_bytes: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
     }
 
     /// One side of a memory ping-pong.
