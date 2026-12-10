@@ -93,7 +93,7 @@ pub struct PlanError {
 fn dense_bytes((format, layers): (WeightFormat, usize)) -> usize {
     let linear = |rows, cols| LinearShape { rows, cols }.device_bytes(format);
     let around = Hyper::device_bytes((HyperWeights::DOWN_AND_INJECT, format));
-    let experts = (256 + 3 * 512 + 1) * HIDDEN * 2;
+    let experts = (256 + 1) * HIDDEN * 2 + 2 * linear(512, 2048) + linear(2048, 512);
     let gdn = linear(12_352, 2048) + linear(2048, 4096) + (8192 * 4 + 32 + 32 + 128) * 2;
     let qsa = linear(9856, 2048) + linear(2048, 4096) + (2 * 256 + 2 * 128) * 2;
     let per_layer = (0..layers)

@@ -27,6 +27,7 @@ use gravel_kernels::moe::mailbox::MailboxLayout;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
 use gravel_kernels::params::moe::MoeParams;
 use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
+use gravel_kernels::qsa::{self, QsaKernels};
 use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
 use std::time::Duration;
@@ -44,6 +45,8 @@ pub(super) struct Families {
     pub head: HeadKernels,
     /// Gated `DeltaNet`.
     pub gdn: GdnKernels,
+    /// Qwen Sparse Attention.
+    pub qsa: QsaKernels,
     /// Experts.
     pub moe: MoeKernels,
     /// The n-gram block.
@@ -60,6 +63,7 @@ impl Families {
             hyper: HyperKernels::load(context)?,
             head: HeadKernels::load((context, &dense))?,
             gdn: GdnKernels::load(context)?,
+            qsa: QsaKernels::load(context)?,
             moe: MoeKernels::load(context)?,
             ple: PleKernels::load(context)?,
             dense,
@@ -81,6 +85,8 @@ pub(super) struct ControlWords {
     pub uniforms: [f32; WINDOW_ROWS],
 }
 
+/// Offset of [`ControlWords::position`].
+const POSITION_AT: usize = std::mem::offset_of!(ControlWords, position);
 /// Offset of [`ControlWords::tokens`].
 const TOKENS_AT: usize = std::mem::offset_of!(ControlWords, tokens);
 /// Offset of [`ControlWords::uniforms`].
@@ -146,6 +152,14 @@ struct GdnMemory {
     window: GdnWindow,
 }
 
+/// A layer's attention state.
+enum AttentionMemory {
+    /// Of a GDN layer.
+    Gdn(GdnMemory),
+    /// Of a QSA layer. Its cells after the committed position are whatever the last windows left there.
+    Qsa(qsa::State),
+}
+
 /// What the device side needs from the rest of the engine.
 pub(super) struct WindowSetup<'a> {
     /// The card.
@@ -160,6 +174,8 @@ pub(super) struct WindowSetup<'a> {
     pub embedding: &'a HostView,
     /// How long a kernel waits for the host.
     pub limit: Duration,
+    /// Tokens of context.
+    pub capacity: usize,
 }
 
 /// Rows of logits to compute and choose tokens from.
@@ -187,8 +203,13 @@ pub(super) struct CardWindow {
     buffers: Buffers,
     /// The device's address of the chosen tokens.
     chosen_at: DevicePtr,
-    /// State of the GDN layers, `None` for the others.
-    gdn: Vec<Option<GdnMemory>>,
+    /// Each layer's attention state.
+    attention: Vec<AttentionMemory>,
+    /// Scratch of the QSA layers.
+    qsa_workspace: qsa::Workspace,
+    /// Tokens of context, also the bound the QSA kernels are launched with, so that graphs fit every
+    /// position.
+    capacity: usize,
     /// Scratch of the GDN layers.
     gdn_scratch: GdnScratch,
     /// Every GDN layer, for the commit.
@@ -225,20 +246,26 @@ impl CardWindow {
     ) -> Result<Self> {
         let context = setup.context;
         let buffers = Buffers::new((context, setup.layout, setup.report.bytes()))?;
-        let gdn = weights
+        let attention = weights
             .layers
             .iter()
             .map(|layer| match layer.attention {
-                Attention::Gdn(_) => Ok(Some(GdnMemory {
+                Attention::Gdn(_) => Ok(AttentionMemory::Gdn(GdnMemory {
                     state: GdnState::new(context)?,
                     window: GdnWindow::new((context, WINDOW_ROWS))?,
                 })),
+                Attention::Qsa(_) => Ok(AttentionMemory::Qsa(qsa::State::alloc((
+                    context,
+                    setup.capacity,
+                ))?)),
             })
             .collect::<Result<Vec<_>>>()?;
-        let table: Vec<(&GdnState, &GdnWindow)> = gdn
+        let table: Vec<(&GdnState, &GdnWindow)> = attention
             .iter()
-            .flatten()
-            .map(|memory| (&memory.state, &memory.window))
+            .filter_map(|memory| match memory {
+                AttentionMemory::Gdn(memory) => Some((&memory.state, &memory.window)),
+                AttentionMemory::Qsa(_) => None,
+            })
             .collect();
         let gdn_commit = GdnCommitTable::new((context, &table))?;
         let moe_scratch = MoeScratch::new(context, WINDOW_ROWS)?;
@@ -277,7 +304,15 @@ impl CardWindow {
             embedding: context.device_pointer(setup.embedding)?,
             chosen_at: context.device_pointer(buffers.chosen.view())?,
             buffers,
-            gdn,
+            attention,
+            qsa_workspace: qsa::Workspace::alloc((
+                context,
+                qsa::Limits {
+                    rows: WINDOW_ROWS,
+                    context: setup.capacity,
+                },
+            ))?,
+            capacity: setup.capacity,
             gdn_scratch: GdnScratch::new((context, WINDOW_ROWS))?,
             gdn_commit,
             ple_state: PleState::new(context)?,
@@ -308,7 +343,10 @@ impl CardWindow {
     /// Returns to the start of a sequence. The stream must be idle.
     pub fn reset(&self) -> Result<()> {
         let zeros = vec![0u8; STATE_BYTES];
-        for memory in self.gdn.iter().flatten() {
+        for memory in &self.attention {
+            let AttentionMemory::Gdn(memory) = memory else {
+                continue;
+            };
             memory.state.recurrent.write((0, zeros.as_slice()))?;
             memory.state.history.write((0, &zeros[..HISTORY_BYTES]))?;
         }
@@ -357,8 +395,35 @@ impl CardWindow {
         Ok(self.kernels.hyper.inject(request)?)
     }
 
-    /// Queues the embedding.
+    /// A QSA layer's window.
+    fn sparse<'a>(
+        &'a self,
+        (layer, state, rows): (&'a qsa::Layer, &'a qsa::State, usize),
+    ) -> qsa::Window<'a> {
+        qsa::Window {
+            layer,
+            state,
+            workspace: &self.qsa_workspace,
+            position: self.buffers.control.ptr().offset(POSITION_AT),
+            rows,
+            bound: self.capacity,
+            input: self.buffers.mixed.ptr(),
+            output: self.buffers.output.ptr(),
+        }
+    }
+
+    /// Queues the embedding, and the rotations that every QSA layer of the window uses.
     pub fn embed(&self, rows: usize) -> Result<()> {
+        let mut layers = self.weights.layers.iter().zip(&self.attention);
+        let first = layers.find_map(|(layer, memory)| match (&layer.attention, memory) {
+            (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => Some((weights, state)),
+            _ => None,
+        });
+        if let Some((weights, state)) = first {
+            let window = self.sparse((weights, state, rows));
+            self.kernels.qsa.rotations((&self.stream, &window))?;
+        }
+
         let lookup = Lookup {
             table: self.embedding,
             ids: self.buffers.control.ptr().offset(TOKENS_AT),
@@ -392,8 +457,8 @@ impl CardWindow {
         }
 
         self.read((&layer.attention_mix, rows, pending))?;
-        match (&layer.attention, &self.gdn[index]) {
-            (Attention::Gdn(weights), Some(memory)) => {
+        match (&layer.attention, &self.attention[index]) {
+            (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
                 let forward = GdnForward {
                     layer: weights,
                     state: &memory.state,
@@ -405,9 +470,11 @@ impl CardWindow {
                 };
                 self.kernels.gdn.forward((&self.stream, &forward))?;
             }
-            (Attention::Gdn(_), None) => {
-                return Err(DecodeError::Misuse("a GDN layer without state"));
+            (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
+                let window = self.sparse((weights, state, rows));
+                self.kernels.qsa.forward((&self.stream, &window))?;
             }
+            _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),
         }
 
         self.read((&layer.expert_mix, rows, true))?;
@@ -499,6 +566,11 @@ impl CardWindow {
         let mut streams = vec![0; rows * STREAM_WIDTH];
         self.buffers.streams.read((0, streams.as_mut_slice()))?;
         Ok(streams)
+    }
+
+    /// Overwrites the streams, BF16 bits `[rows, 8192]`. The stream must be idle.
+    pub fn set_streams(&self, streams: &[u16]) -> Result<()> {
+        Ok(self.buffers.streams.write((0, streams))?)
     }
 
     /// Queues the commit of the last window's first rows to every layer with recurrent state.

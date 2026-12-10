@@ -4,8 +4,9 @@ use gravel_kernels::dense::{Linear, LinearShape, RowRange, Uploader, WeightForma
 use gravel_kernels::gdn::{GdnLayer, GdnTensors, GdnUpload};
 use gravel_kernels::head::HEAD_SHAPE;
 use gravel_kernels::hyper::HyperWeights;
-use gravel_kernels::moe::{MoeLayer, MoeWeights};
+use gravel_kernels::moe::{MoeLayer, MoeUpload, MoeWeights};
 use gravel_kernels::ple::{PleTensors, PleWeights};
+use gravel_kernels::qsa;
 use gravel_model::geometry::{HIDDEN, PLE_LAYER, QSA_INTERVAL, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_model::safetensors::Dtype;
@@ -137,6 +138,8 @@ impl Hyper {
 pub(super) enum Attention {
     /// Gated `DeltaNet`.
     Gdn(GdnLayer),
+    /// Qwen Sparse Attention.
+    Qsa(qsa::Layer),
 }
 
 /// One layer's dense weights.
@@ -179,7 +182,35 @@ fn gdn((target, layer): (&Target<'_>, usize)) -> Result<GdnLayer> {
     Ok(GdnLayer::upload((to, &tensors))?)
 }
 
-/// Uploads a layer's router and shared expert, which are BF16 in every format.
+/// Uploads a QSA layer.
+fn sparse((target, layer): (&Target<'_>, usize)) -> Result<qsa::Layer> {
+    let read = |suffix: &str, values: usize| {
+        target.read((
+            &format!("{PREFIX}layers.{layer}.self_attn.{suffix}.weight"),
+            values,
+        ))
+    };
+    let tensors = qsa::Tensors {
+        q_proj: &read("q_proj", 8192 * HIDDEN)?,
+        k_proj: &read("k_proj", 512 * HIDDEN)?,
+        v_proj: &read("v_proj", 512 * HIDDEN)?,
+        index_qk_proj: &read("indexer.index_qk_proj", 640 * HIDDEN)?,
+        o_proj: &read("o_proj", HIDDEN * 4096)?,
+        q_norm: &read("q_norm", 256)?,
+        k_norm: &read("k_norm", 256)?,
+        index_q_norm: &read("indexer.q_layernorm", 128)?,
+        index_k_norm: &read("indexer.k_layernorm", 128)?,
+    };
+    let to = qsa::Target {
+        context: target.context,
+        stream: target.stream,
+        uploader: target.uploader,
+        format: target.format,
+    };
+    Ok(qsa::Layer::upload((&to, &tensors))?)
+}
+
+/// Uploads a layer's router, which is BF16 in every format, and its shared expert.
 fn experts((target, layer): (&Target<'_>, usize)) -> Result<MoeLayer> {
     let read = |suffix: &str, values: usize| {
         target.read((
@@ -195,7 +226,13 @@ fn experts((target, layer): (&Target<'_>, usize)) -> Result<MoeLayer> {
         shared_switch: &read("shared_expert_gate", HIDDEN)?,
     };
     let index = u32::try_from(layer).unwrap_or(u32::MAX);
-    Ok(MoeLayer::upload((target.context, index, &weights))?)
+    let to = MoeUpload {
+        context: target.context,
+        stream: target.stream,
+        uploader: target.uploader,
+        format: target.format,
+    };
+    Ok(MoeLayer::upload_as(&to, (index, &weights))?)
 }
 
 /// Uploads the n-gram block, which is BF16 in every format.
@@ -239,17 +276,18 @@ impl DenseWeights {
         let layers = (0..layers)
             .map(|index| {
                 let name = format!("layers.{index}");
-                if is_qsa(index) {
-                    return Err(DecodeError::Misuse("QSA layers are not integrated yet"));
-                }
-
+                let attention = if is_qsa(index) {
+                    Attention::Qsa(sparse((target, index))?)
+                } else {
+                    Attention::Gdn(gdn((target, index))?)
+                };
                 Ok(Layer {
                     attention_mix: Hyper::upload((
                         target,
                         &format!("{name}.attn_hyper_connection"),
                         around,
                     ))?,
-                    attention: Attention::Gdn(gdn((target, index))?),
+                    attention,
                     expert_mix: Hyper::upload((
                         target,
                         &format!("{name}.mlp_hyper_connection"),

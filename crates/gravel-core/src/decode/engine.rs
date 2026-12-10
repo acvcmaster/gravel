@@ -4,7 +4,7 @@ use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::mailbox::Mailbox;
-use gravel_model::geometry::{LAYERS, VOCAB};
+use gravel_model::geometry::{LAYERS, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, Device, init};
 use gravel_sys::nvml::Nvml;
@@ -322,6 +322,7 @@ impl Engine {
             report: &report,
             embedding: host.embedding.view(),
             limit,
+            capacity: config.context,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
         if config.graphs {
@@ -458,6 +459,8 @@ impl Engine {
             return Err(DecodeError::Token(*token));
         }
 
+        // The kernels do not check this, and would write cells out of bounds. It counts every row, drafts
+        // included, because they write cells before they are accepted or not.
         let needed = self.position + rows;
         if needed > self.plan.context {
             return Err(DecodeError::ContextFull {
@@ -670,6 +673,15 @@ impl Engine {
         Ok(())
     }
 
+    /// The experts that the last window's rows chose, `[40][rows][8]` in ascending order within a row.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rows` is more than a window has.
+    pub fn routes(&mut self, rows: usize) -> Result<&[u16]> {
+        Ok(self.report.read((self.card.routes(), rows))?)
+    }
+
     /// The logits of a chosen row of the last window, as BF16 bits. The first chosen row is 0.
     ///
     /// # Errors
@@ -690,14 +702,32 @@ impl Engine {
     /// as BF16 bits `[rows, 8192]`. This is for comparing the model with another one, not for speed. It
     /// must be committed like any other window.
     ///
+    /// With `inputs`, every layer reads the streams given for it instead of what the layer before it left,
+    /// so that its output shows only its own error. They have the same form as the result, without
+    /// the last one.
+    ///
     /// # Errors
     ///
-    /// As [`Self::window`], but every failure after the first checks breaks the engine.
-    pub fn traced_window(&mut self, tokens: &[u32]) -> Result<Vec<Vec<u16>>> {
+    /// As [`Self::window`], but every failure after the first checks breaks the engine. Fails if `inputs` has
+    /// another form.
+    pub fn traced_window(
+        &mut self,
+        (tokens, inputs): (&[u32], Option<&[Vec<u16>]>),
+    ) -> Result<Vec<Vec<u16>>> {
         self.check(tokens)?;
+        let width = tokens.len() * STREAM_WIDTH;
+        let fits = inputs.is_none_or(|inputs| {
+            inputs.len() == self.card.layers() && inputs.iter().all(|layer| layer.len() == width)
+        });
+        if !fits {
+            return Err(DecodeError::Misuse(
+                "the given inputs do not fit the window and the layers",
+            ));
+        }
+
         // A trace that stops halfway never ends its window for the expert tier, whose counts are then wrong.
         let healthy = std::mem::replace(&mut self.health, Health::Broken);
-        let streams = self.trace(tokens)?;
+        let streams = self.trace((tokens, inputs))?;
         self.health = healthy;
         self.open = Some(tokens.to_vec());
         Ok(streams)
@@ -705,7 +735,7 @@ impl Engine {
 
     /// Runs a checked window layer by layer, with a window number for each, so that no layer sees
     /// another's requests.
-    fn trace(&mut self, tokens: &[u32]) -> Result<Vec<Vec<u16>>> {
+    fn trace(&mut self, (tokens, inputs): (&[u32], Option<&[Vec<u16>]>)) -> Result<Vec<Vec<u16>>> {
         let rows = tokens.len();
         let request = WindowRequest {
             tokens,
@@ -726,6 +756,10 @@ impl Engine {
         self.card.stream.sync()?;
         let mut streams = vec![self.card.streams(rows)?];
         for layer in 0..self.card.layers() {
+            if let Some(inputs) = inputs {
+                self.card.set_streams(&inputs[layer])?;
+            }
+
             let window = self.next_window();
             self.card.write_control(&self.control(&request)?)?;
             self.service.warm_up();

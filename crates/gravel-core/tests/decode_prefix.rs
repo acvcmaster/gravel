@@ -1,8 +1,8 @@
-//! The first three layers of the real model, through the whole engine, against the reference.
+//! The first four layers of the real model, through the whole engine, against the reference.
 //!
 //! `cargo test --release -p gravel-core --test decode_prefix -- --ignored --test-threads 1 --nocapture`
 //!
-//! Three layers hold GDN, the n-gram block and experts, of which some are missing on the card. They take
+//! Four layers hold GDN, the n-gram block, QSA and experts, of which some are missing on the card. They take
 //! under 4 GB of a card and of RAM, so this can share the machine, unlike the whole model. The
 //! reference's streams are the ones the tests of `gravel-kernels` keep in cargo's temporary directory
 //! (`dense_support`). Run `parity_hyper` once to make them.
@@ -18,53 +18,20 @@
     reason = "integration test"
 )]
 
+mod decode_support;
+
+use decode_support::{Reference, TOKENS, WIDTH, distance, models, tokens};
 use gravel_core::decode::{
-    Choose, DecodeError, Engine, EngineConfig, HostRequest, HostWeights, WindowRequest, open_card,
+    Choose, DecodeError, Engine, EngineConfig, Generation, GenerationOptions, HostRequest,
+    HostWeights, WindowRequest, open_card,
 };
-use gravel_kernels::fixture::bf16_bits_to_f32;
 use gravel_kernels::head::Sampling;
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, device_count, init};
-use gravel_tokenizer::{Tokenizer, TokenizerAssets};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const LAYERS: usize = 3;
-const TOKENS: usize = 16;
-const WIDTH: usize = 8192;
-/// The text of `dense_support`.
-const TEXT: &str = "The river had been rising for three days before anyone in the village thought to \
-move the grain. By the time the old miller walked up";
-
-fn models() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
-}
-
-fn tokens() -> Vec<u32> {
-    let root = models().join("Qwen4-35B-A3B-NVFP4");
-    let read = |name: &str| std::fs::read(root.join(name)).unwrap();
-    let tokenizer = Tokenizer::load(TokenizerAssets {
-        tiktoken_model: &read("tiktoken.model"),
-        tokenizer_config: &read("tokenizer_config.json"),
-    })
-    .unwrap();
-    tokenizer.encode_text(TEXT)[..TOKENS].to_vec()
-}
-
-/// The reference's streams, BF16 bits `[TOKENS][41][8192]`.
-fn reference() -> Vec<u16> {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reference_streams.bf16");
-    let bytes = std::fs::read(&path).expect("run parity_hyper first, it writes the streams");
-    assert_eq!(bytes.len(), TOKENS * 41 * WIDTH * 2);
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect()
-}
-
+const LAYERS: usize = 4;
 struct Setup {
     pack: Pack,
     contexts: Vec<Context>,
@@ -106,7 +73,7 @@ fn traced((engine, tokens, size): (&mut Engine, &[u32], usize)) -> Vec<u16> {
     engine.begin_sequence().unwrap();
     let mut rows = Vec::new();
     for window in tokens.chunks(size) {
-        let streams = engine.traced_window(window).unwrap();
+        let streams = engine.traced_window((window, None)).unwrap();
         assert_eq!(streams.len(), LAYERS + 1);
         for row in 0..window.len() {
             for layer in &streams {
@@ -120,53 +87,100 @@ fn traced((engine, tokens, size): (&mut Engine, &[u32], usize)) -> Vec<u16> {
     rows
 }
 
-/// `|a - b| / |b|` over all values, and the share of values that differ.
-fn distance((left, right): (&[u16], &[u16])) -> (f64, f64) {
-    let value = |bits: &u16| f64::from(bf16_bits_to_f32(*bits));
-    let (mut error, mut size, mut differing) = (0.0, 0.0, 0);
-    for (a, b) in left.iter().zip(right) {
-        error += (value(a) - value(b)).powi(2);
-        size += value(b).powi(2);
-        differing += usize::from(a != b);
-    }
-
-    ((error / size).sqrt(), differing as f64 / left.len() as f64)
-}
-
 #[test]
 #[ignore = "needs a GPU and the pack"]
 fn streams_follow_the_reference_after_each_layer() {
     let setup = setup();
     let tokens = tokens();
-    let reference = reference();
+    let reference = Reference::open();
     for context in &setup.contexts {
         let name = context.device().name().unwrap();
         let mut engine = Engine::load((context, &setup.pack, &setup.host, &config())).unwrap();
         println!("{name}\n{}", engine.plan());
         let rows = traced((&mut engine, &tokens, 8));
         for layer in 0..=LAYERS {
-            let pick = |source: &[u16], layers: usize| -> Vec<u16> {
-                (0..TOKENS)
-                    .flat_map(|token| &source[(token * layers + layer) * WIDTH..][..WIDTH])
-                    .copied()
-                    .collect()
-            };
-            let (error, differing) = distance((&pick(&rows, LAYERS + 1), &pick(&reference, 41)));
+            let ours: Vec<u16> = (0..TOKENS)
+                .flat_map(|token| &rows[(token * (LAYERS + 1) + layer) * WIDTH..][..WIDTH])
+                .copied()
+                .collect();
+            let theirs = reference.window((0..TOKENS, layer));
+            let (error, differing) = distance((&ours, &theirs));
             println!(
                 "{name}: after {layer} layers: relative error {error:.2e}, {differing:.3} differ"
             );
             // The embedding is copied, and later layers differ by rounding: one BF16 step is 4e-3 to 8e-3
-            // of a value. Leaving out the commit of the n-gram block, the smallest mistake tried,
-            // gives 3.6e-2 after two layers.
+            // of a value. A token that chose another expert than the reference differs by several times
+            // that, and one is enough to move the total, so the median token is what is checked.
+            // `each_layer_alone_follows_the_reference` checks every token.
+            let mut each: Vec<f64> = (0..TOKENS)
+                .map(|token| {
+                    let ours = &ours[token * WIDTH..][..WIDTH];
+                    distance((ours, reference.at((token, layer)))).0
+                })
+                .collect();
+            each.sort_by(f64::total_cmp);
             let allowed = if layer == 0 { 0.0 } else { 1e-2 };
+            let median = each[TOKENS / 2];
+            println!("{name}: median token {median:.2e}");
             assert!(
-                error <= allowed,
-                "{name}: layer {layer} differs by {error:.2e}"
+                median <= allowed,
+                "{name}: layer {layer} differs by {median:.2e}"
             );
         }
 
         println!("{name}: {:?}", engine.expert_counters());
         assert!(engine.expert_counters().host.evaluations > 0, "no misses");
+    }
+}
+
+/// Each layer gets the reference's own streams, so that what differs afterwards is that layer's error alone.
+/// A token that chose other experts than the reference is set apart from those that chose the same.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn each_layer_alone_follows_the_reference() {
+    let setup = setup();
+    let tokens = tokens();
+    let reference = Reference::open();
+    let choices: Vec<_> = (0..LAYERS)
+        .map(|layer| reference.choices((layer, &tokens)))
+        .collect();
+    for context in &setup.contexts {
+        let name = context.device().name().unwrap();
+        let mut engine = Engine::load((context, &setup.pack, &setup.host, &config())).unwrap();
+        engine.begin_sequence().unwrap();
+        for (index, window) in tokens.chunks(8).enumerate() {
+            let range = index * 8..index * 8 + window.len();
+            let inputs: Vec<Vec<u16>> = (0..LAYERS)
+                .map(|layer| reference.window((range.clone(), layer)))
+                .collect();
+            let streams = engine.traced_window((window, Some(&inputs))).unwrap();
+            let routes = engine.routes(window.len()).unwrap().to_vec();
+            for layer in 0..LAYERS {
+                for row in 0..window.len() {
+                    let token = range.start + row;
+                    let ours = &streams[layer + 1][row * WIDTH..][..WIDTH];
+                    let (error, _) = distance((ours, reference.at((token, layer + 1))));
+                    let chosen = &routes[(layer * window.len() + row) * 8..][..8];
+                    let choice = &choices[layer][token];
+                    let gaps = choice.gaps(chosen);
+                    if !gaps.is_empty() {
+                        println!(
+                            "{name}: layer {layer} token {token}: error {error:.1e}, other experts, by {gaps:?} \
+                             BF16 steps of the router logits, reference tied: {}",
+                            choice.tied
+                        );
+                    }
+
+                    // The largest with the same experts was 3.8e-3. One BF16 step is 4e-3 to 8e-3 of a value.
+                    assert!(
+                        !gaps.is_empty() || error < 5e-3,
+                        "{name}: layer {layer} token {token}: {error:.1e}"
+                    );
+                }
+            }
+
+            engine.commit(window.len()).unwrap();
+        }
     }
 }
 
@@ -177,9 +191,9 @@ fn window_sizes_agree_and_rejected_rows_leave_no_trace() {
     let tokens = tokens();
     for context in &setup.contexts {
         let name = context.device().name().unwrap();
-        // Every expert of the three layers is resident, so the tier cannot change bits.
+        // Every expert of these layers is resident, so the tier cannot change bits.
         let config = EngineConfig {
-            slots: Some(3 * 256 + 64),
+            slots: Some(LAYERS * 256 + 64),
             ..config()
         };
         let mut engine = Engine::load((context, &setup.pack, &setup.host, &config)).unwrap();
@@ -198,7 +212,7 @@ fn window_sizes_agree_and_rejected_rows_leave_no_trace() {
             let accepted = accepted.min(TOKENS - at);
             let mut window = tokens[at..at + accepted].to_vec();
             window.resize(8, 1234);
-            let streams = engine.traced_window(&window).unwrap();
+            let streams = engine.traced_window((&window, None)).unwrap();
             for row in 0..accepted {
                 for layer in &streams {
                     rows.extend_from_slice(&layer[row * WIDTH..][..WIDTH]);
@@ -225,7 +239,7 @@ fn graphs_give_the_tokens_of_single_launches_and_misuse_is_refused() {
     for context in &setup.contexts {
         let name = context.device().name().unwrap();
         let config = EngineConfig {
-            slots: Some(3 * 256 + 64),
+            slots: Some(LAYERS * 256 + 64),
             ..config()
         };
         let mut engine = Engine::load((context, &setup.pack, &setup.host, &config)).unwrap();
@@ -321,5 +335,73 @@ fn a_late_drive_gives_an_error_and_the_next_sequence_works() {
         let name = context.device().name().unwrap();
         println!("{name}: {late} of {ROUNDS} windows were late, each refused and then run");
         assert!(late > 0, "{name}: no window was late");
+    }
+}
+
+/// The kernels write cells for every row without checking, so a window that does not fit must be refused before
+/// it is launched, and a generation must end with an error there.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn nothing_runs_past_the_context() {
+    const CONTEXT: usize = 20;
+    let setup = setup();
+    let tokens = tokens();
+    for context in &setup.contexts {
+        let config = EngineConfig {
+            context: CONTEXT,
+            ..config()
+        };
+        let mut engine = Engine::load((context, &setup.pack, &setup.host, &config)).unwrap();
+        let window = |tokens| WindowRequest {
+            tokens,
+            choose: Choose::All,
+            sampling: Sampling::GREEDY,
+            uniforms: &[],
+        };
+        engine.begin_sequence().unwrap();
+        for _ in 0..2 {
+            engine.window(&window(&tokens[..8])).unwrap();
+            engine.commit(8).unwrap();
+        }
+
+        // 16 are committed. One real token with 4 drafts needs 21 cells, even if none were accepted.
+        assert!(matches!(
+            engine.window(&window(&tokens[..5])),
+            Err(DecodeError::ContextFull {
+                needed: 21,
+                context: CONTEXT
+            })
+        ));
+        assert!(matches!(
+            engine.traced_window((&tokens[..5], None)),
+            Err(DecodeError::ContextFull { .. })
+        ));
+        // The refusals changed nothing.
+        engine.window(&window(&tokens[..4])).unwrap();
+        engine.commit(4).unwrap();
+        assert!(matches!(
+            engine.window(&window(&tokens[..1])),
+            Err(DecodeError::ContextFull { .. })
+        ));
+
+        let options = GenerationOptions {
+            sampling: Sampling::GREEDY,
+            seed: 0,
+            max_tokens: 100,
+            stop: Vec::new(),
+        };
+        let mut generation = Generation::start((&mut engine, &tokens[..10], options)).unwrap();
+        let mut generated = 0;
+        let error = loop {
+            match generation.next_token(&mut engine) {
+                Ok(Some(_)) => generated += 1,
+                Ok(None) => panic!("the generation ended without an error"),
+                Err(error) => break error,
+            }
+        };
+        println!("after {generated} tokens: {error}");
+        assert!(matches!(error, DecodeError::ContextFull { .. }));
+        // The prompt's 10 tokens and 10 generated ones fill it, and the last one's successor is known.
+        assert_eq!((generated, engine.position()), (11, CONTEXT));
     }
 }

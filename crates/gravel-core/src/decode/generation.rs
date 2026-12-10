@@ -26,8 +26,6 @@ pub enum Finish {
     Stop,
     /// The token limit.
     Length,
-    /// The context is full.
-    ContextFull,
 }
 
 /// One sequence being generated. It holds no engine: every step takes it, and checks that it still runs
@@ -148,8 +146,9 @@ impl Generation {
     ///
     /// # Errors
     ///
-    /// Reports any failure of a window, and then the generation is over. Fails if the engine has started
-    /// another sequence since.
+    /// Reports any failure of a window, and then the generation is over. That includes
+    /// [`DecodeError::ContextFull`] when the last token no longer fits the context. Fails if the engine has
+    /// started another sequence since.
     pub fn next_token(&mut self, engine: &mut Engine) -> Result<Option<u32>> {
         if self.finish.is_some() {
             return Ok(None);
@@ -165,11 +164,6 @@ impl Generation {
             let Some(last) = self.last else {
                 return Err(DecodeError::Misuse("the generation failed earlier"));
             };
-            if engine.position() == engine.context_limit() {
-                self.finish = Some(Finish::ContextFull);
-                return Ok(None);
-            }
-
             self.last = None;
             self.last = self.run((engine, &[last], Choose::Last))?;
         }
