@@ -41,7 +41,7 @@ pub const DOWN_SCALE_BYTES: usize = DOWN_ROWS * DOWN_BLOCKS;
 /// `2 * e2m1(code)` for each 4-bit code, in the layout `vpshufb` looks up.
 pub const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
-/// Number of power-of-two groups a scale can belong to in [`SCALE_MANTISSA`].
+/// Number of power-of-two groups an E4M3 scale can belong to. Subnormals share the lowest.
 pub const SCALE_GROUPS: usize = 15;
 
 /// Sets `2^exponent` for an exponent in the normal range of `f32`.
@@ -74,15 +74,16 @@ const fn e4m3_table() -> [f32; 256] {
     table
 }
 
-/// Builds [`SCALE_MANTISSA`].
-const fn mantissa_table() -> [i16; 256] {
+/// Builds [`SCALE_FOLDED`].
+const fn folded_table() -> [i32; 256] {
     let mut table = [0; 256];
     let mut byte = 0;
     while byte < 256 {
-        let mantissa = (byte & 7) as i16;
-        let magnitude = match (byte >> 3) & 0xf {
+        let mantissa = (byte & 7) as i32;
+        let exponent = ((byte >> 3) & 0xf) as u32;
+        let magnitude = match exponent {
             0 => mantissa,
-            _ => 8 + mantissa,
+            _ => (8 + mantissa) << (exponent - 1),
         };
         table[byte] = match byte & 0x80 {
             0 => magnitude,
@@ -93,21 +94,7 @@ const fn mantissa_table() -> [i16; 256] {
     table
 }
 
-/// Builds [`SCALE_GROUP`].
-const fn group_table() -> [u8; 256] {
-    let mut table = [0; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        table[byte] = match (byte >> 3) & 0xf {
-            0 => 0,
-            exponent => exponent as u8 - 1,
-        };
-        byte += 1;
-    }
-    table
-}
-
-/// Builds [`SCALE_GROUP_FACTOR`].
+/// Builds [`GROUP_FACTOR`].
 const fn group_factor_table() -> [f32; SCALE_GROUPS] {
     let mut table = [0.0; SCALE_GROUPS];
     let mut group = 0;
@@ -120,12 +107,10 @@ const fn group_factor_table() -> [f32; SCALE_GROUPS] {
 
 /// Every E4M3 byte decoded to `f32`.
 pub static E4M3_VALUES: [f32; 256] = e4m3_table();
-/// The signed integer mantissa of an E4M3 byte: `scale = mantissa * group_factor`.
-pub static SCALE_MANTISSA: [i16; 256] = mantissa_table();
-/// The power-of-two group of an E4M3 byte. Subnormals share the group of the lowest exponent.
-pub static SCALE_GROUP: [u8; 256] = group_table();
-/// The power of two of each scale group.
-pub static SCALE_GROUP_FACTOR: [f32; SCALE_GROUPS] = group_factor_table();
+/// An E4M3 byte as a signed integer in units of `2^-9`, the smallest step of the format.
+pub static SCALE_FOLDED: [i32; 256] = folded_table();
+/// `2^(group - 9)`: the value of one unit of a row folded down to its lowest group.
+pub static GROUP_FACTOR: [f32; SCALE_GROUPS] = group_factor_table();
 
 /// Sixteen quantized values, aligned for a 256-bit load.
 #[derive(Clone, Copy)]
@@ -151,8 +136,8 @@ mod model_nvfp4;
 mod tests {
     use super::model_nvfp4::{decode_e2m1, decode_e4m3};
     use super::{
-        BLOCK_VALUES, E2M1_DOUBLED, E4M3_VALUES, EXPERT_INTERMEDIATE, HIDDEN, SCALE_GROUP,
-        SCALE_GROUP_FACTOR, SCALE_GROUPS, SCALE_MANTISSA, model_geometry, model_nvfp4,
+        BLOCK_VALUES, E2M1_DOUBLED, E4M3_VALUES, EXPERT_INTERMEDIATE, GROUP_FACTOR, HIDDEN,
+        SCALE_FOLDED, model_geometry, model_nvfp4,
     };
 
     mod shapes {
@@ -168,8 +153,7 @@ mod tests {
 
     mod tables {
         use super::{
-            E2M1_DOUBLED, E4M3_VALUES, SCALE_GROUP, SCALE_GROUP_FACTOR, SCALE_GROUPS,
-            SCALE_MANTISSA, decode_e2m1, decode_e4m3,
+            E2M1_DOUBLED, E4M3_VALUES, GROUP_FACTOR, SCALE_FOLDED, decode_e2m1, decode_e4m3,
         };
 
         #[test]
@@ -193,13 +177,12 @@ mod tests {
         }
 
         #[test]
-        fn mantissa_times_group_factor_is_the_scale() {
+        fn folded_integer_in_units_of_the_lowest_factor_is_the_scale() {
             for byte in 0..=255u8 {
-                let group = usize::from(SCALE_GROUP[usize::from(byte)]);
-                assert!(group < SCALE_GROUPS);
-                let rebuilt =
-                    f32::from(SCALE_MANTISSA[usize::from(byte)]) * SCALE_GROUP_FACTOR[group];
+                let folded = SCALE_FOLDED[usize::from(byte)] as f32;
+                let rebuilt = folded * GROUP_FACTOR[0];
                 assert_eq!(rebuilt.abs(), decode_e4m3(byte).abs());
+                assert_eq!(rebuilt < 0.0, decode_e4m3(byte) < 0.0 && rebuilt != 0.0);
             }
         }
     }

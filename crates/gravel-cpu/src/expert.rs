@@ -4,9 +4,8 @@
 //! [`ExpertWeights`] is built and when a job starts, so a caller needs no `unsafe`.
 //!
 //! The integer variants scale each token's input so its peak is `32767` and multiply it by the
-//! weights with 32-bit integer accumulation, so the codes are never inflated to `f32`. With a
-//! single token, each row is computed as it is decoded. With more, each row is decoded once into a
-//! small buffer, grouped by the power of two of its block scales, and shared by all tokens.
+//! weights with 32-bit integer accumulation, so the codes are never inflated to `f32`. See
+//! [`crate::avx2`] for how rows fold to integers.
 //!
 //! Accuracy of the integer variants, against the `f64` reference: the input error of one output is
 //! at most `sum(|row weights|) * peak(input) / 65534`, plus `f32` rounding of the accumulators. The

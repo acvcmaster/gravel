@@ -1,12 +1,16 @@
 //! The AVX2 and AVX-VNNI kernels.
 //!
-//! With one token, each block is decoded, multiplied by the token with `vpmaddwd`, converted to
-//! `f32` and accumulated with its scale. With more, each row is decoded once with its scale's
-//! integer mantissa folded into the weights, and blocks that share a power of two accumulate in
-//! 32-bit integers. Real checkpoint rows have about 3.5 such groups for their 128 blocks, so most of
-//! the float work per block disappears, which pays for the row's grouping pass from two tokens up.
+//! Each row is folded to one exponent: a block's integer weights become `2 * e2m1 * scale`, in units
+//! of the row's lowest power of two, so all its blocks accumulate in the same 32-bit integers and no
+//! float operation is needed per block. Real checkpoint rows span about three octaves, so the folded
+//! weights still fit an `i16`, and the row is folded once into a buffer shared by the tokens. A
+//! single token does not repay the folding, and takes the path `row_single`, which multiplies each
+//! block's integer sum by its scale in `f32`.
 //!
-//! The largest integer in a group is `128 blocks * 2 * (12 * 15) * 32767`, which fits an `i32`.
+//! Overflow is excluded by flushing the integers to `f32` at an interval chosen from the row's
+//! span: a lane adds at most `2 * 12 * 15 * 2^span * 32767` per block, so
+//! spans up to 3 allow 16 blocks, up to 5 allow 4, and up to 7 allow 1. A wider span cannot fold
+//! into an `i16`, and that row runs through the float path, `row_single`.
 
 #![allow(
     clippy::wildcard_imports,
@@ -15,14 +19,15 @@
 
 use crate::expert::{Hidden, MatVec};
 use crate::format::{
-    BLOCK_BYTES, Block16, E2M1_DOUBLED, E4M3_VALUES, F32x8, SCALE_GROUP, SCALE_GROUP_FACTOR,
-    SCALE_GROUPS, SCALE_MANTISSA,
+    BLOCK_BYTES, Block16, E2M1_DOUBLED, E4M3_VALUES, F32x8, GROUP_FACTOR, SCALE_FOLDED,
 };
 use std::arch::x86_64::*;
 use std::iter::zip;
 
 /// The largest number of blocks of a row, and so the largest buffer needed for a row.
 const MAX_BLOCKS: usize = 128;
+/// The widest span of powers of two that a row can fold across.
+const MAX_FOLD_SPAN: u8 = 7;
 
 /// Loads a quantized block.
 #[inline]
@@ -97,8 +102,8 @@ fn row_single((codes, scales, x): (&[u8], &[u8], &[Block16])) -> f32 {
     let x_groups = x.as_chunks::<4>().0;
     for ((block_codes, block_scales), block_x) in zip(zip(code_groups, scale_groups), x_groups) {
         for (lane, sum) in sums.iter_mut().enumerate() {
-            let product =
-                _mm256_madd_epi16(decode_block(&block_codes[lane]), load_block(&block_x[lane]));
+            let weights = decode_block(&block_codes[lane]);
+            let product = _mm256_madd_epi16(weights, load_block(&block_x[lane]));
             let scale = _mm256_set1_ps(E4M3_VALUES[usize::from(block_scales[lane])]);
             *sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, *sum);
         }
@@ -107,187 +112,186 @@ fn row_single((codes, scales, x): (&[u8], &[u8], &[Block16])) -> f32 {
     sum_lanes(add_four(sums))
 }
 
-/// Computes all rows for a single token.
+/// The largest byte of a vector.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn matvec_single<const BLOCKS: usize>(job: MatVec<'_>) {
-    let MatVec {
-        codes,
-        scales,
-        ints,
-        factors,
-        out,
-        ..
-    } = job;
-    let codes = codes.chunks_exact(BLOCKS * BLOCK_BYTES);
-    let scales = scales.as_chunks::<BLOCKS>().0;
-    for ((codes, scales), out) in zip(zip(codes, scales), out) {
-        *out = row_single((codes, scales, ints)) * factors[0];
+fn max_byte(values: __m256i) -> u8 {
+    !min_byte(_mm256_xor_si256(values, _mm256_set1_epi8(-1)))
+}
+
+/// The smallest byte of a vector.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn min_byte(values: __m256i) -> u8 {
+    let narrow = _mm_min_epu8(
+        _mm256_castsi256_si128(values),
+        _mm256_extracti128_si256::<1>(values),
+    );
+    let pairs = _mm_min_epu8(narrow, _mm_srli_epi16::<8>(narrow));
+    _mm_cvtsi128_si32(_mm_minpos_epu16(pairs)).to_le_bytes()[0]
+}
+
+/// How a row folds: its lowest group and the blocks allowed between flushes.
+#[derive(Clone, Copy)]
+struct Fold {
+    /// The power-of-two group of the row's smallest non-zero scale.
+    lowest: u8,
+    /// Blocks between flushes to `f32`.
+    interval: u8,
+}
+
+/// Finds how a row folds, or `None` if its scales span too many powers of two.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn plan_fold(scales: &[u8]) -> Option<Fold> {
+    let magnitude_mask = _mm256_set1_epi8(0x7f);
+    let exponent_mask = _mm256_set1_epi8(0x78);
+    let mut largest = _mm256_setzero_si256();
+    let mut smallest = _mm256_set1_epi8(-1);
+    for chunk in scales.as_chunks::<32>().0 {
+        // SAFETY: the array holds the 32 bytes read.
+        let bytes = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+        let magnitude = _mm256_and_si256(bytes, magnitude_mask);
+        let is_zero = _mm256_cmpeq_epi8(magnitude, _mm256_setzero_si256());
+        let exponent = _mm256_and_si256(magnitude, exponent_mask);
+        largest = _mm256_max_epu8(largest, exponent);
+        smallest = _mm256_min_epu8(smallest, _mm256_or_si256(exponent, is_zero));
+    }
+
+    let highest = (max_byte(largest) >> 3).max(1) - 1;
+    let low_byte = min_byte(smallest);
+    let lowest = match low_byte {
+        0xff => highest,
+        _ => (low_byte >> 3).max(1) - 1,
+    };
+    let span = highest - lowest;
+    let interval = match span {
+        0..=3 => 16,
+        4..=5 => 4,
+        6..=MAX_FOLD_SPAN => 1,
+        _ => return None,
+    };
+    Some(Fold { lowest, interval })
+}
+
+/// One block as `2 * e2m1 * scale`, in units of the row's lowest group.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`plan_fold` keeps the folded scale within 15 * 2^7"
+)]
+fn folded_block((codes, scale, lowest): (&[u8; BLOCK_BYTES], u8, u8)) -> __m256i {
+    let factor = (SCALE_FOLDED[usize::from(scale)] >> lowest) as i16;
+    _mm256_mullo_epi16(decode_block(codes), _mm256_set1_epi16(factor))
+}
+
+/// Folds a whole row into a buffer.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn fill_row((codes, scales, lowest): (&[u8], &[u8], u8), weights: &mut [Block16]) {
+    let blocks = zip(codes.as_chunks::<BLOCK_BYTES>().0, scales);
+    for ((block, scale), slot) in zip(blocks, weights) {
+        let folded = folded_block((block, *scale, lowest));
+        // SAFETY: `Block16` is 32 bytes aligned to 32.
+        unsafe { _mm256_store_si256(std::ptr::from_mut(slot).cast(), folded) };
     }
 }
 
-/// One row decoded once, with its blocks ordered by the power of two of their scales.
-struct RowPlan {
-    /// `2 * e2m1 * mantissa` of each block.
-    weights: [Block16; MAX_BLOCKS],
-    /// The block indexes in group order.
-    order: [u8; MAX_BLOCKS],
-    /// The end in `order` of each group in use.
-    group_ends: [u8; SCALE_GROUPS],
-    /// The power of two of each group in use.
-    group_factors: [f32; SCALE_GROUPS],
-    /// Number of groups in use.
-    groups: usize,
-}
-
-impl RowPlan {
-    /// An empty plan.
-    fn new() -> Self {
-        Self {
-            weights: [Block16([0; 16]); MAX_BLOCKS],
-            order: [0; MAX_BLOCKS],
-            group_ends: [0; SCALE_GROUPS],
-            group_factors: [0.0; SCALE_GROUPS],
-            groups: 0,
-        }
-    }
-
-    /// Decodes a row and orders its blocks.
-    #[inline]
-    #[target_feature(enable = "avx2,fma,f16c")]
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "a row has at most 128 blocks"
-    )]
-    fn fill(&mut self, (codes, scales): (&[u8], &[u8])) {
-        let mut starts = [0u8; SCALE_GROUPS + 1];
-        for scale in scales {
-            let group = SCALE_GROUP[usize::from(*scale)];
-            starts[usize::from(group) + 1] += 1;
-        }
-
-        self.groups = 0;
-        let mut running = 0;
-        for (group, count) in starts[1..].iter().enumerate() {
-            if *count != 0 {
-                running += *count;
-                self.group_ends[self.groups] = running;
-                self.group_factors[self.groups] = SCALE_GROUP_FACTOR[group];
-                self.groups += 1;
-            }
-        }
-
-        let mut next = [0u8; SCALE_GROUPS];
-        let mut total = 0;
-        for (slot, count) in zip(next.iter_mut(), &starts[1..]) {
-            *slot = total;
-            total += *count;
-        }
-
-        let blocks = codes.as_chunks::<BLOCK_BYTES>().0;
-        let rows = zip(zip(blocks, scales), self.weights.iter_mut());
-        for (index, ((block, scale), weights)) in rows.enumerate() {
-            let mantissa = _mm256_set1_epi16(SCALE_MANTISSA[usize::from(*scale)]);
-            let decoded = _mm256_mullo_epi16(decode_block(block), mantissa);
-            // SAFETY: `Block16` is 32 bytes aligned to 32.
-            unsafe { _mm256_store_si256(std::ptr::from_mut(weights).cast(), decoded) };
-            let slot = &mut next[usize::from(SCALE_GROUP[usize::from(*scale)])];
-            self.order[usize::from(*slot)] = index as u8;
-            *slot += 1;
-        }
-    }
-}
-
-/// Defines the grouped kernel with a given integer accumulation step.
-macro_rules! grouped_kernel {
-    ($name:ident, $features:literal, $doc:literal, |$acc:ident, $w:ident, $x:ident| $step:expr) => {
-        #[doc = $doc]
+/// Defines the integer kernels of one instruction set around its accumulation step.
+macro_rules! folded_kernels {
+    ($shared:ident, $row:ident, $features:literal, $parts:literal, |$acc:ident, $w:ident, $x:ident| $step:expr) => {
+        /// One token's sum of a row already folded into a buffer.
+        #[inline]
         #[target_feature(enable = $features)]
-        fn $name<const BLOCKS: usize>(job: MatVec<'_>) {
-            let tokens = job.factors.len();
-            let mut plan = RowPlan::new();
-            let codes = job.codes.chunks_exact(BLOCKS * BLOCK_BYTES);
-            let scales = job.scales.as_chunks::<BLOCKS>().0;
-            for ((codes, scales), out) in zip(zip(codes, scales), job.out.chunks_exact_mut(tokens))
-            {
-                plan.fill((codes, scales));
-                let weights = &plan.weights;
-                let order = &plan.order[..BLOCKS];
-                let token_inputs = job.ints.chunks_exact(BLOCKS);
-                for ((value, factor), x) in zip(zip(out, job.factors), token_inputs) {
-                    let mut sum = _mm256_setzero_ps();
-                    let mut start = 0;
-                    for group in 0..plan.groups {
-                        let end = usize::from(plan.group_ends[group]);
-                        let (quads, rest) = order[start..end].as_chunks::<4>();
-                        let mut parts = [_mm256_setzero_si256(); 4];
-                        for quad in quads {
-                            for (part, block) in zip(parts.iter_mut(), quad) {
-                                let index = usize::from(*block);
-                                debug_assert!(index < BLOCKS);
-                                // SAFETY: `order` holds indexes below `BLOCKS`, the row's length.
-                                let $w = load_block(unsafe { weights.get_unchecked(index) });
-                                // SAFETY: as above, and each token input has `BLOCKS` blocks.
-                                let $x = load_block(unsafe { x.get_unchecked(index) });
-                                let $acc = *part;
-                                *part = $step;
-                            }
-                        }
+        fn $shared<const INTERVAL: usize>(weights: &[Block16], x: &[Block16]) -> f32 {
+            let mut total = _mm256_setzero_ps();
+            let weights = weights.as_chunks::<INTERVAL>().0;
+            let inputs = x.as_chunks::<INTERVAL>().0;
+            for (weights, inputs) in zip(weights, inputs) {
+                let mut parts = [_mm256_setzero_si256(); $parts];
+                for (index, (weight, input)) in zip(weights, inputs).enumerate() {
+                    let $w = load_block(weight);
+                    let $x = load_block(input);
+                    let $acc = parts[index & ($parts - 1)];
+                    parts[index & ($parts - 1)] = $step;
+                }
 
-                        for block in rest {
-                            let index = usize::from(*block);
-                            let $w = load_block(&weights[index]);
-                            let $x = load_block(&x[index]);
-                            let $acc = parts[0];
-                            parts[0] = $step;
-                        }
+                let mut sum = parts[0];
+                for part in &parts[1..] {
+                    sum = _mm256_add_epi32(sum, *part);
+                }
 
-                        let [a, b, c, d] = parts;
-                        let total =
-                            _mm256_add_epi32(_mm256_add_epi32(a, b), _mm256_add_epi32(c, d));
-                        let factor = _mm256_set1_ps(plan.group_factors[group]);
-                        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(total), factor, sum);
-                        start = end;
+                total = _mm256_add_ps(total, _mm256_cvtepi32_ps(sum));
+            }
+
+            sum_lanes(total)
+        }
+
+        /// All rows of one matrix for every token.
+        #[target_feature(enable = $features)]
+        fn $row<const BLOCKS: usize>(job: MatVec<'_>) {
+            let MatVec {
+                codes,
+                scales,
+                ints,
+                factors,
+                out,
+                ..
+            } = job;
+            let tokens = factors.len();
+            let codes = codes.chunks_exact(BLOCKS * BLOCK_BYTES);
+            let scales = scales.as_chunks::<BLOCKS>().0;
+            let mut weights = [Block16([0; 16]); MAX_BLOCKS];
+            let weights = &mut weights[..BLOCKS];
+            for ((codes, scales), out) in zip(zip(codes, scales), out.chunks_exact_mut(tokens)) {
+                let fold = if tokens == 1 { None } else { plan_fold(scales) };
+                let Some(fold) = fold else {
+                    let token_inputs = ints.as_chunks::<BLOCKS>().0;
+                    for ((value, factor), x) in zip(zip(out, factors), token_inputs) {
+                        *value = row_single((codes, scales, x)) * *factor;
                     }
 
-                    *value = sum_lanes(sum) * *factor;
+                    continue;
+                };
+                let unit = GROUP_FACTOR[usize::from(fold.lowest)];
+                fill_row((codes, scales, fold.lowest), weights);
+                let token_inputs = ints.as_chunks::<BLOCKS>().0;
+                for ((value, factor), x) in zip(zip(out, factors), token_inputs) {
+                    let sum = match fold.interval {
+                        16 => $shared::<16>(weights, x),
+                        4 => $shared::<4>(weights, x),
+                        _ => $shared::<1>(weights, x),
+                    };
+                    *value = sum * unit * *factor;
                 }
             }
         }
     };
 }
 
-grouped_kernel!(
-    grouped_avx2,
-    "avx2,fma,f16c",
-    "The grouped kernel over `vpmaddwd` and `vpaddd`.",
-    |acc, w, x| _mm256_add_epi32(acc, _mm256_madd_epi16(w, x))
-);
+folded_kernels!(shared_avx2, rows_avx2, "avx2,fma,f16c", 2, |acc, w, x| {
+    _mm256_add_epi32(acc, _mm256_madd_epi16(w, x))
+});
 
-grouped_kernel!(
-    grouped_vnni,
+folded_kernels!(
+    shared_vnni,
+    rows_vnni,
     "avx2,fma,f16c,avxvnni",
-    "The grouped kernel over `vpdpwssd`.",
+    4,
     |acc, w, x| _mm256_dpwssd_avx_epi32(acc, w, x)
 );
 
-/// One matrix through `vpmaddwd`.
+/// One matrix through `vpmaddwd` and `vpaddd`.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub fn matvec_avx2<const BLOCKS: usize>(job: MatVec<'_>) {
-    match job.factors.len() {
-        1 => matvec_single::<BLOCKS>(job),
-        _ => grouped_avx2::<BLOCKS>(job),
-    }
+    rows_avx2::<BLOCKS>(job);
 }
 
-/// One matrix with `vpdpwssd` on the grouped path. A single token has nothing to accumulate
-/// between scales, so that path is the same as in [`matvec_avx2`].
+/// One matrix through `vpdpwssd`.
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 pub fn matvec_vnni<const BLOCKS: usize>(job: MatVec<'_>) {
-    match job.factors.len() {
-        1 => matvec_single::<BLOCKS>(job),
-        _ => grouped_vnni::<BLOCKS>(job),
-    }
+    rows_vnni::<BLOCKS>(job);
 }
 
 /// One matrix with each row inflated to `f32` weights: the baseline the integer path must beat.

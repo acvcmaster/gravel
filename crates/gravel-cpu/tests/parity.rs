@@ -71,6 +71,8 @@ enum Scales {
     Realistic,
     /// Any byte at all, including negatives and subnormals, and `0x7f`.
     Any,
+    /// Positive bytes across a given number of octaves, from a low exponent.
+    Span(u8),
 }
 
 struct Tensors {
@@ -87,6 +89,18 @@ fn scale_bytes(rng: &mut Rng, (len, kind): (usize, Scales)) -> Vec<u8> {
                 let draw = rng.next();
                 let exponent = 5 + ((draw >> 60) % 4) as u8;
                 (exponent << 3) | ((draw >> 50) & 7) as u8
+            })
+            .collect(),
+        Scales::Span(span) => (0..len)
+            .map(|index| {
+                let draw = rng.next();
+                // Make sure both ends of the span occur in every block group.
+                let octave = match index % 16 {
+                    0 => 0,
+                    1 => span,
+                    _ => ((draw >> 58) % (u64::from(span) + 1)) as u8,
+                };
+                ((3 + octave) << 3) | ((draw >> 50) & 7) as u8
             })
             .collect(),
     }
@@ -250,10 +264,12 @@ fn scalar_reference_matches_the_definition() {
 fn every_variant_stays_within_the_tolerance_on_random_experts() {
     let mut rng = Rng(0xfeed_beef_dead_cafe);
     for round in 0..6 {
-        let kind = if round % 2 == 0 {
-            Scales::Realistic
-        } else {
-            Scales::Any
+        let kind = match round {
+            0 | 2 => Scales::Realistic,
+            1 => Scales::Any,
+            3 => Scales::Span(3),
+            4 => Scales::Span(5),
+            _ => Scales::Span(7),
         };
         let tensors = random_tensors(&mut rng, kind);
         let expert = weights(&tensors);
@@ -266,6 +282,43 @@ fn every_variant_stays_within_the_tolerance_on_random_experts() {
                 let worst = check_against_definition(&tensors, (&inputs, &out, &what));
                 println!("{what}: worst error / bound = {worst:.4}");
                 assert!(worst <= 1.0, "{what}: ratio {worst}");
+            }
+        }
+    }
+}
+
+/// Every weight and every input at the top of its range, for each span class of the folded rows.
+#[test]
+fn worst_case_values_do_not_overflow_the_integer_accumulators() {
+    for span in [0u8, 3, 4, 5, 6, 7, 8, 11] {
+        let top = |len: usize, row_blocks: usize| -> Vec<u8> {
+            (0..len)
+                .map(|index| match (index / row_blocks, index % row_blocks) {
+                    // All blocks at the top of the span, except one that sets the bottom.
+                    (_, 0) => (3 << 3) | 7,
+                    _ => ((3 + span) << 3) | 7,
+                })
+                .collect()
+        };
+        let matrix = |codes: usize, scales: usize, blocks: usize| {
+            (vec![0x77u8; codes], top(scales, blocks), 1.0e-6f32)
+        };
+        let tensors = Tensors {
+            gate: matrix(GATE_UP_CODE_BYTES, GATE_UP_SCALE_BYTES, 128),
+            up: matrix(GATE_UP_CODE_BYTES, GATE_UP_SCALE_BYTES, 128),
+            down: matrix(DOWN_CODE_BYTES, DOWN_SCALE_BYTES, 32),
+        };
+        let expert = weights(&tensors);
+        let inputs = vec![1.0f32; 2048 * 2];
+        for variant in VARIANTS {
+            let kernel = Kernel::with_variant(variant).unwrap();
+            for tokens in [1, 2] {
+                let out = forward(
+                    kernel,
+                    (&expert, TokenInputs::F32(&inputs[..tokens * 2048]), tokens),
+                );
+                let what = format!("{variant:?} span {span} tokens {tokens}");
+                check_against_definition(&tensors, (&inputs[..tokens * 2048], &out, &what));
             }
         }
     }
