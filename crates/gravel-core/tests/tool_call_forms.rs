@@ -331,7 +331,7 @@ fn complete_responses_drop_and_count_malformed_calls_but_keep_good_ones() {
     let calls = body["choices"][0]["message"]["tool_calls"]
         .as_array()
         .unwrap();
-    assert!(!calls.is_empty());
+    assert_ne!(calls.len(), 0);
     assert_eq!(calls.len(), whole_calls(name).len());
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(server.openai_aborts(), 1);
