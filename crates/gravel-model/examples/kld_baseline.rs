@@ -3,11 +3,12 @@
 
 #![allow(clippy::unwrap_used, reason = "a measurement tool fails by panicking")]
 
-use gravel_model::reference::{Nvfp4Weights, ReferenceModel, Shape, Variation};
+use gravel_model::reference::{Nvfp4Weights, ReferenceModel, Shape, State, Variation};
 use gravel_model::safetensors::SafetensorsIndex;
-use std::io::{Read as _, Write as _};
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The repository root.
 fn repository() -> PathBuf {
@@ -155,6 +156,102 @@ fn divergence((reference, varied): (&[f32], &[f32])) -> f64 {
         .sum()
 }
 
+/// The variation called `name` on the command line.
+fn variation((name, seed): (&str, u64)) -> Variation {
+    let mut variation = Variation {
+        seed,
+        ..Variation::default()
+    };
+    let all = name == "all";
+    variation.tied_choices = all || name == "ties";
+    variation.dot_order = all || name == "dots";
+    variation.expert_order = all || name == "order";
+    variation.partial_sums = all || name == "partials";
+    assert!(
+        ["all", "ties", "dots", "order", "partials", "none"].contains(&name),
+        "unknown variation {name}"
+    );
+    variation
+}
+
+/// A sequence that can stop after a time limit and continue in another process.
+struct Session {
+    /// The model, with its variation set.
+    model: ReferenceModel,
+    /// The sequence so far.
+    state: State,
+    /// Where an interrupted state is kept.
+    saved: PathBuf,
+    /// When to stop.
+    deadline: Instant,
+}
+
+impl Session {
+    /// Loads the model and continues from a saved state, if there is one.
+    fn open((run, stem, variation): (&Run, &str, Variation)) -> Self {
+        let limit = std::env::var("BASELINE_SECONDS").map_or(2100, |text| text.parse().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(limit);
+        let mut model = load();
+        model.set_variation(variation);
+        let saved = run.output.join(format!("{stem}.state"));
+        let state = if saved.exists() {
+            model
+                .restore_state(&std::fs::read(&saved).unwrap())
+                .unwrap()
+        } else {
+            model.new_state()
+        };
+        Self {
+            model,
+            state,
+            saved,
+            deadline,
+        }
+    }
+
+    /// Saves the state and ends the process with status 3, if the time is up. Output is written
+    /// without buffering, so it is complete up to this token.
+    fn stop_if_late(&self) {
+        if Instant::now() < self.deadline {
+            return;
+        }
+
+        let part = self.saved.with_extension("state-part");
+        std::fs::write(&part, self.model.save_state(&self.state)).unwrap();
+        std::fs::rename(part, &self.saved).unwrap();
+        std::process::exit(3);
+    }
+}
+
+/// Opens a partial result for appending, after cutting it to the `keep` bytes that belong to the
+/// saved state. Anything after them was written by a process that died, and will be written again.
+fn continue_file((path, keep): (&Path, u64)) -> File {
+    let mut file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    assert!(
+        file.metadata().unwrap().len() >= keep,
+        "{} is shorter than the saved state",
+        path.display()
+    );
+    file.set_len(keep).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    file
+}
+
+/// The bytes of a file's first `lines` lines; 0 for a file that does not exist.
+fn length_of_lines((path, lines): (&Path, usize)) -> u64 {
+    std::fs::read_to_string(path).map_or(0, |text| {
+        text.split_inclusive('\n')
+            .take(lines)
+            .map(|line| line.len() as u64)
+            .sum()
+    })
+}
+
 /// The unchanged run: stores the logits as BF16 and the routing as `route_trace` does.
 fn base(run: &Run) {
     let stem = run.base();
@@ -165,19 +262,30 @@ fn base(run: &Run) {
         run.output.join(format!("{stem}.routing.part")),
         run.output.join(format!("{stem}.routing.jsonl")),
     );
-    let model = load();
-    let mut state = model.new_state();
-    state.enable_trace();
-    let mut logits_file = std::io::BufWriter::new(std::fs::File::create(&logits_part).unwrap());
-    let mut routing_file = std::fs::File::create(&routing_part).unwrap();
-    for (position, token) in run.tokens.iter().enumerate() {
-        let logits = model.step((&mut state, *token)).unwrap();
-        for value in &logits {
-            assert_eq!(value.to_bits() & 0xffff, 0, "logits are not BF16");
-            logits_file.write_all(&value.to_le_bytes()[2..]).unwrap();
-        }
-
-        let trace = state.trace().unwrap();
+    let mut session = Session::open((run, &stem, Variation::default()));
+    session.state.enable_trace();
+    let start = session.state.position();
+    let logits_bytes = (start * session.model.shape().vocab * 2) as u64;
+    let mut logits_file = continue_file((&logits_part, logits_bytes));
+    let mut routing_file = continue_file((&routing_part, length_of_lines((&routing_part, start))));
+    for (position, token) in run.tokens.iter().enumerate().skip(start) {
+        session.stop_if_late();
+        let logits = session.model.step((&mut session.state, *token)).unwrap();
+        assert!(
+            logits
+                .iter()
+                .all(|value| value.to_bits().trailing_zeros() >= 16),
+            "logits are not BF16"
+        );
+        let bytes: Vec<u8> = logits
+            .iter()
+            .flat_map(|value| {
+                let [_, _, low, high] = value.to_le_bytes();
+                [low, high]
+            })
+            .collect();
+        logits_file.write_all(&bytes).unwrap();
+        let trace = session.state.trace().unwrap();
         let line = serde_json::json!({
             "sequence": run.text,
             "position": position,
@@ -189,56 +297,28 @@ fn base(run: &Run) {
         writeln!(routing_file, "{line}").unwrap();
     }
 
-    logits_file.flush().unwrap();
     std::fs::rename(routing_part, routing_path).unwrap();
     std::fs::rename(logits_part, logits_path).unwrap();
+    let _ = std::fs::remove_file(session.saved);
 }
 
 /// A varied run: compares each token's logits with the unchanged run's.
 fn vary((run, name, seed): (&Run, &str, u64)) {
-    let off = Variation {
-        seed,
-        ..Variation::default()
-    };
-    let variation = match name {
-        "ties" => Variation {
-            tied_choices: true,
-            ..off
-        },
-        "dots" => Variation {
-            dot_order: true,
-            ..off
-        },
-        "order" => Variation {
-            expert_order: true,
-            ..off
-        },
-        "partials" => Variation {
-            partial_sums: true,
-            ..off
-        },
-        "all" => Variation {
-            seed,
-            tied_choices: true,
-            dot_order: true,
-            expert_order: true,
-            partial_sums: true,
-        },
-        "none" => off,
-        _ => panic!("unknown variation {name}"),
-    };
     let stem = format!("{name}-{seed}-{}-{}", run.text, run.tokens.len());
     let Some((part, path)) = run.pending(&format!("{stem}.jsonl")) else {
         return;
     };
-    let mut model = load();
-    model.set_variation(variation);
-    let mut state = model.new_state();
-    let mut stored = std::fs::File::open(run.output.join(format!("{}.bf16", run.base()))).unwrap();
-    let mut output = std::fs::File::create(&part).unwrap();
-    let mut bytes = vec![0; model.shape().vocab * 2];
-    for (position, token) in run.tokens.iter().enumerate() {
-        let varied = model.step((&mut state, *token)).unwrap();
+    let mut session = Session::open((run, &stem, variation((name, seed))));
+    let start = session.state.position();
+    let mut bytes = vec![0; session.model.shape().vocab * 2];
+    let mut stored = File::open(run.output.join(format!("{}.bf16", run.base()))).unwrap();
+    stored
+        .seek(SeekFrom::Start((start * bytes.len()) as u64))
+        .unwrap();
+    let mut output = continue_file((&part, length_of_lines((&part, start))));
+    for (position, token) in run.tokens.iter().enumerate().skip(start) {
+        session.stop_if_late();
+        let varied = session.model.step((&mut session.state, *token)).unwrap();
         stored.read_exact(&mut bytes).unwrap();
         let reference: Vec<f32> = bytes
             .as_chunks::<2>()
@@ -246,40 +326,36 @@ fn vary((run, name, seed): (&Run, &str, u64)) {
             .iter()
             .map(|pair| f32::from_le_bytes([0, 0, pair[0], pair[1]]))
             .collect();
-        let (first, second) = top_two(&reference);
-        let varied_first = top_two(&varied).0;
-        let differing = reference
-            .iter()
-            .zip(&varied)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        let largest = reference
-            .iter()
-            .zip(&varied)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        let line = serde_json::json!({
-            "position": position,
-            "kld": divergence((&reference, &varied)),
-            "top1": first,
-            "varied_top1": varied_first,
-            "margin": reference[first] - reference[second],
-            "top1_probability": log_probabilities(&reference)[first].exp(),
-            "differing": differing,
-            "largest_difference": largest,
-        });
-        writeln!(output, "{line}").unwrap();
+        writeln!(output, "{}", compare((position, &reference, &varied))).unwrap();
     }
 
     std::fs::rename(part, path).unwrap();
+    let _ = std::fs::remove_file(session.saved);
+}
+
+/// One token's comparison, as a JSON object.
+fn compare((position, reference, varied): (usize, &[f32], &[f32])) -> serde_json::Value {
+    let (first, second) = top_two(reference);
+    let pairs = || reference.iter().zip(varied);
+    serde_json::json!({
+        "position": position,
+        "kld": divergence((reference, varied)),
+        "top1": first,
+        "varied_top1": top_two(varied).0,
+        "margin": reference[first] - reference[second],
+        "top1_probability": log_probabilities(reference)[first].exp(),
+        "differing": pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count(),
+        "largest_difference": pairs().map(|(a, b)| (a - b).abs()).fold(0.0, f32::max),
+    })
 }
 
 /// `verify [STEPS]` compares with the stored real logits.
 ///
 /// `base TEXT TOKENS OUTPUT_DIR` runs the unchanged reference, and
 /// `vary TEXT TOKENS OUTPUT_DIR VARIATION SEED` compares a variation with it. `VARIATION` is `ties`,
-/// `dots`, `order`, `partials`, `all` or `none`. Finished results are skipped, so a script can be
-/// interrupted and run again. Needs 10 GB of RAM.
+/// `dots`, `order`, `partials`, `all` or `none`. Finished results are skipped. A run that takes more
+/// than `BASELINE_SECONDS` (2100) saves its state and ends with status 3, and the same command
+/// continues it. Needs 10 GB of RAM.
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {

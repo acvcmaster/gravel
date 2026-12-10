@@ -232,3 +232,29 @@ fn variations_are_small_seeded_and_effective() {
         );
     }
 }
+
+/// Saving and restoring between any two tokens must not change a bit, including inside an indexer
+/// group. A truncated state must be refused.
+#[test]
+fn a_restored_state_continues_with_the_same_bits() {
+    let dir = fixture("tiny-bf16");
+    let shape = Shape::from_dir(&dir).unwrap();
+    let expected = SafetensorsIndex::open(&dir.join("expected")).unwrap();
+    let weights = PlainWeights::open((&dir, &shape)).unwrap();
+    let model = ReferenceModel::load((Box::new(weights), shape)).unwrap();
+    let mut plain = model.new_state();
+    let mut restored = model.new_state();
+    for token in read_integers((&expected, "tokens")).unwrap() {
+        let token = u32::try_from(token).unwrap();
+        let want = model.step((&mut plain, token)).unwrap();
+        let got = model.step((&mut restored, token)).unwrap();
+        assert!(
+            want.iter()
+                .zip(&got)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let saved = model.save_state(&restored);
+        assert!(model.restore_state(&saved[..saved.len() - 1]).is_err());
+        restored = model.restore_state(&saved).unwrap();
+    }
+}

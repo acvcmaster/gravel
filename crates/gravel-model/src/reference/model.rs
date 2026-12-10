@@ -187,6 +187,87 @@ impl ReferenceModel {
         }
     }
 
+    /// Saves a sequence's state, so that a long run can continue in another process. Traces are not
+    /// part of it.
+    #[must_use]
+    pub fn save_state(&self, state: &State) -> Vec<u8> {
+        let mut output = (state.position as u64).to_le_bytes().to_vec();
+        for token in &state.ple.context {
+            output.extend(token.to_le_bytes());
+        }
+
+        let mut write = |values: &[f32]| {
+            output.extend((values.len() as u64).to_le_bytes());
+            output.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        };
+        state.ple.history.iter().for_each(|row| write(row));
+        for attention in &state.attention {
+            match attention {
+                AttentionState::Gdn(gdn) => {
+                    write(&gdn.recurrent);
+                    gdn.history.iter().for_each(|row| write(row));
+                }
+                AttentionState::Qsa(qsa) => {
+                    for values in [&qsa.keys, &qsa.values, &qsa.compressed, &qsa.pending] {
+                        write(values);
+                    }
+                }
+            }
+        }
+
+        output
+    }
+
+    /// Restores a state from [`ReferenceModel::save_state`]. Later steps give the same bits as if
+    /// the sequence had never been interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes were not saved by this model.
+    pub fn restore_state(&self, bytes: &[u8]) -> Result<State, Error> {
+        let mut state = self.new_state();
+        let mut reader = StateReader(bytes);
+        state.position = reader.count()?;
+        for token in &mut state.ple.context {
+            *token = u32::from_le_bytes(reader.take()?);
+        }
+
+        for row in &mut state.ple.history {
+            *row = reader.values()?;
+        }
+
+        for attention in &mut state.attention {
+            match attention {
+                AttentionState::Gdn(gdn) => {
+                    gdn.recurrent = reader.values()?;
+                    for row in &mut gdn.history {
+                        *row = reader.values()?;
+                    }
+                }
+                AttentionState::Qsa(qsa) => {
+                    qsa.keys = reader.values()?;
+                    qsa.values = reader.values()?;
+                    qsa.compressed = reader.values()?;
+                    qsa.pending = reader.values()?;
+                    qsa.count = state.position;
+                    let waiting = qsa.pending.len() / self.shape.indexer_head_dim;
+                    if waiting > 0 {
+                        let first = state.position.checked_sub(waiting).ok_or_else(|| {
+                            Error::SavedState("more pending tokens than positions".to_owned())
+                        })?;
+                        qsa.pending_rotation = Some(self.rope.at(first));
+                    }
+                }
+            }
+        }
+
+        if reader.0.is_empty() {
+            Ok(state)
+        } else {
+            Err(Error::SavedState("trailing bytes".to_owned()))
+        }
+    }
+
     /// Feeds one token and returns its logits.
     ///
     /// # Errors
@@ -226,6 +307,35 @@ impl ReferenceModel {
         state.position += 1;
         let mixed = self.mixer.forward(&streams).mixed;
         Ok(self.shape.precision.linear((&self.head, &mixed)))
+    }
+}
+
+/// Reads what [`ReferenceModel::save_state`] wrote.
+struct StateReader<'a>(&'a [u8]);
+
+impl StateReader<'_> {
+    /// The next `N` bytes.
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or_else(|| Error::SavedState("too short".to_owned()))?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    /// The next count.
+    fn count(&mut self) -> Result<usize, Error> {
+        usize::try_from(u64::from_le_bytes(self.take()?))
+            .map_err(|_| Error::SavedState("a count is out of range".to_owned()))
+    }
+
+    /// The next length-prefixed values.
+    fn values(&mut self) -> Result<Vec<f32>, Error> {
+        let count = self.count()?;
+        (0..count)
+            .map(|_| Ok(f32::from_le_bytes(self.take()?)))
+            .collect()
     }
 }
 

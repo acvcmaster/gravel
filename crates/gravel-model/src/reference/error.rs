@@ -29,6 +29,9 @@ pub enum Error {
         /// The value stored in the checkpoint.
         stored: Vec<i64>,
     },
+    /// A saved state does not fit the model.
+    #[error("saved state does not fit the model: {0}")]
+    SavedState(String),
     /// A token is outside the vocabulary.
     #[error("token {token} is outside the vocabulary of {vocab}")]
     Token {
