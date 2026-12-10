@@ -1,26 +1,22 @@
 //! `gravel complete`: one request, with the answer on stdout. It never changes terminal modes.
 
 use std::io::{self, ErrorKind, IsTerminal as _, Read as _, Write};
-use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use gravel_server::{
-    BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart, EventStream,
-    FinishReason, Message, ResponseFormat, Role, ToolChoice, Usage,
+    BackendError, BackendEvent, CancelToken, CompletionRequest, ContentPart, EventStream,
+    FinishReason, Message, Role, Usage,
 };
 use serde_json::{Value, json};
 use signal_hook::consts::SIGINT;
-use signal_hook::iterator::Signals;
 
 use crate::cli::CompleteArgs;
 use crate::failure::Failure;
 use crate::image;
+use crate::interrupt::{self, Reaction};
+use crate::request;
 use crate::sanitize::Sanitizer;
 use crate::source::{Selection, Source};
-
-/// How long an interrupted command may take to stop on its own, as a connection attempt or a write
-/// to a full pipe does not notice.
-const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
 
 /// Runs the command.
 pub fn run(args: &CompleteArgs) -> anyhow::Result<()> {
@@ -32,7 +28,12 @@ pub fn run(args: &CompleteArgs) -> anyhow::Result<()> {
         .map(|source| image::load(source).map(ContentPart::Image))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let cancel = CancelToken::new();
-    cancel_on_interrupt(&cancel)?;
+    let token = cancel.clone();
+    let reaction = Reaction {
+        ask: move |_| token.cancel(),
+        last: || {},
+    };
+    interrupt::watch(&[SIGINT], reaction).context("cannot handle Ctrl+C")?;
     let source = selection.open()?;
     let stdout = io::stdout();
     let on_terminal = stdout.is_terminal();
@@ -106,28 +107,11 @@ fn read_prompt(args: &CompleteArgs) -> anyhow::Result<String> {
     Ok(prompt)
 }
 
-/// Raises the token on Ctrl+C, and ends the process if that is not enough.
-fn cancel_on_interrupt(cancel: &CancelToken) -> anyhow::Result<()> {
-    let mut signals = Signals::new([SIGINT]).context("cannot handle Ctrl+C")?;
-    let cancel = cancel.clone();
-    std::thread::Builder::new()
-        .name("gravel-signal".to_owned())
-        .spawn(move || {
-            if signals.forever().next().is_some() {
-                cancel.cancel();
-                std::thread::sleep(INTERRUPT_GRACE);
-                std::process::exit(i32::from(Failure::Interrupted.code()));
-            }
-        })
-        .context("cannot handle Ctrl+C")?;
-    Ok(())
-}
-
 /// Starts the generation that the arguments ask for.
 fn start(
     source: &Source,
     (args, content, cancel): (&CompleteArgs, Vec<ContentPart>, &CancelToken),
-) -> Result<EventStream, gravel_server::BackendError> {
+) -> Result<EventStream, BackendError> {
     let generation = &args.generation;
     if args.raw {
         let prompt = content.into_iter().filter_map(|part| match part {
@@ -144,24 +128,9 @@ fn start(
         });
     }
 
-    let system = generation
-        .system
-        .iter()
-        .map(|text| Message::new(Role::System, vec![ContentPart::Text(text.clone())]));
-    source.backend.chat(ChatRequest {
-        messages: system.chain([Message::new(Role::User, content)]).collect(),
-        tools: Vec::new(),
-        tool_choice: ToolChoice::Auto,
-        parallel_tool_calls: true,
-        sampling: generation.sampling(),
-        stop: generation.stop.clone(),
-        max_tokens: generation.max_tokens,
-        reasoning: generation.effort.map(Into::into),
-        reasoning_budget_tokens: None,
-        response_format: ResponseFormat::Text,
-        stream: !args.no_stream,
-        cancel: cancel.clone(),
-    })
+    let conversation = vec![Message::new(Role::User, content)];
+    let settings = (conversation, !args.no_stream, cancel.clone());
+    source.backend.chat(request::chat(generation, settings))
 }
 
 /// Whether an error is a reader of stdout that went away, as `head` does when it has enough.

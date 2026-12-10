@@ -10,9 +10,9 @@ use super::{Error, Matrix, NgramHash, Precision, Shape, Weights};
 #[derive(Debug, Clone)]
 pub struct PleState {
     /// The preceding tokens, oldest first, EOS-filled at the start.
-    context: Vec<u32>,
+    pub context: Vec<u32>,
     /// Past normalized gated values for the dilated convolution.
-    history: VecDeque<Vec<f32>>,
+    pub history: VecDeque<Vec<f32>>,
 }
 
 /// A `PLELayer`.

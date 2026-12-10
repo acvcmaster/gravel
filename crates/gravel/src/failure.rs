@@ -20,6 +20,9 @@ pub enum Failure {
     /// The user interrupted the command.
     #[error("interrupted")]
     Interrupted,
+    /// A signal other than Ctrl+C ended the command; holds its number.
+    #[error("ended by signal {0}")]
+    Terminated(u8),
 }
 
 impl Failure {
@@ -31,6 +34,7 @@ impl Failure {
             Self::Request(_) => 4,
             Self::Server(_) => 5,
             Self::Interrupted => 130,
+            Self::Terminated(signal) => 128_u8.saturating_add(*signal),
         }
     }
 

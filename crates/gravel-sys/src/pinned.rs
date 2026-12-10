@@ -8,8 +8,9 @@ use crate::cuda::{Context, HostView, check, ffi};
 use std::ffi::c_void;
 use std::fs;
 use std::ptr;
-use std::sync::Arc;
+use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Alignment of pinned regions, so transparent huge pages can back them.
 const HUGE_PAGE: usize = 2 << 20;
@@ -141,6 +142,16 @@ impl PinPool {
             peak: self.0.peak.load(Ordering::Acquire),
             regions: self.0.regions.load(Ordering::Acquire),
         }
+    }
+
+    /// Pins `bytes` of zeroed host memory for the host to fill, with the same accounting as
+    /// [`Self::pin`]. No device address of it exists, so plain slices are sound.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pin`].
+    pub fn pin_bytes(&self, request: (&Context, usize)) -> Result<PinnedBytes, PinError> {
+        Ok(PinnedBytes(self.pin(request)?))
     }
 
     /// Takes `bytes` from the budget, or says why not.
@@ -329,6 +340,109 @@ impl Drop for PinnedRegion {
     }
 }
 
+/// Pinned memory owned by the host while it is filled. [`Self::freeze`] makes it readable by copies.
+#[derive(Debug)]
+pub struct PinnedBytes(PinnedRegion);
+
+impl PinnedBytes {
+    /// Returns the bytes.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping is valid and initialized (zeroed by the kernel) for its length, the
+        // borrow is exclusive, and no device address of it was ever handed out.
+        unsafe { slice::from_raw_parts_mut(self.0.view.pointer, self.0.view.bytes) }
+    }
+
+    /// Makes the memory immutable for the rest of its life.
+    #[must_use]
+    pub fn freeze(self) -> FrozenRegion {
+        FrozenRegion(Arc::new(FrozenOwner {
+            region: self.0,
+            readers: Mutex::new(Vec::new()),
+        }))
+    }
+}
+
+/// The owner of frozen memory.
+#[derive(Debug)]
+struct FrozenOwner {
+    /// The memory.
+    region: PinnedRegion,
+    /// The contexts that may have a copy in flight.
+    readers: Mutex<Vec<Context>>,
+}
+
+impl Drop for FrozenOwner {
+    fn drop(&mut self) {
+        let readers = self
+            .readers
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for context in readers.iter() {
+            let _ = context.synchronize();
+        }
+    }
+}
+
+/// Pinned memory that nothing writes any more. Cloning shares it, and it lends plain slices while
+/// asynchronous copies read it. Dropping the last owner waits for copies in flight.
+#[derive(Clone, Debug)]
+pub struct FrozenRegion(Arc<FrozenOwner>);
+
+impl FrozenRegion {
+    /// Returns the bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        let view = &self.0.region.view;
+        // SAFETY: the mapping is valid and initialized for its length, and nothing can write it: no
+        // device address or exclusive borrow of it exists after `freeze`.
+        unsafe { slice::from_raw_parts(view.pointer, view.bytes) }
+    }
+
+    /// Returns a range to copy from, or `None` if it does not fit. The range shares ownership.
+    #[must_use]
+    pub fn range(&self, (offset, bytes): (usize, usize)) -> Option<FrozenRange> {
+        let end = offset.checked_add(bytes)?;
+        (end <= self.as_slice().len()).then(|| FrozenRange {
+            region: self.clone(),
+            offset,
+            bytes,
+        })
+    }
+}
+
+/// A range of a [`FrozenRegion`], the source of an asynchronous copy.
+#[derive(Clone, Debug)]
+pub struct FrozenRange {
+    /// The memory.
+    region: FrozenRegion,
+    /// Offset into it.
+    offset: usize,
+    /// Length.
+    bytes: usize,
+}
+
+impl FrozenRange {
+    /// Returns the bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.region.as_slice()[self.offset..self.offset + self.bytes]
+    }
+
+    /// Records that `context` may read this region until it is next idle.
+    pub(crate) fn keep_until_idle(&self, context: &Context) {
+        let mut readers = self
+            .region
+            .0
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !readers.iter().any(|known| known.is_same(context)) {
+            readers.push(context.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HUGE_PAGE, PinError, PinPool, round_to_huge_page};
@@ -364,6 +478,61 @@ mod tests {
             assert_eq!(pool.report().peak, 3 * HUGE_PAGE);
             first.view().atomic_u32(4).store(9, Ordering::Release);
             assert_ne!(context.device_pointer(first.view()).unwrap().0, 0);
+        }
+
+        #[test]
+        #[ignore = "needs a GPU"]
+        fn ordered_copies_land_in_order_and_survive_the_sources() {
+            for ordinal in 0..2 {
+                let context = Context::new(&Device::get(ordinal).unwrap()).unwrap();
+                let pool = PinPool::new(64 << 20);
+                let stream = context.stream().unwrap();
+                let buffer = context.alloc(32 << 20).unwrap();
+                let mut bytes = pool.pin_bytes((&context, 32 << 20)).unwrap();
+                bytes.as_mut_slice().fill(7);
+                let frozen = bytes.freeze();
+                assert!(frozen.range((32 << 20, 1)).is_none());
+                let range = frozen.range((0, 32 << 20)).unwrap();
+                stream.copy_frozen((&buffer, 0, &range)).unwrap();
+                // Queued behind a long copy, so it must be staged before its source changes.
+                let mut table = [9u32; 64];
+                stream.write((&buffer, 0, table.as_slice())).unwrap();
+                table.fill(0);
+                drop((range, frozen));
+                assert_eq!(pool.report().pinned, 0, "the last owner unpins");
+                stream.sync().unwrap();
+                let mut back = vec![0u8; 32 << 20];
+                buffer.read((0, back.as_mut_slice())).unwrap();
+                assert!(
+                    back[..256]
+                        .iter()
+                        .enumerate()
+                        .all(|(at, b)| *b == [9, 0, 0, 0][at % 4])
+                );
+                assert!(back[256..].iter().all(|byte| *byte == 7));
+                assert_eq!(table[0], 0);
+            }
+        }
+
+        #[test]
+        #[ignore = "needs a GPU"]
+        fn host_copies_are_refused_during_capture_and_allowed_after() {
+            let context = Context::new(&Device::get(0).unwrap()).unwrap();
+            let (stream, other) = (context.stream().unwrap(), context.stream().unwrap());
+            let buffer = context.alloc(64).unwrap();
+            let capture = stream.begin_capture().unwrap();
+            let refused = stream.write((&buffer, 0, &[1u32])).unwrap_err();
+            assert!(matches!(refused, crate::cuda::CudaError::CopyInCapture));
+            drop(capture);
+            let event = context.event().unwrap();
+            other.write((&buffer, 0, &[5u32])).unwrap();
+            event.record(&other).unwrap();
+            stream.wait_event(&event).unwrap();
+            stream.write((&buffer, 4, &[6u32])).unwrap();
+            stream.sync().unwrap();
+            let mut back = [0u32; 2];
+            buffer.read((0, &mut back)).unwrap();
+            assert_eq!(back, [5, 6]);
         }
 
         #[test]

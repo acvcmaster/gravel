@@ -212,11 +212,11 @@ pub fn inverse_rms((values, epsilon): (&[f32], f32)) -> f32 {
 #[derive(Debug, Clone)]
 pub struct Rotation {
     /// The cosines, rounded to the graph's dtype.
-    cosines: Vec<f32>,
+    pub cosines: Vec<f32>,
     /// The sines, rounded to the graph's dtype.
-    sines: Vec<f32>,
+    pub sines: Vec<f32>,
     /// The graph's dtype.
-    precision: Precision,
+    pub precision: Precision,
 }
 
 impl Rotation {

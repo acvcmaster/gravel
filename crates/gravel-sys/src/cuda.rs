@@ -9,10 +9,11 @@
 //! the host, except through memory deliberately mapped to the GPU, which the host only reaches
 //! through [`HostView`] with atomic or copying accessors.
 
+use crate::pinned::FrozenRange;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Raw declarations from `cuda.h`, using the versioned symbols its macros select.
@@ -89,6 +90,17 @@ pub(crate) mod ffi {
         pub fn cuMemcpyHtoD_v2(target: u64, source: *const c_void, bytes: usize) -> CuResult;
         /// `cuMemcpyDtoH`.
         pub fn cuMemcpyDtoH_v2(target: *mut c_void, source: u64, bytes: usize) -> CuResult;
+        /// `cuMemcpyHtoDAsync`.
+        pub fn cuMemcpyHtoDAsync_v2(
+            target: u64,
+            source: *const c_void,
+            bytes: usize,
+            stream: Handle,
+        ) -> CuResult;
+        /// `cuStreamWaitEvent`.
+        pub fn cuStreamWaitEvent(stream: Handle, event: Handle, flags: c_uint) -> CuResult;
+        /// `cuCtxSynchronize`.
+        pub fn cuCtxSynchronize() -> CuResult;
         /// `cuModuleLoadData`.
         pub fn cuModuleLoadData(module: *mut Handle, image: *const c_void) -> CuResult;
         /// `cuModuleUnload`.
@@ -198,6 +210,9 @@ pub enum CudaError {
     /// A name contained a NUL byte.
     #[error("name {0:?} contains a NUL byte")]
     BadName(String),
+    /// A host copy was queued on a stream being captured, where it would run after the borrow ends.
+    #[error("host copies cannot be captured into a graph")]
+    CopyInCapture,
     /// A dimension does not fit the driver's parameter type.
     #[error("value {0} does not fit the driver's parameter type")]
     TooLarge(usize),
@@ -412,6 +427,12 @@ impl Context {
         })))
     }
 
+    /// Returns whether both values are the same driver context.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+
     /// Returns the device of this context.
     #[must_use]
     pub fn device(&self) -> Device {
@@ -496,7 +517,20 @@ impl Context {
         Ok(Stream {
             context: self.clone(),
             handle,
+            capturing: AtomicBool::new(false),
         })
+    }
+
+    /// Waits until all work queued on this context has finished.
+    ///
+    /// # Errors
+    ///
+    /// Reports any failure of the queued work.
+    pub fn synchronize(&self) -> Result<()> {
+        self.make_current()?;
+        // SAFETY: the call takes no arguments and acts on the context made current above.
+        let code = unsafe { ffi::cuCtxSynchronize() };
+        check(("cuCtxSynchronize", code))
     }
 
     /// Creates an event with timing enabled.
@@ -1011,6 +1045,8 @@ pub struct Stream {
     context: Context,
     /// The driver handle.
     handle: ffi::Handle,
+    /// Whether a [`Capture`] is open, in which host copies are refused.
+    capturing: AtomicBool,
 }
 
 // SAFETY: a stream handle is usable from any thread with its context current, and the driver
@@ -1059,6 +1095,84 @@ impl Stream {
         check(("cuLaunchKernel", code))
     }
 
+    /// Refuses host copies while this stream is being captured: a captured copy would read the host
+    /// address every time the graph runs, after the borrow that made it valid has ended.
+    fn check_copy(&self) -> Result<()> {
+        if self.capturing.load(Ordering::Acquire) {
+            return Err(CudaError::CopyInCapture);
+        }
+
+        self.context.make_current()
+    }
+
+    /// Queues a copy of `data` to `target` at byte `offset`, ordered with this stream's launches.
+    ///
+    /// The driver stages pageable memory before this returns, so `data` may be changed at once. It
+    /// is meant for small tables that change between windows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the range does not fit, the stream is being captured, or the driver refuses.
+    pub fn write<T: Copy>(
+        &self,
+        (target, offset, data): (&DeviceBuffer, usize, &[T]),
+    ) -> Result<()> {
+        let bytes = size_of_val(data);
+        target.check_range((offset, bytes))?;
+        self.check_copy()?;
+        // SAFETY: the source is valid for `bytes` until the driver has staged it, which it does
+        // before returning for pageable memory, and the target range was checked.
+        let code = unsafe {
+            ffi::cuMemcpyHtoDAsync_v2(
+                target.pointer.0 + offset as u64,
+                data.as_ptr().cast(),
+                bytes,
+                self.handle,
+            )
+        };
+        check(("cuMemcpyHtoDAsync", code))
+    }
+
+    /// Queues a copy of frozen pinned memory to `target` at byte `offset`, ordered with this
+    /// stream's launches, and returns without waiting. The region stays pinned until it lands.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the range does not fit, the stream is being captured, or the driver refuses.
+    pub fn copy_frozen(
+        &self,
+        (target, offset, source): (&DeviceBuffer, usize, &FrozenRange),
+    ) -> Result<()> {
+        let bytes = source.bytes().len();
+        target.check_range((offset, bytes))?;
+        self.check_copy()?;
+        source.keep_until_idle(&self.context);
+        // SAFETY: the region is pinned and immutable, and its owner synchronizes this context before
+        // unpinning it, so the source outlives the copy. The target range was checked.
+        let code = unsafe {
+            ffi::cuMemcpyHtoDAsync_v2(
+                target.pointer.0 + offset as u64,
+                source.bytes().as_ptr().cast(),
+                bytes,
+                self.handle,
+            )
+        };
+        check(("cuMemcpyHtoDAsync", code))
+    }
+
+    /// Makes everything queued on this stream from now on wait for `event`, without blocking the
+    /// host. The event may be recorded on another stream of the same context.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses.
+    pub fn wait_event(&self, event: &Event) -> Result<()> {
+        self.context.make_current()?;
+        // SAFETY: both handles are alive through their owners, and flags must be 0.
+        let code = unsafe { ffi::cuStreamWaitEvent(self.handle, event.handle, 0) };
+        check(("cuStreamWaitEvent", code))
+    }
+
     /// Waits until everything queued on this stream has finished.
     ///
     /// # Errors
@@ -1098,6 +1212,7 @@ impl Stream {
         // SAFETY: the handle is alive through `self`.
         let code = unsafe { ffi::cuStreamBeginCapture_v2(self.handle, ffi::CAPTURE_THREAD_LOCAL) };
         check(("cuStreamBeginCapture", code))?;
+        self.capturing.store(true, Ordering::Release);
         Ok(Capture {
             stream: self,
             ended: false,
@@ -1143,6 +1258,7 @@ impl Capture<'_> {
     /// Fails if the capture was invalidated, for example by an unsupported call during it.
     pub fn end(mut self) -> Result<Graph> {
         self.ended = true;
+        self.stream.capturing.store(false, Ordering::Release);
         self.stream.context.make_current()?;
         let mut handle: ffi::Handle = ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer, and the stream is alive and capturing.
@@ -1157,7 +1273,12 @@ impl Capture<'_> {
 
 impl Drop for Capture<'_> {
     fn drop(&mut self) {
-        if self.ended || self.stream.context.make_current().is_err() {
+        if self.ended {
+            return;
+        }
+
+        self.stream.capturing.store(false, Ordering::Release);
+        if self.stream.context.make_current().is_err() {
             return;
         }
 

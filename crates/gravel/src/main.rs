@@ -2,13 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+mod chat;
 mod cli;
 mod complete;
 mod convert;
 mod failure;
 mod image;
+mod interrupt;
 mod log;
 mod remote;
+mod request;
 mod sanitize;
 mod source;
 
@@ -24,6 +27,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     log::init();
     let result = match cli.command {
+        Command::Chat(args) => chat::run(&args),
         Command::Complete(args) => complete::run(&args),
         Command::Convert(args) => convert::run(&args),
     };
@@ -31,7 +35,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let failure = error.downcast_ref::<Failure>();
-    if failure != Some(&Failure::Interrupted) {
+    if !matches!(failure, Some(Failure::Interrupted | Failure::Terminated(_))) {
         tracing::error!("{error:#}");
     }
 

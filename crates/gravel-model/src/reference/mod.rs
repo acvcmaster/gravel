@@ -5,6 +5,9 @@
 //! random models under `tests/golden/`. Tokens are fed one at a time through a [`State`]: no
 //! batching, MTP or vision.
 //!
+//! The blocks and their states are public, so that each kernel can be compared with its own block on
+//! identical inputs. Nothing but tests and tools should use this module.
+//!
 //! # Rounding
 //!
 //! Hugging Face runs this model in BF16, and on CPU every BF16 operation behaves as "compute in
@@ -33,9 +36,13 @@ mod golden_tests;
 #[cfg(test)]
 mod real_tests;
 
+pub use attention::{Gdn, GdnState, Qsa, QsaState};
 pub use error::Error;
-pub use math::{Precision, bf16_round};
+pub use hyper::{GatedResidual, Mixed};
+pub use math::{Precision, RmsNorm, Rope, Rotation, bf16_round};
 pub use model::{ReferenceModel, State, Trace};
+pub use moe::{Moe, Routing};
 pub use ngram::NgramHash;
+pub use ple::{Ple, PleState};
 pub use shape::Shape;
 pub use weights::{ExpertWeights, Matrix, Nvfp4Weights, PlainWeights, Tensor, Weights};
