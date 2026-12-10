@@ -184,7 +184,7 @@ Each one has a gate that must pass before the next begins.
 | **M0** | AGENTS.md, CLAUDE.md, LICENSE, `git init`, install rustup, workspace lints, download checkpoints | Empty workspace passes `build`, `test`, `clippy -D warnings`, `fmt --check` |
 | **M1** | Pack converter and scalar CPU reference model from the forward-pass spec | Matches golden logits from HF transformers on a tiny random-weight model; real-checkpoint comparison below |
 | **M2** | `gravel-sys`, kernel build, `gravel-metrics`, FP4 and E2M1 primitives | Each kernel matches the CPU reference on both cards; microbenchmarks recorded |
-| **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps | Top-1 and KLD against the reference; tok/s compared with Basalt on this machine in A-B-B-A runs |
+| **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps. QSA kernel with FlashAttention as a measured option (see below) | Top-1 and KLD against the reference; tok/s compared with Basalt on this machine in A-B-B-A runs; FlashAttention measured and kept or dropped on the evidence |
 | **M4** | Fast prompt path, FP4 crossover measurement, checkpoints and prefix reuse | Prefix-reuse output is bitwise equal to a cold run; prompt speed recorded |
 | **M5** | Tokenizer, chat protocol, OpenAI and Anthropic endpoints with streaming and tools, `/metrics`, console | Official OpenAI and Anthropic SDKs work end to end, including tool calls and client disconnect |
 | **M6** | DFlash 2 (first read its exact forward pass in SGLang), MTP, window policy | Greedy output bitwise identical with drafting on or off; distribution test passes; acceptance near RadixArk's figures on comparable prompts |
@@ -193,6 +193,15 @@ Each one has a gate that must pass before the next begins.
 | **M9** | Images: vision tower and preprocessor, loaded on demand | Golden embeddings match; OpenAI and Anthropic image requests work |
 
 If peer mode doesn't beat offload mode, we report that plainly and don't make it the default.
+
+### FlashAttention in the QSA kernel (M3 option)
+
+Build the QSA kernel with a plain attention baseline first, then a FlashAttention-style tiled version, and keep whichever the measurements support. AGENTS.md's single-target approach means only one survives.
+
+- **Why it may gain little:** QSA attends to at most 2,051 cells per query, so the matrix is already small in decode.
+- **Where it may help:** prompt reads, where many queries hit selected cells, and long contexts.
+- **Measure, A-B-B-A on both cards:** attention stage time at window sizes 1–8 and on prompt chunks, at contexts around 8K, 64K and 262K, plus VRAM used and the effect on whole-pipeline tok/s.
+- **Correctness:** check output against the CPU reference, which follows HF's eager path. HF's `sdpa` differs from eager in BF16 by up to about 5% of the largest logit on the tiny model, so rounding order matters. Report any difference as KLD and top-1.
 
 ## AGENTS.md
 
