@@ -1,6 +1,6 @@
 //! Measures the host side of the experts: loading the store, swaps, boundaries and the miss service.
 //!
-//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|serve|device]...`
+//! `cargo run --release -p gravel-core --example tier_bench -- PACK LAYERS [load|swap|profile|boundary|serve|device]...`
 //!
 //! 40 layers pin 16.9 GiB. `serve` plays the device with a host thread, so it measures everything of a
 //! round trip except `PCIe` and the device's own polling. `device` runs the real expert block of layer 1
@@ -17,17 +17,22 @@
 
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::card::{CardSetup, CardTier, RouteReport};
-use gravel_core::experts::policy::Policy;
+use gravel_core::experts::policy::{Heat, Policy};
+use gravel_core::experts::residency::{Load, Residency};
 use gravel_core::experts::service::{MissService, decode_pool};
 use gravel_core::experts::store::{HostStore, LoadRequest};
 use gravel_cpu::{PartialExecutor, PoolConfig, Topology, WorkerPool};
+use gravel_kernels::Kernels;
 use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::moe::{
     MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, SLOT_STRIDE,
 };
+use gravel_kernels::params::NoopParams;
 use gravel_model::pack::{Pack, SectionKind};
-use gravel_sys::cuda::{Context, Device, DevicePtr, device_count, init};
+use gravel_sys::cuda::{Context, Device, DevicePtr, Event, device_count, init};
 use gravel_sys::pinned::PinPool;
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -86,7 +91,7 @@ fn load((pack, context, layers, threads): (&Pack, &Context, usize, usize)) -> Ar
     Arc::new(store)
 }
 
-/// The copy rate into each card, and the host's cost of a window boundary.
+/// The copy rate into each card.
 fn swap((contexts, store): (&[Context], &Arc<HostStore>)) {
     let order: Vec<ExpertId> = ExpertId::interleaved()
         .into_iter()
@@ -116,41 +121,249 @@ fn swap((contexts, store): (&[Context], &Arc<HostStore>)) {
             let rate = SLOT_STRIDE as f64 / samples[samples.len() / 2] / 1e3;
             say!("{name}: {batch:>2} copies at once, us each: {text} ({rate:.1} GB/s at p50)");
         }
+    }
+}
 
-        drop(slots);
+/// Copies per window compared.
+const COPIES: [usize; 4] = [0, 11, 32, 64];
+/// Rows of a window in the boundary measurements.
+const ROWS: usize = 8;
+/// How long a window lasts.
+const WINDOW: Duration = Duration::from_millis(7);
+
+/// Routes that use `fresh` experts for the first time in a long while, from a ring over all loaded experts,
+/// and otherwise only a few that stay resident.
+struct MovingRoutes {
+    /// Loaded experts.
+    loaded: usize,
+    /// The next expert of the ring.
+    next: usize,
+    /// Experts that enter per window.
+    fresh: usize,
+}
+
+impl MovingRoutes {
+    /// The routes of the next window, `[40][ROWS][8]`.
+    fn window(&mut self) -> Vec<u16> {
+        // Layers that are not loaded repeat their first experts; the store does not hold them.
+        let mut routes: Vec<u16> = (0..40 * ROWS * 8).map(|index| (index % 8) as u16).collect();
+        for _ in 0..self.fresh {
+            // The first 8 experts of each layer are in every window already.
+            while self.next % 256 < 8 {
+                self.next = (self.next + 1) % self.loaded;
+            }
+
+            let (layer, expert) = (self.next / 256, self.next % 256);
+            let place = layer * ROWS * 8 + expert % (ROWS * 8 - 8) + 8;
+            routes[place] = expert as u16;
+            self.next = (self.next + 1) % self.loaded;
+        }
+
+        routes
+    }
+}
+
+/// Spins for the rest of a window, as the window thread does.
+fn spin_until(end: Instant) {
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+}
+
+/// Where the time of a window boundary goes: the same steps as `CardTier`, timed one by one.
+fn profile((contexts, store): (&[Context], &Arc<HostStore>)) {
+    let order: Vec<ExpertId> = ExpertId::interleaved()
+        .into_iter()
+        .filter(|id| store.holds(*id))
+        .collect();
+    say!(
+        "steps of a boundary, us per window, p50 / p99; load average {}",
+        load_average().trim()
+    );
+    for (context, copies) in contexts
+        .iter()
+        .flat_map(|context| COPIES.map(|n| (context, n)))
+    {
+        let count = order.len() / 4;
+        let slots = context.alloc(count * SLOT_STRIDE).unwrap();
+        let table = context.alloc(40 * 1024).unwrap();
+        let (swaps, windows) = (context.stream().unwrap(), context.stream().unwrap());
+        let mut residency = Residency::new((count, 2 * copies)).unwrap();
+        let mut heat = Heat::new(Policy::DEFAULT);
+        for id in order.iter().take(residency.capacity()) {
+            let load = residency.start_load(*id).unwrap();
+            residency.finish_load(load);
+        }
+
+        let mut routes = MovingRoutes {
+            loaded: order.len(),
+            next: 0,
+            fresh: copies,
+        };
+        let mut batches: VecDeque<(Vec<Load>, Event)> = VecDeque::new();
+        let names = [
+            "query", "publish", "table", "heat", "plan", "copies", "record",
+        ];
+        let mut samples = vec![Vec::new(); names.len()];
+        let mut copied = 0;
+        for window in 0..300 {
+            let begin = Instant::now();
+            let mut laps = Vec::with_capacity(names.len());
+            let mut last = begin;
+            let mut lap = || {
+                let now = Instant::now();
+                laps.push(now.duration_since(last).as_secs_f64() * 1e6);
+                last = now;
+            };
+            while batches
+                .front()
+                .is_some_and(|batch| batch.1.is_done().unwrap())
+            {
+                for load in batches.pop_front().unwrap().0 {
+                    residency.finish_load(load);
+                }
+            }
+
+            lap();
+            let changed = residency.begin_window(&heat);
+            lap();
+            if changed > 0 {
+                windows.write((&table, 0, residency.table())).unwrap();
+            }
+
+            lap();
+            let next = routes.window();
+            // The window itself is not part of any step.
+            spin_until(begin + WINDOW);
+            lap();
+            laps.pop();
+            let mut last = Instant::now();
+            let mut lap = || {
+                let now = Instant::now();
+                laps.push(now.duration_since(last).as_secs_f64() * 1e6);
+                last = now;
+            };
+            residency.end_window();
+            heat.advance(ROWS);
+            let mut missed = Vec::new();
+            for (layer, picks) in next.as_chunks::<{ ROWS * 8 }>().0.iter().enumerate() {
+                for expert in picks {
+                    let id = ExpertId::new((layer, usize::from(*expert))).unwrap();
+                    heat.touch(id);
+                    if !residency.is_resident(id) && store.holds(id) {
+                        missed.push(id);
+                    }
+                }
+            }
+
+            lap();
+            let loads = residency.plan((&heat, &missed, copies));
+            lap();
+            for load in &loads {
+                let source = store.slot(load.expert).unwrap();
+                swaps
+                    .copy_frozen((&slots, load.slot as usize * SLOT_STRIDE, &source))
+                    .unwrap();
+            }
+
+            lap();
+            if !loads.is_empty() {
+                let event = context.event().unwrap();
+                event.record(&swaps).unwrap();
+                copied += loads.len();
+                batches.push_back((loads, event));
+            }
+
+            lap();
+            if window >= 50 {
+                for (samples, lap) in samples.iter_mut().zip(laps) {
+                    samples.push(lap);
+                }
+            }
+        }
+
+        let mut line = format!(
+            "{}, {copies:>2} wanted, {:.1} copied:",
+            context.device().name().unwrap(),
+            f64::from(copied as u32) / 300.0
+        );
+        for (name, samples) in names.iter().zip(&mut samples) {
+            samples.sort_by(f64::total_cmp);
+            let at = |share: f64| samples[((samples.len() - 1) as f64 * share) as usize];
+            write!(line, " {name} {:.1}/{:.1}", at(0.5), at(0.99)).unwrap();
+        }
+
+        say!("{line}");
+    }
+}
+
+/// Empty kernels launched at the start of each measured window, about what 40 layers launch.
+const LAUNCHES: usize = 200;
+
+/// What `CardTier` costs the window thread per window: both boundaries, and whatever its swaps do to the
+/// launches that follow them, since both go through the driver.
+fn boundary((contexts, store): (&[Context], &Arc<HostStore>)) {
+    let order: Vec<ExpertId> = ExpertId::interleaved()
+        .into_iter()
+        .filter(|id| store.holds(*id))
+        .collect();
+    say!(
+        "boundaries, us per window; load average {}",
+        load_average().trim()
+    );
+    for (context, copies) in contexts
+        .iter()
+        .flat_map(|context| COPIES.map(|n| (context, n)))
+    {
         let mut card = CardTier::new(&CardSetup {
             context,
             store,
-            // Few enough that the moving routes below always miss some.
-            slots: 1800.min(order.len() / 4),
-            copies_per_window: 32,
-            policy: Policy::Decayed { half_life: 64.0 },
+            slots: order.len() / 4,
+            copies_per_window: copies,
+            policy: Policy::DEFAULT,
             order: &order,
         })
         .unwrap();
         let windows = context.stream().unwrap();
-        let (mut begin, mut end) = (Vec::new(), Vec::new());
-        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut routes = MovingRoutes {
+            loaded: order.len(),
+            next: 0,
+            fresh: copies,
+        };
+        let kernels = Kernels::load(context).unwrap();
+        let (mut begin, mut end, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        let mut launches = Vec::new();
         for window in 0..400 {
-            let routes: Vec<u16> = (0..40 * 8 * 8)
-                .map(|_| ((next(&mut state) % 64 + window / 4) % 256) as u16)
-                .collect();
+            let next = routes.window();
             let start = Instant::now();
             card.begin_window(&windows).unwrap();
-            begin.push(start.elapsed().as_secs_f64() * 1e6);
-            windows.sync().unwrap();
-            std::thread::sleep(Duration::from_millis(5));
+            let opening = start.elapsed().as_secs_f64() * 1e6;
+            let launching = Instant::now();
+            for _ in 0..LAUNCHES {
+                kernels.noop((&windows, &NoopParams::default())).unwrap();
+            }
+
+            let spent = launching.elapsed().as_secs_f64() * 1e6;
+            spin_until(start + WINDOW);
             let start = Instant::now();
-            card.end_window((&routes, 8)).unwrap();
-            end.push(start.elapsed().as_secs_f64() * 1e6);
+            card.end_window((&next, ROWS)).unwrap();
+            let ended = start.elapsed().as_secs_f64() * 1e6;
+            if window >= 50 {
+                begin.push(opening);
+                launches.push(spent);
+                end.push(ended);
+                both.push(opening + ended);
+            }
         }
 
-        say!("{name}: begin_window us: {}", summary(&mut begin));
-        say!("{name}: end_window us:   {}", summary(&mut end));
-        say!("{name}: {:?}", card.counters());
-        assert!(
-            card.counters().copies_started > 1000,
-            "the run hardly swapped"
+        say!(
+            "{}, {copies:>2} wanted, {:.1} copied: begin {} | end {} | both {} | {LAUNCHES} launches {}",
+            context.device().name().unwrap(),
+            card.counters().copies_landed as f64 / 400.0,
+            summary(&mut begin),
+            summary(&mut end),
+            summary(&mut both),
+            summary(&mut launches)
         );
     }
 }
@@ -468,10 +681,18 @@ fn main() {
         }
     }
 
-    if wants("swap") || wants("serve") || wants("device") {
+    if args.len() > 2 && args[2..] != ["load"] {
         let store = load((&pack, &contexts[0], layers, 8));
         if wants("swap") {
             swap((&contexts, &store));
+        }
+
+        if wants("profile") {
+            profile((&contexts, &store));
+        }
+
+        if wants("boundary") {
+            boundary((&contexts, &store));
         }
 
         if wants("device") {
