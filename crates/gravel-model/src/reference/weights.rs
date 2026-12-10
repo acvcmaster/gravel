@@ -240,19 +240,32 @@ impl Weights for PlainWeights {
     }
 }
 
-/// Expands NVFP4 codes: `e2m1(code) * e4m3(block_scale) * global_scale`, `cols` values per row.
-#[must_use]
-pub(crate) fn decode_nvfp4((codes, scales, global, cols): (&[u8], &[u8], f32, usize)) -> Vec<f32> {
+/// Expands NVFP4 codes: `e2m1(code) * ue4m3(block_scale) * global_scale`, `cols` values per row.
+///
+/// The reference reads the checkpoint directly, so the converter's scan of block scales does not
+/// protect it: a byte the hardware would read differently is refused here.
+fn decode_nvfp4(
+    (module, codes, scales, global, cols): (&str, &[u8], &[u8], f32, usize),
+) -> Result<Vec<f32>, Error> {
+    let block_scales = scales
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            nvfp4::decode_ue4m3(*byte).ok_or_else(|| Error::Tensor {
+                name: module.to_owned(),
+                reason: format!("block scale {index} is 0x{byte:02x}, not valid UE4M3"),
+            })
+        })
+        .collect::<Result<Vec<f32>, Error>>()?;
     let row_codes = cols / 2;
     let row_scales = cols / BLOCK_VALUES;
-    codes
+    Ok(codes
         .chunks_exact(row_codes)
-        .zip(scales.chunks_exact(row_scales))
+        .zip(block_scales.chunks_exact(row_scales))
         .flat_map(|(code_row, scale_row)| {
-            let block_scales = scale_row.iter().map(|byte| nvfp4::decode_e4m3(*byte));
             code_row
                 .chunks(BLOCK_VALUES / 2)
-                .zip(block_scales)
+                .zip(scale_row.iter().copied())
                 .flat_map(|(block, scale)| {
                     block.iter().flat_map(move |byte| {
                         let (first, second) = nvfp4::split_codes(*byte);
@@ -264,7 +277,7 @@ pub(crate) fn decode_nvfp4((codes, scales, global, cols): (&[u8], &[u8], f32, us
                 })
                 .collect::<Vec<f32>>()
         })
-        .collect()
+        .collect())
 }
 
 /// The `RadixArk` NVFP4 checkpoint: experts are decoded on demand and n-gram rows are read from the
@@ -332,7 +345,7 @@ impl Nvfp4Weights {
             name: format!("{module}.weight_scale_2"),
             reason: "empty".to_owned(),
         })?;
-        let data = decode_nvfp4((&codes, &scales, global, cols));
+        let data = decode_nvfp4((module, &codes, &scales, global, cols))?;
         if data.len() == rows * cols {
             Ok(Matrix { rows, cols, data })
         } else {
@@ -402,12 +415,28 @@ mod tests {
             let mut codes = vec![0x72u8; 8];
             codes.extend_from_slice(&[0x0fu8; 8]);
             // E4M3: 0x38 is 1.0 and 0x40 is 2.0.
-            let values = decode_nvfp4((&codes, &[0x38, 0x40], 0.5, 32));
+            let values = decode_nvfp4(("test", &codes, &[0x38, 0x40], 0.5, 32)).unwrap();
             assert_eq!(values.len(), 32);
             assert!((values[0] - 0.5).abs() < f32::EPSILON);
             assert!((values[1] - 3.0).abs() < f32::EPSILON);
             assert!((values[16] + 6.0).abs() < f32::EPSILON);
             assert!(values[17].abs() < f32::EPSILON);
+        }
+
+        #[test]
+        fn refuses_block_scales_the_hardware_reads_differently() {
+            for byte in [0x7fu8, 0x80, 0xb8, 0xff] {
+                let error = decode_nvfp4(("gate", &[0; 8], &[byte], 1.0, 16)).unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("gate"), "{message}");
+                assert!(message.contains(&format!("0x{byte:02x}")), "{message}");
+            }
+        }
+
+        #[test]
+        fn accepts_the_largest_valid_block_scale() {
+            let values = decode_nvfp4(("gate", &[0x02; 8], &[0x7e], 1.0, 16)).unwrap();
+            assert!((values[0] - 448.0).abs() < f32::EPSILON);
         }
     }
 }
