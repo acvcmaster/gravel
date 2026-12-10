@@ -27,9 +27,9 @@ needed, so this is a sum of parts and not a measured window. QSA, drafting and t
 | Hyper-connections | 1.29 | 0.99 | 1.73 | 1.18 |
 | Output head and selection | 1.34 | 0.70 | 2.01 | 1.04 |
 | GDN with commit | 3.27 | 2.00 | 4.75 | 2.84 |
-| Expert block (shared expert in BF16) | 4.28 | 4.28 | 6.14 | 6.14 |
+| Expert block (routed experts are NVFP4 in both columns) | 4.28 | 4.11 | 6.16 | 5.91 |
 | N-gram block (projections not yet switched to `dense`) | 0.22 | 0.22 | 0.29 | 0.29 |
-| **Sum** | **10.4** | **8.2** | **14.9** | **11.5** |
+| **Sum** | **10.4** | **8.0** | **14.9** | **11.3** |
 
 The budget above uses one acceptance for every workload. With the acceptance others report per workload (about 2.8 tokens per
 window for prose, 3.9 for code and 7 for structured output), the three targets allow about 10 to 11 ms.
