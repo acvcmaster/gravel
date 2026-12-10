@@ -341,7 +341,7 @@ fn n_above_one_has_a_clear_error() {
         .to_owned();
     assert!(message.contains("n must be 1"), "{message}");
     assert_eq!(response.json()["error"]["code"], "unsupported_parameter");
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Invalid)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Invalid), 1));
     assert!(server.mock.last_chat().is_none());
 }
 
@@ -395,7 +395,7 @@ fn backend_refusals_become_http_errors() {
     let response = post(&server, (CHAT, &refuse("__overload__")));
     assert_eq!(response.head.status, 503);
     assert_eq!(response.json()["error"]["type"], "server_error");
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Overloaded)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Overloaded), 1));
     let mut streaming = refuse("__overload__");
     streaming["stream"] = json!(true);
     let response = post(&server, (CHAT, &streaming));
@@ -418,7 +418,7 @@ fn a_failure_in_mid_stream_is_an_error_frame() {
     let error = frames.last().unwrap().json();
     assert_eq!(error["error"]["message"], "the mock failed in mid-stream");
     assert!(!response.text().contains("[DONE]"));
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Error), 1));
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn completions_answer_in_one_body() {
     let request = server.mock.last_completion().unwrap();
     assert_eq!(request.prompt, "once");
     assert_eq!(request.sampling.seed, Some(3));
-    assert_eq!(server.count((Api::OpenAiCompletions, Outcome::Ok)), 1);
+    server.expect_count(((Api::OpenAiCompletions, Outcome::Ok), 1));
 }
 
 #[test]
@@ -635,7 +635,7 @@ fn an_abort_ends_the_stream_with_an_error_and_no_success_marks() {
         text.contains("SECRET"),
         "the fragment did go out before the abort"
     );
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::ToolCallAborted)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::ToolCallAborted), 1));
     assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 0);
     assert_eq!(
         server
@@ -672,7 +672,7 @@ fn an_abort_in_one_body_leaves_the_other_call() {
     assert_eq!(calls[0]["function"]["name"], "weather");
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     assert!(!response.text().contains("SECRET"));
-    assert_eq!(server.count((Api::OpenAiChat, Outcome::Ok)), 1);
+    server.expect_count(((Api::OpenAiChat, Outcome::Ok), 1));
     assert_eq!(server.mock.cancellations(), 0);
     assert_eq!(
         server
