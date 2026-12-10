@@ -250,7 +250,7 @@ Benchmarks record the commit, power limit, clocks, context size and prompts, and
 
 ## Known risks
 
-- **Bandwidth for peer mode:** routing about half of the experts to the peer could mean about 2.5 MB per token across PCIe (my estimate), or about 320 µs at x4. That is significant against a budget of about 3 ms per token, and it's why M8 batches per window and may not beat offload.
+- **Peer mode cost is mostly latency, not bandwidth.** Peer experts run on the peer card and read their weights from its own memory; those weights never cross PCIe. Each layer sends the peer one 2048-value input row per token plus the routing weights, and gets back one locally summed partial output row. That is about 12 KB per layer, or about 480 KB per token, about 70 µs at the 5060 Ti's 7 GB/s (calculated). The 40 per-layer round trips matter more: measured doorbells are 2.6–3.9 µs idle and about 25 µs while copies run, so about 0.1–1 ms per window. Batching tokens per window limits this, and M8 may still not beat offload.
 - **Dense BF16 speed:** keeping the checkpoint's BF16 dense weights may be slower than Basalt's int8 rows. M3 will show the difference.
 - **Basalt comparisons aren't like for like:** its pack uses different dense and n-gram formats, so speed and KLD have to be compared together.
 - **Not yet read:** DFlash 2's exact forward pass (M6), and the vision preprocessing details (M9). The text-decoder spec is from transformers source, but its multi-token GDN form is only inferred to match single-step GDN mathematically, not bitwise.
