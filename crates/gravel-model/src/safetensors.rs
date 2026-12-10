@@ -62,9 +62,9 @@ pub enum Error {
         /// The tensor's size in bytes.
         available: usize,
     },
-    /// The checkpoint does not match what the converter expects.
+    /// A checkpoint or pack does not match what the model requires.
     #[error(
-        "checkpoint validation failed with {total} problem(s), showing {}:\n{}",
+        "validation failed with {total} problem(s), showing {}:\n{}",
         .problems.len(),
         .problems.join("\n")
     )]

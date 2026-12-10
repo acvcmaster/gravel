@@ -12,6 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::geometry::{EXPERTS_PER_LAYER, LAYERS, NGRAM_ROW_VALUES, NGRAM_ROWS};
+use crate::nvfp4::{is_e4m3_nan, is_valid_block_scale};
 use crate::safetensors::{Dtype, Error, io_error};
 
 /// The first eight bytes of every pack.
@@ -53,6 +54,14 @@ const _: () = {
 
 /// Size of the chunks used when streaming a section.
 pub(crate) const STREAM_BYTES: usize = 8 * 1024 * 1024;
+/// The most problems listed in one validation error.
+pub(crate) const MAX_REPORTED_PROBLEMS: usize = 64;
+/// Offset within an expert's blob of the part holding block scales and scalars.
+pub(crate) const EXPERT_VALUES_OFFSET: usize = 3 * EXPERT_CODES_BYTES;
+/// Length of the part of an expert's blob holding block scales and scalars.
+pub(crate) const EXPERT_VALUES_BYTES: usize = 3 * EXPERT_SCALES_BYTES + EXPERT_SCALARS_BYTES;
+/// The most problems listed per kind of value, so that one kind cannot hide the others.
+const MAX_PROBLEMS_PER_KIND: usize = MAX_REPORTED_PROBLEMS / 3;
 /// Offset of the section entries in the header.
 const HEADER_ENTRIES_OFFSET: usize = 64;
 /// Offset of the header's own checksum.
@@ -346,6 +355,345 @@ pub struct ValidationRecord {
     pub checkpoint_tensors: u64,
     /// `DFlash` 2 tensors checked by name, dtype and shape.
     pub dflash_tensors: u64,
+}
+
+/// How often each byte value occurs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteHistogram {
+    /// The count of each byte value.
+    counts: [u64; 256],
+}
+
+impl ByteHistogram {
+    /// An empty histogram.
+    pub(crate) const fn new() -> Self {
+        Self { counts: [0; 256] }
+    }
+
+    /// Counts bytes. Four tables keep consecutive equal bytes from stalling on one counter, since
+    /// this runs over the 20 GB n-gram table.
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        let mut tables = [[0u64; 256]; 4];
+        let (words, tail) = bytes.as_chunks::<4>();
+        for word in words {
+            tables[0][usize::from(word[0])] += 1;
+            tables[1][usize::from(word[1])] += 1;
+            tables[2][usize::from(word[2])] += 1;
+            tables[3][usize::from(word[3])] += 1;
+        }
+
+        for &byte in tail {
+            tables[0][usize::from(byte)] += 1;
+        }
+
+        for table in &tables {
+            for (count, added) in self.counts.iter_mut().zip(table) {
+                *count += added;
+            }
+        }
+    }
+
+    /// How many times a byte value occurs.
+    #[must_use]
+    pub const fn count(&self, byte: u8) -> u64 {
+        self.counts[byte as usize]
+    }
+
+    /// How many bytes were counted.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.counts.iter().sum()
+    }
+
+    /// The smallest byte value seen.
+    #[must_use]
+    pub fn min(&self) -> Option<u8> {
+        (0..=u8::MAX).find(|byte| self.count(*byte) > 0)
+    }
+
+    /// The largest byte value seen.
+    #[must_use]
+    pub fn max(&self) -> Option<u8> {
+        (0..=u8::MAX).rev().find(|byte| self.count(*byte) > 0)
+    }
+
+    /// How many bytes have the sign bit set, that is, are at least `0x80`.
+    #[must_use]
+    pub fn sign_bit_count(&self) -> u64 {
+        self.counts[0x80..].iter().sum()
+    }
+
+    /// Every byte value seen, with its count, in increasing order of value.
+    pub fn nonzero(&self) -> impl Iterator<Item = (u8, u64)> + '_ {
+        (0..=u8::MAX)
+            .map(|byte| (byte, self.count(byte)))
+            .filter(|(_, count)| *count > 0)
+    }
+}
+
+/// The range of a set of F32 scalars, and how many of them are unusable as scales.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarStats {
+    /// How many values were seen.
+    pub count: u64,
+    /// The smallest finite value, or positive infinity if there is none.
+    pub min: f32,
+    /// The largest finite value, or negative infinity if there is none.
+    pub max: f32,
+    /// How many values are NaN or infinite.
+    pub non_finite: u64,
+    /// How many values are zero or negative.
+    pub non_positive: u64,
+}
+
+impl ScalarStats {
+    /// Empty statistics.
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            min: f32::INFINITY,
+            max: f32::NEG_INFINITY,
+            non_finite: 0,
+            non_positive: 0,
+        }
+    }
+
+    /// Adds a value.
+    fn add(&mut self, value: f32) {
+        self.count += 1;
+        if value.is_finite() {
+            self.min = self.min.min(value);
+            self.max = self.max.max(value);
+        } else {
+            self.non_finite += 1;
+        }
+
+        if value <= 0.0 {
+            self.non_positive += 1;
+        }
+    }
+}
+
+/// What a value scan found in one projection across all experts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectionScan {
+    /// The block-scale bytes.
+    pub block_scales: ByteHistogram,
+    /// The `weight_scale_2` scalars.
+    pub global_scale: ScalarStats,
+    /// The `input_scale` scalars.
+    pub input_scale: ScalarStats,
+}
+
+impl ProjectionScan {
+    /// An empty scan.
+    const fn new() -> Self {
+        Self {
+            block_scales: ByteHistogram::new(),
+            global_scale: ScalarStats::new(),
+            input_scale: ScalarStats::new(),
+        }
+    }
+}
+
+/// The result of scanning every expert scale and n-gram value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueScan {
+    /// The `gate_proj` values.
+    pub gate: ProjectionScan,
+    /// The `up_proj` values.
+    pub up: ProjectionScan,
+    /// The `down_proj` values.
+    pub down: ProjectionScan,
+    /// The n-gram table's bytes, which are signed E4M3.
+    pub ngram: ByteHistogram,
+    /// The n-gram table's scale.
+    pub ngram_scale: f32,
+    /// How many problems were found, which can exceed `problems.len()`.
+    pub total_problems: usize,
+    /// The first problems of each kind, each naming its location and value.
+    pub problems: Vec<String>,
+}
+
+impl ValueScan {
+    /// The values of one projection.
+    #[must_use]
+    pub const fn projection(&self, projection: Projection) -> &ProjectionScan {
+        match projection {
+            Projection::Gate => &self.gate,
+            Projection::Up => &self.up,
+            Projection::Down => &self.down,
+        }
+    }
+
+    /// Turns any problem found into an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if the scan found a problem.
+    pub fn ensure_clean(&self) -> Result<(), Error> {
+        if self.total_problems == 0 {
+            return Ok(());
+        }
+
+        Err(Error::Validation {
+            total: self.total_problems,
+            problems: self.problems.clone(),
+        })
+    }
+}
+
+/// Accumulates a [`ValueScan`], for the converter while it copies and for [`Pack::scan_values`].
+#[derive(Debug, Clone)]
+pub(crate) struct ValueScanner {
+    /// The values of each projection, in blob order.
+    projections: [ProjectionScan; 3],
+    /// The n-gram table's bytes.
+    ngram: ByteHistogram,
+    /// How many n-gram bytes were seen, which locates the next chunk.
+    ngram_offset: u64,
+    /// The n-gram table's scale.
+    ngram_scale: f32,
+    /// How many problems were found.
+    total_problems: usize,
+    /// The first bad block-scale bytes.
+    scale_problems: Vec<String>,
+    /// The first bad scalars.
+    scalar_problems: Vec<String>,
+    /// The first bad n-gram values.
+    ngram_problems: Vec<String>,
+}
+
+/// Records a problem, formatting it only if it will be listed.
+fn record_problem((total, list): (&mut usize, &mut Vec<String>), message: impl FnOnce() -> String) {
+    *total += 1;
+    if list.len() < MAX_PROBLEMS_PER_KIND {
+        list.push(message());
+    }
+}
+
+impl ValueScanner {
+    /// An empty scanner.
+    pub(crate) const fn new() -> Self {
+        Self {
+            projections: [
+                ProjectionScan::new(),
+                ProjectionScan::new(),
+                ProjectionScan::new(),
+            ],
+            ngram: ByteHistogram::new(),
+            ngram_offset: 0,
+            ngram_scale: f32::NAN,
+            total_problems: 0,
+            scale_problems: Vec::new(),
+            scalar_problems: Vec::new(),
+            ngram_problems: Vec::new(),
+        }
+    }
+
+    /// Scans the part of an expert's blob from [`EXPERT_VALUES_OFFSET`], which is
+    /// [`EXPERT_VALUES_BYTES`] long: its block scales, then its scalars.
+    pub(crate) fn add_expert(&mut self, ((layer, expert), values): ((usize, usize), &[u8])) {
+        let (scales, scalars) = values.split_at(3 * EXPERT_SCALES_BYTES);
+        let (scales, _) = scales.as_chunks::<EXPERT_SCALES_BYTES>();
+        let (scalars, _) = scalars.as_chunks::<4>();
+        for projection in Projection::ALL {
+            let position = projection.position();
+            let bytes = &scales[position];
+            self.projections[position].block_scales.add(bytes);
+            if !bytes.iter().all(|byte| is_valid_block_scale(*byte)) {
+                self.report_block_scales(((layer, expert, projection), bytes));
+            }
+
+            let global = f32::from_le_bytes(scalars[position * 2]);
+            let input = f32::from_le_bytes(scalars[position * 2 + 1]);
+            self.projections[position].global_scale.add(global);
+            self.projections[position].input_scale.add(input);
+            for (suffix, value) in [("weight_scale_2", global), ("input_scale", input)] {
+                if !value.is_finite() || value <= 0.0 {
+                    let name = projection.name();
+                    record_problem(
+                        (&mut self.total_problems, &mut self.scalar_problems),
+                        || {
+                            format!(
+                                "layer {layer} expert {expert} {name} {suffix}: expected a finite \
+                             positive scale, found {value}"
+                            )
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Records every bad byte in one projection's block scales.
+    fn report_block_scales(
+        &mut self,
+        ((layer, expert, projection), bytes): ((usize, usize, Projection), &[u8]),
+    ) {
+        let name = projection.name();
+        for (offset, byte) in bytes.iter().enumerate() {
+            if !is_valid_block_scale(*byte) {
+                record_problem((&mut self.total_problems, &mut self.scale_problems), || {
+                    format!(
+                        "layer {layer} expert {expert} {name} weight_scale offset {offset}: \
+                         expected 0x00..=0x7e, found byte {byte:#04x}"
+                    )
+                });
+            }
+        }
+    }
+
+    /// Scans the next chunk of the n-gram table, in table order.
+    pub(crate) fn add_ngram(&mut self, bytes: &[u8]) {
+        self.ngram.add(bytes);
+        if bytes.iter().any(|byte| is_e4m3_nan(*byte)) {
+            for (position, byte) in bytes.iter().enumerate() {
+                if is_e4m3_nan(*byte) {
+                    let offset = self.ngram_offset + position as u64;
+                    record_problem((&mut self.total_problems, &mut self.ngram_problems), || {
+                        let row_bytes = NGRAM_ROW_BYTES as u64;
+                        let (row, value) = (offset / row_bytes, offset % row_bytes);
+                        format!(
+                            "n-gram row {row} value {value}: expected a number, found NaN code \
+                             {byte:#04x}"
+                        )
+                    });
+                }
+            }
+        }
+
+        self.ngram_offset += bytes.len() as u64;
+    }
+
+    /// Scans the n-gram table's scale.
+    pub(crate) fn add_ngram_scale(&mut self, value: f32) {
+        self.ngram_scale = value;
+        if !value.is_finite() || value <= 0.0 {
+            record_problem((&mut self.total_problems, &mut self.ngram_problems), || {
+                format!("n-gram scale: expected a finite positive scale, found {value}")
+            });
+        }
+    }
+
+    /// The scan so far.
+    pub(crate) fn scan(&self) -> ValueScan {
+        let [gate, up, down] = self.projections.clone();
+        let problems = [
+            &self.scale_problems,
+            &self.scalar_problems,
+            &self.ngram_problems,
+        ];
+        ValueScan {
+            gate,
+            up,
+            down,
+            ngram: self.ngram.clone(),
+            ngram_scale: self.ngram_scale,
+            total_problems: self.total_problems,
+            problems: problems.into_iter().flatten().cloned().collect(),
+        }
+    }
 }
 
 /// A streaming XXH64 hash, written from the algorithm's public specification.
@@ -1040,6 +1388,44 @@ impl Pack {
         check_section(&self.path, (&self.file, section))
     }
 
+    /// Scans every expert block scale and scalar, and every n-gram value, for bytes the hardware
+    /// would read differently from Rust and for unusable scales.
+    ///
+    /// This reads about 23 GB, so it is an explicit full check rather than part of [`Pack::open`].
+    /// Finding bad values is not an error here: the result holds them along with the histograms,
+    /// and [`ValueScan::ensure_clean`] turns them into one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a read fails.
+    pub fn scan_values(&self) -> Result<ValueScan, Error> {
+        let mut scanner = ValueScanner::new();
+        let mut buffer = vec![0u8; STREAM_BYTES];
+        for layer in 0..self.shape.layers {
+            for expert in 0..self.shape.experts_per_layer {
+                let index = layer * self.shape.experts_per_layer + expert;
+                let start = self.section(SectionKind::Experts).offset
+                    + (index * EXPERT_STRIDE + EXPERT_VALUES_OFFSET) as u64;
+                let values = &mut buffer[..EXPERT_VALUES_BYTES];
+                self.read((start, values))?;
+                scanner.add_expert(((layer, expert), values));
+            }
+        }
+
+        let table = self.section(SectionKind::NgramTable);
+        let mut position = 0;
+        while position < table.length {
+            let left = usize::try_from(table.length - position).unwrap_or(usize::MAX);
+            let chunk = &mut buffer[..left.min(STREAM_BYTES)];
+            self.read((table.offset + position, chunk))?;
+            scanner.add_ngram(chunk);
+            position += chunk.len() as u64;
+        }
+
+        scanner.add_ngram_scale(self.ngram.scale);
+        Ok(scanner.scan())
+    }
+
     /// Verifies every section, calling `on_verified` after each.
     ///
     /// # Errors
@@ -1543,6 +1929,184 @@ mod tests {
             flip_bit(&path, row + 17);
             let error = pack.verify(&mut |_| {}).unwrap_err().to_string();
             assert!(error.contains("NgramTable checksum"), "{error}");
+        }
+    }
+
+    mod byte_histogram {
+        use super::*;
+
+        #[test]
+        fn counts_every_length_including_tails() {
+            for length in 0..=9usize {
+                let bytes: Vec<u8> = (0..length).map(|index| index.to_le_bytes()[0]).collect();
+                let mut histogram = ByteHistogram::new();
+                histogram.add(&bytes);
+                assert_eq!(histogram.total(), length as u64);
+                for &byte in &bytes {
+                    assert_eq!(histogram.count(byte), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn accumulates_and_reports_the_range_and_sign_bits() {
+            let mut histogram = ByteHistogram::new();
+            assert_eq!((histogram.min(), histogram.max()), (None, None));
+            histogram.add(&[5, 5, 0x7f, 0x80, 0xff]);
+            histogram.add(&[5]);
+            assert_eq!(histogram.count(5), 3);
+            assert_eq!((histogram.min(), histogram.max()), (Some(5), Some(0xff)));
+            assert_eq!(histogram.sign_bit_count(), 2);
+            let seen: Vec<(u8, u64)> = histogram.nonzero().collect();
+            assert_eq!(seen, [(5, 3), (0x7f, 1), (0x80, 1), (0xff, 1)]);
+        }
+    }
+
+    mod scalar_stats {
+        use super::*;
+
+        #[test]
+        fn counts_bad_values_and_keeps_the_finite_range() {
+            let mut stats = ScalarStats::new();
+            for value in [2.0, 0.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+                stats.add(value);
+            }
+
+            assert_eq!(stats.count, 6);
+            assert!((stats.min + 1.0).abs() < f32::EPSILON);
+            assert!((stats.max - 2.0).abs() < f32::EPSILON);
+            assert_eq!(stats.non_finite, 2);
+            assert_eq!(stats.non_positive, 2);
+        }
+    }
+
+    mod scan_values {
+        use super::*;
+
+        /// The file offset of a block-scale byte of the first expert.
+        fn scale_offset(pack: &Pack, projection: Projection) -> u64 {
+            let location = pack.expert((0, 0)).unwrap();
+            location.scales(projection).offset + 3
+        }
+
+        /// Overwrites part of a file.
+        fn poke(path: &Path, (offset, bytes): (u64, &[u8])) {
+            let file = File::options().write(true).open(path).unwrap();
+            file.write_all_at(bytes, offset).unwrap();
+        }
+
+        #[test]
+        fn reports_a_clean_pack_with_correct_histograms() {
+            let dir = TestDir::new("scan-clean");
+            let path = write_small_pack(&dir);
+            let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+            let scan = pack.scan_values().unwrap();
+            scan.ensure_clean().unwrap();
+            for projection in Projection::ALL {
+                let values = scan.projection(projection);
+                assert_eq!(values.block_scales.count(1), 2 * EXPERT_SCALES_BYTES as u64);
+                assert_eq!(values.block_scales.total(), 2 * EXPERT_SCALES_BYTES as u64);
+                assert_eq!(values.global_scale.count, 2);
+                assert_eq!(values.input_scale.count, 2);
+            }
+
+            assert_eq!(scan.ngram.total(), 64 * NGRAM_ROW_BYTES as u64);
+            assert_eq!(scan.ngram.count(63), NGRAM_ROW_BYTES as u64);
+            assert!((scan.ngram_scale - 0.5).abs() < f32::EPSILON);
+        }
+
+        #[test]
+        fn names_a_bad_block_scale_and_counts_it() {
+            for bad in [0x7f, 0x80, 0xff] {
+                let dir = TestDir::new(&format!("scan-scale-{bad}"));
+                let path = write_small_pack(&dir);
+                let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+                poke(&path, (scale_offset(&pack, Projection::Up), &[bad]));
+                let scan = pack.scan_values().unwrap();
+                assert_eq!(scan.total_problems, 1);
+                assert_eq!(scan.up.block_scales.count(bad), 1);
+                let wanted = format!(
+                    "layer 0 expert 0 up_proj weight_scale offset 3: expected 0x00..=0x7e, found byte {bad:#04x}"
+                );
+                assert_eq!(scan.problems, [wanted]);
+                assert!(scan.ensure_clean().is_err());
+            }
+        }
+
+        #[test]
+        fn accepts_the_boundary_block_scales() {
+            for good in [0x00, 0x7e] {
+                let dir = TestDir::new(&format!("scan-boundary-{good}"));
+                let path = write_small_pack(&dir);
+                let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+                poke(&path, (scale_offset(&pack, Projection::Down), &[good]));
+                pack.scan_values().unwrap().ensure_clean().unwrap();
+            }
+        }
+
+        #[test]
+        fn names_a_bad_scalar() {
+            for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                let dir = TestDir::new(&format!("scan-scalar-{}", bad.to_bits()));
+                let path = write_small_pack(&dir);
+                let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+                let scalars = pack.expert((0, 1)).unwrap().scalars().offset + 20;
+                poke(&path, (scalars, &bad.to_le_bytes()));
+                let scan = pack.scan_values().unwrap();
+                assert_eq!(scan.total_problems, 1, "{bad}");
+                assert!(scan.problems[0].contains("layer 0 expert 1 down_proj input_scale"));
+            }
+        }
+
+        #[test]
+        fn names_an_ngram_nan_code_but_accepts_negative_values() {
+            let dir = TestDir::new("scan-ngram");
+            let path = write_small_pack(&dir);
+            let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+            let row = pack.ngram().row_offset(2).unwrap();
+            poke(&path, (row, &[0x80, 0xb8, 0xfe]));
+            pack.scan_values().unwrap().ensure_clean().unwrap();
+            for bad in [0x7f, 0xff] {
+                poke(&path, (row + 5, &[bad]));
+                let scan = pack.scan_values().unwrap();
+                assert_eq!(scan.total_problems, 1);
+                assert!(
+                    scan.problems[0].contains("n-gram row 2 value 5"),
+                    "{:?}",
+                    scan.problems
+                );
+                assert!(scan.problems[0].contains(&format!("{bad:#04x}")));
+            }
+        }
+
+        #[test]
+        fn caps_the_list_but_counts_everything_and_shows_each_kind() {
+            let dir = TestDir::new("scan-cap");
+            let path = write_small_pack(&dir);
+            let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+            let location = pack.expert((0, 0)).unwrap();
+            poke(
+                &path,
+                (location.scales(Projection::Gate).offset, &[0xff; 500]),
+            );
+            poke(&path, (location.scalars().offset, &0f32.to_le_bytes()));
+            let row = pack.ngram().row_offset(0).unwrap();
+            poke(&path, (row, &[0x7f]));
+            let scan = pack.scan_values().unwrap();
+            assert_eq!(scan.total_problems, 502);
+            assert!(scan.problems.len() <= MAX_REPORTED_PROBLEMS);
+            assert!(
+                scan.problems
+                    .iter()
+                    .any(|problem| problem.contains("weight_scale_2"))
+            );
+            assert!(
+                scan.problems
+                    .iter()
+                    .any(|problem| problem.contains("n-gram"))
+            );
+            let error = scan.ensure_clean().unwrap_err().to_string();
+            assert!(error.contains("502 problem(s)"), "{error}");
         }
     }
 
