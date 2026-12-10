@@ -1,0 +1,53 @@
+# Golden generator
+
+Produces the fixtures under `tests/golden/` that `gravel_model::reference` is tested against.
+
+## Setup
+
+System Python 3.14 works: PyTorch 2.15.0 has CPU wheels for it, so no older Python is needed.
+
+```sh
+python3 -m venv tools/golden/.venv
+tools/golden/.venv/bin/pip install -r tools/golden/requirements.txt
+```
+
+`.venv` is gitignored. Tests never touch the network or this environment; only regenerating does.
+
+## Use
+
+```sh
+tools/golden/.venv/bin/python tools/golden/generate.py                  # rewrites tests/golden/tiny-*
+tools/golden/.venv/bin/python -I tools/golden/encode_prompt.py models/Qwen4-35B-A3B-NVFP4 "Some text"
+```
+
+`generate.py` prints a JSON report. `encode_prompt.py` gives the ids hard-coded in `real_tests.rs`, reading only
+`tiktoken.model`, so no Python from the checkpoint runs.
+
+## Fixtures
+
+`tiny-bf16` and `tiny-f32` are random 8-layer models: GDN everywhere except QSA at layers 3 and 7, PLE at layer 1, and
+an indexer budget of 8 tokens (2 groups). Each sequence has 44 tokens, so 11 groups exceed the budget, and has EOS
+mid-sequence, twice in a row and (in `tiny-f32`) first.
+
+- `config.json`, `model.safetensors`: the model, with keys renamed to the real checkpoint's `model.language_model.*`.
+- `expected/model.safetensors`: `tokens`, `logits` `[T, vocab]`, `layer_outputs` `[T, layers, 4*hidden]` and
+  `selections_i64` `[T, qsa_layers, budget + group - 1]` (`-1` is padding), from one `DynamicCache` step per token.
+
+## Choices that matter
+
+- **Loaded through `from_pretrained`.** `model.to(bfloat16)` also rounds the `inv_freq` buffer, and
+  `from_pretrained(dtype=...)` leaves it fp32. They give different sines, so a fixture built with `.to()` is wrong.
+- **`attn_implementation="eager"`.** This is the form with an explicit fp32 softmax. It is not the default: Hugging Face
+  picks `sdpa`, which in BF16 gives different logits (reported as `sdpa_vs_eager_*`). In fp32 they agree to rounding.
+- **Default init replaced.** It zeroes the PLE convolution and every RMS norm weight, so most of the graph would go
+  untested. See `randomize`.
+- **Tied fixtures are refused.** `torch.topk` leaves equal values undefined, which happens for indexer scores of exactly
+  0 and for router logits, which are rounded to BF16. A tie across the cut would pin down an `nth_element` detail.
+  The seed of `tiny-bf16` was the first from 20261212 without one. The reference breaks ties towards the lowest index.
+- **Single-threaded torch**, for reproducible files.
+
+## How BF16 behaves on CPU
+
+Measured on this machine with torch 2.15.0: `linear`, `matmul`, `conv1d`, `sum`, `mean`, `sigmoid`, `silu`, `*`, `+`,
+`/`, and `cos` on BF16 tensors all equal the fp32 operation followed by one round to BF16. Nothing accumulates in BF16,
+so the reference does the same.

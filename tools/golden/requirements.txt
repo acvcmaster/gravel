@@ -1,0 +1,6 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers @ https://github.com/huggingface/transformers/archive/7278b7e1d0c0736a29b031aac2cfd7c72b92b025.zip
+safetensors==0.8.0
+numpy==2.5.5
+tiktoken==0.14.0
