@@ -417,6 +417,64 @@ fn parameter_structs_have_the_compiled_sizes() {
     }
 }
 
+/// The root mean square of `left - right` over that of `right`, over all values and for the worst
+/// token of `width` values.
+fn relative_error((left, right, width): (&[f32], &[f32], usize)) -> (f64, f64) {
+    let ratio = |left: &[f32], right: &[f32]| {
+        let (error, size) = left
+            .iter()
+            .zip(right)
+            .fold((0.0, 0.0), |(error, size), (a, b)| {
+                let (a, b) = (f64::from(*a), f64::from(*b));
+                (error + (a - b).powi(2), size + b * b)
+            });
+        (error / size).sqrt()
+    };
+    let worst = vectors((left, width))
+        .zip(vectors((right, width)))
+        .map(|(left, right)| ratio(left, right))
+        .fold(0.0, f64::max);
+    (ratio(left, right), worst)
+}
+
+#[test]
+#[ignore = "needs both GPUs and the checkpoint; a measurement, not a check"]
+fn int8_output_error_per_layer() {
+    let card = dense().remove(0);
+    let found = LAYERS
+        .iter()
+        .map(|layer| collect_layer(*layer))
+        .flat_map(|found| found.cases)
+        .chain(collect_final().cases)
+        // The router keeps its checkpoint type.
+        .filter(|case| !case.name.ends_with("mlp.gate"));
+    println!("layer | int8, all tokens | int8, worst token | rounding a BF16 output alone");
+    for case in found {
+        let (rows, cols) = (case.matrix.rows, case.matrix.cols);
+        let inputs = card.card.store(&to_bf16(&case.inputs));
+        let run = |format| {
+            let (_buffer, weight) = card.upload((rows, cols, &case.bytes, format));
+            card.run((weight, Activations::Bf16(inputs.ptr()), TOKENS))
+                .0
+        };
+        let exact = run(WeightFormat::Bf16);
+        let (all, worst) = relative_error((&run(WeightFormat::Int8Rows), &exact, rows));
+        let rounded: Vec<f32> = to_bf16(&exact)
+            .iter()
+            .map(|bits| bf16_bits_to_f32(*bits))
+            .collect();
+        let (rounding, _) = relative_error((&rounded, &exact, rows));
+        println!(
+            "{} | {:.3}% | {:.3}% | {:.3}%",
+            case.name,
+            all * 100.0,
+            worst * 100.0,
+            rounding * 100.0
+        );
+        assert!(all.is_finite());
+    }
+}
+
 /// Makes or reloads the reference run the other tests use. Run this one first, outside the GPU lock
 /// and under the RAM lock: it takes minutes and about 10 GB the first time.
 #[test]
