@@ -108,62 +108,54 @@ extern "C" __global__ void moe_logits(MoeParams p) {
   }
 }
 
-/// Picks each row's experts from its logits. One block serves 8 rows.
+/// Picks one row's experts from its logits. Rows get a block each, so that the ranking and the FP64
+/// weights of a window spread over the SMs.
 extern "C" __global__ void moe_route(MoeParams p) {
-  __shared__ __align__(16) unsigned keys[MOE_JOB_ROWS][MOE_EXPERTS];
-  __shared__ unsigned picked[MOE_JOB_ROWS][MOE_PER_ROW];
-  __shared__ double exponentials[MOE_JOB_ROWS][MOE_PER_ROW];
-  const unsigned first = blockIdx.x * MOE_JOB_ROWS;
-  const unsigned columns = p.rows - first < MOE_JOB_ROWS ? p.rows - first : MOE_JOB_ROWS;
-  for (unsigned i = threadIdx.x; i < columns * MOE_EXPERTS; i += blockDim.x) {
-    keys[i / MOE_EXPERTS][i % MOE_EXPERTS] =
-        routing_key(p.logits[first * MOE_EXPERTS + i], i % MOE_EXPERTS);
+  __shared__ __align__(16) unsigned keys[MOE_EXPERTS];
+  __shared__ unsigned picked[MOE_PER_ROW];
+  __shared__ double exponentials[MOE_PER_ROW];
+  const unsigned row = blockIdx.x;
+  const unsigned t = threadIdx.x;
+  keys[t] = routing_key(p.logits[row * MOE_EXPERTS + t], t);
+  BARRIER();
+
+  // A key's rank is the number of larger keys; keys are distinct.
+  const unsigned mine = keys[t];
+  unsigned rank = 0;
+  for (unsigned other = 0; other < MOE_EXPERTS && rank < MOE_PER_ROW; other += 4) {
+    const uint4 four = *reinterpret_cast<const uint4 *>(&keys[other]);
+    rank += (four.x > mine) + (four.y > mine) + (four.z > mine) + (four.w > mine);
+  }
+
+  if (rank < MOE_PER_ROW) {
+    picked[rank] = mine;
   }
 
   BARRIER();
-
-  // A key's rank is the number of larger keys; keys are distinct. Each thread ranks 4 of them.
-  for (unsigned i = threadIdx.x; i < columns * MOE_EXPERTS; i += blockDim.x) {
-    const unsigned c = i / MOE_EXPERTS;
-    const unsigned mine = keys[c][i % MOE_EXPERTS];
-    unsigned rank = 0;
-    for (unsigned other = 0; other < MOE_EXPERTS && rank < MOE_PER_ROW; other += 4) {
-      const uint4 four = *reinterpret_cast<const uint4 *>(&keys[c][other]);
-      rank += (four.x > mine) + (four.y > mine) + (four.z > mine) + (four.w > mine);
-    }
-
-    if (rank < MOE_PER_ROW) {
-      picked[c][rank] = mine;
-    }
+  // One thread per rank. The weights follow the reference: exponentials relative to the largest logit
+  // and their sum in FP64, then one rounding.
+  if (t < MOE_PER_ROW) {
+    exponentials[t] = exp(static_cast<double>(key_logit(picked[t])) -
+                          static_cast<double>(key_logit(picked[0])));
   }
 
   BARRIER();
-  // One thread per row and rank. The weights follow the reference: exponentials relative to the
-  // largest logit and their sum in FP64, then one rounding.
-  const unsigned c = threadIdx.x / MOE_PER_ROW;
-  const unsigned rank = threadIdx.x % MOE_PER_ROW;
-  const unsigned row = first + c;
-  const bool selects = c < columns;
-  if (selects) {
-    exponentials[c][rank] = exp(static_cast<double>(key_logit(picked[c][rank])) -
-                                static_cast<double>(key_logit(picked[c][0])));
+  if (t >= MOE_PER_ROW) {
+    return;
   }
 
-  BARRIER();
-  if (selects) {
-    const unsigned expert = MOE_EXPERTS - 1 - (picked[c][rank] & 0xffu);
-    double total = 0.0;
-    unsigned place = 0;
-    for (unsigned i = 0; i < MOE_PER_ROW; ++i) {
-      total += exponentials[c][i];
-      place += MOE_EXPERTS - 1 - (picked[c][i] & 0xffu) < expert;
-    }
+  const unsigned expert = MOE_EXPERTS - 1 - (picked[t] & 0xffu);
+  double total = 0.0;
+  unsigned place = 0;
+  for (unsigned i = 0; i < MOE_PER_ROW; ++i) {
+    total += exponentials[i];
+    place += MOE_EXPERTS - 1 - (picked[i] & 0xffu) < expert;
+  }
 
-    p.experts[row * MOE_PER_ROW + place] = static_cast<unsigned short>(expert);
-    p.weights[row * MOE_PER_ROW + place] = round_bf16_once(exponentials[c][rank] / total);
-    if (p.report != nullptr) {
-      p.report[row * MOE_PER_ROW + place] = static_cast<unsigned short>(expert);
-    }
+  p.experts[row * MOE_PER_ROW + place] = static_cast<unsigned short>(expert);
+  p.weights[row * MOE_PER_ROW + place] = round_bf16_once(exponentials[t] / total);
+  if (p.report != nullptr) {
+    p.report[row * MOE_PER_ROW + place] = static_cast<unsigned short>(expert);
   }
 }
 

@@ -473,7 +473,7 @@ impl MoeKernels {
         let rows = params.rows;
         let (function, threads, blocks) = match stage {
             Stage::Logits => (&self.logits, 256, 16 * rows.div_ceil(8)),
-            Stage::Route => (&self.route, 512, rows.div_ceil(8)),
+            Stage::Route => (&self.route, 256, rows),
             Stage::Plan => (&self.plan, 256, 1),
             Stage::GateUp => (&self.gate_up, 128, self.expert_blocks(rows)),
             Stage::Down => (&self.down, 128, self.expert_blocks(rows)),
