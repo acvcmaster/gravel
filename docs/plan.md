@@ -47,7 +47,7 @@ The repository starts empty. AGENTS.md comes first.
 | Hyper-connections | 0.639 GiB | BF16 |
 | QSA | 0.532 GiB | BF16 |
 | Shared expert, router, PLE (non-table) | 0.313 GiB | BF16 |
-| **Dense total** | **about 4.62 GiB** | |
+| **Dense total** | **about 5.26 GiB** | |
 | MTP | 1.599 GiB | BF16 |
 | Vision | 0.832 GiB | BF16 |
 | N-gram table | about 20.5 GB (160,003,584 rows × 128 values) | FP8, one F32 scale |
@@ -61,8 +61,8 @@ These are calculated, not measured. They reserve about 1 GiB for KV and scratch 
 
 | Configuration | Experts in VRAM |
 |---|---|
-| Offload, 5060 Ti alone | about 6,000 (59%); the other 4,240 or so use about 7 GiB of pinned RAM |
-| Offload, 5070 alone | about 3,400 (33%) |
+| Offload, 5060 Ti alone | about 5,400 (53%); the other 4,800 or so use about 8.1 GiB of pinned RAM |
+| Offload, 5070 alone | about 3,000 (29%) |
 | Peer, either card order, default allocation | all 10,240, so RAM spillover only happens here if `--peer-alloc` asks for it |
 
 ## Performance targets
@@ -127,7 +127,7 @@ tests/golden/       reference vectors
 - **Kernels are not Rust.** PTX tensor-core instructions need `asm!` on nvptx, which is nightly-only and conflicts with a pinned stable toolchain. So kernels are CUDA C++ compiled by nvcc for `sm_120a`, loaded through the driver API. The host engine is all Rust. `#[repr(C)]` parameter structs generate the kernel header, and a test catches any drift.
 - **One compile-time shape.** Dimensions are constants (40 layers, H=2048, 256 experts, top 8), with no generic paths to dispatch through.
 - **HTTP is synchronous**, thread per connection, using `httparse`. This gives exact control over SSE flushing and client-disconnect detection, without an async runtime.
-- **`.gravel` pack**, built by `gravel convert`: one file containing the 124,267 source tensors in page-aligned sections with checksums, and the n-gram table merged from 128 shards into one array. Expert codes and scales are preserved byte for byte.
+- **`.gravel` pack**, built by `gravel convert`: one file containing the 124,348 source tensors (124,267 from the checkpoint, 81 from DFlash 2) in page-aligned sections with checksums, and the n-gram table merged from 128 shards into one array. Expert codes and scales are preserved byte for byte.
 
 ## Basalt ideas: what we adopt and where we aim to improve
 
