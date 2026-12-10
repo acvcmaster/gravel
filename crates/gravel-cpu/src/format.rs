@@ -3,6 +3,10 @@
 //! The element and scale formats are those of `gravel_model::nvfp4`; a test checks every table
 //! entry against it. The integer kernels work on `2 * e2m1`, which is an integer in `-12..=12`,
 //! and split each E4M3 scale into an integer mantissa and a power of two.
+//!
+//! E4M3 has no infinity, and `0x7f` and `0xff` are NaN. Weights are assumed validated: the checkpoint
+//! has no such scale and the converter refuses one, so no kernel checks for it. [`E4M3_VALUES`] holds
+//! NaN for those two bytes, and [`SCALE_FOLDED`], an integer table, holds a meaningless finite value.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -51,6 +55,10 @@ const fn pow2(exponent: i32) -> f32 {
 
 /// Decodes an E4M3 byte exactly as `gravel_model::nvfp4::decode_e4m3` does.
 const fn e4m3(byte: u8) -> f32 {
+    if byte & 0x7f == 0x7f {
+        return f32::NAN;
+    }
+
     let mantissa = (byte & 7) as i32;
     let exponent = ((byte >> 3) & 0xf) as i32;
     let magnitude = match exponent {
@@ -178,7 +186,7 @@ mod tests {
 
         #[test]
         fn folded_integer_in_units_of_the_lowest_factor_is_the_scale() {
-            for byte in 0..=255u8 {
+            for byte in (0..=255u8).filter(|byte| byte & 0x7f != 0x7f) {
                 let folded = SCALE_FOLDED[usize::from(byte)] as f32;
                 let rebuilt = folded * GROUP_FACTOR[0];
                 assert_eq!(rebuilt.abs(), decode_e4m3(byte).abs());

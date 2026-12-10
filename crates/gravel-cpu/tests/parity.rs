@@ -69,7 +69,7 @@ impl Rng {
 enum Scales {
     /// Bytes like the checkpoint's: positive, near one exponent.
     Realistic,
-    /// Any byte at all, including negatives and subnormals, and `0x7f`.
+    /// Any byte a validated checkpoint can hold, including negatives and subnormals.
     Any,
     /// Positive bytes across a given number of octaves, from a low exponent.
     Span(u8),
@@ -83,7 +83,11 @@ struct Tensors {
 
 fn scale_bytes(rng: &mut Rng, (len, kind): (usize, Scales)) -> Vec<u8> {
     match kind {
-        Scales::Any => rng.bytes(len),
+        Scales::Any => rng
+            .bytes(len)
+            .into_iter()
+            .map(|byte| if byte & 0x7f == 0x7f { byte - 1 } else { byte })
+            .collect(),
         Scales::Realistic => (0..len)
             .map(|_| {
                 let draw = rng.next();
