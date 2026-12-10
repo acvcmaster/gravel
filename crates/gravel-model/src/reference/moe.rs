@@ -1,7 +1,7 @@
 //! The sparse mixture of experts.
 
 use super::hyper::load_matrix;
-use super::math::{narrow, sigmoid, silu, softmax};
+use super::math::{relative_exponentials, sigmoid, silu};
 use super::{Error, ExpertWeights, Matrix, Precision, Shape, Weights};
 
 /// `act(gate(x)) * up(x)` through `down`, the body of every expert.
@@ -94,24 +94,22 @@ impl Moe {
     #[must_use]
     pub fn route(&self, input: &[f32]) -> Routing {
         let logits = self.precision.linear((&self.router, input));
-        let probabilities = softmax(&logits);
-        let mut ranked: Vec<(usize, f32)> = probabilities.into_iter().enumerate().collect();
+        let exponentials = relative_exponentials(&logits);
+        let everything: f64 = exponentials.iter().sum();
+        let mut ranked: Vec<(usize, f64)> = exponentials.into_iter().enumerate().collect();
         ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
         let tied = ranked
             .get(self.per_token)
             .is_some_and(|next| next.1.to_bits() == ranked[self.per_token - 1].1.to_bits());
         ranked.truncate(self.per_token);
-        let total = narrow(ranked.iter().map(|(_, weight)| f64::from(*weight)).sum());
+        let total = if self.normalize {
+            ranked.iter().map(|(_, weight)| weight).sum()
+        } else {
+            everything
+        };
         let mut selected: Vec<(usize, f32)> = ranked
             .into_iter()
-            .map(|(expert, weight)| {
-                let weight = if self.normalize {
-                    weight / total
-                } else {
-                    weight
-                };
-                (expert, self.precision.round(weight))
-            })
+            .map(|(expert, weight)| (expert, self.precision.round_exact(weight / total)))
             .collect();
         selected.sort_by_key(|(expert, _)| *expert);
         Routing { selected, tied }
@@ -177,7 +175,7 @@ mod tests {
     }
 
     mod route_choice {
-        use super::{Routing, block};
+        use super::{Matrix, Precision, Routing, block};
 
         #[test]
         fn returns_normalized_weights_in_ascending_expert_order() {
@@ -195,6 +193,35 @@ mod tests {
             let Routing { selected, tied } = block(1).route(&[1.0, 1.0, 0.0]);
             assert_eq!(selected[0].0, 0);
             assert!(tied);
+        }
+
+        #[test]
+        fn rounds_the_exact_weight_once() {
+            // Step 9, layer 7 of the first `tiny-bf16`: the exact weight of expert 3 is
+            // 0.49707035, just above the BF16 midpoint 0.4970703125. Rounding its fp32
+            // probabilities first lands on the midpoint and then on the wrong side.
+            let logits = [
+                0xbec7_0000,
+                0x3ee8_0000,
+                0xbe09_0000,
+                0x3ee2_0000,
+                0xbef6_0000,
+                0xbe47_0000,
+            ]
+            .map(f32::from_bits);
+            let identity = Matrix {
+                rows: 6,
+                cols: 6,
+                data: (0..36).map(|i| f32::from(u8::from(i % 7 == 0))).collect(),
+            };
+            let mut moe = block(2);
+            moe.router = identity;
+            moe.precision = Precision::Bf16;
+            let Routing { selected, .. } = moe.route(&logits);
+            assert_eq!(selected[0].0, 1);
+            assert_eq!(selected[0].1.to_bits(), 0x3f01_0000);
+            assert_eq!(selected[1].0, 3);
+            assert_eq!(selected[1].1.to_bits(), 0x3eff_0000);
         }
 
         #[test]

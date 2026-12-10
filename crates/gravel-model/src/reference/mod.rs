@@ -12,6 +12,10 @@
 //! that through [`Precision`]: values are carried as `f32` and rounded wherever the Hugging Face
 //! graph produces a BF16 tensor. Sums accumulate in `f64`, so a result does not depend on the
 //! order of its terms.
+//!
+//! The one deliberate difference is the softmax, which here is exact and then rounded once. torch
+//! rounds to fp32 first, in a way that depends on input order, and so can pick either side of a
+//! BF16 midpoint. See "Where HF and the reference may differ" in the spec.
 
 mod attention;
 mod error;

@@ -21,6 +21,16 @@ impl Precision {
         }
     }
 
+    /// Rounds a value computed in `f64` once, directly to this dtype. Going through `f32` first
+    /// would round twice, which gives the wrong BF16 next to a rounding boundary.
+    #[must_use]
+    pub fn round_exact(self, value: f64) -> f32 {
+        match self {
+            Self::Bf16 => bf16_round(round_to_odd(value)),
+            Self::F32 => narrow(value),
+        }
+    }
+
     /// Applies an elementwise operation and rounds each result.
     pub fn map<F: Fn(f32) -> f32>(self, (values, operation): (&[f32], F)) -> Vec<f32> {
         values
@@ -67,6 +77,24 @@ pub fn bf16_round(value: f32) -> f32 {
     let raw = value.to_bits();
     let rounding = 0x7fff + ((raw >> 16) & 1);
     f32::from_bits((raw.wrapping_add(rounding) >> 16) << 16)
+}
+
+/// Converts to `f32` rounding to odd: truncate and, if inexact, set the lowest bit. A later rounding
+/// to fewer bits then gives what rounding the original value directly would.
+#[must_use]
+fn round_to_odd(value: f64) -> f32 {
+    let nearest = narrow(value);
+    if f64::from(nearest).to_bits() == value.to_bits() {
+        return nearest;
+    }
+
+    let truncated = if f64::from(nearest).abs() > value.abs() {
+        // Sign and magnitude: one less in the bits is one step towards zero, for either sign.
+        f32::from_bits(nearest.to_bits() - 1)
+    } else {
+        nearest
+    };
+    f32::from_bits(truncated.to_bits() | 1)
 }
 
 /// Converts a sum back to `f32`, the precision every result has at most.
@@ -120,16 +148,24 @@ pub fn softplus(value: f32) -> f32 {
     value.exp().ln_1p()
 }
 
-/// The softmax in fp32, relative to the maximum as torch computes it.
+/// `exp(x - max(x))` for each value: proportional to the softmax, and exact to `f64` rounding.
 #[must_use]
-pub fn softmax(values: &[f32]) -> Vec<f32> {
+pub fn relative_exponentials(values: &[f32]) -> Vec<f64> {
     let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exponentials: Vec<f32> = values.iter().map(|value| (value - maximum).exp()).collect();
-    let total: f64 = exponentials.iter().map(|value| f64::from(*value)).sum();
-    exponentials
+    values
         .iter()
-        .map(|value| narrow(f64::from(*value) / total))
+        .map(|value| (f64::from(*value) - f64::from(maximum)).exp())
         .collect()
+}
+
+/// The softmax, as exact as `f64` allows. Callers round each result once with
+/// [`Precision::round_exact`]. torch instead sums in fp32, in an order that depends on the input's
+/// order, and rounds twice; see "Softmax" in `docs/spec/text-decoder.md`.
+#[must_use]
+pub fn softmax(values: &[f32]) -> Vec<f64> {
+    let exponentials = relative_exponentials(values);
+    let total: f64 = exponentials.iter().sum();
+    exponentials.iter().map(|value| value / total).collect()
 }
 
 /// `RMSNorm`: computed in fp32, per group, with the output rounded.
@@ -292,7 +328,7 @@ impl DepthwiseConv {
 
 #[cfg(test)]
 mod tests {
-    use super::{DepthwiseConv, Precision, Rope, bf16_round, softmax};
+    use super::{DepthwiseConv, Precision, Rope, bf16_round, round_to_odd, softmax};
     use std::collections::VecDeque;
 
     mod bf16_round_values {
@@ -331,8 +367,57 @@ mod tests {
         #[test]
         fn sums_to_one_and_keeps_order() {
             let probabilities = softmax(&[1.0, 2.0, 3.0]);
-            assert!((probabilities.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+            assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-12);
             assert!(probabilities[2] > probabilities[1] && probabilities[1] > probabilities[0]);
+        }
+
+        #[test]
+        fn does_not_depend_on_input_order() {
+            let forward = softmax(&[0.25, -0.5, 1.5, 0.125, -3.0, 0.75]);
+            let backward = softmax(&[0.75, -3.0, 0.125, 1.5, -0.5, 0.25]);
+            assert_eq!(forward[2].to_bits(), backward[3].to_bits());
+        }
+    }
+
+    mod round_exact_values {
+        use super::Precision;
+
+        #[test]
+        fn rounds_a_value_just_above_a_bf16_midpoint_up() {
+            // 0x3efe8000 is the midpoint between two BF16 values. Rounding through f32 would land
+            // on it and then go to the even neighbour, 0x3efe0000.
+            let just_above = f64::from(f32::from_bits(0x3efe_8000)) + 1e-12;
+            assert_eq!(
+                Precision::Bf16.round_exact(just_above).to_bits(),
+                0x3eff_0000
+            );
+        }
+
+        #[test]
+        fn rounds_an_exact_midpoint_to_even() {
+            let midpoint = f64::from(f32::from_bits(0x3efe_8000));
+            assert_eq!(Precision::Bf16.round_exact(midpoint).to_bits(), 0x3efe_0000);
+        }
+
+        #[test]
+        fn rounds_negative_values_by_magnitude() {
+            let just_above = -f64::from(f32::from_bits(0x3efe_8000)) - 1e-12;
+            assert_eq!(
+                Precision::Bf16.round_exact(just_above).to_bits(),
+                0xbeff_0000
+            );
+        }
+    }
+
+    mod round_to_odd_values {
+        use super::round_to_odd;
+
+        #[test]
+        fn keeps_exact_values_and_marks_inexact_ones() {
+            assert_eq!(round_to_odd(1.5).to_bits(), 1.5f32.to_bits());
+            assert_eq!(round_to_odd(1.0 + 1e-12).to_bits(), 1.0f32.to_bits() | 1);
+            assert_eq!(round_to_odd(1.0 - 1e-12).to_bits() & 1, 1);
+            assert!(round_to_odd(1.0 - 1e-12) < 1.0);
         }
     }
 

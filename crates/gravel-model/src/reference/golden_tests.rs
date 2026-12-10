@@ -108,24 +108,24 @@ fn run_fixture(name: &str) -> (Gap, Gap) {
     (logit_gap, layer_gap)
 }
 
-/// BF16: every cast is mirrored, so all but a few values must match to the last bit. What remains
-/// are rare near-ties, where torch's fp32 sum lands on the other side of a BF16 rounding boundary
-/// from the exact sum here, moving a value by one ulp. `0.0078125` is one ulp in `[1, 2)`.
+/// BF16: every value at every step must match to the last bit. Other seeds do show single-ulp
+/// flips, where torch's fp32 intermediate lands on the other side of a BF16 midpoint. They are not
+/// listed here because this fixture has none; see "Where HF and the reference may differ" in the
+/// spec before relaxing this.
 #[test]
-fn matches_the_bf16_golden() {
+fn matches_the_bf16_golden_exactly() {
     let (logits, layers) = run_fixture("tiny-bf16");
-    assert!(logits.absolute <= 0.007_812_5, "{logits:?}");
-    assert!(layers.absolute <= 0.007_812_5, "{layers:?}");
-    assert!(logits.differing * 100 <= logits.total, "{logits:?}");
-    assert!(layers.differing * 100 <= layers.total, "{layers:?}");
+    assert_eq!(logits.differing, 0, "{logits:?}");
+    assert_eq!(layers.differing, 0, "{layers:?}");
 }
 
-/// Fp32: nothing is rounded, so only the order of summation and libm's last bit differ.
+/// Fp32: nothing is rounded to BF16, so only summation order and libm's last bit differ. The bounds
+/// are just above what was measured: 2.35e-6 on logits of up to 1.90, 6.8e-6 on layer outputs.
 #[test]
 fn matches_the_f32_golden() {
     let (logits, layers) = run_fixture("tiny-f32");
-    assert!(logits.absolute <= 5e-6, "{logits:?}");
-    assert!(layers.absolute <= 2e-5, "{layers:?}");
+    assert!(logits.absolute <= 3e-6, "{logits:?}");
+    assert!(layers.absolute <= 1e-5, "{layers:?}");
 }
 
 /// Each fixture must select the dtype it was generated with.

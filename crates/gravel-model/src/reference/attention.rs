@@ -546,7 +546,10 @@ impl Qsa {
                 precision.round(raw * scaling)
             })
             .collect();
-        let weights = precision.map((&softmax(&scores), |weight| weight));
+        let weights: Vec<f32> = softmax(&scores)
+            .into_iter()
+            .map(|weight| precision.round_exact(weight))
+            .collect();
         (0..dim)
             .map(|index| {
                 let total: f64 = cells
