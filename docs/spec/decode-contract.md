@@ -17,6 +17,23 @@ the main card.
 These are bandwidth floors (calculated), so BF16 dense weights alone nearly use the budget. Every dense weight therefore has two
 formats from the start, and kernels are written so the format is a load-time choice.
 
+### Measured so far
+
+8 rows, cold weights, all experts resident, in ms per window. Each part was measured alone and multiplied by its layer count where
+needed, so this is a sum of parts and not a measured window. QSA, drafting and the waits for the host and SSD are missing.
+
+| Part | 5070 BF16 | 5070 int8 | 5060 Ti BF16 | 5060 Ti int8 |
+|---|---|---|---|---|
+| Hyper-connections | 1.29 | 0.99 | 1.73 | 1.18 |
+| Output head and selection | 1.34 | 0.70 | 2.01 | 1.04 |
+| GDN with commit | 3.27 | 2.00 | 4.75 | 2.84 |
+| Expert block (shared expert in BF16) | 4.28 | 4.28 | 6.14 | 6.14 |
+| N-gram block (projections not yet switched to `dense`) | 0.22 | 0.22 | 0.29 | 0.29 |
+| **Sum** | **10.4** | **8.2** | **14.9** | **11.5** |
+
+The budget above uses one acceptance for every workload. With the acceptance others report per workload (about 2.8 tokens per
+window for prose, 3.9 for code and 7 for structured output), the three targets allow about 10 to 11 ms.
+
 ## Data between blocks
 
 Row-major, one row per token. Rows of a window are consecutive positions of one sequence.
@@ -70,6 +87,9 @@ M7 without changing them.
   then the reply word. The words are written last, with release order, and read with acquire order. Every wait has a limit and
   reports failure; nothing may hang the card.
 - A layer with no misses must not wait for the host.
+- **The host rounds where the card does.** Gate, up, silu and their product are rounded to BF16 on both, or an expert's output would
+  depend on where it ran. The full rule is in `gravel_kernels::moe::mailbox`.
+- **One layout.** Host memory holds experts in the VRAM slot layout, so a swap is one copy and the CPU kernels read the same bytes.
 
 ## Launches
 
