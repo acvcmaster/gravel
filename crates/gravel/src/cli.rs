@@ -5,17 +5,30 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gravel_server::{ReasoningEffort, Sampling};
 
-/// A block of gravel, drawn above the top-level help. Dense characters are the lit face, which
-/// suits a dark terminal.
+/// A block of gravel, drawn in the top-level help. Dense characters are the lit face, which suits a
+/// dark terminal.
 const GRAVEL_BLOCK: &str = include_str!("gravel_block.txt");
 
-/// Gravel: inference for Qwen4-35B-A3B on NVIDIA Blackwell.
+/// The top-level help: the header, then the block (`before-help`), then the usage.
+const HELP_TEMPLATE: &str = "\
+{name} {version}
+{about-with-newline}
+{before-help}{usage-heading} {usage}
+
+{all-args}{after-help}";
+
+/// An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
+///
+/// Gravel runs the NVFP4 checkpoint and nothing else, so every kernel is written for its exact shape.
+/// The model doesn't have to fit in one card: the most used experts stay in VRAM, the others go to
+/// a second card or to system RAM, and the n-gram table is read from the SSD.
 #[derive(Debug, Parser)]
 #[command(
     name = "gravel",
     version,
     arg_required_else_help = true,
-    before_help = GRAVEL_BLOCK
+    before_help = GRAVEL_BLOCK,
+    help_template = HELP_TEMPLATE
 )]
 pub struct Cli {
     /// What to do.
@@ -295,10 +308,25 @@ mod tests {
         use super::*;
 
         #[test]
-        fn shows_only_above_the_top_level_help() {
+        fn sits_between_the_header_and_the_usage() {
             let first = GRAVEL_BLOCK.lines().next().unwrap();
-            let help = Cli::command().render_long_help().to_string();
-            assert!(help.starts_with(first), "{help}");
+            for help in [
+                Cli::command().render_help().to_string(),
+                Cli::command().render_long_help().to_string(),
+            ] {
+                let at = |text: &str| {
+                    help.find(text)
+                        .unwrap_or_else(|| panic!("no {text}: {help}"))
+                };
+                assert!(help.starts_with("gravel "), "{help}");
+                assert!(at("Qwen4-35B-A3B") < at(first), "{help}");
+                assert!(at(first) < at("Usage:"), "{help}");
+            }
+        }
+
+        #[test]
+        fn is_left_out_of_the_commands_help() {
+            let first = GRAVEL_BLOCK.lines().next().unwrap();
             let mut command = Cli::command();
             for name in ["chat", "complete", "convert"] {
                 let sub = command.find_subcommand_mut(name).unwrap();
