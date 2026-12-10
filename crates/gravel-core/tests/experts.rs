@@ -1,9 +1,10 @@
 //! The host side of the experts on real weights and real cards.
 //!
-//! `flock -s $SCRATCH/gpu.lock cargo test --release -p gravel-core --test experts -- --ignored`
+//! `cargo test --release -p gravel-core --test experts -- --ignored --test-threads 1`
 //!
-//! They load 2 of the 40 layers, 0.9 GiB. The device side of the mailbox is played by a host thread
-//! here, through the same mapped memory.
+//! They load 2 of the 40 layers, 0.9 GiB. One test runs the real expert kernels against the miss service.
+//! Another plays the device with a host thread, to check the sums against the reference and to post bad
+//! requests that the kernels would never make.
 
 #![allow(
     clippy::unwrap_used,
