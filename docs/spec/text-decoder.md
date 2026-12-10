@@ -239,8 +239,12 @@ The PLE floor is `clamp_min(1e-6)` in BF16, and `sign(0)=0`. GDN conv history ho
 
 The first token of a sequence goes through `torch_chunk_gated_delta_rule` in HF even when feeding one token at a time, because
 no recurrent state exists yet. **Corrected:** chunked and single-step forms agree to 2.2e-6 of 1.9 in fp32 (measured, 44
-tokens, no longer only inferred). In BF16 they were bitwise equal on the committed tiny fixture, but differed by up to 3.7% of the
-largest logit on other seeds. The cause of that was not isolated.
+tokens, no longer only inferred). In BF16, 26 of 55 tiny models
+differ somewhere, by up to 7% of the largest logit. In 23 of them the difference starts at a GDN layer, and disappears bit for
+bit when HF's chunked rule is replaced with its sequential one, so the chunked rule's fp32 error is the cause. The other 3 start
+at a QSA layer and have an indexer top-k tie. A second set of 16 seeds gave the same split, and there the two rules' fp32 reads
+`o` differed by 2e-7 to 6e-7 of the largest `o`: one read in the first flipped call landed on the other side of a BF16 midpoint.
+Where `o` is small, that error is many fp32 ulps of the value.
 
 ### Where HF and the reference may differ (added)
 
