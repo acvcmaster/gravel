@@ -115,6 +115,15 @@ fn pages_of(reader: &PageReader, count: u32) -> Pages {
     Pages { cumulative }
 }
 
+/// The CPUs of `pread` threads: the E-cores, or all CPUs with `GRAVEL_BENCH_UNPINNED` set.
+fn pread_cpus() -> Vec<usize> {
+    if std::env::var_os("GRAVEL_BENCH_UNPINNED").is_some() {
+        return Vec::new();
+    }
+
+    E_CORES.to_vec()
+}
+
 /// The backends compared, by name, for a queue depth.
 fn backends(depth: usize) -> Vec<(String, Backend)> {
     vec![
@@ -122,7 +131,7 @@ fn backends(depth: usize) -> Vec<(String, Backend)> {
             format!("pread/{depth}thr"),
             Backend::Pread {
                 threads: depth,
-                cpus: E_CORES.to_vec(),
+                cpus: pread_cpus(),
                 spin: Duration::ZERO,
             },
         ),
@@ -130,7 +139,7 @@ fn backends(depth: usize) -> Vec<(String, Backend)> {
             format!("pread/{depth}thr+spin"),
             Backend::Pread {
                 threads: depth,
-                cpus: E_CORES.to_vec(),
+                cpus: pread_cpus(),
                 spin: Duration::from_micros(100),
             },
         ),
@@ -405,7 +414,7 @@ fn run_idle(paths: &[PathBuf], pauses: &[(Duration, usize)]) {
             "pread/16thr".to_owned(),
             Backend::Pread {
                 threads: 16,
-                cpus: E_CORES.to_vec(),
+                cpus: pread_cpus(),
                 spin: Duration::ZERO,
             },
         ),
@@ -418,7 +427,7 @@ fn run_idle(paths: &[PathBuf], pauses: &[(Duration, usize)]) {
     let pages = pages_of(&readers[0], paths.len() as u32);
     let mut rng = Rng(0x7777_1111_3333_5555);
     let mut out = Vec::with_capacity(PAGES_PER_TOKEN);
-    for (pause, count) in pauses {
+    for (pause, count) in pauses.iter().filter(|(_, count)| *count > 0) {
         for kind in [Pause::Sleep, Pause::Spin] {
             let mut samples = vec![Vec::new(); readers.len()];
             for round in 0..*count {
@@ -517,10 +526,11 @@ fn main() {
     }
 
     if wants("idle") {
+        let long_count = if wants("short") { 0 } else { 8 };
         let pauses = [
             (Duration::from_millis(100), 60),
             (Duration::from_secs(1), 30),
-            (Duration::from_secs(10), 8),
+            (Duration::from_secs(10), long_count),
         ];
         run_idle(&paths, &pauses);
     }

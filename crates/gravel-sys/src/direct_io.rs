@@ -1573,6 +1573,18 @@ mod tests {
         reader.release(completion.slot);
     }
 
+    mod page_reader_traits {
+        use super::PageReader;
+
+        /// Compiles only if the type can move between threads.
+        fn assert_send<T: Send>() {}
+
+        #[test]
+        fn a_reader_can_move_to_its_collecting_thread() {
+            assert_send::<PageReader>();
+        }
+    }
+
     mod rotational_refusal {
         use super::{DirectFile, DirectIoError, Path, SysBlock, ensure_not_rotational, test_dir};
         use std::os::unix::fs::symlink;
