@@ -7,6 +7,14 @@
 #define SELECT_THREADS 512u
 /// Bits of one histogram pass.
 #define SELECT_BITS 11
+/// The most candidates kept in shared memory. With the bitmap of 2^18 groups they still fit the 48 KB
+/// that a block gets without asking for more.
+#define SELECT_LIST 1984u
+/// Groups from which collecting candidates pays off. With 8 rows it took the 5070 from 16 to 12.5 us at
+/// 16,384 groups and from 31 to 21 us at 65,536. At 2,048 it would only add a pass.
+#define SELECT_LONG 8192u
+/// One in this many words is sampled to find them.
+#define SELECT_SAMPLE 16u
 /// Bins of one histogram pass.
 #define SELECT_BINS (1u << SELECT_BITS)
 
@@ -166,18 +174,123 @@ __device__ uint3 find_bin(const unsigned *bins, unsigned *sums, unsigned needed,
   return found;
 }
 
+/// One row's scores, and the few of them that can win, once those are known.
+struct Candidates {
+  /// The scores as bits. They are never negative, so their bits order like the values.
+  const unsigned *keys;
+  /// Groups the row can see.
+  unsigned visible;
+  /// Words of 32 groups they fill.
+  unsigned words;
+  /// The collected keys and groups, in no particular order.
+  unsigned *list;
+  /// How many there are.
+  unsigned count;
+  /// Whether the list holds every group that can win.
+  bool complete;
+
+  /// Calls `body(key, group)` on every remaining candidate, shared among the block's threads.
+  template <class Body> __device__ __forceinline__ void visit(Body body) const {
+    if (complete) {
+      for (unsigned i = threadIdx.x; i < count; i += SELECT_THREADS) {
+        body(list[i], list[SELECT_LIST + i]);
+      }
+
+      return;
+    }
+
+    visit_words(1, body);
+  }
+
+  /// Calls `body(key, group)` on the groups of every `stride`-th word.
+  template <class Body>
+  __device__ __forceinline__ void visit_words(unsigned stride, Body body) const {
+    for (unsigned word = threadIdx.x * stride; word < words; word += SELECT_THREADS * stride) {
+      unsigned key[32];
+      load_word(key, keys + word * 32);
+#pragma unroll
+      for (unsigned i = 0; i < 32; ++i) {
+        if (word * 32 + i < visible) {
+          body(key[i], word * 32 + i);
+        }
+      }
+    }
+  }
+};
+
+/// Clears shared words, in parallel.
+__device__ __forceinline__ void clear(unsigned *words, unsigned count) {
+  for (unsigned i = threadIdx.x; i < count; i += SELECT_THREADS) {
+    words[i] = 0;
+  }
+}
+
+/// Collects the groups that can win from a long row, so that only one pass reads all its scores.
+///
+/// A sample of the words gives a score that about twice the budget exceeds. The groups at or above it
+/// are the candidates. If the sample misled and they are fewer than the budget or more than fit, the list is
+/// not used, so the result never depends on the sample.
+__device__ __forceinline__ void collect(Candidates &from, unsigned *bins, unsigned *sums) {
+  if (from.visible < SELECT_LONG) {
+    return;
+  }
+
+  // Two passes over the sample find the score to 22 bits. One would leave a bin an eighth of an octave
+  // wide, which can hold thousands of groups.
+  unsigned floor = 0;
+  unsigned wanted = 2 * QSA_BUDGET / SELECT_SAMPLE;
+  int shift = 31 - SELECT_BITS;
+  unsigned end = 0x80000000u;
+#pragma unroll
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    clear(bins, SELECT_BINS);
+    __syncthreads();
+    from.visit_words(SELECT_SAMPLE, [=](unsigned key, unsigned) {
+      if (key >= floor && key < end) {
+        atomicAdd(&bins[(key - floor) >> shift], 1);
+      }
+    });
+    __syncthreads();
+    const uint3 found = find_bin(bins, sums, wanted, true);
+    floor += found.x << shift;
+    end = floor + (1u << shift);
+    wanted -= found.y;
+    shift -= SELECT_BITS;
+  }
+
+  if (threadIdx.x == 0) {
+    sums[0] = 0;
+  }
+
+  __syncthreads();
+  from.visit_words(1, [=](unsigned key, unsigned group) {
+    if (key >= floor) {
+      const unsigned at = atomicAdd(&sums[0], 1);
+      if (at < SELECT_LIST) {
+        from.list[at] = key;
+        from.list[SELECT_LIST + at] = group;
+      }
+    }
+  });
+  __syncthreads();
+  from.count = sums[0];
+  from.complete = from.count >= QSA_BUDGET && from.count <= SELECT_LIST;
+  __syncthreads();
+}
+
 /// Picks one row's groups: the 512 highest scores, the lowest group winning ties.
 ///
-/// Scores are never negative, so their bits order like the values. Each pass narrows the interval that
-/// holds the 512th score by 11 bits. If the interval becomes a single value held by more groups than
-/// fit, the same search runs over those groups' indices. The winners then go through a bitmap, so the
-/// list is in ascending order and does not depend on timing.
+/// Each pass narrows the interval that holds the 512th score by 11 bits. If the interval becomes a
+/// single value held by more groups than fit, the same search runs over those groups' indices. The
+/// winners then go through a bitmap, so the list is in ascending order and does not depend on timing.
 extern "C" __global__ void qsa_select(QsaParams p) {
-  // Followed by the bitmap, one word per 32 groups.
+  // The sums of a histogram, the candidates, then the histogram. The bitmap, one word per 32 groups, takes
+  // the histogram's place at the end.
   extern __shared__ unsigned shared[];
-  unsigned *bins = shared;
-  unsigned *sums = shared + SELECT_BINS;
-  unsigned *bitmap = sums + 32;
+  unsigned *sums = shared;
+  unsigned *list = sums + 32;
+  unsigned *bins = list + 2 * SELECT_LIST;
+  unsigned *bitmap = bins;
   const unsigned t = threadIdx.x;
   const unsigned row = p.first_row + blockIdx.x;
   const unsigned visible = (*p.position + row + 1) / QSA_GROUP;
@@ -194,9 +307,11 @@ extern "C" __global__ void qsa_select(QsaParams p) {
     return;
   }
 
-  const unsigned *keys = reinterpret_cast<const unsigned *>(p.scores) +
-                         static_cast<unsigned long long>(blockIdx.x) * p.score_stride;
   const unsigned words = (visible + 31) / 32;
+  Candidates candidates{reinterpret_cast<const unsigned *>(p.scores) +
+                            static_cast<unsigned long long>(blockIdx.x) * p.score_stride,
+                        visible, words, list, 0, false};
+  collect(candidates, bins, sums);
 
   // The interval that holds the last kept score: of keys, then of indices if ties decide. A key wins at
   // or above `low`, or if it equals `tied_key` and its group is below `tied_limit`.
@@ -210,40 +325,26 @@ extern "C" __global__ void qsa_select(QsaParams p) {
   int shift = 31 - SELECT_BITS;
   // At most 3 passes over keys and 2 over indices.
   for (unsigned pass = 0; pass < 5; ++pass) {
-    for (unsigned i = t; i < SELECT_BINS; i += SELECT_THREADS) {
-      bins[i] = 0;
-    }
-
+    clear(bins, SELECT_BINS);
     __syncthreads();
-    for (unsigned word = t; word < words; word += SELECT_THREADS) {
-      unsigned key[32];
-      load_word(key, keys + word * 32);
-#pragma unroll
-      for (unsigned i = 0; i < 32; ++i) {
-        const unsigned group = word * 32 + i;
-        const unsigned value = by_index ? group : key[i];
-        const bool counted = !by_index || key[i] == tied_key;
-        if (group < visible && counted && value >= start && value < end) {
-          atomicAdd(&bins[(value - start) >> shift], 1);
-        }
+    candidates.visit([=](unsigned key, unsigned group) {
+      const unsigned value = by_index ? group : key;
+      if ((!by_index || key == tied_key) && value >= start && value < end) {
+        atomicAdd(&bins[(value - start) >> shift], 1);
       }
-    }
-
+    });
     __syncthreads();
     const uint3 found = find_bin(bins, sums, needed, !by_index);
     start += found.x << shift;
     end = start + (1u << shift);
-    const bool exact = found.z == needed;
     if (by_index) {
       tied_limit = end;
-      if (exact) {
-        break;
-      }
     } else {
       low = start;
-      if (exact) {
-        break;
-      }
+    }
+
+    if (found.z == needed) {
+      break;
     }
 
     needed -= found.y;
@@ -261,18 +362,30 @@ extern "C" __global__ void qsa_select(QsaParams p) {
     shift = SELECT_BITS;
   }
 
-  for (unsigned word = t; word < words; word += SELECT_THREADS) {
-    unsigned key[32];
-    load_word(key, keys + word * 32);
-    unsigned kept = 0;
+  const auto wins = [=](unsigned key, unsigned group) {
+    return key >= low || (key == tied_key && group < tied_limit);
+  };
+  if (candidates.complete) {
+    clear(bitmap, words);
+    __syncthreads();
+    candidates.visit([=](unsigned key, unsigned group) {
+      if (wins(key, group)) {
+        atomicOr(&bitmap[group / 32], 1u << (group % 32));
+      }
+    });
+  } else {
+    for (unsigned word = t; word < words; word += SELECT_THREADS) {
+      unsigned key[32];
+      load_word(key, candidates.keys + word * 32);
+      unsigned kept = 0;
 #pragma unroll
-    for (unsigned i = 0; i < 32; ++i) {
-      const unsigned group = word * 32 + i;
-      const bool wins = key[i] >= low || (key[i] == tied_key && group < tied_limit);
-      kept |= group < visible && wins ? 1u << i : 0;
-    }
+      for (unsigned i = 0; i < 32; ++i) {
+        const unsigned group = word * 32 + i;
+        kept |= group < visible && wins(key[i], group) ? 1u << i : 0;
+      }
 
-    bitmap[word] = kept;
+      bitmap[word] = kept;
+    }
   }
 
   __syncthreads();
