@@ -4,3 +4,4 @@
 *.gravel
 /tools/tokenizer-golden/.venv/
 /.worktrees/
+__pycache__/
