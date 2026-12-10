@@ -280,6 +280,7 @@ fn busy_registry() -> Registry {
 const REQUIRED: &[&str] = &[
     "gravel_requests_total",
     "gravel_tokens_total",
+    "gravel_tool_call_aborts_total",
     "gravel_request_queue_seconds",
     "gravel_time_to_first_token_seconds",
     "gravel_inter_token_seconds",

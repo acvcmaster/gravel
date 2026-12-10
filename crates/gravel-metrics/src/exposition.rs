@@ -238,6 +238,15 @@ impl Registry {
             &r.tokens,
             count,
         ));
+        w.family((
+            (
+                "gravel_tool_call_aborts_total",
+                "Tool calls voided after they started, by API.",
+            ),
+            "counter",
+            &r.tool_call_aborts,
+            count,
+        ));
         w.scalar((
             ("gravel_requests_in_flight", "Requests being served now."),
             "gauge",

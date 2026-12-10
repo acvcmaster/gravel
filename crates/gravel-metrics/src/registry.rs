@@ -15,6 +15,8 @@ pub struct RequestMetrics {
     pub total: Family<(Api, Outcome), Counter>,
     /// Token counts by API and kind.
     pub tokens: Family<(Api, TokenKind), Counter>,
+    /// Tool calls voided after they started, by API, in streams and whole responses alike.
+    pub tool_call_aborts: Family<Api, Counter>,
     /// Requests being served now.
     pub in_flight: Gauge,
     /// Time from arrival to the start of processing, recorded by the engine.
@@ -195,6 +197,7 @@ impl Registry {
             requests: RequestMetrics {
                 total: Family::default(),
                 tokens: Family::default(),
+                tool_call_aborts: Family::default(),
                 in_flight: Gauge::default(),
                 queue: Histogram::new(&buckets::REQUEST),
                 ttft: Histogram::new(&buckets::REQUEST),

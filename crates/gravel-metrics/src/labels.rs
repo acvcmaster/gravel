@@ -116,6 +116,8 @@ label_enum! {
         Cancelled => "cancelled",
         /// The backend or server failed.
         Error => "error",
+        /// A stream ended because a tool call it had started streaming proved malformed.
+        ToolCallAborted => "tool_call_aborted",
     }
 }
 
