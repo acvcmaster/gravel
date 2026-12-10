@@ -10,6 +10,20 @@ ideas and evidence; do not copy its code. Sections marked *inference* are not st
 | Prompt, T ≥ 1,024 | Inline PTX `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`; activations rounded with `cvt.rn.satfinite.e2m1x2.f32` (W4A4) | `src/prefill/moe_fp4.cu`, `fp4_dense.cu` |
 | Decode tiles | E2M1 decoded in registers (`cvt.rn.f16x2.e2m1x2`) times the scale, then `mma...m16n8k16.f32.f16.f16.f32` with FP16 activations | `src/kernels/cuda/expert_tile.cuh`, `expert_tma.cuh`, `moe_tile.cu` |
 
+Forms verified with this machine's ptxas and by unit-vector probes on both cards, not taken from Basalt (details and the
+tests that hold them in `kernels/tensor_core.cuh`, numbers in `kernel-measurements.md`):
+
+- The `mxf4nvf4` form takes scale operands the row above leaves out:
+  `{d0..d3},{a0..a3},{b0,b1},{c0..c3},scale_a,{0,0},scale_b,{0,0}`. In each `{i,j}`, `i` must be 0; `j` selects which threads
+  supply the scale word. `scale_vec::2X` is illegal with `ue4m3`, and the `cicc` messages say 1X is not available for
+  `mxf4nvf4`, so 4X is the only form.
+- `cvt.rn.f16x2.e2m1x2` takes a `.b8` source and `cvt.rn.satfinite.e2m1x2.f32` writes a `.b8` destination; a `.b16` register
+  is refused.
+- k64 blocks are not contiguous inside a thread. With `g = t / 4`, `x = t % 4`: `a0`, `a2` hold row 2g and `a1`, `a3` row 2g+1;
+  `a0`, `a1` hold k from `8x` and `a2`, `a3` k from `32 + 8x`. Block 0 (k 0 to 15) is the `a0` of threads 0 and 1.
+- Scale A: threads x=0 and x=1 carry rows 2g and 2g+1, byte i scaling k from 16i. Scale B: thread x=0 carries column g.
+- Scale bytes are read as unsigned: `0xb8` scales like `0x38` (the sign bit is ignored), `0x80` gives 0, and `0x7f` gives NaN.
+
 Translation units using FP4 instructions build for `120a-real`, since `cvt...e2m1x2` exists only on `-a` targets. Tensor
 maps use `SWIZZLE_64B` for codes, none for scales, `128B` for output, with L2 promotion for weight codes in `fp4_dense.cu`.
 `moe_fp4.cu` uses `SWIZZLE_NONE` with software bank-swizzled activations per 64-token tile. Basalt links statically through
