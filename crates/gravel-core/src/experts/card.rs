@@ -153,7 +153,7 @@ impl CardTier {
     /// Fails if the slot count cannot work, the card has too little memory, or a copy fails.
     pub fn new(setup: &CardSetup<'_>) -> Result<Self, CardError> {
         let mut residency = Residency::new((setup.slots, 2 * setup.copies_per_window))?;
-        let heat = Heat::new(setup.policy);
+        let heat = Heat::new(setup.policy).with_order(setup.order);
         let slots = Arc::new(setup.context.alloc(setup.slots * SLOT_STRIDE)?);
         let table = setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?;
         let swaps = setup.context.stream()?;
