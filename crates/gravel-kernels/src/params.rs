@@ -1,0 +1,319 @@
+//! The `#[repr(C)]` parameter structs of every kernel, and the C++ header generated from them.
+//!
+//! This file is the single source of truth: `build.rs` includes it to write `gravel_params.h`, and
+//! the header's `static_assert`s make nvcc reject any disagreement on layout. Addresses are plain
+//! `u64` so the build script needs no dependency; 0 stands for a null pointer.
+
+use std::fmt::Write as _;
+use std::mem::{offset_of, size_of};
+
+/// Input width of an expert's gate and up projections, and output width of its down projection.
+pub const EXPERT_INPUT: usize = 2048;
+/// Width of an expert's hidden layer.
+pub const EXPERT_HIDDEN: usize = 512;
+/// Bytes of codes in one row of an expert's gate or up projection.
+pub const GATE_ROW_BYTES: usize = EXPERT_INPUT / 2;
+/// Bytes of block scales in one row of an expert's gate or up projection.
+pub const GATE_SCALE_BYTES: usize = EXPERT_INPUT / 16;
+/// Bytes of codes in one row of an expert's down projection.
+pub const DOWN_ROW_BYTES: usize = EXPERT_HIDDEN / 2;
+/// Bytes of block scales in one row of an expert's down projection.
+pub const DOWN_SCALE_BYTES: usize = EXPERT_HIDDEN / 16;
+
+/// One field of a parameter struct as C++ sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldLayout {
+    /// The field name.
+    pub name: &'static str,
+    /// The C++ type.
+    pub c_type: &'static str,
+    /// The byte offset in the Rust struct.
+    pub offset: usize,
+}
+
+/// One parameter struct as C++ sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct StructLayout {
+    /// The struct name.
+    pub name: &'static str,
+    /// The size of the Rust struct.
+    pub size: usize,
+    /// Its fields, in order.
+    pub fields: &'static [FieldLayout],
+}
+
+/// Defines parameter structs together with their layout table.
+macro_rules! param_structs {
+    ($(
+        $(#[doc = $doc:literal])*
+        struct $name:ident {
+            $(
+                $(#[doc = $field_doc:literal])*
+                $field:ident: $rust:ty => $c_type:literal,
+            )*
+        }
+    )*) => {
+        $(
+            $(#[doc = $doc])*
+            #[derive(Clone, Copy, Debug, Default, PartialEq)]
+            #[repr(C)]
+            pub struct $name {
+                $(
+                    $(#[doc = $field_doc])*
+                    pub $field: $rust,
+                )*
+            }
+        )*
+
+        /// The layout of every parameter struct.
+        pub const STRUCTS: &[StructLayout] = &[$(
+            StructLayout {
+                name: stringify!($name),
+                size: size_of::<$name>(),
+                fields: &[$(FieldLayout {
+                    name: stringify!($field),
+                    c_type: $c_type,
+                    offset: offset_of!($name, $field),
+                },)*],
+            },
+        )*];
+    };
+}
+
+param_structs! {
+    /// Gate, up and the gated unit in the decode shape.
+    struct GateUpE2m1Params {
+        /// Gate codes, `[512, 1024]` bytes.
+        gate_codes: u64 => "const unsigned char *",
+        /// Gate block scales, `[512, 128]` bytes.
+        gate_scales: u64 => "const unsigned char *",
+        /// Up codes, `[512, 1024]` bytes.
+        up_codes: u64 => "const unsigned char *",
+        /// Up block scales, `[512, 128]` bytes.
+        up_scales: u64 => "const unsigned char *",
+        /// FP16 activations, `[tokens, 2048]`.
+        activations: u64 => "const unsigned short *",
+        /// FP16 output `silu(gate) * up`, `[tokens, 512]`.
+        hidden: u64 => "unsigned short *",
+        /// Optional FP32 copy of the gate output, `[tokens, 512]`; 0 to skip. Set both or neither.
+        trace_gate: u64 => "float *",
+        /// Optional FP32 copy of the up output, `[tokens, 512]`; 0 to skip.
+        trace_up: u64 => "float *",
+        /// Gate `weight_scale_2`.
+        gate_global: f32 => "float",
+        /// Up `weight_scale_2`.
+        up_global: f32 => "float",
+        /// Tokens in the batch.
+        tokens: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Down in the decode shape.
+    struct DownE2m1Params {
+        /// Down codes, `[2048, 256]` bytes.
+        codes: u64 => "const unsigned char *",
+        /// Down block scales, `[2048, 32]` bytes.
+        scales: u64 => "const unsigned char *",
+        /// FP16 input, `[tokens, 512]`.
+        hidden: u64 => "const unsigned short *",
+        /// FP32 output, `[tokens, 2048]`.
+        output: u64 => "float *",
+        /// Down `weight_scale_2`.
+        global: f32 => "float",
+        /// Tokens in the batch.
+        tokens: u32 => "unsigned",
+    }
+
+    /// W4A4 quantization of FP16 activations, optionally for two `input_scale`s at once.
+    struct QuantizeF16Params {
+        /// FP16 input, `[tokens, values]`.
+        input: u64 => "const unsigned short *",
+        /// Output codes, `[tokens, values / 2]` bytes.
+        codes: u64 => "unsigned char *",
+        /// Output block scales, `[tokens, values / 16]` bytes.
+        scales: u64 => "unsigned char *",
+        /// Codes for the second scale, or 0 for none.
+        second_codes: u64 => "unsigned char *",
+        /// Block scales for the second scale.
+        second_scales: u64 => "unsigned char *",
+        /// `1 / input_scale`.
+        inverse_scale: f32 => "float",
+        /// `1 / input_scale` of the second scale.
+        second_inverse_scale: f32 => "float",
+        /// Values per token, a multiple of 512.
+        values: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// W4A4 quantization of FP32 activations.
+    struct QuantizeF32Params {
+        /// FP32 input, `[tokens, values]`.
+        input: u64 => "const float *",
+        /// Output codes, `[tokens, values / 2]` bytes.
+        codes: u64 => "unsigned char *",
+        /// Output block scales, `[tokens, values / 16]` bytes.
+        scales: u64 => "unsigned char *",
+        /// `1 / input_scale`.
+        inverse_scale: f32 => "float",
+        /// Values per token, a multiple of 512.
+        values: u32 => "unsigned",
+    }
+
+    /// Gate, up and the gated unit in W4A4.
+    struct GateUpFp4Params {
+        /// Gate codes, `[512, 1024]` bytes.
+        gate_codes: u64 => "const unsigned char *",
+        /// Gate block scales, `[512, 128]` bytes.
+        gate_scales: u64 => "const unsigned char *",
+        /// Up codes, `[512, 1024]` bytes.
+        up_codes: u64 => "const unsigned char *",
+        /// Up block scales, `[512, 128]` bytes.
+        up_scales: u64 => "const unsigned char *",
+        /// Activation codes for gate, `[tokens, 1024]` bytes.
+        gate_inputs: u64 => "const unsigned char *",
+        /// Activation block scales for gate, `[tokens, 128]` bytes.
+        gate_input_scales: u64 => "const unsigned char *",
+        /// Activation codes for up, `[tokens, 1024]` bytes.
+        up_inputs: u64 => "const unsigned char *",
+        /// Activation block scales for up, `[tokens, 128]` bytes.
+        up_input_scales: u64 => "const unsigned char *",
+        /// FP32 output `silu(gate) * up`, `[tokens, 512]`.
+        hidden: u64 => "float *",
+        /// Optional FP32 copy of the gate output, `[tokens, 512]`; 0 to skip. Set both or neither.
+        trace_gate: u64 => "float *",
+        /// Optional FP32 copy of the up output, `[tokens, 512]`; 0 to skip.
+        trace_up: u64 => "float *",
+        /// Gate `weight_scale_2 * input_scale`.
+        gate_factor: f32 => "float",
+        /// Up `weight_scale_2 * input_scale`.
+        up_factor: f32 => "float",
+        /// Tokens in the batch.
+        tokens: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Down in W4A4.
+    struct DownFp4Params {
+        /// Down codes, `[2048, 256]` bytes.
+        codes: u64 => "const unsigned char *",
+        /// Down block scales, `[2048, 32]` bytes.
+        scales: u64 => "const unsigned char *",
+        /// Activation codes, `[tokens, 256]` bytes.
+        inputs: u64 => "const unsigned char *",
+        /// Activation block scales, `[tokens, 32]` bytes.
+        input_scales: u64 => "const unsigned char *",
+        /// FP32 output, `[tokens, 2048]`.
+        output: u64 => "float *",
+        /// Down `weight_scale_2 * input_scale`.
+        factor: f32 => "float",
+        /// Tokens in the batch.
+        tokens: u32 => "unsigned",
+    }
+
+    /// A dense BF16 product.
+    struct GemmBf16Params {
+        /// BF16 weights, `[rows, cols]`.
+        weights: u64 => "const unsigned short *",
+        /// BF16 inputs, `[tokens, cols]`.
+        inputs: u64 => "const unsigned short *",
+        /// FP32 output, `[tokens, rows]`.
+        output: u64 => "float *",
+        /// Rows of the weight matrix.
+        rows: u32 => "unsigned",
+        /// Columns of the weight matrix, a multiple of 16.
+        cols: u32 => "unsigned",
+        /// Tokens in the batch.
+        tokens: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// The parameters of the empty kernel, the same size as a typical expert launch.
+    struct NoopParams {
+        /// Unused; present so the launch copies a realistic struct.
+        unused: [u64; 8] => "unsigned long long[8]",
+    }
+
+    /// Host-mapped memory traffic.
+    struct HostTrafficParams {
+        /// The mapped host region, 64 bytes per thread per block.
+        region: u64 => "unsigned long long *",
+        /// Device memory receiving read sums, so reads cannot be optimized out.
+        sink: u64 => "unsigned long long *",
+        /// Words in `sink`.
+        sink_words: u32 => "unsigned",
+        /// Nonzero to write the region instead of reading it.
+        write: u32 => "unsigned",
+    }
+
+    /// One side of a memory ping-pong.
+    struct DoorbellParams {
+        /// The word this side waits on.
+        request: u64 => "unsigned *",
+        /// The word this side rings.
+        reply: u64 => "unsigned *",
+        /// Receives `0xffffffff` on success, or the iteration that timed out.
+        status: u64 => "unsigned *",
+        /// Round trips to run.
+        iterations: u32 => "unsigned",
+        /// Reads to wait per round trip before giving up.
+        spin_limit: u32 => "unsigned",
+        /// Nonzero if this side rings first.
+        initiator: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+}
+
+/// Generates the text of `gravel_params.h`.
+#[must_use]
+pub fn generate_header() -> String {
+    let mut text = String::from(
+        "// Generated from crates/gravel-kernels/src/params.rs by build.rs. Do not edit.\n\
+         #pragma once\n\n",
+    );
+    let constants = [
+        ("GRAVEL_EXPERT_INPUT", EXPERT_INPUT),
+        ("GRAVEL_EXPERT_HIDDEN", EXPERT_HIDDEN),
+        ("GRAVEL_GATE_ROW_BYTES", GATE_ROW_BYTES),
+        ("GRAVEL_GATE_SCALE_BYTES", GATE_SCALE_BYTES),
+        ("GRAVEL_DOWN_ROW_BYTES", DOWN_ROW_BYTES),
+        ("GRAVEL_DOWN_SCALE_BYTES", DOWN_SCALE_BYTES),
+    ];
+    for (name, value) in constants {
+        let _ = writeln!(text, "#define {name} {value}u");
+    }
+
+    for layout in STRUCTS {
+        let _ = writeln!(text, "\nstruct {} {{", layout.name);
+        for field in layout.fields {
+            match field.c_type.split_once('[') {
+                Some((base, extent)) => {
+                    let _ = writeln!(text, "  {base} {}[{extent};", field.name);
+                }
+                None => {
+                    let _ = writeln!(text, "  {} {};", field.c_type, field.name);
+                }
+            }
+        }
+
+        let _ = writeln!(text, "}};");
+        let _ = writeln!(
+            text,
+            "static_assert(sizeof({}) == {});",
+            layout.name, layout.size
+        );
+        for field in layout.fields {
+            let _ = writeln!(
+                text,
+                "static_assert(__builtin_offsetof({}, {}) == {});",
+                layout.name, field.name, field.offset
+            );
+        }
+    }
+
+    text
+}

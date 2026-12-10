@@ -1,3 +1,355 @@
 //! The CUDA kernels, compiled by nvcc at build time and embedded in the binary.
+//!
+//! Each kernel's launch shape lives here, next to the embedded images, so callers pass only a
+//! parameter struct. Launches are one warp per block: the shapes never assume a minimum number of
+//! blocks or SMs, and scale down to any card.
 
 #![forbid(unsafe_code)]
+
+pub mod expert;
+pub mod fixture;
+pub mod params;
+
+use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
+use params::{
+    DoorbellParams, DownE2m1Params, DownFp4Params, EXPERT_HIDDEN, EXPERT_INPUT, GateUpE2m1Params,
+    GateUpFp4Params, GemmBf16Params, HostTrafficParams, NoopParams, QuantizeF16Params,
+    QuantizeF32Params,
+};
+
+/// The header generated from [`params`] when this crate was built.
+pub const GENERATED_HEADER: &str = include_str!(concat!(env!("OUT_DIR"), "/gravel_params.h"));
+
+/// The decode-shape expert kernels.
+pub const EXPERT_E2M1_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_e2m1.cubin"));
+/// The W4A4 expert kernels.
+pub const EXPERT_FP4_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_fp4.cubin"));
+/// The dense BF16 kernel.
+pub const DENSE_BF16_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_bf16.cubin"));
+/// The measurement kernels.
+pub const PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.cubin"));
+
+/// Threads per block of every tile kernel: exactly one warp, as `mma.sync` requires.
+const WARP: u32 = 32;
+/// Weight rows covered by one tile.
+const TILE_ROWS: u32 = 16;
+/// Tokens covered by one tile.
+const TILE_TOKENS: u32 = 8;
+/// Threads per block of [`Kernels::host_traffic`].
+pub const HOST_TRAFFIC_THREADS: u32 = 256;
+/// Bytes one thread of [`Kernels::host_traffic`] moves.
+pub const HOST_TRAFFIC_THREAD_BYTES: usize = 64;
+
+/// An error launching a kernel.
+#[derive(Debug, thiserror::Error)]
+pub enum KernelError {
+    /// The driver refused.
+    #[error(transparent)]
+    Cuda(#[from] CudaError),
+    /// A launch was asked to do something its kernel does not support.
+    #[error("{kernel}: {reason}")]
+    Invalid {
+        /// The kernel.
+        kernel: &'static str,
+        /// What was wrong.
+        reason: String,
+    },
+}
+
+/// The result of a kernel operation.
+pub type Result<T> = std::result::Result<T, KernelError>;
+
+/// Every kernel, loaded on one context.
+#[derive(Clone, Debug)]
+pub struct Kernels {
+    /// `expert_gate_up_e2m1`.
+    gate_up_e2m1: Function,
+    /// `expert_down_e2m1`.
+    down_e2m1: Function,
+    /// `fp4_quantize_f16`.
+    quantize_f16: Function,
+    /// `fp4_quantize_f32`.
+    quantize_f32: Function,
+    /// `expert_gate_up_fp4`.
+    gate_up_fp4: Function,
+    /// `expert_down_fp4`.
+    down_fp4: Function,
+    /// `gemm_bf16`.
+    gemm_bf16: Function,
+    /// `noop`.
+    noop: Function,
+    /// `host_traffic`.
+    host_traffic: Function,
+    /// `doorbell`.
+    doorbell: Function,
+}
+
+/// The block count of a tile kernel with `rows` output rows and `tokens` tokens.
+fn tile_blocks((rows, tokens): (u32, u32)) -> u32 {
+    rows.div_ceil(TILE_ROWS) * tokens.div_ceil(TILE_TOKENS)
+}
+
+/// Builds the launch dimensions of a tile kernel.
+fn tile_dims(blocks: u32) -> Dims {
+    Dims {
+        blocks,
+        threads: WARP,
+        shared_bytes: 0,
+    }
+}
+
+/// Converts a compile-time width to `u32`; every width here is far below the limit.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the widths are small constants"
+)]
+const fn width(value: usize) -> u32 {
+    value as u32
+}
+
+impl Kernels {
+    /// Loads every module on `context`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver rejects an image or a kernel is missing.
+    pub fn load(context: &Context) -> Result<Self> {
+        let e2m1 = Module::load(context, EXPERT_E2M1_IMAGE)?;
+        let fp4 = Module::load(context, EXPERT_FP4_IMAGE)?;
+        let dense = Module::load(context, DENSE_BF16_IMAGE)?;
+        let probe = Module::load(context, PROBE_IMAGE)?;
+        Ok(Self {
+            gate_up_e2m1: e2m1.function("expert_gate_up_e2m1")?,
+            down_e2m1: e2m1.function("expert_down_e2m1")?,
+            quantize_f16: fp4.function("fp4_quantize_f16")?,
+            quantize_f32: fp4.function("fp4_quantize_f32")?,
+            gate_up_fp4: fp4.function("expert_gate_up_fp4")?,
+            down_fp4: fp4.function("expert_down_fp4")?,
+            gemm_bf16: dense.function("gemm_bf16")?,
+            noop: probe.function("noop")?,
+            host_traffic: probe.function("host_traffic")?,
+            doorbell: probe.function("doorbell")?,
+        })
+    }
+
+    /// Returns every kernel with the size of its Rust parameter struct, to check against the sizes
+    /// the driver reads from the compiled images.
+    #[must_use]
+    pub fn param_sizes(&self) -> Vec<(&Function, usize)> {
+        vec![
+            (&self.gate_up_e2m1, size_of::<GateUpE2m1Params>()),
+            (&self.down_e2m1, size_of::<DownE2m1Params>()),
+            (&self.quantize_f16, size_of::<QuantizeF16Params>()),
+            (&self.quantize_f32, size_of::<QuantizeF32Params>()),
+            (&self.gate_up_fp4, size_of::<GateUpFp4Params>()),
+            (&self.down_fp4, size_of::<DownFp4Params>()),
+            (&self.gemm_bf16, size_of::<GemmBf16Params>()),
+            (&self.noop, size_of::<NoopParams>()),
+            (&self.host_traffic, size_of::<HostTrafficParams>()),
+            (&self.doorbell, size_of::<DoorbellParams>()),
+        ]
+    }
+
+    /// Queues gate, up and the gated unit in the decode shape.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn gate_up_e2m1(&self, (stream, params): (&Stream, &GateUpE2m1Params)) -> Result<()> {
+        let dims = tile_dims(tile_blocks((width(EXPERT_HIDDEN), params.tokens)));
+        Ok(stream.launch((&self.gate_up_e2m1, dims, params))?)
+    }
+
+    /// Queues down in the decode shape.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn down_e2m1(&self, (stream, params): (&Stream, &DownE2m1Params)) -> Result<()> {
+        let dims = tile_dims(tile_blocks((width(EXPERT_INPUT), params.tokens)));
+        Ok(stream.launch((&self.down_e2m1, dims, params))?)
+    }
+
+    /// Queues W4A4 quantization of `tokens` tokens of FP16 activations.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `values` is not a positive multiple of 512, or the driver refuses the launch.
+    pub fn quantize_f16(
+        &self,
+        (stream, params, tokens): (&Stream, &QuantizeF16Params, u32),
+    ) -> Result<()> {
+        let dims = quantize_dims(("fp4_quantize_f16", params.values, tokens))?;
+        Ok(stream.launch((&self.quantize_f16, dims, params))?)
+    }
+
+    /// Queues W4A4 quantization of `tokens` tokens of FP32 activations.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `values` is not a positive multiple of 512, or the driver refuses the launch.
+    pub fn quantize_f32(
+        &self,
+        (stream, params, tokens): (&Stream, &QuantizeF32Params, u32),
+    ) -> Result<()> {
+        let dims = quantize_dims(("fp4_quantize_f32", params.values, tokens))?;
+        Ok(stream.launch((&self.quantize_f32, dims, params))?)
+    }
+
+    /// Queues W4A4 gate, up and the gated unit.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn gate_up_fp4(&self, (stream, params): (&Stream, &GateUpFp4Params)) -> Result<()> {
+        let dims = tile_dims(tile_blocks((width(EXPERT_HIDDEN), params.tokens)));
+        Ok(stream.launch((&self.gate_up_fp4, dims, params))?)
+    }
+
+    /// Queues W4A4 down.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn down_fp4(&self, (stream, params): (&Stream, &DownFp4Params)) -> Result<()> {
+        let dims = tile_dims(tile_blocks((width(EXPERT_INPUT), params.tokens)));
+        Ok(stream.launch((&self.down_fp4, dims, params))?)
+    }
+
+    /// Queues a dense BF16 product.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `cols` is not a positive multiple of 16, or the driver refuses the launch.
+    pub fn gemm_bf16(&self, (stream, params): (&Stream, &GemmBf16Params)) -> Result<()> {
+        if params.cols == 0 || !params.cols.is_multiple_of(16) {
+            return Err(KernelError::Invalid {
+                kernel: "gemm_bf16",
+                reason: format!("{} columns is not a positive multiple of 16", params.cols),
+            });
+        }
+
+        let dims = tile_dims(tile_blocks((params.rows, params.tokens)));
+        Ok(stream.launch((&self.gemm_bf16, dims, params))?)
+    }
+
+    /// Queues the empty kernel in a single warp.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn noop(&self, (stream, params): (&Stream, &NoopParams)) -> Result<()> {
+        Ok(stream.launch((&self.noop, tile_dims(1), params))?)
+    }
+
+    /// Queues host-memory traffic over `bytes`, rounded down to whole blocks.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `bytes` is under one block or the block count overflows, or the driver refuses.
+    pub fn host_traffic(
+        &self,
+        (stream, params, bytes): (&Stream, &HostTrafficParams, usize),
+    ) -> Result<()> {
+        let per_block = HOST_TRAFFIC_THREADS as usize * HOST_TRAFFIC_THREAD_BYTES;
+        let blocks = u32::try_from(bytes / per_block)
+            .ok()
+            .filter(|blocks| *blocks > 0);
+        let Some(blocks) = blocks else {
+            return Err(KernelError::Invalid {
+                kernel: "host_traffic",
+                reason: format!("{bytes} B is not between one block and the grid limit"),
+            });
+        };
+
+        let dims = Dims {
+            blocks,
+            threads: HOST_TRAFFIC_THREADS,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((&self.host_traffic, dims, params))?)
+    }
+
+    /// Queues one side of a doorbell ping-pong: one thread that runs until the round trips finish or
+    /// its spin limit runs out.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn doorbell(&self, (stream, params): (&Stream, &DoorbellParams)) -> Result<()> {
+        let dims = Dims {
+            blocks: 1,
+            threads: 1,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((&self.doorbell, dims, params))?)
+    }
+}
+
+/// Builds the dimensions of a quantization launch: one warp per 512 values per token.
+fn quantize_dims((kernel, values, tokens): (&'static str, u32, u32)) -> Result<Dims> {
+    if values == 0 || !values.is_multiple_of(512) {
+        return Err(KernelError::Invalid {
+            kernel,
+            reason: format!("{values} values is not a positive multiple of 512"),
+        });
+    }
+
+    Ok(tile_dims(tokens * (values / 512)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GENERATED_HEADER, params, quantize_dims, tile_blocks};
+
+    mod generated_header {
+        use super::{GENERATED_HEADER, params};
+
+        #[test]
+        fn matches_the_rust_structs() {
+            assert_eq!(
+                GENERATED_HEADER,
+                params::generate_header(),
+                "gravel_params.h is stale; rebuild, and never hand-edit it"
+            );
+        }
+
+        #[test]
+        fn asserts_every_field_offset_and_struct_size() {
+            for layout in params::STRUCTS {
+                let size = format!("sizeof({}) == {}", layout.name, layout.size);
+                assert!(GENERATED_HEADER.contains(&size), "missing {size}");
+                for field in layout.fields {
+                    let offset = format!(
+                        "__builtin_offsetof({}, {}) == {}",
+                        layout.name, field.name, field.offset
+                    );
+                    assert!(GENERATED_HEADER.contains(&offset), "missing {offset}");
+                }
+            }
+        }
+    }
+
+    mod tile_blocks_count {
+        use super::tile_blocks;
+
+        #[test]
+        fn rounds_rows_and_tokens_up_to_whole_tiles() {
+            assert_eq!(tile_blocks((512, 1)), 32);
+            assert_eq!(tile_blocks((512, 8)), 32);
+            assert_eq!(tile_blocks((512, 9)), 64);
+            assert_eq!(tile_blocks((17, 1)), 2);
+        }
+    }
+
+    mod quantize_dims_shape {
+        use super::quantize_dims;
+
+        #[test]
+        fn uses_one_warp_per_512_values_and_refuses_other_widths() {
+            assert_eq!(quantize_dims(("k", 2048, 3)).unwrap().blocks, 12);
+            assert!(quantize_dims(("k", 100, 3)).is_err());
+            assert!(quantize_dims(("k", 0, 3)).is_err());
+        }
+    }
+}

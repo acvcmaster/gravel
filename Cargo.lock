@@ -33,6 +33,11 @@ dependencies = [
 [[package]]
 name = "gravel-kernels"
 version = "0.1.0"
+dependencies = [
+ "gravel-model",
+ "gravel-sys",
+ "thiserror",
+]
 
 [[package]]
 name = "gravel-metrics"
