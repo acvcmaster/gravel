@@ -4,7 +4,8 @@
 //! into VRAM is then one contiguous copy, and the CPU kernels read the same bytes.
 
 use super::ExpertId;
-use gravel_cpu::{ExpertError, TiledExpert, tile_payload};
+use gravel_cpu::topology::confine_current_thread;
+use gravel_cpu::{ExpertError, TiledExpert, Topology, tile_payload};
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS};
 use gravel_model::pack::{EXPERT_SCALARS_BYTES, Pack};
@@ -218,7 +219,13 @@ impl HostStore {
             let (slots, _) = memory.as_mut_slice().as_chunks_mut::<SLOT_STRIDE>();
             let work = Mutex::new(ExpertId::all().zip(slots.iter_mut().zip(&mut globals)));
             let next = || work.lock().unwrap_or_else(PoisonError::into_inner).next();
+            // Nothing else runs yet, so loading may use every CPU, even if the caller was confined to a few.
+            let everywhere = Topology::detect().map(|topology| topology.all());
             let run = || -> Result<(), StoreError> {
+                if let Ok(cpus) = &everywhere {
+                    drop(confine_current_thread(cpus));
+                }
+
                 let mut buffer = vec![0u8; SLOT_STRIDE + DIRECT_ALIGN];
                 let start = buffer.as_ptr().align_offset(DIRECT_ALIGN);
                 let buffer = &mut buffer[start..start + SLOT_STRIDE];
