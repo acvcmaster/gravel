@@ -3,38 +3,17 @@
 // Weights are A (16 weight rows), activations are B (8 token columns), so one tile produces 16
 // outputs for up to 8 tokens and a lone token still fills all of A. One warp per block.
 #include "gravel_params.h"
-#include "tensor_core.cuh"
-
-/// Loads one tile step of A for one weight matrix: this thread's 8 codes of rows r0 and r0+1, each
-/// multiplied by its row's block scale.
-__device__ __forceinline__ void load_decoded(unsigned a[4], const unsigned char *codes,
-                                             const unsigned char *scales, unsigned stride,
-                                             unsigned scale_stride, unsigned r0, unsigned step,
-                                             unsigned x) {
-  const unsigned offset = step * 8 + x * 2;
-  const unsigned short row0 = *reinterpret_cast<const unsigned short *>(codes + r0 * stride + offset);
-  const unsigned short row1 =
-      *reinterpret_cast<const unsigned short *>(codes + (r0 + 1) * stride + offset);
-  const unsigned short pair = static_cast<unsigned short>(
-      scales[r0 * scale_stride + step] | (scales[(r0 + 1) * scale_stride + step] << 8));
-  const unsigned both = e4m3x2_to_f16x2(pair);
-  const unsigned scale0 = (both & 0xffffu) | (both << 16);
-  const unsigned scale1 = (both >> 16) | (both & 0xffff0000u);
-  a[0] = mul_f16x2(e2m1x2_to_f16x2(row0 & 0xffu), scale0);
-  a[1] = mul_f16x2(e2m1x2_to_f16x2(row1 & 0xffu), scale1);
-  a[2] = mul_f16x2(e2m1x2_to_f16x2(row0 >> 8), scale0);
-  a[3] = mul_f16x2(e2m1x2_to_f16x2(row1 >> 8), scale1);
-}
+#include "expert_loaders.cuh"
 
 /// Computes gate and up for one tile of 16 hidden rows and 8 tokens, then writes
 /// silu(gate) * up as FP16.
-extern "C" __global__ void expert_gate_up_e2m1(GateUpE2m1Params p) {
+__device__ __forceinline__ void gate_up_e2m1(const GateUpE2m1Params p, unsigned tile) {
   const unsigned t = threadIdx.x;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
   const unsigned row_tiles = GRAVEL_EXPERT_HIDDEN / GRAVEL_TILE_ROWS;
-  const unsigned first_token = (blockIdx.x / row_tiles) * GRAVEL_TILE_COLS;
-  const unsigned r0 = (blockIdx.x % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
+  const unsigned first_token = (tile / row_tiles) * GRAVEL_TILE_COLS;
+  const unsigned r0 = (tile % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
   const unsigned input_token = first_token + g;
   const bool input_valid = input_token < p.tokens;
   const unsigned short *input = p.activations + input_token * GRAVEL_EXPERT_INPUT + x * 4;
@@ -95,13 +74,13 @@ extern "C" __global__ void expert_gate_up_e2m1(GateUpE2m1Params p) {
 }
 
 /// Computes the down projection of FP16 hidden rows for one tile of 16 outputs and 8 tokens.
-extern "C" __global__ void expert_down_e2m1(DownE2m1Params p) {
+__device__ __forceinline__ void down_e2m1(const DownE2m1Params p, unsigned tile) {
   const unsigned t = threadIdx.x;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
   const unsigned row_tiles = GRAVEL_EXPERT_INPUT / GRAVEL_TILE_ROWS;
-  const unsigned first_token = (blockIdx.x / row_tiles) * GRAVEL_TILE_COLS;
-  const unsigned r0 = (blockIdx.x % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
+  const unsigned first_token = (tile / row_tiles) * GRAVEL_TILE_COLS;
+  const unsigned r0 = (tile % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
   const unsigned input_token = first_token + g;
   const bool input_valid = input_token < p.tokens;
   const unsigned short *input = p.hidden + input_token * GRAVEL_EXPERT_HIDDEN + x * 4;
@@ -131,4 +110,22 @@ extern "C" __global__ void expert_down_e2m1(DownE2m1Params p) {
     p.output[(token + 1) * GRAVEL_EXPERT_INPUT + r0] = acc_to_f32(out.d1) * p.global;
     p.output[(token + 1) * GRAVEL_EXPERT_INPUT + r0 + 1] = acc_to_f32(out.d3) * p.global;
   }
+}
+
+/// One launch of gate, up and the gated unit: each block is one tile.
+extern "C" __global__ void expert_gate_up_e2m1(GateUpE2m1Params p) { gate_up_e2m1(p, blockIdx.x); }
+
+/// One launch of down: each block is one tile.
+extern "C" __global__ void expert_down_e2m1(DownE2m1Params p) { down_e2m1(p, blockIdx.x); }
+
+/// One launch over many experts with the same tile count: block b is tile b % n of expert b / n.
+extern "C" __global__ void expert_gate_up_e2m1_group(GroupParams g) {
+  const GateUpE2m1Params *table = reinterpret_cast<const GateUpE2m1Params *>(g.table);
+  gate_up_e2m1(table[blockIdx.x / g.tiles_per_expert], blockIdx.x % g.tiles_per_expert);
+}
+
+/// One launch over many experts with the same tile count: block b is tile b % n of expert b / n.
+extern "C" __global__ void expert_down_e2m1_group(GroupParams g) {
+  const DownE2m1Params *table = reinterpret_cast<const DownE2m1Params *>(g.table);
+  down_e2m1(table[blockIdx.x / g.tiles_per_expert], blockIdx.x % g.tiles_per_expert);
 }

@@ -231,6 +231,162 @@ param_structs! {
         reserved: u32 => "unsigned",
     }
 
+    /// One launch over many experts: a device table of the per-expert parameter struct.
+    struct GroupParams {
+        /// The table of per-expert parameters.
+        table: u64 => "const void *",
+        /// Tiles of each expert; block `b` is tile `b % n` of expert `b / n`.
+        tiles_per_expert: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Gate and up of one tile in a measurement mode.
+    struct ProbeParams {
+        /// Gate codes.
+        gate_codes: u64 => "const unsigned char *",
+        /// Gate block scales.
+        gate_scales: u64 => "const unsigned char *",
+        /// Up codes.
+        up_codes: u64 => "const unsigned char *",
+        /// Up block scales.
+        up_scales: u64 => "const unsigned char *",
+        /// Activations of 8 tokens, FP16 or E2M1 by kernel.
+        inputs: u64 => "const void *",
+        /// Activation block scales of 8 tokens, for the FP4 kernels.
+        input_scales: u64 => "const unsigned char *",
+        /// Device memory that keeps results alive.
+        sink: u64 => "unsigned *",
+    }
+
+    /// One expert of a tile-major group launch.
+    struct TiledEntry {
+        /// Tile-major gate weights.
+        gate: u64 => "const unsigned char *",
+        /// Tile-major up weights.
+        up: u64 => "const unsigned char *",
+        /// Tile-major down weights.
+        down: u64 => "const unsigned char *",
+        /// FP16 `silu(gate) * up`, `[8, 512]`.
+        hidden: u64 => "unsigned short *",
+        /// FP32 output, `[8, 2048]`.
+        output: u64 => "float *",
+        /// Gate `weight_scale_2`.
+        gate_global: f32 => "float",
+        /// Up `weight_scale_2`.
+        up_global: f32 => "float",
+        /// Down `weight_scale_2`.
+        down_global: f32 => "float",
+        /// Tokens this expert serves, at most 8.
+        tokens: u32 => "unsigned",
+        /// Which row of the shared activations each token reads.
+        rows: [u32; 8] => "unsigned[8]",
+    }
+
+    /// One group launch of tile-major experts.
+    struct TiledGroupParams {
+        /// The table of experts.
+        table: u64 => "const TiledEntry *",
+        /// FP16 activations of the window, `[window, 2048]`.
+        activations: u64 => "const unsigned short *",
+    }
+
+    /// One side of a row exchange through mapped host memory.
+    struct RowEchoParams {
+        /// Device memory holding the row to send.
+        device_out: u64 => "const unsigned char *",
+        /// Device memory receiving the other side's row.
+        device_in: u64 => "unsigned char *",
+        /// Host memory this side writes.
+        host_out: u64 => "unsigned char *",
+        /// Host memory this side reads.
+        host_in: u64 => "const unsigned char *",
+        /// The word this side rings.
+        out_signal: u64 => "unsigned *",
+        /// The word this side waits on.
+        in_signal: u64 => "unsigned *",
+        /// Receives `0xffffffff` on success, or the iteration that timed out.
+        status: u64 => "unsigned *",
+        /// Bytes sent per exchange.
+        out_bytes: u32 => "unsigned",
+        /// Bytes received per exchange.
+        in_bytes: u32 => "unsigned",
+        /// Exchanges to run.
+        iterations: u32 => "unsigned",
+        /// Reads to wait per exchange before giving up.
+        spin_limit: u32 => "unsigned",
+        /// Nonzero if this side sends first.
+        initiator: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// One expert of a group measurement.
+    struct LayoutEntry {
+        /// Gate weights: row-major codes in the row-major kernels, whole tiled weights otherwise.
+        gate: u64 => "const unsigned char *",
+        /// Up weights, the same way.
+        up: u64 => "const unsigned char *",
+        /// Gate block scales, in the row-major kernels.
+        gate_scales: u64 => "const unsigned char *",
+        /// Up block scales, in the row-major kernels.
+        up_scales: u64 => "const unsigned char *",
+    }
+
+    /// A group measurement over a table of [`LayoutEntry`].
+    struct LayoutParams {
+        /// The table.
+        table: u64 => "const LayoutEntry *",
+        /// Activations of 8 tokens, FP16 or E2M1 by kernel.
+        inputs: u64 => "const void *",
+        /// Activation block scales of 8 tokens, for the FP4 kernels.
+        input_scales: u64 => "const unsigned char *",
+        /// Device memory that keeps results alive, at least 2 KiB.
+        sink: u64 => "unsigned *",
+    }
+
+    /// A device memory read pattern.
+    struct DramReadParams {
+        /// The buffer.
+        base: u64 => "const void *",
+        /// Device memory that keeps results alive, one word per thread.
+        sink: u64 => "unsigned *",
+        /// Bytes of the buffer each block walks in.
+        span: u64 => "unsigned long long",
+        /// Accesses per thread.
+        iterations: u32 => "unsigned",
+        /// Bytes per access: 4, 8 or 16.
+        access_bytes: u32 => "unsigned",
+        /// Bytes between one thread-slot's successive accesses.
+        stride: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// A pointer chase.
+    struct ChaseParams {
+        /// The chain.
+        base: u64 => "const void *",
+        /// Device memory that keeps the result alive.
+        sink: u64 => "unsigned long long *",
+        /// Hops to take.
+        hops: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
+    /// Touching a range.
+    struct TouchParams {
+        /// The range.
+        base: u64 => "const void *",
+        /// Device memory that keeps the load alive.
+        sink: u64 => "unsigned *",
+        /// Bytes between touches.
+        stride: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
     /// The parameters of the empty kernel, the same size as a typical expert launch.
     struct NoopParams {
         /// Unused; present so the launch copies a realistic struct.

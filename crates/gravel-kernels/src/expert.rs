@@ -12,6 +12,66 @@ use crate::params::{
 use crate::{Kernels, Result};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, Stream};
 
+/// Bytes of one tile-major step.
+pub const TILED_STEP_BYTES: usize = 144;
+
+/// The shape of a weight matrix, for [`tile_weights`].
+#[derive(Clone, Copy, Debug)]
+pub struct WeightShape {
+    /// Rows.
+    pub rows: usize,
+    /// Bytes of codes per row.
+    pub row_bytes: usize,
+    /// Bytes of block scales per row.
+    pub scale_bytes: usize,
+}
+
+impl WeightShape {
+    /// Gate or up.
+    pub const GATE_UP: Self = Self {
+        rows: EXPERT_HIDDEN,
+        row_bytes: EXPERT_INPUT / 2,
+        scale_bytes: EXPERT_INPUT / 16,
+    };
+    /// Down.
+    pub const DOWN: Self = Self {
+        rows: EXPERT_INPUT,
+        row_bytes: EXPERT_HIDDEN / 2,
+        scale_bytes: EXPERT_HIDDEN / 16,
+    };
+}
+
+/// Rewrites a weight matrix from the checkpoint's row-major codes and scales into the tile-major
+/// layout of `kernels/expert_tiled.cu`, without changing any byte's value. The result is exactly as
+/// large as the input.
+#[must_use]
+pub fn tile_weights((codes, scales, shape): (&[u8], &[u8], WeightShape)) -> Vec<u8> {
+    let tiles = shape.rows / 16;
+    let steps = shape.scale_bytes;
+    let mut out = vec![0u8; tiles * steps * TILED_STEP_BYTES];
+    for (index, step_out) in out
+        .as_chunks_mut::<TILED_STEP_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (tile, step) = (index / steps, index % steps);
+        let (code_out, scale_out) = step_out.split_at_mut(128);
+        for (thread, word) in code_out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let row = tile * 16 + (thread / 4) * 2;
+            let offset = step * 8 + (thread % 4) * 2;
+            word[..2].copy_from_slice(&codes[row * shape.row_bytes + offset..][..2]);
+            word[2..].copy_from_slice(&codes[(row + 1) * shape.row_bytes + offset..][..2]);
+        }
+
+        for (row, byte) in scale_out.iter_mut().enumerate() {
+            *byte = scales[(tile * 16 + row) * shape.scale_bytes + step];
+        }
+    }
+
+    out
+}
+
 /// One weight matrix on the GPU.
 #[derive(Debug)]
 pub struct ProjectionOnDevice {
@@ -267,5 +327,35 @@ impl Kernels {
                 tokens: batch.tokens,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TILED_STEP_BYTES, WeightShape, tile_weights};
+
+    mod tile_weights_layout {
+        use super::{TILED_STEP_BYTES, WeightShape, tile_weights};
+
+        #[test]
+        fn keeps_the_size_and_places_each_byte_where_the_kernel_reads_it() {
+            let shape = WeightShape::DOWN;
+            let codes: Vec<u8> = (0..shape.rows * shape.row_bytes)
+                .map(|index| u8::try_from(index % 251).unwrap())
+                .collect();
+            let scales: Vec<u8> = (0..shape.rows * shape.scale_bytes)
+                .map(|index| u8::try_from(index % 127).unwrap())
+                .collect();
+            let tiled = tile_weights((&codes, &scales, shape));
+            assert_eq!(tiled.len(), codes.len() + scales.len());
+            // Tile 3, step 5, thread 6: group 1, x 2, so rows 50 and 51 at byte 5 * 8 + 4.
+            let word = &tiled[(3 * 32 + 5) * TILED_STEP_BYTES + 6 * 4..][..4];
+            assert_eq!(word[0], codes[50 * 256 + 44]);
+            assert_eq!(word[1], codes[50 * 256 + 45]);
+            assert_eq!(word[2], codes[51 * 256 + 44]);
+            assert_eq!(word[3], codes[51 * 256 + 45]);
+            let scale = tiled[(3 * 32 + 5) * TILED_STEP_BYTES + 128 + 7];
+            assert_eq!(scale, scales[55 * 32 + 5]);
+        }
     }
 }

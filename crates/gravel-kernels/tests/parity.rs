@@ -25,14 +25,15 @@
 #![allow(clippy::print_stdout, reason = "tests report their measured errors")]
 
 use gravel_kernels::Kernels;
-use gravel_kernels::expert::{Batch, ExpertOnDevice, Trace};
+use gravel_kernels::expert::{Batch, ExpertOnDevice, Trace, WeightShape, tile_weights};
 use gravel_kernels::fixture::{
     self, Expert, Rng, ScaleRange, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
     f32_to_f16_bits,
 };
 use gravel_kernels::params::{
     DOWN_ROW_BYTES, DOWN_SCALE_BYTES, EXPERT_HIDDEN, EXPERT_INPUT, GATE_ROW_BYTES,
-    GATE_SCALE_BYTES, GemmBf16Params, QuantizeF16Params,
+    GATE_SCALE_BYTES, GemmBf16Params, HostTrafficParams, QuantizeF16Params, TiledEntry,
+    TiledGroupParams,
 };
 use gravel_model::geometry;
 use gravel_model::nvfp4::{decode_e2m1, decode_e4m3, split_codes};
@@ -541,6 +542,113 @@ fn e2m1_expert_matches_scalar_on_both_cards() {
     }
 }
 
+/// The tile-major group kernels: several experts in one launch, each with its own tokens picked from
+/// a shared window, against the scalar computation.
+#[test]
+#[ignore = "needs both GPUs"]
+fn tiled_group_matches_scalar_on_both_cards() {
+    let experts: Vec<Expert> = (0..3)
+        .map(|seed| fixture::expert((90 + seed, ScaleRange::CHECKPOINT)))
+        .collect();
+    let window = 8;
+    let activations = fixture::activations((91, window));
+    let widened: Vec<f64> = activations
+        .iter()
+        .map(|bits| f64::from(f16_bits_to_f32(*bits)))
+        .collect();
+    let choices: [&[u32]; 3] = [&[5], &[7, 0, 3], &[0, 1, 2, 3, 4, 5, 6, 7]];
+    for card in cards() {
+        let input = card.context.alloc(window * 4096).unwrap();
+        input.write((0, activations.as_slice())).unwrap();
+        let weights = card.context.alloc(experts.len() * 3 * 589_824).unwrap();
+        let hidden = card.context.alloc(experts.len() * 8 * 1024).unwrap();
+        let output = card.context.alloc(experts.len() * 8 * 8192).unwrap();
+        let mut entries = Vec::new();
+        for (index, expert) in experts.iter().enumerate() {
+            let upload = |slot: usize, projection: &fixture::Projection, shape: WeightShape| {
+                let at = (index * 3 + slot) * 589_824;
+                let tiled = tile_weights((&projection.codes, &projection.scales, shape));
+                weights.write((at, tiled.as_slice())).unwrap();
+                weights.ptr().0 + at as u64
+            };
+            let mut rows = [0u32; 8];
+            rows[..choices[index].len()].copy_from_slice(choices[index]);
+            entries.push(TiledEntry {
+                gate: upload(0, &expert.gate, WeightShape::GATE_UP),
+                up: upload(1, &expert.up, WeightShape::GATE_UP),
+                down: upload(2, &expert.down, WeightShape::DOWN),
+                hidden: hidden.ptr().0 + (index * 8 * 1024) as u64,
+                output: output.ptr().0 + (index * 8 * 8192) as u64,
+                gate_global: expert.gate.global,
+                up_global: expert.up.global,
+                down_global: expert.down.global,
+                tokens: u32::try_from(choices[index].len()).unwrap(),
+                rows,
+            });
+        }
+
+        let table = card.context.alloc(size_of_val(entries.as_slice())).unwrap();
+        table.write_structs((0, entries.as_slice())).unwrap();
+        let params = TiledGroupParams {
+            table: table.ptr().0,
+            activations: input.ptr().0,
+        };
+        card.kernels
+            .tiled_gate_up((&card.stream, &params, 3))
+            .unwrap();
+        card.kernels.tiled_down((&card.stream, &params, 3)).unwrap();
+        card.stream.sync().unwrap();
+
+        let all_hidden = read_all::<u16>(&hidden);
+        let all_output = read_all::<f32>(&output);
+        for (index, expert) in experts.iter().enumerate() {
+            let (gate, up, down) = decode_expert(expert);
+            let mut worst = Worst::default();
+            for (column, row_index) in choices[index].iter().enumerate() {
+                let start = *row_index as usize * EXPERT_INPUT;
+                let token = &widened[start..start + EXPERT_INPUT];
+                let mut hidden_values = Vec::with_capacity(EXPERT_HIDDEN);
+                for row in 0..EXPERT_HIDDEN {
+                    let g_row = &gate.values[row * EXPERT_INPUT..(row + 1) * EXPERT_INPUT];
+                    let u_row = &up.values[row * EXPERT_INPUT..(row + 1) * EXPERT_INPUT];
+                    let (g_sum, g_mass) = dot(g_row, token);
+                    let (u_sum, u_mass) = dot(u_row, token);
+                    let (g, u) = (
+                        g_sum * f64::from(expert.gate.global),
+                        u_sum * f64::from(expert.up.global),
+                    );
+                    let bits = all_hidden[(index * 8 + column) * EXPERT_HIDDEN + row];
+                    let actual = f64::from(f16_bits_to_f32(bits));
+                    let sensitivity = tolerance((u_mass, f64::from(expert.up.global), 128))
+                        * g.abs()
+                        + tolerance((g_mass, f64::from(expert.gate.global), 128)) * (u.abs() + 1.0);
+                    let expected = gated(g, u);
+                    worst.add((
+                        actual,
+                        expected,
+                        f64::from(f16_unit(expected)) + sensitivity,
+                    ));
+                    hidden_values.push(actual);
+                }
+
+                for row in 0..EXPERT_INPUT {
+                    let weights_row = &down.values[row * EXPERT_HIDDEN..(row + 1) * EXPERT_HIDDEN];
+                    let (sum, mass) = dot(weights_row, &hidden_values);
+                    let global = f64::from(expert.down.global);
+                    let actual = all_output[(index * 8 + column) * EXPERT_INPUT + row];
+                    worst.add((
+                        f64::from(actual),
+                        sum * global,
+                        tolerance((mass, global, 32)),
+                    ));
+                }
+            }
+
+            worst.finish(&format!("{} tiled expert {index}", card.name));
+        }
+    }
+}
+
 /// E2M1 decode over every finite non-negative block scale, subnormals included.
 #[test]
 #[ignore = "needs both GPUs"]
@@ -862,5 +970,49 @@ fn captured_graph_reproduces_direct_launches() {
             "{}: graph of 2 launches ran 3 times with identical output",
             card.name
         );
+    }
+}
+
+/// A launch right after an upload sees the uploaded bytes. `cuMemcpyHtoD` from pageable memory may
+/// return before its DMA finishes, and these streams do not order themselves after it, so the
+/// wrapper has to wait. Each round uploads a new value and has a kernel read it back at once.
+#[test]
+#[ignore = "needs both GPUs"]
+fn a_launch_sees_the_upload_before_it() {
+    const ROUNDS: u32 = 20_000;
+    for card in cards() {
+        for lines in [256usize, 1024] {
+            let region = card.context.alloc(lines * 64).unwrap();
+            let sink = card.context.alloc(lines * 8).unwrap();
+            let params = HostTrafficParams {
+                region: region.ptr().0,
+                sink: sink.ptr().0,
+                sink_words: u32::try_from(lines).unwrap(),
+                write: 0,
+                access_bytes: 4,
+                reserved: 0,
+            };
+            let mut data = vec![0u32; lines * 16];
+            let mut stale = 0usize;
+            for round in 1..=ROUNDS {
+                for line in data.as_chunks_mut::<16>().0 {
+                    line[0] = round;
+                }
+
+                region.write((0, data.as_slice())).unwrap();
+                card.kernels
+                    .host_traffic((&card.stream, &params, lines * 64))
+                    .unwrap();
+                card.stream.sync().unwrap();
+                let seen = read_all::<u64>(&sink);
+                stale += usize::from(seen.iter().any(|value| *value != u64::from(round)));
+            }
+
+            println!(
+                "{}: {lines} lines, {stale} of {ROUNDS} rounds read stale data",
+                card.name
+            );
+            assert_eq!(stale, 0, "{}", card.name);
+        }
     }
 }

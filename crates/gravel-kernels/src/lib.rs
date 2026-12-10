@@ -13,8 +13,8 @@ pub mod params;
 use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
 use params::{
     DoorbellParams, DownE2m1Params, DownFp4Params, EXPERT_HIDDEN, EXPERT_INPUT, GateUpE2m1Params,
-    GateUpFp4Params, GemmBf16Params, HostTrafficParams, NoopParams, QuantizeF16Params,
-    QuantizeF32Params,
+    GateUpFp4Params, GemmBf16Params, GroupParams, HostTrafficParams, NoopParams, QuantizeF16Params,
+    QuantizeF32Params, TiledGroupParams,
 };
 
 /// The header generated from [`params`] when this crate was built.
@@ -28,6 +28,12 @@ pub const EXPERT_FP4_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ex
 pub const DENSE_BF16_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_bf16.cubin"));
 /// The measurement kernels.
 pub const PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.cubin"));
+
+/// The tile-major group kernels of the decode path.
+pub const EXPERT_TILED_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/expert_tiled.cubin"));
+/// Kernels that measure what limits expert throughput; the engine does not use them.
+pub const LIMIT_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/limit_probe.cubin"));
 
 /// Threads per block of every tile kernel: exactly one warp, as `mma.sync` requires.
 const WARP: u32 = 32;
@@ -82,6 +88,18 @@ pub struct Kernels {
     host_traffic: Function,
     /// `doorbell`.
     doorbell: Function,
+    /// `tiled_gate_up`.
+    tiled_gate_up: Function,
+    /// `tiled_down`.
+    tiled_down: Function,
+    /// `expert_gate_up_e2m1_group`.
+    gate_up_e2m1_group: Function,
+    /// `expert_down_e2m1_group`.
+    down_e2m1_group: Function,
+    /// `expert_gate_up_fp4_group`.
+    gate_up_fp4_group: Function,
+    /// `expert_down_fp4_group`.
+    down_fp4_group: Function,
 }
 
 /// The block count of a tile kernel with `rows` output rows and `tokens` tokens.
@@ -118,6 +136,7 @@ impl Kernels {
         let fp4 = Module::load(context, EXPERT_FP4_IMAGE)?;
         let dense = Module::load(context, DENSE_BF16_IMAGE)?;
         let probe = Module::load(context, PROBE_IMAGE)?;
+        let tiled = Module::load(context, EXPERT_TILED_IMAGE)?;
         Ok(Self {
             gate_up_e2m1: e2m1.function("expert_gate_up_e2m1")?,
             down_e2m1: e2m1.function("expert_down_e2m1")?,
@@ -129,6 +148,12 @@ impl Kernels {
             noop: probe.function("noop")?,
             host_traffic: probe.function("host_traffic")?,
             doorbell: probe.function("doorbell")?,
+            tiled_gate_up: tiled.function("tiled_gate_up")?,
+            tiled_down: tiled.function("tiled_down")?,
+            gate_up_e2m1_group: e2m1.function("expert_gate_up_e2m1_group")?,
+            down_e2m1_group: e2m1.function("expert_down_e2m1_group")?,
+            gate_up_fp4_group: fp4.function("expert_gate_up_fp4_group")?,
+            down_fp4_group: fp4.function("expert_down_fp4_group")?,
         })
     }
 
@@ -147,6 +172,12 @@ impl Kernels {
             (&self.noop, size_of::<NoopParams>()),
             (&self.host_traffic, size_of::<HostTrafficParams>()),
             (&self.doorbell, size_of::<DoorbellParams>()),
+            (&self.tiled_gate_up, size_of::<TiledGroupParams>()),
+            (&self.tiled_down, size_of::<TiledGroupParams>()),
+            (&self.gate_up_e2m1_group, size_of::<GroupParams>()),
+            (&self.down_e2m1_group, size_of::<GroupParams>()),
+            (&self.gate_up_fp4_group, size_of::<GroupParams>()),
+            (&self.down_fp4_group, size_of::<GroupParams>()),
         ]
     }
 
@@ -231,6 +262,84 @@ impl Kernels {
 
         let dims = tile_dims(tile_blocks((params.rows, params.tokens)));
         Ok(stream.launch((&self.gemm_bf16, dims, params))?)
+    }
+
+    /// Queues gate, up and the gated unit of `experts` tile-major experts in one launch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn tiled_gate_up(
+        &self,
+        (stream, params, experts): (&Stream, &TiledGroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(32 * experts);
+        Ok(stream.launch((&self.tiled_gate_up, dims, params))?)
+    }
+
+    /// Queues down of `experts` tile-major experts in one launch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn tiled_down(
+        &self,
+        (stream, params, experts): (&Stream, &TiledGroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(128 * experts);
+        Ok(stream.launch((&self.tiled_down, dims, params))?)
+    }
+
+    /// Queues gate, up and the gated unit of `experts` experts in one launch, in the decode shape.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn gate_up_e2m1_group(
+        &self,
+        (stream, params, experts): (&Stream, &GroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(params.tiles_per_expert * experts);
+        Ok(stream.launch((&self.gate_up_e2m1_group, dims, params))?)
+    }
+
+    /// Queues down of `experts` experts in one launch, in the decode shape.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn down_e2m1_group(
+        &self,
+        (stream, params, experts): (&Stream, &GroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(params.tiles_per_expert * experts);
+        Ok(stream.launch((&self.down_e2m1_group, dims, params))?)
+    }
+
+    /// Queues W4A4 gate, up and the gated unit of `experts` experts in one launch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn gate_up_fp4_group(
+        &self,
+        (stream, params, experts): (&Stream, &GroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(params.tiles_per_expert * experts);
+        Ok(stream.launch((&self.gate_up_fp4_group, dims, params))?)
+    }
+
+    /// Queues W4A4 down of `experts` experts in one launch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn down_fp4_group(
+        &self,
+        (stream, params, experts): (&Stream, &GroupParams, u32),
+    ) -> Result<()> {
+        let dims = tile_dims(params.tiles_per_expert * experts);
+        Ok(stream.launch((&self.down_fp4_group, dims, params))?)
     }
 
     /// Queues the empty kernel in a single warp.

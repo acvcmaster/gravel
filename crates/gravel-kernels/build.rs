@@ -18,7 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// The kernel translation units.
-const UNITS: [&str; 4] = ["expert_e2m1", "expert_fp4", "dense_bf16", "probe"];
+const UNITS: [&str; 6] = [
+    "expert_tiled",
+    "expert_e2m1",
+    "expert_fp4",
+    "dense_bf16",
+    "probe",
+    "limit_probe",
+];
 /// Where CUDA installs nvcc when it is not on `PATH`.
 const FALLBACK_NVCC: &str = "/opt/cuda/bin/nvcc";
 

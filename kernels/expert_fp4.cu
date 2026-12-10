@@ -5,7 +5,7 @@
 // e2m1 * e4m3 * input_scale, and the product accumulates in FP32 with the two global factors applied
 // once at the end. This quantization rule is inferred, not specified; see tests/parity.rs.
 #include "gravel_params.h"
-#include "tensor_core.cuh"
+#include "expert_loaders.cuh"
 
 /// Quantizes this thread's block of 16 activations, already divided by input_scale.
 __device__ __forceinline__ void quantize_block(const float y[16], unsigned char *codes,
@@ -68,30 +68,15 @@ extern "C" __global__ void fp4_quantize_f32(QuantizeF32Params p) {
                  p.scales + token * (p.values / 16) + block);
 }
 
-/// Loads one k64 step of A: this thread's block of rows r0 and r0+1, and the scale word its position
-/// supplies (threads x=0 and x=1 carry rows r0 and r0+1; the others' word is ignored).
-__device__ __forceinline__ unsigned load_fp4(unsigned a[4], const unsigned char *codes,
-                                             const unsigned char *scales, unsigned stride,
-                                             unsigned scale_stride, unsigned r0, unsigned step,
-                                             unsigned x) {
-  const unsigned char *row0 = codes + r0 * stride + step * 32 + x * 4;
-  const unsigned char *row1 = row0 + stride;
-  a[0] = *reinterpret_cast<const unsigned *>(row0);
-  a[1] = *reinterpret_cast<const unsigned *>(row1);
-  a[2] = *reinterpret_cast<const unsigned *>(row0 + 16);
-  a[3] = *reinterpret_cast<const unsigned *>(row1 + 16);
-  return *reinterpret_cast<const unsigned *>(scales + (r0 + (x & 1)) * scale_stride + step * 4);
-}
-
 /// Computes W4A4 gate and up for one tile of 16 hidden rows and 8 tokens, writing
 /// silu(gate) * up as FP32 for the next quantization.
-extern "C" __global__ void expert_gate_up_fp4(GateUpFp4Params p) {
+__device__ __forceinline__ void gate_up_fp4(const GateUpFp4Params p, unsigned tile) {
   const unsigned t = threadIdx.x;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
   const unsigned row_tiles = GRAVEL_EXPERT_HIDDEN / GRAVEL_TILE_ROWS;
-  const unsigned first_token = (blockIdx.x / row_tiles) * GRAVEL_TILE_COLS;
-  const unsigned r0 = (blockIdx.x % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
+  const unsigned first_token = (tile / row_tiles) * GRAVEL_TILE_COLS;
+  const unsigned r0 = (tile % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
   const unsigned input_token = first_token + g;
   const bool input_valid = input_token < p.tokens;
   const unsigned stride = GRAVEL_EXPERT_INPUT / 2;
@@ -159,13 +144,13 @@ extern "C" __global__ void expert_gate_up_fp4(GateUpFp4Params p) {
 }
 
 /// Computes the W4A4 down projection for one tile of 16 outputs and 8 tokens.
-extern "C" __global__ void expert_down_fp4(DownFp4Params p) {
+__device__ __forceinline__ void down_fp4(const DownFp4Params p, unsigned tile) {
   const unsigned t = threadIdx.x;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
   const unsigned row_tiles = GRAVEL_EXPERT_INPUT / GRAVEL_TILE_ROWS;
-  const unsigned first_token = (blockIdx.x / row_tiles) * GRAVEL_TILE_COLS;
-  const unsigned r0 = (blockIdx.x % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
+  const unsigned first_token = (tile / row_tiles) * GRAVEL_TILE_COLS;
+  const unsigned r0 = (tile % row_tiles) * GRAVEL_TILE_ROWS + g * 2;
   const unsigned input_token = first_token + g;
   const bool input_valid = input_token < p.tokens;
   const unsigned char *input = p.inputs + input_token * (GRAVEL_EXPERT_HIDDEN / 2) + x * 4;
@@ -197,4 +182,22 @@ extern "C" __global__ void expert_down_fp4(DownFp4Params p) {
     p.output[(token + 1) * GRAVEL_EXPERT_INPUT + r0] = acc_to_f32(out.d1) * p.factor;
     p.output[(token + 1) * GRAVEL_EXPERT_INPUT + r0 + 1] = acc_to_f32(out.d3) * p.factor;
   }
+}
+
+/// One launch of W4A4 gate, up and the gated unit: each block is one tile.
+extern "C" __global__ void expert_gate_up_fp4(GateUpFp4Params p) { gate_up_fp4(p, blockIdx.x); }
+
+/// One launch of W4A4 down: each block is one tile.
+extern "C" __global__ void expert_down_fp4(DownFp4Params p) { down_fp4(p, blockIdx.x); }
+
+/// One launch over many experts with the same tile count: block b is tile b % n of expert b / n.
+extern "C" __global__ void expert_gate_up_fp4_group(GroupParams g) {
+  const GateUpFp4Params *table = reinterpret_cast<const GateUpFp4Params *>(g.table);
+  gate_up_fp4(table[blockIdx.x / g.tiles_per_expert], blockIdx.x % g.tiles_per_expert);
+}
+
+/// One launch over many experts with the same tile count: block b is tile b % n of expert b / n.
+extern "C" __global__ void expert_down_fp4_group(GroupParams g) {
+  const DownFp4Params *table = reinterpret_cast<const DownFp4Params *>(g.table);
+  down_fp4(table[blockIdx.x / g.tiles_per_expert], blockIdx.x % g.tiles_per_expert);
 }
