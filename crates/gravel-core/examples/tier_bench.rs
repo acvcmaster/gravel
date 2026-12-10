@@ -117,7 +117,8 @@ fn swap((contexts, store): (&[Context], &Arc<HostStore>)) {
         let mut card = CardTier::new(&CardSetup {
             context,
             store,
-            slots: 1800.min(order.len()),
+            // Few enough that the moving routes below always miss some.
+            slots: 1800.min(order.len() / 4),
             copies_per_window: 32,
             policy: Policy::Decayed { half_life: 64.0 },
             order: &order,
@@ -143,6 +144,10 @@ fn swap((contexts, store): (&[Context], &Arc<HostStore>)) {
         say!("{name}: begin_window us: {}", summary(&mut begin));
         say!("{name}: end_window us:   {}", summary(&mut end));
         say!("{name}: {:?}", card.counters());
+        assert!(
+            card.counters().copies_started > 1000,
+            "the run hardly swapped"
+        );
     }
 }
 

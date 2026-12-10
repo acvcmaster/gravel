@@ -134,11 +134,11 @@ impl RouteReport {
     }
 }
 
-/// A copy on the swap stream.
-struct Copy {
-    /// What it copies.
-    load: Load,
-    /// Passed once the copy is complete.
+/// The copies that one window started, on the swap stream.
+struct Batch {
+    /// What they copy.
+    loads: Vec<Load>,
+    /// Passed once all of them are complete.
     event: Event,
 }
 
@@ -161,7 +161,7 @@ pub struct CardTier {
     /// Copies started per window at most.
     copies_per_window: usize,
     /// Copies in flight, in order.
-    in_flight: VecDeque<Copy>,
+    in_flight: VecDeque<Batch>,
     /// Events to reuse.
     idle_events: Vec<Event>,
     /// The missed experts of a window, reused.
@@ -251,16 +251,18 @@ impl CardTier {
     ///
     /// Reports a failed copy or upload. The card's table is then unknown and the tier unusable.
     pub fn begin_window(&mut self, window_stream: &Stream) -> Result<(), CardError> {
-        while let Some(copy) = self.in_flight.front() {
-            if !copy.event.is_done()? {
+        while let Some(batch) = self.in_flight.front() {
+            if !batch.event.is_done()? {
                 break;
             }
 
-            if let Some(copy) = self.in_flight.pop_front() {
-                self.residency.finish_load(copy.load);
-                self.idle_events.push(copy.event);
-                self.counters.copies_landed += 1;
-                self.counters.copied_bytes += SLOT_STRIDE as u64;
+            if let Some(batch) = self.in_flight.pop_front() {
+                self.counters.copies_landed += batch.loads.len() as u64;
+                self.counters.copied_bytes += (batch.loads.len() * SLOT_STRIDE) as u64;
+                self.idle_events.push(batch.event);
+                for load in batch.loads {
+                    self.residency.finish_load(load);
+                }
             }
         }
 
@@ -309,12 +311,8 @@ impl CardTier {
         self.counters.evaluations += routes.len() as u64;
         let loads = self
             .residency
-            .plan((&self.heat, &mut self.missed, self.copies_per_window));
-        for load in loads {
-            self.start_copy(load)?;
-        }
-
-        Ok(())
+            .plan((&self.heat, &self.missed, self.copies_per_window));
+        self.start_copies(loads)
     }
 
     /// Reads the table as the card has it now, to check it. Not for the decode path.
@@ -338,20 +336,27 @@ impl CardTier {
         Ok(())
     }
 
-    /// Queues one copy on the swap stream.
-    fn start_copy(&mut self, load: Load) -> Result<(), CardError> {
-        let Some(source) = self.store.slot(load.expert) else {
+    /// Queues copies on the swap stream.
+    fn start_copies(&mut self, loads: Vec<Load>) -> Result<(), CardError> {
+        if loads.is_empty() {
             return Ok(());
-        };
-        let offset = load.slot as usize * SLOT_STRIDE;
-        self.swaps.copy_frozen((&self.slots, offset, &source))?;
+        }
+
+        for load in &loads {
+            // `end_window` only wants experts that the store holds.
+            if let Some(source) = self.store.slot(load.expert) {
+                let offset = load.slot as usize * SLOT_STRIDE;
+                self.swaps.copy_frozen((&self.slots, offset, &source))?;
+            }
+        }
+
         let event = match self.idle_events.pop() {
             Some(event) => event,
             None => self.context.event()?,
         };
         event.record(&self.swaps)?;
-        self.in_flight.push_back(Copy { load, event });
-        self.counters.copies_started += 1;
+        self.counters.copies_started += loads.len() as u64;
+        self.in_flight.push_back(Batch { loads, event });
         Ok(())
     }
 

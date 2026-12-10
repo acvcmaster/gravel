@@ -129,8 +129,7 @@ fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<Outcome> 
                     residency.finish_load(load);
                 }
 
-                let mut candidates = missed;
-                in_flight = residency.plan((&heat, &mut candidates, card.copies));
+                in_flight = residency.plan((&heat, &missed, card.copies));
                 outcome.copies += in_flight.len();
             }
 

@@ -11,6 +11,7 @@ use super::ExpertId;
 use super::policy::Heat;
 use gravel_kernels::moe::NOT_RESIDENT;
 use gravel_model::geometry::EXPERTS_TOTAL;
+use std::collections::VecDeque;
 
 /// What a slot holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,8 +22,8 @@ enum Slot {
     Loading(ExpertId),
     /// An expert in the table.
     Resident(ExpertId),
-    /// An expert that left the table, still readable by windows up to this count of launches.
-    Retiring(u64),
+    /// An expert that left the table, still readable by windows launched before that.
+    Retiring,
 }
 
 /// A copy to make.
@@ -63,6 +64,14 @@ pub struct Residency {
     finished: u64,
     /// Copies that landed and wait for a boundary.
     landed: Vec<Load>,
+    /// The free slots, the next one to use last.
+    free: Vec<u32>,
+    /// The retiring slots with their count of launches, oldest first.
+    retiring: VecDeque<(u64, u32)>,
+    /// Experts being copied in or landed and not yet published.
+    on_the_way: usize,
+    /// Whether each expert was already seen while planning. All false between calls.
+    seen: Vec<bool>,
 }
 
 impl Residency {
@@ -72,10 +81,10 @@ impl Residency {
     ///
     /// Fails if no slot is left for an expert, or if the count does not fit the table.
     pub fn new((slots, spares): (usize, usize)) -> Result<Self, SlotCountError> {
-        if spares >= slots || u32::try_from(slots).is_err() {
-            return Err(SlotCountError { slots, spares });
-        }
-
+        let count = match u32::try_from(slots) {
+            Ok(count) if spares < slots => count,
+            _ => return Err(SlotCountError { slots, spares }),
+        };
         Ok(Self {
             slots: vec![Slot::Free; slots],
             table: vec![NOT_RESIDENT; EXPERTS_TOTAL],
@@ -85,6 +94,10 @@ impl Residency {
             launched: 0,
             finished: 0,
             landed: Vec::new(),
+            free: (0..count).rev().collect(),
+            retiring: VecDeque::new(),
+            on_the_way: 0,
+            seen: vec![false; EXPERTS_TOTAL],
         })
     }
 
@@ -125,13 +138,11 @@ impl Residency {
             return None;
         }
 
-        let position = self.slots.iter().position(|slot| *slot == Slot::Free)?;
-        self.slots[position] = Slot::Loading(expert);
+        let slot = self.free.pop()?;
+        self.slots[slot as usize] = Slot::Loading(expert);
         self.loading[expert.index()] = true;
-        Some(Load {
-            expert,
-            slot: u32::try_from(position).ok()?,
-        })
+        self.on_the_way += 1;
+        Some(Load { expert, slot })
     }
 
     /// Records that a copy landed. The expert enters the table at the next boundary.
@@ -147,7 +158,8 @@ impl Residency {
         let mut changed = 0;
         let evictions = (self.resident + self.landed.len()).saturating_sub(self.capacity);
         for (slot, expert) in self.coldest((heat, evictions)) {
-            self.slots[slot] = Slot::Retiring(self.launched);
+            self.slots[slot as usize] = Slot::Retiring;
+            self.retiring.push_back((self.launched, slot));
             self.table[expert.index()] = NOT_RESIDENT;
             self.resident -= 1;
             changed += 1;
@@ -157,6 +169,7 @@ impl Residency {
             self.slots[load.slot as usize] = Slot::Resident(load.expert);
             self.table[load.expert.index()] = load.slot;
             self.loading[load.expert.index()] = false;
+            self.on_the_way -= 1;
             self.resident += 1;
             changed += 1;
         }
@@ -170,77 +183,84 @@ impl Residency {
     pub fn end_window(&mut self) {
         debug_assert!(self.finished < self.launched);
         self.finished += 1;
-        for slot in &mut self.slots {
-            if matches!(slot, Slot::Retiring(launched) if *launched <= self.finished) {
-                *slot = Slot::Free;
+        while let Some((launched, slot)) = self.retiring.front().copied() {
+            if launched > self.finished {
+                return;
             }
+
+            self.retiring.pop_front();
+            self.slots[slot as usize] = Slot::Free;
+            self.free.push(slot);
         }
     }
 
     /// The experts to copy in now, hottest first: those of `candidates` that are neither resident nor on
     /// their way, and hotter than the resident each would replace. At most `limit`, and at most as many
     /// as there are free slots.
-    pub fn plan(
-        &mut self,
-        (heat, candidates, limit): (&Heat, &mut Vec<ExpertId>, usize),
-    ) -> Vec<Load> {
-        candidates.retain(|id| !self.is_resident(*id) && !self.loading[id.index()]);
-        candidates.sort_by(|left, right| {
-            heat.score(*right)
-                .total_cmp(&heat.score(*left))
-                .then(left.cmp(right))
-        });
-        candidates.dedup();
-        let free = self.slots.iter().filter(|slot| **slot == Slot::Free);
-        let limit = limit.min(free.count()).min(candidates.len());
-        let on_the_way = self.loading.iter().filter(|loading| **loading).count();
-        let room = self.capacity.saturating_sub(self.resident + on_the_way);
-        let replacing = limit.saturating_sub(room);
+    pub fn plan(&mut self, (heat, candidates, limit): (&Heat, &[ExpertId], usize)) -> Vec<Load> {
+        let mut wanted: Vec<(f64, ExpertId)> = Vec::new();
+        for id in candidates {
+            let known = self.is_resident(*id) || self.loading[id.index()];
+            if !known && !std::mem::replace(&mut self.seen[id.index()], true) {
+                wanted.push((heat.score(*id), *id));
+            }
+        }
+
+        for (_, id) in &wanted {
+            self.seen[id.index()] = false;
+        }
+
+        let limit = limit.min(self.free.len()).min(wanted.len());
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let hottest = |left: &(f64, ExpertId), right: &(f64, ExpertId)| {
+            right.0.total_cmp(&left.0).then(left.1.cmp(&right.1))
+        };
+        if limit < wanted.len() {
+            wanted.select_nth_unstable_by(limit, hottest);
+            wanted.truncate(limit);
+        }
+
+        wanted.sort_unstable_by(hottest);
+        let room = self
+            .capacity
+            .saturating_sub(self.resident + self.on_the_way);
         // Copies already on their way will evict the coldest first.
-        let pending = (self.resident + on_the_way).saturating_sub(self.capacity);
-        let victims: Vec<f64> = self
-            .coldest((heat, pending + replacing))
-            .into_iter()
-            .skip(pending)
-            .map(|(_, expert)| heat.score(expert))
-            .collect();
-        let worthwhile = candidates
+        let pending = (self.resident + self.on_the_way).saturating_sub(self.capacity);
+        let victims = self.coldest((heat, pending + limit.saturating_sub(room)));
+        let worthwhile = wanted
             .iter()
-            .take(limit)
             .enumerate()
-            .take_while(|(index, candidate)| {
+            .take_while(|(index, (score, _))| {
                 *index < room
                     || victims
-                        .get(index - room)
-                        .is_some_and(|victim| heat.score(**candidate) > *victim)
+                        .get(pending + index - room)
+                        .is_some_and(|(_, victim)| *score > heat.score(*victim))
             })
             .count();
-        candidates
+        wanted
             .iter()
             .take(worthwhile)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|expert| self.start_load(expert))
+            .filter_map(|(_, expert)| self.start_load(*expert))
             .collect()
     }
 
     /// The `count` coldest residents with their slots, coldest first.
-    fn coldest(&self, (heat, count): (&Heat, usize)) -> Vec<(usize, ExpertId)> {
+    fn coldest(&self, (heat, count): (&Heat, usize)) -> Vec<(u32, ExpertId)> {
         if count == 0 {
             return Vec::new();
         }
 
-        let mut residents: Vec<(f64, usize, ExpertId)> = self
-            .slots
-            .iter()
-            .enumerate()
+        let mut residents: Vec<(f64, u32, ExpertId)> = (0..)
+            .zip(&self.slots)
             .filter_map(|(slot, state)| match state {
                 Slot::Resident(expert) => Some((heat.score(*expert), slot, *expert)),
                 _ => None,
             })
             .collect();
-        let order = |left: &(f64, usize, ExpertId), right: &(f64, usize, ExpertId)| {
+        let order = |left: &(f64, u32, ExpertId), right: &(f64, u32, ExpertId)| {
             left.0.total_cmp(&right.0).then(left.2.cmp(&right.2))
         };
         let count = count.min(residents.len());
@@ -249,7 +269,7 @@ impl Residency {
             residents.truncate(count);
         }
 
-        residents.sort_by(order);
+        residents.sort_unstable_by(order);
         residents
             .into_iter()
             .map(|(_, slot, expert)| (slot, expert))
@@ -303,7 +323,7 @@ mod tests {
             let (mut residency, mut heat) = full_card();
             heat.advance(1);
             heat.touch(id(9));
-            let loads = residency.plan((&heat, &mut vec![id(9)], 8));
+            let loads = residency.plan((&heat, &[id(9)], 8));
             assert_eq!(loads.len(), 1);
             residency.finish_load(loads[0]);
             assert!(!residency.is_resident(id(9)), "published before a boundary");
@@ -320,7 +340,7 @@ mod tests {
             residency.begin_window(&heat);
             heat.advance(1);
             heat.touch(id(9));
-            let load = residency.plan((&heat, &mut vec![id(9)], 8))[0];
+            let load = residency.plan((&heat, &[id(9)], 8))[0];
             residency.finish_load(load);
             residency.begin_window(&heat);
             heat.advance(1);
@@ -336,7 +356,7 @@ mod tests {
         #[test]
         fn an_expert_colder_than_every_resident_is_not_copied() {
             let (mut residency, heat) = full_card();
-            assert_eq!(residency.plan((&heat, &mut vec![id(9)], 8)), []);
+            assert_eq!(residency.plan((&heat, &[id(9)], 8)), []);
         }
 
         #[test]
@@ -344,9 +364,9 @@ mod tests {
             let (mut residency, mut heat) = full_card();
             heat.advance(1);
             heat.touch(id(9));
-            let mut candidates = vec![id(9), id(9), id(1)];
-            assert_eq!(residency.plan((&heat, &mut candidates, 8)).len(), 1);
-            assert_eq!(residency.plan((&heat, &mut vec![id(9)], 8)), []);
+            let candidates = [id(9), id(9), id(1)];
+            assert_eq!(residency.plan((&heat, &candidates, 8)).len(), 1);
+            assert_eq!(residency.plan((&heat, &[id(9)], 8)), []);
         }
     }
 
@@ -388,14 +408,14 @@ mod tests {
                         }
                         _ => {
                             heat.advance(1);
-                            let mut used: Vec<ExpertId> = (0..8)
+                            let used: Vec<ExpertId> = (0..8)
                                 .filter_map(|_| ExpertId::new((next(2), next(40))))
                                 .collect();
                             for id in &used {
                                 heat.touch(*id);
                             }
 
-                            for load in residency.plan((&heat, &mut used, 4)) {
+                            for load in residency.plan((&heat, &used, 4)) {
                                 contents[load.slot as usize] = Some(load.expert);
                                 copies.push(load);
                             }
