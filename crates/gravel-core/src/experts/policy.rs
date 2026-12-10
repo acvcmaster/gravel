@@ -30,6 +30,14 @@ pub enum Policy {
     },
 }
 
+impl Policy {
+    /// The policy to start from, chosen by replaying one text of 1,024 tokens of prose, so it is provisional.
+    /// On its last 768 tokens, with 8-row windows, 3,400 slots and up to 32 copies per window, it left 6.3% of
+    /// evaluations to the host, against 32.0% for [`Policy::Lru`], and no policy tried did better with fewer
+    /// copies. See `examples/policy_replay.rs`.
+    pub const DEFAULT: Self = Self::Decayed { half_life: 256.0 };
+}
+
 /// A count per expert that halves over time. Instead of shrinking every count, later uses weigh more.
 #[derive(Clone, Debug)]
 struct Decay {

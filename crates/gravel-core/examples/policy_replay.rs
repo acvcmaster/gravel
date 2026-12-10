@@ -62,8 +62,11 @@ fn read_texts(path: &str) -> Vec<Vec<Token>> {
     texts
 }
 
+/// Tokens of a text that count as its start, when most experts are used for the first time.
+const START: usize = 256;
+
 /// What one replay measured.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Outcome {
     /// Expert evaluations, and those on the host.
     evaluations: [usize; 2],
@@ -86,8 +89,8 @@ struct Card {
     copies: usize,
 }
 
-/// Replays the texts one after the other, measuring each separately.
-fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<Outcome> {
+/// Replays the texts one after the other. Returns each text's start and, if it is longer, the rest.
+fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<[Outcome; 2]> {
     let spares = 2 * card.copies;
     let mut residency = Residency::new((card.slots, spares)).unwrap();
     let mut heat = Heat::new(policy);
@@ -105,8 +108,9 @@ fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<Outcome> 
     texts
         .iter()
         .map(|text| {
-            let mut outcome = Outcome::default();
-            for window in text.chunks(card.rows) {
+            let mut outcomes = [Outcome::default(); 2];
+            for (index, window) in text.chunks(card.rows).enumerate() {
+                let outcome = &mut outcomes[usize::from(index * card.rows >= START)];
                 residency.begin_window(&heat);
                 let uses: Vec<ExpertId> = window.iter().flatten().copied().collect();
                 let missed: Vec<ExpertId> = uses
@@ -133,7 +137,7 @@ fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<Outcome> 
                 outcome.copies += in_flight.len();
             }
 
-            outcome
+            outcomes
         })
         .collect()
 }
@@ -162,7 +166,8 @@ fn main() {
         ("mixed 16+1024 w0.1", mixed(1024.0, 0.1)),
     ];
     say!(
-        "per text: host share of evaluations %, distinct host experts per window, copies per window"
+        "per text, its first {START} tokens and then the rest: host share of evaluations %, distinct host \
+         experts per window, copies per window"
     );
     for (slots, rows, copies) in [3400, 6000].into_iter().flat_map(|slots| {
         [1, 8]
@@ -177,7 +182,12 @@ fn main() {
         };
         for (name, policy) in policies {
             let mut line = format!("{name:<20}");
-            for outcome in replay((&texts, policy, card)) {
+            let outcomes = replay((&texts, policy, card));
+            for outcome in outcomes
+                .into_iter()
+                .flatten()
+                .filter(|part| part.windows > 0)
+            {
                 let [all, host] = outcome.evaluations.map(|count| count as f64);
                 let windows = outcome.windows as f64;
                 write!(
