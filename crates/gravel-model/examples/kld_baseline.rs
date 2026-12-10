@@ -162,13 +162,16 @@ fn variation((name, seed): (&str, u64)) -> Variation {
         seed,
         ..Variation::default()
     };
-    let all = name == "all";
-    variation.tied_choices = all || name == "ties";
+    let all = ["all", "rounding"].contains(&name);
+    variation.tied_choices = name == "all" || name == "ties";
     variation.dot_order = all || name == "dots";
     variation.expert_order = all || name == "order";
     variation.partial_sums = all || name == "partials";
     assert!(
-        ["all", "ties", "dots", "order", "partials", "none"].contains(&name),
+        [
+            "all", "rounding", "ties", "dots", "order", "partials", "none"
+        ]
+        .contains(&name),
         "unknown variation {name}"
     );
     variation
@@ -353,7 +356,8 @@ fn compare((position, reference, varied): (usize, &[f32], &[f32])) -> serde_json
 ///
 /// `base TEXT TOKENS OUTPUT_DIR` runs the unchanged reference, and
 /// `vary TEXT TOKENS OUTPUT_DIR VARIATION SEED` compares a variation with it. `VARIATION` is `ties`,
-/// `dots`, `order`, `partials`, `all` or `none`. Finished results are skipped. A run that takes more
+/// `dots`, `order`, `partials`, `all` of them, `rounding` (all but `ties`, which kernels must not
+/// change) or `none`. Finished results are skipped. A run that takes more
 /// than `BASELINE_SECONDS` (2100) saves its state and ends with status 3, and the same command
 /// continues it. Needs 10 GB of RAM.
 fn main() {
