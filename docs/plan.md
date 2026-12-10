@@ -105,9 +105,21 @@ Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s
 - **Fixed counts:** adaptive swaps change which experts sit on each card, never how many.
 - **Validation:** totals over 100, or a share that doesn't fit its card after dense weights, KV and scratch, are refused at start with the numbers. Nothing is adjusted silently.
 - **Default when unset:** the main card fills first, then the peer, then RAM.
+- **Shares set where an expert runs, not where it is stored.** RAM holds a copy of every expert whatever the shares are (see below).
 - **Visibility:** the start line prints the percentage, count and GiB per tier, and `/metrics` exposes the same as gauges.
 - **Reduced testing need:** this flag replaces any test-only cap, because RAM spillover can be exercised directly.
 - **Benchmarks:** `gravel bench` can sweep allocations to find the best split for a given card order.
+
+## Expert storage
+
+Expert weights never change, so copies can't go out of date. Basalt uses the same design by default, and we adopt it in offload and peer mode:
+
+- **RAM holds every expert** (16.9 GiB), pinned and mapped for both cards (`PORTABLE | DEVICEMAP`). Startup checks the space and refuses with the numbers if it doesn't fit.
+- **VRAM holds copies.** Evicting an expert is free, and a swap is a single copy in over that card's own link. Without the RAM copy, moving an expert between cards would mean copying it out and back in, since the cards have no peer-to-peer access.
+- **The CPU can run any expert,** so a late or failed peer reply always has a fallback.
+- **Spare VRAM on the peer holds second copies of main-card experts.** In peer mode the two cards have room for about 1,800 to 2,000 more than the 10,240 experts (calculated, at small contexts). Basalt copies the main card's coldest, so growing KV doesn't push experts out to RAM. Copying hot experts, so either card can run them and balance the load, is worth comparing in M8.
+- **Mapped does not mean computed over PCIe.** Kernels read weights from VRAM. An expert read over PCIe takes at least about 250 µs on the 5060 Ti (1.77 MB at 7 GB/s), against 36 to 51 µs on the CPU.
+- **Open for M3: one layout or two.** The fast GPU kernels want tiled weights and the CPU kernels read the checkpoint's row layout. Two copies don't fit in 31 GB, so either the CPU kernels learn the tiled layout or each copy-in is rearranged on the GPU. Measure both.
 
 ## Architecture
 
