@@ -312,6 +312,7 @@ dependencies = [
  "gravel-server",
  "httparse",
  "ratatui",
+ "rustix",
  "serde_json",
  "signal-hook",
  "thiserror",

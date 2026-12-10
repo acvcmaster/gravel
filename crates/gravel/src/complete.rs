@@ -14,6 +14,7 @@ use crate::cli::CompleteArgs;
 use crate::failure::Failure;
 use crate::image;
 use crate::interrupt::{self, Reaction};
+use crate::reader::Reader;
 use crate::request;
 use crate::sanitize::Sanitizer;
 use crate::source::{Selection, Source};
@@ -34,9 +35,14 @@ pub fn run(args: &CompleteArgs) -> anyhow::Result<()> {
         last: || {},
     };
     interrupt::watch(&[SIGINT], reaction).context("cannot handle Ctrl+C")?;
-    let source = selection.open()?;
     let stdout = io::stdout();
     let on_terminal = stdout.is_terminal();
+    let reader = if on_terminal {
+        Reader::default()
+    } else {
+        Reader::watch(cancel.clone()).context("cannot watch stdout")?
+    };
+    let source = selection.open()?;
     let mut answer = Output::new(Box::new(stdout), on_terminal && !args.json);
     let mut reasoning = args
         .show_reasoning
@@ -45,7 +51,10 @@ pub fn run(args: &CompleteArgs) -> anyhow::Result<()> {
     let json = args.json;
     let content = [images, vec![ContentPart::Text(prompt)]].concat();
     let events = start(&source, (args, content, &cancel));
-    let events = events.map_err(|error| Failure::from_backend(&error, source.link.is_lost()))?;
+    let events = match events {
+        Err(_) if reader.is_gone() => return Ok(()),
+        result => result.map_err(|error| Failure::from_backend(&error, source.link.is_lost()))?,
+    };
     let collected = Collector {
         answer: (!json).then_some(&mut answer),
         reasoning: reasoning.as_mut(),
@@ -55,7 +64,7 @@ pub fn run(args: &CompleteArgs) -> anyhow::Result<()> {
     .collect(events);
     let (reply, finish) = match collected {
         Ok(collected) => collected,
-        Err(error) if is_closed_pipe(&error) => {
+        Err(error) if reader.is_gone() || is_closed_pipe(&error) => {
             cancel.cancel();
             return Ok(());
         }

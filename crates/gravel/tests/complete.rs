@@ -6,7 +6,6 @@
 )]
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -416,10 +415,10 @@ mod exit_code {
 
     #[test]
     fn is_3_without_a_connection() {
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", free.local_addr().unwrap());
-        drop(free);
-        let (code, message) = failure(gravel(&["complete", "--url", &url, "hi"]));
+        // Port 1 is outside the range the other tests' servers get. A port that was free a moment ago
+        // is not: one of those servers can take it first.
+        let url = "http://127.0.0.1:1";
+        let (code, message) = failure(gravel(&["complete", "--url", url, "hi"]));
         assert_eq!(code, 3);
         assert!(message.contains("cannot connect"), "{message}");
     }
@@ -509,6 +508,24 @@ mod exit_code {
         let mut messages = String::new();
         child.stderr.unwrap().read_to_string(&mut messages).unwrap();
         assert_eq!(messages, "");
+        wait_for_cancellation(&fixture.mock);
+    }
+
+    #[test]
+    fn is_0_when_the_reader_leaves_and_nothing_more_is_written() {
+        let fixture = Fixture::start(None);
+        fixture
+            .mock
+            .push_script(vec![MockStep::Emit(text("first\n")), MockStep::WaitCancel]);
+        let mut child = fixture
+            .complete(&["hi"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        pipe.read_exact(&mut [0; 6]).unwrap();
+        drop(pipe);
+        assert_eq!(wait(&mut child), 0);
         wait_for_cancellation(&fixture.mock);
     }
 }

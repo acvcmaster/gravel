@@ -10,6 +10,7 @@ mod failure;
 mod image;
 mod interrupt;
 mod log;
+mod reader;
 mod remote;
 mod request;
 mod sanitize;
