@@ -3,3 +3,4 @@
 /tools/golden/.venv/
 *.gravel
 /tools/tokenizer-golden/.venv/
+/.worktrees/
