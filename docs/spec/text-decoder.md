@@ -197,7 +197,7 @@ computation.
 
 **Added:** router logits are rounded to BF16 before the softmax, so equal probabilities across the top-k cut really occur, and
 `torch.topk` leaves them undefined as above. On the tiny BF16 model (6 experts) 1 or 2 of 352 decisions tied in 2 of 3 seeds
-tried. On the real NVFP4 model **813 of 2,400 decisions (34%) tied** across 60 tokens, so this is the normal case and not an
+tried. On the real NVFP4 model **828 of 2,400 decisions (35%) tied** across 60 tokens, so this is the normal case and not an
 edge case. The result is visibly different on the tiny model; on the real model its effect is unmeasured. The lowest expert
 index wins here. HF adds the selected experts in **ascending
 expert index**, rounding after each addition, and this order is part of the BF16 result.
@@ -239,8 +239,34 @@ The PLE floor is `clamp_min(1e-6)` in BF16, and `sign(0)=0`. GDN conv history ho
 
 The first token of a sequence goes through `torch_chunk_gated_delta_rule` in HF even when feeding one token at a time, because
 no recurrent state exists yet. **Corrected:** chunked and single-step forms agree to 2.2e-6 of 1.9 in fp32 (measured, 44
-tokens, no longer only inferred). In BF16 they were bitwise equal on the tie-free tiny fixture, but differed by up to 3.7% of the
-largest logit on seeds with a router tie; the cause there is suspected to be the tie, and was not isolated.
+tokens, no longer only inferred). In BF16 they were bitwise equal on the committed tiny fixture, but differed by up to 3.7% of the
+largest logit on other seeds. The cause of that was not isolated.
+
+### Where HF and the reference may differ (added)
+
+HF rounds twice: an fp32 intermediate, then BF16. If the exact value is within a few fp32 ulps of a BF16 midpoint, the fp32
+error decides the side, and the BF16 result moves by one ulp. fp32 sums also depend on term order, so this is an artifact of
+the CPU kernel and not defined by the model. Traced cases, each the first differing operation at its site:
+
+| Operation | Seen in | Reference |
+|---|---|---|
+| Router weight `p / sum(p)` | 5 sites | exact, rounded once |
+| GDN read `o`, after fp32 drift of a few ulps in `S` | 4 sites | `f64` sums, fp32 state, then BF16 |
+| `lm_head` dot product with cancellation | 1 logit, exact value 24 fp32 ulps from the midpoint | `f64` sum |
+
+Case study: `tiny-bf16`, step 9, layer 7, router weight of expert 3. The exact value is 0.497070346, 1.1 fp32 ulps above the
+midpoint 0.4970703125, so `0x3eff0000` is right. HF got it. The reference used to round its probabilities to fp32 first, landed
+on the midpoint `0x3efe8000` and rounded to even, `0x3efe0000`. This was a reference bug, now fixed by rounding the exact
+softmax once. `tools/golden/midpoint_reproducer.py` reproduces both outcomes from the six logits.
+
+The fix makes the reference more accurate, **not closer to HF in general**. Of 10 other tie-free seeds, 4 match HF bit for bit in
+all logits and layer outputs with it, and 5 did before it. One flip propagates through recurrent state, to up to 0.032 on
+logits of about 2. So bitwise equality with HF is a property of the committed fixture, useful as a regression check.
+
+**Recommendation:** do not mirror torch's summation order, here or in kernels. Compare kernels with the reference per operation
+on identical inputs, allowing one BF16 ulp next to a midpoint, and compare whole runs by top-1 and KLD. On the real model,
+changing only this rounding moved top-100 logits by up to 1.69 and changed 1 of 60 top-1 choices, so end-to-end logits are
+not a bitwise target. The amplification path was not traced.
 
 ## Per-sequence state
 

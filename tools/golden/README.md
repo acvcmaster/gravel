@@ -54,5 +54,11 @@ run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safe
 ## How BF16 behaves on CPU
 
 Measured on this machine with torch 2.15.0: `linear`, `matmul`, `conv1d`, `sum`, `mean`, `sigmoid`, `silu`, `*`, `+`,
-`/`, and `cos` on BF16 tensors all equal the fp32 operation followed by one round to BF16. Nothing accumulates in BF16,
-so the reference does the same.
+`/`, and `cos` on BF16 tensors equalled the fp32 operation followed by one round to BF16 on random inputs. Nothing
+accumulates in BF16. Next to a BF16 midpoint the fp32 error decides the result, so the reference, which sums in `f64`, can
+differ by one ulp there; see "Where HF and the reference may differ" in `docs/spec/text-decoder.md`.
+
+## Finding a difference
+
+`trace_step.py FIXTURE STEP LAYER OUT.json` dumps Hugging Face's intermediates for one layer, the mixer and the head as bit
+patterns. `midpoint_reproducer.py` shows the router-weight case from six logits.
