@@ -3,9 +3,13 @@
 //! A slot is never overwritten while a window that may read it is running. Three facts give that:
 //!
 //! - A few slots are spare, so an expert is copied into a slot that the table does not name.
-//! - The table changes only at a [`Residency::begin_window`] boundary. Publishing an expert and evicting
-//!   its victim happen in the same change.
+//! - The table changes only at a boundary between windows. Publishing an expert and evicting its victim happen
+//!   in the same change.
 //! - The victim's slot is reused only once every window launched before that change has finished.
+//!
+//! [`Residency::begin_window`] and [`Residency::end_window`] do this for one thread. When another thread
+//! prepares the table, it calls [`Residency::propose`] first and [`Residency::adopt`] once the window thread
+//! has put the table in force.
 
 use super::ExpertId;
 use super::policy::Heat;
@@ -66,6 +70,8 @@ pub struct Residency {
     landed: Vec<Load>,
     /// The free slots, the next one to use last.
     free: Vec<u32>,
+    /// Slots that left the proposed table, which is not in force yet.
+    leaving: Vec<u32>,
     /// The retiring slots with their count of launches, oldest first.
     retiring: VecDeque<(u64, u32)>,
     /// Experts being copied in or landed and not yet published.
@@ -95,6 +101,7 @@ impl Residency {
             finished: 0,
             landed: Vec::new(),
             free: (0..count).rev().collect(),
+            leaving: Vec::new(),
             retiring: VecDeque::new(),
             on_the_way: 0,
             seen: vec![false; EXPERTS_TOTAL],
@@ -155,11 +162,28 @@ impl Residency {
     /// card is full. Returns how many entries of the table changed, which must then be uploaded on the
     /// window's stream before the window.
     pub fn begin_window(&mut self, heat: &Heat) -> usize {
+        let changed = self.propose(heat);
+        self.adopt(self.launched);
+        self.launched += 1;
+        changed
+    }
+
+    /// Records that the oldest running window finished, and frees the slots that only it and earlier
+    /// windows could still read.
+    pub fn end_window(&mut self) {
+        debug_assert!(self.finished < self.launched);
+        self.finish_window();
+    }
+
+    /// Changes the table as [`Self::begin_window`] does, but keeps every slot that left it closed until
+    /// [`Self::adopt`]. Make no second proposal before that. Returns how many entries changed.
+    pub fn propose(&mut self, heat: &Heat) -> usize {
+        debug_assert!(self.leaving.is_empty(), "the last proposal is not in force");
         let mut changed = 0;
         let evictions = (self.resident + self.landed.len()).saturating_sub(self.capacity);
         for (slot, expert) in self.coldest((heat, evictions)) {
             self.slots[slot as usize] = Slot::Retiring;
-            self.retiring.push_back((self.launched, slot));
+            self.leaving.push(slot);
             self.table[expert.index()] = NOT_RESIDENT;
             self.resident -= 1;
             changed += 1;
@@ -174,15 +198,27 @@ impl Residency {
             changed += 1;
         }
 
-        self.launched += 1;
         changed
     }
 
-    /// Records that the oldest running window finished, and frees the slots that only it and earlier
-    /// windows could still read.
-    pub fn end_window(&mut self) {
-        debug_assert!(self.finished < self.launched);
+    /// Records that the proposed table is in force for every window after the first `launched`. The slots
+    /// that left it become free once those have finished.
+    pub fn adopt(&mut self, launched: u64) {
+        for slot in self.leaving.drain(..) {
+            self.retiring.push_back((launched, slot));
+        }
+
+        self.release();
+    }
+
+    /// As [`Self::end_window`], for a thread that does not count launches.
+    pub fn finish_window(&mut self) {
         self.finished += 1;
+        self.release();
+    }
+
+    /// Frees the retiring slots that no running window can read.
+    fn release(&mut self) {
         while let Some((launched, slot)) = self.retiring.front().copied() {
             if launched > self.finished {
                 return;
@@ -373,6 +409,91 @@ mod tests {
     mod property {
         use super::{ExpertId, Heat, Load, NOT_RESIDENT, Policy, Residency};
         use std::collections::VecDeque;
+
+        /// As below, with the planner on another thread: it learns of finished windows and of an adopted
+        /// table late, by any number of steps, while the window thread goes on.
+        #[test]
+        fn a_planner_that_learns_late_never_overwrites_a_readable_slot() {
+            let mut state = 0x5851_f42d_4c95_7f2du64;
+            let mut next = |limit: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                usize::try_from(state % limit as u64).unwrap()
+            };
+            let mut residency = Residency::new((40, 6)).unwrap();
+            let mut heat = Heat::new(Policy::Decayed { half_life: 20.0 });
+            let mut contents: Vec<Option<ExpertId>> = vec![None; 40];
+            // The window thread.
+            let mut published = residency.table().to_vec();
+            let mut windows: VecDeque<Vec<u32>> = VecDeque::new();
+            let mut launched = 0;
+            // What is on its way between the threads.
+            let mut proposal: Option<Vec<u32>> = None;
+            let mut adopted: Option<u64> = None;
+            let mut finished = 0;
+            // The planner.
+            let mut copies: Vec<Load> = Vec::new();
+            let mut is_proposed = false;
+            let mut adoptions = 0;
+            for _ in 0..40_000 {
+                match next(7) {
+                    0 if windows.len() < 3 => {
+                        if let Some(table) = proposal.take() {
+                            published = table;
+                            adopted = Some(launched);
+                            adoptions += 1;
+                        }
+
+                        launched += 1;
+                        windows.push_back(published.clone());
+                    }
+                    1 if windows.pop_front().is_some() => finished += 1,
+                    2 => {
+                        if let Some(launched) = adopted.take() {
+                            residency.adopt(launched);
+                            is_proposed = false;
+                        }
+                    }
+                    3 if finished > 0 => {
+                        finished -= 1;
+                        residency.finish_window();
+                        heat.advance(1);
+                        let used: Vec<ExpertId> = (0..8)
+                            .filter_map(|_| ExpertId::new((next(2), next(40))))
+                            .collect();
+                        for id in &used {
+                            heat.touch(*id);
+                        }
+
+                        for load in residency.plan((&heat, &used, 4)) {
+                            contents[load.slot as usize] = Some(load.expert);
+                            copies.push(load);
+                        }
+                    }
+                    4 if !copies.is_empty() => {
+                        let at = next(copies.len());
+                        residency.finish_load(copies.swap_remove(at));
+                    }
+                    5 if !is_proposed && residency.propose(&heat) > 0 => {
+                        proposal = Some(residency.table().to_vec());
+                        is_proposed = true;
+                    }
+                    _ => {}
+                }
+
+                for table in windows.iter().chain([&published]) {
+                    for expert in ExpertId::all().take(512) {
+                        let slot = table[expert.index()];
+                        if slot != NOT_RESIDENT {
+                            assert_eq!(contents[slot as usize], Some(expert));
+                        }
+                    }
+                }
+            }
+
+            assert!(adoptions > 1000, "the run hardly swapped: {adoptions}");
+        }
 
         /// Simulates the card: windows read the slots their table names for as long as they run, and
         /// copies overwrite slots at once. No window may ever see a slot change or a wrong expert.
