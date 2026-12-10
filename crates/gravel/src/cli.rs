@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use gravel_server::{ReasoningEffort, Sampling};
 
 /// Gravel: inference for Qwen4-35B-A3B on NVIDIA Blackwell.
 #[derive(Debug, Parser)]
@@ -16,11 +17,144 @@ pub struct Cli {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Request one completion and print it, without a UI.
+    ///
+    /// Only the answer goes to stdout, as the model produces it. Everything else goes to stderr.
+    /// When stdout is a terminal, control and escape sequences are removed from the answer; a pipe
+    /// or file gets the text unchanged, with no newline added.
+    ///
+    /// Examples:
+    ///   gravel complete --url http://127.0.0.1:8080 'Why is the sky blue?'
+    ///   git diff | gravel complete --system 'Write a commit title.'
+    ///   gravel complete --json --effort low --image cat.png 'What is this?'
+    ///
+    /// Exit codes:
+    ///   0    success, also when the reader of stdout closed the pipe early
+    ///   1    a local failure, such as an unreadable file or a full disk
+    ///   2    wrong usage, including options that cannot be carried and a missing --url
+    ///   3    the server could not be reached, or the connection was lost
+    ///   4    the server refused the request, for example a wrong API key or a prompt too long
+    ///   5    the server failed, was overloaded, or ended the answer without a finish reason
+    ///   130  interrupted with Ctrl+C
+    #[command(verbatim_doc_comment)]
+    #[allow(
+        clippy::doc_markdown,
+        reason = "this is help text, where link markup would show"
+    )]
+    Complete(Box<CompleteArgs>),
+
     /// Build a .gravel pack from the two checkpoints, or check them.
     ///
     /// Without --check this writes the pack, with progress on stderr. An interrupted conversion
     /// leaves OUTPUT.partial behind, which the next one overwrites.
     Convert(ConvertArgs),
+}
+
+/// Where the model is.
+#[derive(Debug, Args)]
+pub struct ServerArgs {
+    /// The running server to use, such as `http://127.0.0.1:8080`.
+    ///
+    /// Only plain HTTP. If the server needs an API key, set `GRAVEL_API_KEY`: there is no option for
+    /// it, so that it cannot end up in the shell history.
+    #[arg(long, env = "GRAVEL_URL", hide_env_values = true, value_name = "URL")]
+    pub url: Option<String>,
+}
+
+/// How to generate. What is not set is the server's default.
+#[derive(Clone, Debug, Args)]
+pub struct GenerationArgs {
+    /// The system prompt.
+    #[arg(long, value_name = "TEXT")]
+    pub system: Option<String>,
+
+    /// The most tokens to generate, reasoning included.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_tokens: Option<u32>,
+
+    /// The sampling temperature, from 0 to 2.
+    #[arg(long, value_name = "T", value_parser = parse_temperature)]
+    pub temperature: Option<f64>,
+
+    /// The nucleus sampling probability, from 0 to 1.
+    #[arg(long, value_name = "P", value_parser = parse_probability)]
+    pub top_p: Option<f64>,
+
+    /// How many of the most likely tokens to sample from.
+    #[arg(long, value_name = "K")]
+    pub top_k: Option<u32>,
+
+    /// The random seed.
+    #[arg(long, value_name = "N")]
+    pub seed: Option<u64>,
+
+    /// Text that ends the answer and is left out of it. Can be repeated.
+    #[arg(long, value_name = "TEXT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub stop: Vec<String>,
+
+    /// How much the model reasons before it answers.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<Effort>,
+}
+
+impl GenerationArgs {
+    /// The sampling parameters.
+    pub fn sampling(&self) -> Sampling {
+        Sampling {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            seed: self.seed,
+        }
+    }
+}
+
+/// The arguments of `gravel complete`.
+#[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent command line switch"
+)]
+pub struct CompleteArgs {
+    /// The prompt. `-`, or no prompt with a pipe on stdin, reads it from stdin, exactly as it is.
+    #[arg(value_name = "PROMPT")]
+    pub prompt: Option<String>,
+
+    /// Where the model is.
+    #[command(flatten)]
+    pub server: ServerArgs,
+
+    /// How to generate.
+    #[command(flatten)]
+    pub generation: GenerationArgs,
+
+    /// An image to send ahead of the prompt: a PNG, JPEG, GIF or WebP file, or an http(s) URL for
+    /// the server to fetch. Can be repeated.
+    #[arg(long = "image", value_name = "FILE|URL")]
+    pub images: Vec<String>,
+
+    /// Send the prompt to the model as it is, without the chat format.
+    ///
+    /// Raw completions carry no system prompt, effort, images or reasoning, so those options are
+    /// refused.
+    #[arg(long, conflicts_with_all = ["system", "effort", "images", "show_reasoning"])]
+    pub raw: bool,
+
+    /// Ask for the whole answer at once instead of a stream.
+    #[arg(long)]
+    pub no_stream: bool,
+
+    /// Print one JSON object at the end instead of text.
+    ///
+    /// Its members are `model`, `text`, `reasoning`, `finish_reason` (`stop`, `length` or
+    /// `tool_calls`) and `usage`, which is null if the server reported none. Nothing is printed on
+    /// stdout if the request fails.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Print the model's reasoning on stderr.
+    #[arg(long)]
+    pub show_reasoning: bool,
 }
 
 /// The arguments of `gravel convert`.
@@ -52,6 +186,64 @@ pub struct ConvertArgs {
     pub full: bool,
 }
 
+/// The reasoning levels of the API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Effort {
+    /// No reasoning.
+    None,
+    /// Short reasoning.
+    Low,
+    /// The model has no such level: the engine uses high.
+    Medium,
+    /// Long reasoning, the engine's default.
+    High,
+    /// The longest reasoning.
+    Xhigh,
+}
+
+impl Effort {
+    /// The name on the command line, which is also the one in the API.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+impl From<Effort> for ReasoningEffort {
+    fn from(effort: Effort) -> Self {
+        match effort {
+            Effort::None => Self::Off,
+            Effort::Low => Self::Low,
+            Effort::Medium => Self::Medium,
+            Effort::High => Self::High,
+            Effort::Xhigh => Self::XHigh,
+        }
+    }
+}
+
+/// Parses a number within an inclusive range, the same one the server enforces.
+fn parse_range(text: &str, (low, high): (f64, f64)) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|number| (low..=high).contains(number))
+        .ok_or_else(|| format!("must be a number from {low} to {high}"))
+}
+
+/// Parses a temperature.
+fn parse_temperature(text: &str) -> Result<f64, String> {
+    parse_range(text, (0.0, 2.0))
+}
+
+/// Parses a probability.
+fn parse_probability(text: &str) -> Result<f64, String> {
+    parse_range(text, (0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,12 +255,113 @@ mod tests {
         Cli::try_parse_from(line).unwrap_err().kind()
     }
 
+    /// Parses a `complete` command line.
+    fn complete(line: &[&str]) -> CompleteArgs {
+        let line = ["gravel", "complete"].iter().chain(line);
+        let Command::Complete(args) = Cli::try_parse_from(line).unwrap().command else {
+            panic!("parsed as another command");
+        };
+        *args
+    }
+
     mod parse {
         use super::*;
 
         #[test]
         fn accepts_a_consistent_definition() {
             Cli::command().debug_assert();
+        }
+
+        #[test]
+        fn reads_every_generation_option() {
+            let args = complete(&[
+                "--url",
+                "http://x",
+                "--system",
+                "s",
+                "--max-tokens",
+                "7",
+                "--temperature",
+                "0.5",
+                "--top-p",
+                "0.9",
+                "--top-k",
+                "40",
+                "--seed",
+                "18446744073709551615",
+                "--stop",
+                "a",
+                "--stop",
+                "b",
+                "--effort",
+                "xhigh",
+                "--image",
+                "i.png",
+                "--image",
+                "http://i/j",
+                "--no-stream",
+                "--json",
+                "--show-reasoning",
+                "hello",
+            ]);
+            assert_eq!(args.prompt.as_deref(), Some("hello"));
+            assert_eq!(args.server.url.as_deref(), Some("http://x"));
+            assert_eq!(args.generation.system.as_deref(), Some("s"));
+            assert_eq!(args.generation.max_tokens, Some(7));
+            assert_eq!(args.generation.stop, ["a", "b"]);
+            assert_eq!(args.generation.effort, Some(Effort::Xhigh));
+            assert_eq!(args.images, ["i.png", "http://i/j"]);
+            assert!(args.no_stream && args.json && args.show_reasoning && !args.raw);
+            let sampling = Sampling {
+                temperature: Some(0.5),
+                top_p: Some(0.9),
+                top_k: Some(40),
+                seed: Some(u64::MAX),
+            };
+            assert_eq!(args.generation.sampling(), sampling);
+        }
+
+        #[test]
+        fn accepts_a_dash_as_the_prompt() {
+            assert_eq!(complete(&["-"]).prompt.as_deref(), Some("-"));
+        }
+
+        #[test]
+        fn refuses_values_the_server_would_refuse() {
+            for bad in [
+                ["--temperature", "2.1"],
+                ["--temperature", "NaN"],
+                ["--top-p", "1.5"],
+                ["--max-tokens", "0"],
+                ["--top-k", "x"],
+                ["--stop", ""],
+                ["--effort", "extreme"],
+            ] {
+                let kind = refusal(&["gravel", "complete", bad[0], bad[1], "p"]);
+                assert!(
+                    matches!(kind, ErrorKind::ValueValidation | ErrorKind::InvalidValue),
+                    "{bad:?}: {kind:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_what_a_raw_completion_cannot_carry() {
+            for extra in [
+                &["--system", "s"][..],
+                &["--effort", "low"],
+                &["--image", "i.png"],
+                &["--show-reasoning"],
+            ] {
+                let line = [&["gravel", "complete", "--raw", "p"], extra].concat();
+                assert_eq!(refusal(&line), ErrorKind::ArgumentConflict, "{extra:?}");
+            }
+        }
+
+        #[test]
+        fn has_no_option_for_the_api_key() {
+            let line = ["gravel", "complete", "--api-key", "k", "p"];
+            assert_eq!(refusal(&line), ErrorKind::UnknownArgument);
         }
 
         #[test]
@@ -88,6 +381,17 @@ mod tests {
             );
             assert!(Cli::try_parse_from(with(&["--output", "o"])).is_ok());
             assert!(Cli::try_parse_from(with(&["--check", "--full"])).is_ok());
+        }
+    }
+
+    mod effort_name {
+        use super::*;
+
+        #[test]
+        fn is_what_the_command_line_accepts() {
+            for effort in Effort::value_variants() {
+                assert_eq!(Effort::from_str(effort.name(), false), Ok(*effort));
+            }
         }
     }
 }

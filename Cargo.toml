@@ -19,11 +19,12 @@ gravel-core = { path = "crates/gravel-core" }
 gravel-metrics = { path = "crates/gravel-metrics" }
 gravel-server = { path = "crates/gravel-server" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 httparse = "1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+signal-hook = "0.3"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
