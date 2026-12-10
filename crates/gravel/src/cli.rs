@@ -5,9 +5,18 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gravel_server::{ReasoningEffort, Sampling};
 
+/// A block of gravel, drawn above the top-level help. Dense characters are the lit face, which
+/// suits a dark terminal.
+const GRAVEL_BLOCK: &str = include_str!("gravel_block.txt");
+
 /// Gravel: inference for Qwen4-35B-A3B on NVIDIA Blackwell.
 #[derive(Debug, Parser)]
-#[command(name = "gravel", version, arg_required_else_help = true)]
+#[command(
+    name = "gravel",
+    version,
+    arg_required_else_help = true,
+    before_help = GRAVEL_BLOCK
+)]
 pub struct Cli {
     /// What to do.
     #[command(subcommand)]
@@ -280,6 +289,31 @@ mod tests {
             panic!("parsed as another command");
         };
         *args
+    }
+
+    mod gravel_block {
+        use super::*;
+
+        #[test]
+        fn shows_only_above_the_top_level_help() {
+            let first = GRAVEL_BLOCK.lines().next().unwrap();
+            let help = Cli::command().render_long_help().to_string();
+            assert!(help.starts_with(first), "{help}");
+            let mut command = Cli::command();
+            for name in ["chat", "complete", "convert"] {
+                let sub = command.find_subcommand_mut(name).unwrap();
+                assert!(
+                    !sub.render_long_help().to_string().contains(first),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn is_plain_ascii_that_fits_a_narrow_terminal() {
+            assert!(GRAVEL_BLOCK.is_ascii());
+            assert!(GRAVEL_BLOCK.lines().all(|line| line.len() <= 40));
+        }
     }
 
     mod parse {
