@@ -3,7 +3,8 @@
 //! [`PartialExecutor::run`] takes every expert of a layer at once and works in three passes over the
 //! pool: gate and up tiles of all experts, then the hidden vectors, then down tiles. The down pass is
 //! split by output rows and each item adds all experts into its own columns of the partial sum, so no
-//! reduction follows. Experts are added in the order given, so a sum does not depend on the threads.
+//! reduction follows. Hidden values are rounded to BF16 where the cards and the reference round them, so
+//! that a row's output does not depend on the tier that holds its experts. Experts are added in the order given, so a sum does not depend on the threads.
 
 use crate::avx2;
 use crate::expert::{ExpertError, Hidden, KernelVariant, TokenInputs, check_len};
@@ -208,8 +209,9 @@ impl PartialExecutor {
         })
     }
 
-    /// As [`Self::new`], with AVX-VNNI if this CPU has it. Both give the same bits. On an i9-12900KS
-    /// VNNI takes 11 to 26% less time on one thread and the same where RAM bandwidth is the limit.
+    /// As [`Self::new`], with AVX-VNNI if this CPU has it. Both give the same bits. VNNI needs fewer
+    /// instructions per step and was faster in most single-thread runs on an i9-12900KS. With eight
+    /// P-cores and few rows, RAM bandwidth decides and they are equal.
     ///
     /// # Errors
     /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C.
@@ -387,7 +389,7 @@ impl PartialExecutor {
                 let mut values = [0.0f32; EXPERT_INTERMEDIATE];
                 // SAFETY: `new` checked for AVX2 and FMA.
                 unsafe {
-                    avx2::hidden(Hidden {
+                    tiled::hidden_bf16(Hidden {
                         gate: &gate,
                         up: &up,
                         out: &mut values,

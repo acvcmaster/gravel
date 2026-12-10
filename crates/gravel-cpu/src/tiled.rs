@@ -5,20 +5,30 @@
 //! nibbles are expanded to bytes, each 32-bit lane holds four consecutive columns of one row. That is
 //! what `vpdpbusd` and `vpmaddubsw` multiply, so weights stay bytes and are never widened.
 //!
-//! An activation is quantized to 16 bits, offset by 32768 and split into a high and a low byte, both
-//! unsigned. The offset's share is subtracted per step in integers, which makes each step's sum exact.
-//! A step then costs one conversion and one multiply-add per four rows. **A row's result has the same
-//! bits whether it runs alone or with others,** because the operations and their order do not depend
-//! on the batch. A test checks this.
+//! An activation becomes a 24-bit fixed-point number with a power-of-two scale for its vector, offset by
+//! 2^23 and split into three unsigned bytes. The inputs and the hidden values are BF16, whose 8
+//! significant bits fit exactly down to 2^-16 of the vector's peak, so a sum has no quantization error
+//! worth naming. That matters because hidden values are rounded to BF16: with 16 bits, errors near 1e-4
+//! pushed some of them over a rounding midpoint, and the host's output then differed from a card's.
 //!
-//! The largest integer: a lane adds 8 products per step, at most `8 * 12 * 65535`, far below an `i32`.
+//! The offset's share is subtracted per step in integers, which makes each step's sum exact. A step then
+//! costs one conversion and one multiply-add per four rows. **A row's result has the same bits whether it
+//! runs alone or with others,** because the operations and their order do not depend on the batch. A
+//! test checks this.
+//!
+//! The largest integer: a lane adds 8 products per step, at most `8 * 12 * 2^24`, below `2^31`.
 
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "the only integer converted to `f32` is a power of two"
+)]
 #![allow(
     clippy::wildcard_imports,
     reason = "this module uses dozens of intrinsics"
 )]
 
-use crate::avx2::{load_floats, peak, store_floats};
+use crate::avx2::{exp_lanes, load_floats, peak, store_floats};
+use crate::expert::Hidden;
 use crate::format::E2M1_DOUBLED;
 use std::arch::x86_64::*;
 use std::iter::zip;
@@ -39,22 +49,24 @@ const TOKENS_PER_PASS: usize = 8;
 /// One tile's results for one token.
 pub type TileOut = [f32; TILE_ROWS];
 
-/// The 16 activations of one step, offset by 32768 and split into bytes. Each half covers 8 columns
-/// as `[k0..4, k0..4, k4..8, k4..8]`, to meet two rows at once.
+/// The bytes of a fixed-point activation.
+const PLANES: usize = 3;
+/// Added to an activation to make it unsigned.
+const OFFSET: i32 = 1 << 23;
+
+/// The 16 activations of one step, offset and split into byte planes, the lowest first. Each half of a
+/// plane covers 8 columns as `[k0..4, k0..4, k4..8, k4..8]`, to meet two rows at once.
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
+#[repr(C, align(32))]
 pub struct StepInput {
-    /// The low bytes.
-    low: [[u8; 16]; 2],
-    /// The high bytes.
-    high: [[u8; 16]; 2],
+    /// The planes.
+    planes: [[[u8; 16]; 2]; PLANES],
 }
 
 impl StepInput {
     /// An input of zeros.
     pub const ZERO: Self = Self {
-        low: [[0; 16]; 2],
-        high: [[128; 16]; 2],
+        planes: [[[0; 16]; 2], [[0; 16]; 2], [[128; 16]; 2]],
     };
 }
 
@@ -88,6 +100,18 @@ pub struct TileJob<'a> {
 fn broadcast(bytes: &[u8; 16]) -> __m256i {
     // SAFETY: the array holds the sixteen bytes read.
     _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
+}
+
+/// Loads a step's planes, each as its two halves.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn load_planes(input: &StepInput) -> [(__m256i, __m256i); PLANES] {
+    let [low, middle, high] = &input.planes;
+    [
+        (broadcast(&low[0]), broadcast(&low[1])),
+        (broadcast(&middle[0]), broadcast(&middle[1])),
+        (broadcast(&high[0]), broadcast(&high[1])),
+    ]
 }
 
 /// Decodes unsigned E4M3 scales to `f32`. `0x7f`, which validated weights never hold, decodes as 480.
@@ -190,13 +214,14 @@ macro_rules! tile_kernels {
             let ones = _mm256_set1_epi8(-128);
             for (step, input) in zip(steps, inputs) {
                 let scales = quad_scales(step);
-                let low = (broadcast(&input.low[0]), broadcast(&input.low[1]));
-                let high = (broadcast(&input.high[0]), broadcast(&input.high[1]));
+                let [low, middle, high] = load_planes(input);
                 let codes = step[..STEP_CODE_BYTES].as_chunks::<32>().0;
                 for (quad, sum) in sums.iter_mut().enumerate() {
                     let weights = decode_quad(&codes[quad]);
-                    let offset = _mm256_slli_epi32::<8>($dot((ones, ones), weights));
+                    let offset = _mm256_slli_epi32::<16>($dot((ones, ones), weights));
                     let upper = _mm256_slli_epi32::<8>($dot(high, weights));
+                    let upper = _mm256_add_epi32(upper, $dot(middle, weights));
+                    let upper = _mm256_slli_epi32::<8>(upper);
                     let total = _mm256_add_epi32(upper, $dot(low, weights));
                     let total = _mm256_cvtepi32_ps(_mm256_sub_epi32(total, offset));
                     *sum = _mm256_fmadd_ps(total, scales[quad], *sum);
@@ -216,7 +241,7 @@ macro_rules! tile_kernels {
                 let codes = step[..STEP_CODE_BYTES].as_chunks::<32>().0;
                 for ((codes, scale), quad) in zip(zip(codes, scales), quads) {
                     let weights = decode_quad(codes);
-                    let offset = _mm256_slli_epi32::<8>($dot((ones, ones), weights));
+                    let offset = _mm256_slli_epi32::<16>($dot((ones, ones), weights));
                     store_floats((scale, &mut quad.scale));
                     // SAFETY: the field is 32 bytes at offset 0 of a type aligned to 32.
                     unsafe { _mm256_store_si256(quad.weights[0].as_mut_ptr().cast(), weights.0) };
@@ -237,8 +262,7 @@ macro_rules! tile_kernels {
         ) {
             let mut local = *sums;
             for (quads, input) in zip(decoded, inputs) {
-                let low = (broadcast(&input.low[0]), broadcast(&input.low[1]));
-                let high = (broadcast(&input.high[0]), broadcast(&input.high[1]));
+                let [low, middle, high] = load_planes(input);
                 for (quad, sum) in zip(quads, local.iter_mut()) {
                     // SAFETY: the field is 32 bytes at offset 0 of a type aligned to 32.
                     let first = unsafe { _mm256_load_si256(quad.weights[0].as_ptr().cast()) };
@@ -247,6 +271,8 @@ macro_rules! tile_kernels {
                     // SAFETY: the field is 32 bytes at offset 64 of a type aligned to 32.
                     let offset = unsafe { _mm256_load_si256(quad.offset.as_ptr().cast()) };
                     let upper = _mm256_slli_epi32::<8>($dot(high, (first, second)));
+                    let upper = _mm256_add_epi32(upper, $dot(middle, (first, second)));
+                    let upper = _mm256_slli_epi32::<8>(upper);
                     let total = _mm256_add_epi32(upper, $dot(low, (first, second)));
                     let total = _mm256_cvtepi32_ps(_mm256_sub_epi32(total, offset));
                     *sum = _mm256_fmadd_ps(total, load_floats(&quad.scale), *sum);
@@ -318,39 +344,76 @@ tile_kernels!(
     "avx2,fma,f16c,avxvnni"
 );
 
-/// Quantizes a vector to 16 bits with its peak at 32767. Returns the factor to multiply a sum of
-/// `2 * e2m1 * quantized` by, or `None` if a value is not finite.
+/// Rounds each lane to BF16, to nearest with ties to even, and keeps it as `f32`.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn round_bf16(values: __m256) -> __m256 {
+    let bits = _mm256_castps_si256(values);
+    let odd = _mm256_and_si256(_mm256_srli_epi32::<16>(bits), _mm256_set1_epi32(1));
+    let raised = _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7fff)), odd);
+    _mm256_castsi256_ps(_mm256_and_si256(raised, _mm256_set1_epi32(!0xffff)))
+}
+
+/// `silu(gate) * up` with gate, up, silu and the product each rounded to BF16. The reference rounds
+/// there, and so do the kernels of the cards (`kernels/moe.cu`). The host must round in the same places,
+/// or a row's output would depend on which tier holds its experts. Lengths are multiples of 8.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub fn hidden_bf16(job: Hidden<'_>) {
+    let Hidden { gate, up, out } = job;
+    let one = _mm256_set1_ps(1.0);
+    let inputs = zip(gate.as_chunks::<8>().0, up.as_chunks::<8>().0);
+    for ((gate, up), out) in zip(inputs, out.as_chunks_mut::<8>().0) {
+        let gate = round_bf16(load_floats(gate));
+        let up = round_bf16(load_floats(up));
+        let negated = _mm256_sub_ps(_mm256_setzero_ps(), gate);
+        let silu = round_bf16(_mm256_div_ps(gate, _mm256_add_ps(one, exp_lanes(negated))));
+        store_floats((round_bf16(_mm256_mul_ps(silu, up)), out));
+    }
+}
+
+/// The smallest peak that is not treated as zero. Its scale still fits an `f32`.
+const SMALLEST_PEAK: f32 = f32::from_bits((127 - 100) << 23);
+
+/// Converts a vector to fixed point. Returns the factor to multiply a sum of `2 * e2m1 * fixed` by, or
+/// `None` if a value is not finite. A vector whose peak is below `2^-100` counts as zero.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub fn quantize((values, out): (&[f32], &mut [StepInput])) -> Option<f32> {
     let largest = peak(values)?;
-    let usable = largest >= f32::MIN_POSITIVE;
-    let scale = _mm256_set1_ps(if usable { 32767.0 / largest } else { 0.0 });
-    let byte_mask = _mm256_set1_epi16(0xff);
+    let usable = largest >= SMALLEST_PEAK;
+    // The power of two below the peak, so that every value is below 2^23 after scaling.
+    let power = f32::from_bits(largest.to_bits() & 0x7f80_0000);
+    let scale = if usable {
+        (OFFSET / 2) as f32 / power
+    } else {
+        0.0
+    };
+    let scale = _mm256_set1_ps(scale);
+    // In each half, the first bytes of four numbers, then the second and the third.
+    let gather = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10,
+        14, 3, 7, 11, 15,
+    );
     for (pair, step) in zip(values.as_chunks::<8>().0.as_chunks::<2>().0, out) {
-        let first = _mm256_cvtps_epi32(_mm256_mul_ps(load_floats(&pair[0]), scale));
-        let second = _mm256_cvtps_epi32(_mm256_mul_ps(load_floats(&pair[1]), scale));
-        let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(first, second));
-        let offset = _mm256_xor_si256(packed, _mm256_set1_epi16(i16::MIN));
-        // Both byte halves of 16 values, each then 16 bytes in column order.
-        let low = _mm256_and_si256(offset, byte_mask);
-        let high = _mm256_srli_epi16::<8>(offset);
-        let bytes = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(low, high));
-        for (half, target) in [
-            (_mm256_castsi256_si128(bytes), &mut step.low),
-            (_mm256_extracti128_si256::<1>(bytes), &mut step.high),
-        ] {
-            let columns = [
-                _mm_shuffle_epi32::<0b01_01_00_00>(half),
-                _mm_shuffle_epi32::<0b11_11_10_10>(half),
-            ];
-            for (column, target) in zip(columns, target) {
+        for (half, columns) in pair.iter().enumerate() {
+            let fixed = _mm256_cvtps_epi32(_mm256_mul_ps(load_floats(columns), scale));
+            let unsigned = _mm256_add_epi32(fixed, _mm256_set1_epi32(OFFSET));
+            let gathered = _mm256_shuffle_epi8(unsigned, gather);
+            for (plane, first) in (0..).zip(&mut step.planes) {
+                let lanes = _mm256_setr_epi32(plane, plane, 4 + plane, 4 + plane, 0, 0, 0, 0);
+                let bytes = _mm256_permutevar8x32_epi32(gathered, lanes);
+                let target = first[half].as_mut_ptr();
+                let bytes = _mm256_castsi256_si128(bytes);
                 // SAFETY: the array holds the sixteen bytes written.
-                unsafe { _mm_storeu_si128(target.as_mut_ptr().cast(), column) };
+                unsafe { _mm_storeu_si128(target.cast(), bytes) };
             }
         }
     }
 
-    Some(if usable { largest / 32767.0 * 0.5 } else { 0.0 })
+    Some(if usable {
+        power / (OFFSET / 2) as f32 * 0.5
+    } else {
+        0.0
+    })
 }
 
 /// Converts BF16 bit patterns to `f32`. The length is a multiple of 8.

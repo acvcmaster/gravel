@@ -2,7 +2,10 @@
 //! experts.
 //!
 //! Stated tolerance, for one row of the partial sum over experts `e` with routing weight `p_e`:
-//! `|simd - exact| <= 2^-12 * Σ_e p_e * Σ|w_down row| * peak|hidden_e|`, as for the row-major kernels.
+//! `|simd - exact| <= 2^-16 * Σ_e p_e * Σ|w_down row| * peak|hidden_e|`.
+//!
+//! The definition rounds gate, up, silu and their product to BF16, as the reference and the cards do. A
+//! value next to a rounding midpoint may then differ by one BF16 step, which the bound has room for.
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 #![allow(clippy::cast_possible_truncation, reason = "test data generation")]
@@ -17,9 +20,10 @@ use gravel_cpu::{
 };
 use gravel_model::nvfp4::{decode_e2m1, decode_e4m3};
 use gravel_model::pack::{EXPERT_CODES_BYTES, EXPERT_SCALES_BYTES};
+use gravel_model::reference::Precision;
 use std::time::Duration;
 
-const TOLERANCE: f64 = 1.0 / 4096.0;
+const TOLERANCE: f64 = 1.0 / 65536.0;
 const VARIANTS: [KernelVariant; 2] = [KernelVariant::Avx2, KernelVariant::AvxVnni];
 /// Columns of gate, up and down.
 const COLUMNS: [usize; 3] = [2048, 2048, 512];
@@ -111,7 +115,11 @@ impl Expert {
         let hidden: Vec<f64> = gate
             .iter()
             .zip(&up)
-            .map(|(gate, up)| gate / (1.0 + (-gate).exp()) * up)
+            .map(|(gate, up)| {
+                let round = |value: f64| f64::from(Precision::Bf16.round_exact(value));
+                let gate = round(*gate);
+                round(round(gate / (1.0 + (-gate).exp())) * round(*up))
+            })
             .collect();
         let peak = hidden
             .iter()
@@ -234,7 +242,7 @@ fn partial_sums_stay_within_the_tolerance_of_the_definition() {
             }
 
             assert!(partial[2048..4096].iter().all(|value| *value == 0.0));
-            println!("{variant:?} scales {kind}: worst error / bound = {worst:.3}");
+            println!("{variant:?} scales {kind}: worst error / bound = {worst:.4}");
         }
     }
 }

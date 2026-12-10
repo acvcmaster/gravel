@@ -347,7 +347,7 @@ pub fn matvec_float<const BLOCKS: usize>(job: MatVec<'_>) {
 /// `e^x` of each lane, with a relative error near `2e-7` and arguments clamped to `f32`'s range.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn exp_lanes(x: __m256) -> __m256 {
+pub fn exp_lanes(x: __m256) -> __m256 {
     let x = _mm256_max_ps(
         _mm256_min_ps(x, _mm256_set1_ps(88.0)),
         _mm256_set1_ps(-87.0),
