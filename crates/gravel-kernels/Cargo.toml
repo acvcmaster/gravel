@@ -1,0 +1,13 @@
+[package]
+name = "gravel-kernels"
+description = "The CUDA kernels, compiled by nvcc at build time and embedded in the binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

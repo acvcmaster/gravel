@@ -1,0 +1,13 @@
+[package]
+name = "gravel-model"
+description = "Qwen4-35B-A3B geometry, the NVFP4 format, the pack format and converter, and the CPU reference model."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

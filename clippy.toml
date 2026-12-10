@@ -1,0 +1,4 @@
+too-many-arguments-threshold = 2
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

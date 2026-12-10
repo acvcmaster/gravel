@@ -1,0 +1,13 @@
+[package]
+name = "gravel"
+description = "A Qwen4-35B-A3B inference engine for NVIDIA Blackwell."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

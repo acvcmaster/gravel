@@ -1,0 +1,13 @@
+[package]
+name = "gravel-metrics"
+description = "Lock-free counters and histograms, with console and Prometheus output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

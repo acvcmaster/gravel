@@ -1,0 +1,13 @@
+[package]
+name = "gravel-tokenizer"
+description = "The Qwen4 tokenizer, chat protocol, and thinking and tool-call parsing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

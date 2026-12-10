@@ -1,0 +1,13 @@
+[package]
+name = "gravel-sys"
+description = "Safe wrappers over the CUDA driver API, NVML, pinned memory, and direct file I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
