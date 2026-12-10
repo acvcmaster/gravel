@@ -396,3 +396,95 @@ fn the_series_count_is_bounded() {
     let lines = text.lines().filter(|line| !line.starts_with('#')).count();
     assert!(lines < 2_000, "{lines} samples");
 }
+
+/// One small valid histogram, for the tests below to break.
+const VALID_HISTOGRAM: &str = "# HELP gravel_h h.\n# TYPE gravel_h histogram\n\
+    gravel_h_bucket{le=\"1\"} 1\ngravel_h_bucket{le=\"+Inf\"} 2\ngravel_h_sum 3\ngravel_h_count 2\n";
+
+#[test]
+fn the_validator_accepts_a_correct_document() {
+    validate(VALID_HISTOGRAM);
+}
+
+/// Each case breaks one rule, and the validator must notice.
+mod the_validator_rejects {
+    use super::{VALID_HISTOGRAM, validate};
+
+    /// Validates the valid document after a replacement that must apply.
+    fn broken((from, to): (&str, &str)) {
+        assert!(VALID_HISTOGRAM.contains(from), "{from}");
+        validate(&VALID_HISTOGRAM.replace(from, to));
+    }
+
+    #[test]
+    #[should_panic(expected = "not monotonic")]
+    fn decreasing_buckets() {
+        broken(("{le=\"1\"} 1", "{le=\"1\"} 3"));
+    }
+
+    #[test]
+    #[should_panic(expected = "gravel_h")]
+    fn a_count_that_differs_from_inf() {
+        broken(("gravel_h_count 2", "gravel_h_count 5"));
+    }
+
+    #[test]
+    #[should_panic(expected = "lacks _sum")]
+    fn a_missing_sum() {
+        broken(("gravel_h_sum 3\n", ""));
+    }
+
+    #[test]
+    #[should_panic(expected = "lacks +Inf")]
+    fn a_missing_inf_bucket() {
+        broken(("{le=\"+Inf\"}", "{le=\"2\"}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "TYPE without HELP")]
+    fn a_type_before_its_help() {
+        broken(("# HELP gravel_h h.\n", ""));
+    }
+
+    #[test]
+    #[should_panic(expected = "sample outside family")]
+    fn a_sample_before_its_type() {
+        broken(("# TYPE gravel_h histogram\n", ""));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate series")]
+    fn a_duplicate_series() {
+        broken(("gravel_h_sum 3\n", "gravel_h_sum 3\ngravel_h_sum 3\n"));
+    }
+
+    #[test]
+    #[should_panic(expected = "must end with a line feed")]
+    fn a_missing_last_line_feed() {
+        validate(VALID_HISTOGRAM.trim_end());
+    }
+
+    #[test]
+    #[should_panic(expected = "bad value")]
+    fn a_bad_value_spelling() {
+        broken(("gravel_h_sum 3", "gravel_h_sum inf"));
+    }
+
+    #[test]
+    #[should_panic(expected = "bad label")]
+    fn a_bad_label_name() {
+        broken(("{le=\"1\"}", "{1le=\"1\"}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "counter name")]
+    fn a_counter_without_the_total_suffix() {
+        validate("# HELP gravel_c c.\n# TYPE gravel_c counter\ngravel_c 1\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "other_c")]
+    fn a_foreign_prefix() {
+        validate("# HELP other_c c.\n# TYPE other_c gauge\nother_c 1\n");
+    }
+}
