@@ -264,6 +264,18 @@ fn an_oversized_head_is_refused() {
 }
 
 #[test]
+fn an_oversized_head_that_arrives_whole_is_refused() {
+    let server = TestServer::with(ServerConfig {
+        max_head_bytes: 256,
+        ..ServerConfig::default()
+    });
+    let mut client = server.client();
+    let padding = "a".repeat(1024);
+    client.send(format!("GET /healthz HTTP/1.1\r\nX-Pad: {padding}\r\n\r\n").as_bytes());
+    assert_eq!(client.read_response().head.status, 431);
+}
+
+#[test]
 fn malformed_requests_get_400_and_lose_the_connection() {
     let server = TestServer::start();
     for raw in [

@@ -81,6 +81,15 @@ impl Head {
             .filter(|(key, _)| key == "content-length")
             .map(|(_, value)| value.as_slice())
             .collect();
+        let codings = self
+            .headers
+            .iter()
+            .filter(|(key, _)| key == "transfer-encoding")
+            .count();
+        if codings > 1 {
+            return Err(malformed("more than one Transfer-Encoding header"));
+        }
+
         if let Some(coding) = self.header("transfer-encoding") {
             if !lengths.is_empty() {
                 return Err(malformed(
@@ -222,6 +231,10 @@ impl<'a> Conn<'a> {
         let deadline = Instant::now() + limits.request;
         loop {
             if let Some((head, used)) = parse_head(&self.buffer)? {
+                if used > limits.max_head {
+                    return Err(ReadError::Respond(head_too_large()));
+                }
+
                 self.buffer.drain(..used);
                 return Ok(Some(head));
             }
@@ -410,10 +423,14 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(Head, usize)>, ApiError> {
         headers,
         keep_alive: false,
     };
-    let connection = head.header("connection").unwrap_or_default();
+    let connection_has = |token: &str| {
+        head.headers
+            .iter()
+            .any(|(key, value)| key == "connection" && has_token(value, token))
+    };
     head.keep_alive = match minor {
-        0 => has_token(connection, "keep-alive"),
-        _ => !has_token(connection, "close"),
+        0 => connection_has("keep-alive"),
+        _ => !connection_has("close"),
     };
     Ok(Some((head, used)))
 }
@@ -686,6 +703,9 @@ mod tests {
             assert!(!keep(b"GET / HTTP/1.1\r\nConnection: foo, Close\r\n\r\n"));
             assert!(!keep(b"GET / HTTP/1.0\r\n\r\n"));
             assert!(keep(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
+            assert!(!keep(
+                b"GET / HTTP/1.1\r\nConnection: foo\r\nConnection: close\r\n\r\n"
+            ));
         }
 
         #[test]
@@ -730,6 +750,7 @@ mod tests {
                 .iter()
                 .chain(&["Content-Length: 5\r\nContent-Length: 6\r\n"])
                 .chain(&["Content-Length: +5\r\n", "Content-Length: 5, 5\r\n"])
+                .chain(&["Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"])
                 .chain(&["Content-Length: 99999999999999999999999\r\n"])
                 .for_each(|lines| {
                     assert_eq!(
