@@ -12,10 +12,11 @@
     reason = "timing arithmetic tolerates rounding"
 )]
 
+use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::moe::mailbox::{Mailbox, MailboxLayout};
 use gravel_kernels::moe::{
-    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT, SLOT_SCALARS,
-    SLOT_STRIDE, Stage,
+    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeUpload, MoeWeights, MoeWindow, NOT_RESIDENT,
+    SLOT_SCALARS, SLOT_STRIDE, Stage,
 };
 use gravel_kernels::params::moe::{MoeParams, MoeTileParams};
 use gravel_model::pack::{Pack, SectionKind};
@@ -41,6 +42,8 @@ const FIRST_LAYER: usize = 3;
 const WINDOWS: u32 = 200;
 /// Samples per figure.
 const SAMPLES: usize = 7;
+/// The shared expert's formats.
+const FORMATS: [WeightFormat; 2] = [WeightFormat::Bf16, WeightFormat::Int8Rows];
 /// The mailbox layout.
 const LAYOUT: MailboxLayout = MailboxLayout::new(8);
 
@@ -86,8 +89,8 @@ struct Rig {
     y: DeviceBuffer,
     /// The chosen experts of every layer.
     report: MappedHost,
-    /// The dense weights.
-    layers: Vec<MoeLayer>,
+    /// The dense weights, with the shared expert in BF16 and in int8.
+    layers: [Vec<MoeLayer>; 2],
 }
 
 /// Reads a dense tensor.
@@ -115,7 +118,10 @@ fn open((ordinal, pack, inputs): (u32, &Pack, &[u16])) -> Rig {
     let kernels = MoeKernels::load(&context).unwrap();
     let slots = context.alloc(LAYERS * 256 * SLOT_STRIDE).unwrap();
     let staging = context.alloc(SLOT_STRIDE).unwrap();
-    let layers = (0..LAYERS)
+    let dense = DenseKernels::load(&context).unwrap();
+    let uploader = Uploader::new((&context, &dense, 4 << 20)).unwrap();
+    let mut layers = [Vec::new(), Vec::new()];
+    let pairs: Vec<[MoeLayer; 2]> = (0..LAYERS)
         .map(|index| {
             let layer = FIRST_LAYER + index;
             for expert in 0..256 {
@@ -146,9 +152,22 @@ fn open((ordinal, pack, inputs): (u32, &Pack, &[u16])) -> Rig {
                 shared_down: &parts[3],
                 shared_switch: &parts[4],
             };
-            MoeLayer::upload((&context, u32::try_from(layer).unwrap(), &weights)).unwrap()
+            FORMATS.map(|format| {
+                let upload = MoeUpload {
+                    context: &context,
+                    stream: &stream,
+                    uploader: &uploader,
+                    format,
+                };
+                MoeLayer::upload_as(&upload, (u32::try_from(layer).unwrap(), &weights)).unwrap()
+            })
         })
         .collect();
+    for [bf16, int8] in pairs {
+        layers[0].push(bf16);
+        layers[1].push(int8);
+    }
+
     let host = context.alloc_mapped_host(40 * LAYOUT.stride()).unwrap();
     host.view()
         .write((0, vec![0u8; host.view().len()].as_slice()))
@@ -179,7 +198,7 @@ fn open((ordinal, pack, inputs): (u32, &Pack, &[u16])) -> Rig {
 
 impl Rig {
     /// Builds every layer's parameters for windows of `rows` rows.
-    fn params(&self, rows: u32) -> Vec<MoeParams> {
+    fn params(&self, (rows, format): (u32, usize)) -> Vec<MoeParams> {
         let tier = MoeTier {
             slots: &self.slots,
             residency: &self.residency,
@@ -189,7 +208,7 @@ impl Rig {
             timeout_ns: 1_000_000_000,
         };
         let report = self.context.device_pointer(self.report.view()).unwrap();
-        self.layers
+        self.layers[format]
             .iter()
             .enumerate()
             .map(|(index, layer)| {
@@ -316,8 +335,8 @@ impl Rig {
 }
 
 /// Times a window of `rows` rows.
-fn block((rig, rows): (&Rig, u32)) {
-    let params = rig.params(rows);
+fn block((rig, rows, format): (&Rig, u32, usize)) {
+    let params = rig.params((rows, format));
     rig.reside(&vec![Vec::new(); LAYERS]);
     let graph = rig.capture(&params);
     let mut next = 1u32;
@@ -344,7 +363,8 @@ fn block((rig, rows): (&Rig, u32)) {
         })
         .collect();
     say!(
-        "\nT={rows}, experts per layer {distinct:?}: per layer, all resident: launches {direct}, graph {captured}"
+        "\nT={rows}, shared expert {:?}, experts per layer {distinct:?}: per layer, all resident: launches {direct}, graph {captured}",
+        FORMATS[format]
     );
     let stages: Vec<Vec<f64>> = (0..SAMPLES * 5).map(|_| rig.stages(&params)).collect();
     for (index, stage) in Stage::ALL.into_iter().enumerate() {
@@ -480,8 +500,17 @@ fn main() {
             rig.device.sm_count().unwrap()
         );
         let gpu = nvml.gpu(&rig.device.pci_bus_id().unwrap()).unwrap();
-        for rows in [1, 8] {
-            block((&rig, rows));
+        for (rows, format) in [
+            (1, 0),
+            (1, 1),
+            (8, 0),
+            (8, 1),
+            (8, 1),
+            (8, 0),
+            (1, 1),
+            (1, 0),
+        ] {
+            block((&rig, rows, format));
             let sample = gpu.sample().unwrap();
             say!(
                 "  right after: {} of {} W, graphics {} MHz, memory {} MHz, {} C",
