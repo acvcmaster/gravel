@@ -1,0 +1,100 @@
+# AGENTS.md
+
+Guidance for coding agents working on **Gravel** (binary `gravel`, crates `gravel-*`, variable prefix `GRAVEL_`), a
+highly specialized inference engine in Rust. It runs one model, **Qwen4-35B-A3B**, in one quantization,
+`RadixArk/Qwen4-35B-A3B-NVFP4`, on one GPU architecture, **NVIDIA Blackwell (sm_120)**. This file covers what is not
+obvious from reading the code. The roadmap is in `docs/plan.md`; the model and reference notes are in `docs/spec/`.
+
+## Non-negotiable rules
+
+- **One target.** No other model, quantization of the routed experts or GPU architecture. Dimensions are compile-time
+  constants (`gravel_model::geometry`). Do not add generic paths, dispatch or configuration for other shapes.
+  The only exception is `gravel_model::reference`, a verification tool that also runs small random models from tests.
+- **The n-gram table always stays on SSD**, in every mode. Refuse a rotational disk at startup.
+- **Licence: MIT.** The notice reads `Copyright (c) 2026 The Gravel Engine contributors`. No personal names in copyright
+  notices.
+- **Third-party material only under a permissive licence (MIT, Apache-2.0 or equivalent)**, with the copyright notice in
+  the copied file and the licence text in `notices/`. Basalt is a source of ideas, not of code: several of its kernels
+  derive from Apache-2.0 projects, so anything adapted needs its notice.
+- **Never commit secrets.** Never print a token: replace it with `<redacted>` in any output you show.
+- **Do not push, publish or deploy without an explicit request.** Commit only when asked or when the task says so.
+- **Performance claims need evidence.** Report a speed only from A-B-B-A runs with the commit, power limit, clocks,
+  context size, prompts and run-to-run spread. Sanity-check every number and flag odd ones with the suspected cause. Never
+  claim a target is met without such a run.
+- **Do not copy tuning constants from Basalt on faith.** Measure them here.
+- **Never silently adjust what the user configured.** A setting that cannot be honoured, such as a `--peer-alloc` share
+  that does not fit its card, is refused at startup with the numbers.
+
+## Language
+
+Everything is in English: documentation, comments, identifiers, logs, errors, `--help` text and commit messages.
+Talk to the owner in English.
+
+## Conventions
+
+- Rust edition 2024, toolchain pinned in `rust-toolchain.toml`, clippy `pedantic` plus `unwrap_used`, `expect_used`,
+  `print_stdout`, `missing_docs_in_private_items` and others (see `Cargo.toml` and `clippy.toml`).
+- **`unsafe` is forbidden except in `gravel-sys` and `gravel-cpu`.** Every other crate starts with
+  `#![forbid(unsafe_code)]`. In the two exempt crates, every `unsafe` block has a `// SAFETY:` comment and the unsafety
+  stays behind safe APIs. Do not add a third exempt crate.
+- **`too-many-arguments-threshold = 2`, and `self` counts.** Every function and method takes at most two parameters.
+  Group the rest in tuples (`fn f(db: &Db, (a, b, c): (A, B, C))`) or parameter structs. Follow the pattern rather than
+  adding `#[allow]`. Declarations of foreign functions are exempt, because their signatures are not ours.
+- Doc comment (`///`) on every item, including private ones. Names with internal capitals (`OpenAI`, `PyTorch`) go in
+  backticks or `doc_markdown` complains.
+- No `else if` (use `match`), early returns, iterator adapters over manual loops, blank line after closing a block.
+  **Hot-path exception:** a manual loop is fine in a kernel or per-token path when a benchmark shows it matters.
+- `anyhow` only in the command layer (the `gravel` binary crate). Everything else returns its crate's `thiserror` error.
+- Output to stdout through `writeln!(std::io::stdout().lock(), ...)`; logs to stderr through `tracing`.
+- Unit tests at the end of each file, one `mod` per function tested, names that say what they verify. Integration tests in
+  `tests/` start with `#![allow(clippy::unwrap_used, reason = ...)]`.
+- **Tests never use the network.** Tests that need a GPU or the real checkpoint are `#[ignore]`d with a reason and run
+  explicitly.
+- Commits use Conventional Commits, in English, **title line only, no body and no `Co-Authored-By` trailer**. Small and
+  frequent.
+- Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
+
+### Kernels (`kernels/*.cu`)
+
+CUDA C++ is outside Clippy, so these rules are enforced by review:
+
+- Each kernel takes **one parameter struct**, defined as `#[repr(C)]` in Rust. The C++ header is generated from Rust, and a
+  test catches any drift. Never hand-edit the generated header.
+- Built by `crates/gravel-kernels/build.rs` with nvcc for `sm_120a`, embedded in the binary and loaded through the CUDA
+  driver API.
+- Each kernel has a parity test against the CPU reference on **both** local cards. The 5060 Ti has only 36 SMs: never
+  assume a minimum number of blocks or SMs.
+
+### The `.gravel` pack
+
+The expert codes and scales are preserved byte for byte from the checkpoint. Any format change bumps the pack version and
+is recorded in `docs/pack-format.md`.
+
+## How to verify before saying you are done
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+GPU and checkpoint tests, when your change touches them:
+
+```sh
+cargo test --release -- --ignored
+```
+
+The checkpoints live in `models/`, and generated test data and Python environments in `tools/golden/.venv`; all are
+gitignored.
+
+## Pitfalls
+
+- **Moving the repository breaks fixture tests.** `env!("CARGO_MANIFEST_DIR")` is baked into cached test binaries. After
+  moving or renaming the folder, run `cargo clean` for the affected crates.
+- zsh mangles `echo ===foo` (it expands `=`), fails on an unmatched glob and does not word-split `$VAR` (use `${=VAR}` or
+  arrays). Use quotes or explicit names.
+- A mechanical rename can break Rust identifiers. Compile the tests after any `replace`.
+- Keep packs on an NVMe drive, never on a rotational disk.
+- `nvidia-smi` reports PCIe generation at idle (Gen 1). Read link speed under load before drawing conclusions.
