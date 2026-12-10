@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::weights::{read_integers, read_tensor};
-use super::{PlainWeights, Precision, ReferenceModel, Shape};
+use super::{PlainWeights, Precision, ReferenceModel, Shape, Variation};
 use crate::safetensors::SafetensorsIndex;
 
 /// A fixture's directory.
@@ -139,4 +139,96 @@ fn fixtures_declare_their_precision() {
         Shape::from_dir(&fixture("tiny-f32")).unwrap().precision,
         Precision::F32
     );
+}
+
+/// The logits of every step of a fixture under a variation.
+fn varied_logits((name, variation): (&str, Variation)) -> Vec<f32> {
+    let dir = fixture(name);
+    let shape = Shape::from_dir(&dir).unwrap();
+    let expected = SafetensorsIndex::open(&dir.join("expected")).unwrap();
+    let weights = PlainWeights::open((&dir, &shape)).unwrap();
+    let mut model = ReferenceModel::load((Box::new(weights), shape)).unwrap();
+    model.set_variation(variation);
+    let mut state = model.new_state();
+    read_integers((&expected, "tokens"))
+        .unwrap()
+        .iter()
+        .flat_map(|token| {
+            model
+                .step((&mut state, u32::try_from(*token).unwrap()))
+                .unwrap()
+        })
+        .collect()
+}
+
+/// Every option that has something to change on this model must change bits, stay close, and give
+/// the same bits again for the same seed. The fixtures have no ties and select only 2 experts, whose
+/// sum does not depend on order, so `tied_choices` and `expert_order` must not change anything; unit
+/// tests in `variation.rs` and `moe.rs` show what they do.
+/// Summation order is checked on the fp32 model, where rounding to BF16 cannot absorb it: in 32
+/// dimensions it rarely moves a value across a BF16 midpoint.
+#[test]
+fn variations_are_small_seeded_and_effective() {
+    let off = Variation {
+        seed: 3,
+        ..Variation::default()
+    };
+    for (name, model, variation, changes) in [
+        ("none", "tiny-bf16", off, false),
+        (
+            "tied",
+            "tiny-bf16",
+            Variation {
+                tied_choices: true,
+                ..off
+            },
+            false,
+        ),
+        (
+            "dot",
+            "tiny-f32",
+            Variation {
+                dot_order: true,
+                ..off
+            },
+            true,
+        ),
+        (
+            "order",
+            "tiny-bf16",
+            Variation {
+                expert_order: true,
+                ..off
+            },
+            false,
+        ),
+        (
+            "partial",
+            "tiny-bf16",
+            Variation {
+                partial_sums: true,
+                ..off
+            },
+            true,
+        ),
+    ] {
+        let plain = varied_logits((model, Variation::default()));
+        let varied = varied_logits((model, variation));
+        let largest = plain
+            .iter()
+            .zip(&varied)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        println!("{name}: largest difference {largest}");
+        assert_eq!(largest > 0.0, changes, "{name}: {largest}");
+        assert!(largest < 0.5, "{name}: {largest}");
+        let again = varied_logits((model, variation));
+        assert!(
+            varied
+                .iter()
+                .zip(&again)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{name} is not reproducible"
+        );
+    }
 }

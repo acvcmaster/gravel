@@ -49,7 +49,7 @@ pub struct ExpertWeights {
 
 /// Where the model's weights come from. Experts, the embedding and the n-gram table are read
 /// through this on demand, so the real model does not have to hold them in memory.
-pub trait Weights {
+pub trait Weights: Sync {
     /// Reads a whole floating-point tensor.
     ///
     /// # Errors
@@ -259,25 +259,21 @@ fn decode_nvfp4(
         .collect::<Result<Vec<f32>, Error>>()?;
     let row_codes = cols / 2;
     let row_scales = cols / BLOCK_VALUES;
-    Ok(codes
+    let mut values = Vec::with_capacity(codes.len() * 2);
+    codes
         .chunks_exact(row_codes)
         .zip(block_scales.chunks_exact(row_scales))
-        .flat_map(|(code_row, scale_row)| {
-            code_row
-                .chunks(BLOCK_VALUES / 2)
-                .zip(scale_row.iter().copied())
-                .flat_map(|(block, scale)| {
-                    block.iter().flat_map(move |byte| {
-                        let (first, second) = nvfp4::split_codes(*byte);
-                        [
-                            nvfp4::decode_e2m1(first) * scale * global,
-                            nvfp4::decode_e2m1(second) * scale * global,
-                        ]
-                    })
-                })
-                .collect::<Vec<f32>>()
-        })
-        .collect())
+        .flat_map(|(code_row, scale_row)| code_row.chunks(BLOCK_VALUES / 2).zip(scale_row))
+        .for_each(|(block, scale)| {
+            let table: [f32; 16] = std::array::from_fn(|code| {
+                nvfp4::decode_e2m1(u8::try_from(code).unwrap_or_default()) * scale * global
+            });
+            values.extend(block.iter().flat_map(|byte| {
+                let (first, second) = nvfp4::split_codes(*byte);
+                [table[usize::from(first)], table[usize::from(second)]]
+            }));
+        });
+    Ok(values)
 }
 
 /// The `RadixArk` NVFP4 checkpoint: experts are decoded on demand and n-gram rows are read from the

@@ -1,8 +1,9 @@
 //! The sparse mixture of experts.
 
 use super::hyper::load_matrix;
-use super::math::{relative_exponentials, sigmoid, silu};
-use super::{Error, ExpertWeights, Matrix, Precision, Shape, Weights};
+use super::math::{THREADS, normalize_weight, relative_exponentials, sigmoid, silu, total_weight};
+use super::variation::fingerprint;
+use super::{Error, ExpertWeights, Matrix, Precision, Shape, Variation, Weights};
 
 /// `act(gate(x)) * up(x)` through `down`, the body of every expert.
 fn expert_forward((precision, weights, input): (Precision, &ExpertWeights, &[f32])) -> Vec<f32> {
@@ -10,7 +11,12 @@ fn expert_forward((precision, weights, input): (Precision, &ExpertWeights, &[f32
     let gate = precision.map((&gate, silu));
     let up = precision.linear((&weights.up, input));
     let product = precision.multiply((&gate, &up));
-    precision.linear((&weights.down, &product))
+    let output = if Variation::current().partial_sums {
+        Precision::F32
+    } else {
+        precision
+    };
+    output.linear((&weights.down, &product))
 }
 
 /// The experts chosen for one token.
@@ -23,6 +29,9 @@ pub struct Routing {
     /// such a choice undefined; here the lowest index wins.
     pub tied: bool,
 }
+
+/// A selected expert's index, its weight and its output.
+type ExpertTerm = (usize, f32, Vec<f32>);
 
 /// A `SparseMoeBlock`.
 #[derive(Debug)]
@@ -95,24 +104,99 @@ impl Moe {
     pub fn route(&self, input: &[f32]) -> Routing {
         let logits = self.precision.linear((&self.router, input));
         let exponentials = relative_exponentials(&logits);
-        let everything: f64 = exponentials.iter().sum();
+        let everything = total_weight(&exponentials);
         let mut ranked: Vec<(usize, f64)> = exponentials.into_iter().enumerate().collect();
         ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
         let tied = ranked
             .get(self.per_token)
             .is_some_and(|next| next.1.to_bits() == ranked[self.per_token - 1].1.to_bits());
-        ranked.truncate(self.per_token);
+        let context = fingerprint(input) ^ self.layer as u64;
+        Variation::current().take_best((
+            &mut ranked,
+            self.per_token,
+            context,
+            |left: &(usize, f64), right: &(usize, f64)| left.1.to_bits() == right.1.to_bits(),
+        ));
         let total = if self.normalize {
-            ranked.iter().map(|(_, weight)| weight).sum()
+            total_weight(
+                &ranked
+                    .iter()
+                    .map(|(_, weight)| *weight)
+                    .collect::<Vec<f64>>(),
+            )
         } else {
             everything
         };
         let mut selected: Vec<(usize, f32)> = ranked
             .into_iter()
-            .map(|(expert, weight)| (expert, self.precision.round_exact(weight / total)))
+            .map(|(expert, weight)| {
+                (
+                    expert,
+                    self.precision
+                        .round_exact(normalize_weight((weight, total))),
+                )
+            })
             .collect();
         selected.sort_by_key(|(expert, _)| *expert);
         Routing { selected, tied }
+    }
+
+    /// Reads and runs the selected experts, one thread each, up to [`THREADS`] at a time. Returns
+    /// their outputs in the routing's order, so the caller's additions do not depend on timing.
+    fn run_experts(
+        &self,
+        (weights, routing, input): (&dyn Weights, &Routing, &[f32]),
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let precision = self.precision;
+        let variation = Variation::current();
+        let run = |expert: usize| {
+            let _guard = variation.enter();
+            let routed = weights.expert((self.layer, expert))?;
+            Ok(expert_forward((precision, &routed, input)))
+        };
+        let mut outputs = Vec::with_capacity(routing.selected.len());
+        for group in routing.selected.chunks(THREADS) {
+            let results: Vec<Result<Vec<f32>, Error>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = group
+                    .iter()
+                    .map(|(expert, _)| scope.spawn(|| run(*expert)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            for result in results {
+                outputs.push(result?);
+            }
+        }
+
+        Ok(outputs)
+    }
+
+    /// [`Variation::partial_sums`]: one fp32 sum per tier, added to the shared expert and rounded
+    /// once. An expert is always in the same tier for a given seed, as a resident expert is.
+    fn combine_partials(&self, (terms, shared, switch): (&[ExpertTerm], &[f32], f32)) -> Vec<f32> {
+        let variation = Variation::current();
+        let mut tiers = [vec![0.0f32; shared.len()], vec![0.0f32; shared.len()]];
+        for (expert, weight, output) in terms {
+            let random = variation.random([self.layer as u64, *expert as u64]);
+            let tier = &mut tiers[usize::from(random & 1 == 1)];
+            tier.iter_mut()
+                .zip(output)
+                .for_each(|(sum, value)| *sum += value * weight);
+        }
+
+        let [main, host] = &tiers;
+        main.iter()
+            .zip(host)
+            .zip(shared)
+            .map(|((main, host), shared)| self.precision.round(main + host + switch * shared))
+            .collect()
     }
 
     /// Runs the block on a routing from [`Moe::route`], reading its experts through `weights`.
@@ -126,16 +210,30 @@ impl Moe {
     ) -> Result<Vec<f32>, Error> {
         let precision = self.precision;
         let shared = expert_forward((precision, &self.shared, input));
+        let outputs = self.run_experts((weights, routing, input))?;
+        let mut terms: Vec<ExpertTerm> = routing
+            .selected
+            .iter()
+            .zip(outputs)
+            .map(|((expert, weight), output)| (*expert, *weight, output))
+            .collect();
+        let switch = precision.linear((&self.shared_gate, input));
+        let switch = precision.round(sigmoid(precision.round(switch[0])));
+        let variation = Variation::current();
+        if variation.expert_order {
+            variation.shuffle((&mut terms, fingerprint(input) ^ self.layer as u64));
+        }
+
+        if variation.partial_sums {
+            return Ok(self.combine_partials((&terms, &shared, switch)));
+        }
+
         let mut total = vec![0.0; input.len()];
-        for (expert, weight) in routing.selected.iter().copied() {
-            let routed = weights.expert((self.layer, expert))?;
-            let output = expert_forward((precision, &routed, input));
-            let scaled = precision.map((&output, |value| value * weight));
+        for (_, weight, output) in &terms {
+            let scaled = precision.map((output, |value| value * weight));
             total = precision.plus((&total, &scaled));
         }
 
-        let switch = precision.linear((&self.shared_gate, input));
-        let switch = precision.round(sigmoid(precision.round(switch[0])));
         let shared = precision.map((&shared, |value| switch * value));
         Ok(precision.plus((&total, &shared)))
     }
@@ -143,7 +241,8 @@ impl Moe {
 
 #[cfg(test)]
 mod tests {
-    use super::{Matrix, Moe, Precision, Routing};
+    use super::{Error, ExpertWeights, Matrix, Moe, Precision, Routing, Variation, Weights};
+    use crate::reference::Tensor;
 
     /// A block with a router that reads its logits directly from the input.
     fn block(per_token: usize) -> Moe {
@@ -171,6 +270,101 @@ mod tests {
             per_token,
             normalize: true,
             precision: Precision::F32,
+        }
+    }
+
+    /// Weights whose experts scale their input by different amounts.
+    struct Scaled;
+
+    impl Weights for Scaled {
+        fn tensor(&self, _: &str) -> Result<Tensor, Error> {
+            unreachable!("the block is already loaded")
+        }
+
+        fn integers(&self, _: &str) -> Result<Vec<i64>, Error> {
+            unreachable!("the block is already loaded")
+        }
+
+        fn row(&self, _: (&str, usize, &mut [f32])) -> Result<(), Error> {
+            unreachable!("the block is already loaded")
+        }
+
+        fn ngram_row(&self, _: (usize, &mut [f32])) -> Result<(), Error> {
+            unreachable!("the block is already loaded")
+        }
+
+        fn expert(&self, (_, expert): (usize, usize)) -> Result<ExpertWeights, Error> {
+            let diagonal = |scale: f32| Matrix {
+                rows: 3,
+                cols: 3,
+                data: (0..9u8)
+                    .map(|i| f32::from(u8::from(i % 4 == 0)) * scale)
+                    .collect(),
+            };
+            let scale = [1.0, -0.37, 2.71][expert];
+            Ok(ExpertWeights {
+                gate: diagonal(1.0),
+                up: diagonal(scale),
+                down: diagonal(1.0),
+            })
+        }
+    }
+
+    mod forward_variations {
+        use super::{Precision, Scaled, Variation, block};
+        use std::collections::BTreeSet;
+
+        /// The distinct outputs over many inputs and seeds, and the largest distance from the plain
+        /// output.
+        fn distinct(make: fn(u64) -> Variation) -> (usize, f32) {
+            let mut moe = block(3);
+            moe.precision = Precision::Bf16;
+            let mut changed = BTreeSet::new();
+            let mut largest = 0.0f32;
+            for step in 0..20u8 {
+                let input = [
+                    0.31 + f32::from(step) * 0.07,
+                    -0.77,
+                    1.13 - f32::from(step) * 0.03,
+                ]
+                .map(crate::reference::bf16_round);
+                let routing = moe.route(&input);
+                let plain = moe.forward((&Scaled, &routing, &input)).unwrap();
+                for seed in 0..10 {
+                    let _guard = make(seed).enter();
+                    let varied = moe.forward((&Scaled, &routing, &input)).unwrap();
+                    for (a, b) in plain.iter().zip(&varied) {
+                        largest = largest.max((a - b).abs());
+                        if a.to_bits() != b.to_bits() {
+                            changed.insert((step, seed));
+                        }
+                    }
+                }
+            }
+
+            (changed.len(), largest)
+        }
+
+        #[test]
+        fn expert_order_changes_some_outputs_slightly() {
+            let (changed, largest) = distinct(|seed| Variation {
+                seed,
+                expert_order: true,
+                ..Variation::default()
+            });
+            assert!(changed > 0);
+            assert!(largest < 0.05, "{largest}");
+        }
+
+        #[test]
+        fn partial_sums_change_some_outputs_slightly() {
+            let (changed, largest) = distinct(|seed| Variation {
+                seed,
+                partial_sums: true,
+                ..Variation::default()
+            });
+            assert!(changed > 0);
+            assert!(largest < 0.05, "{largest}");
         }
     }
 
