@@ -7,8 +7,10 @@
 //! those constants, and the four small n-gram tensors (three `I64` hash buffers and the F32 scale)
 //! whose values are part of the model.
 //!
-//! Conversion then streams through one fixed buffer, hashing as it writes, into a temporary file
-//! renamed only on success.
+//! [`validate`] stays that fast header check. Conversion then streams through one fixed buffer,
+//! hashing as it writes and scanning every expert scale and n-gram value, into a temporary file
+//! renamed only on success. [`scan_checkpoint`] runs the same scan without writing, and
+//! [`Pack::scan_values`](crate::pack::Pack::scan_values) runs it on an existing pack.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,13 +25,12 @@ use crate::geometry::{
     QSA_HEAD_DIM, QSA_INTERVAL, QSA_KV_HEADS, QSA_QUERY_HEADS, STREAM_WIDTH, VOCAB,
 };
 use crate::pack::{
-    EXPERT_STRIDE, FinishedPack, NGRAM_ROW_BYTES, PackWriter, Projection, STREAM_BYTES, Section,
-    SectionKind, TensorSpec, ValidationRecord, Xxh64,
+    EXPERT_STRIDE, EXPERT_VALUES_BYTES, EXPERT_VALUES_OFFSET, FinishedPack, MAX_REPORTED_PROBLEMS,
+    NGRAM_ROW_BYTES, PackWriter, Projection, STREAM_BYTES, Section, SectionKind, TensorSpec,
+    ValidationRecord, ValueScan, ValueScanner, Xxh64,
 };
 use crate::safetensors::{Dtype, Error, SafetensorsIndex, io_error};
 
-/// The most problems listed in one validation error.
-const MAX_REPORTED_PROBLEMS: usize = 64;
 /// The largest opaque file accepted. The largest real one is about 13 MiB.
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 /// The prefix of the n-gram tensors.
@@ -245,6 +246,8 @@ pub struct ConvertReport {
     pub validated: ValidationRecord,
     /// All sections, in file order.
     pub sections: Vec<Section>,
+    /// What the scan of expert scales and n-gram values found, which was clean.
+    pub scan: ValueScan,
     /// The wall-clock time, including validation and the final flush to disk.
     pub elapsed: Duration,
 }
@@ -958,14 +961,85 @@ pub fn validate(dirs: CheckpointDirs<'_>) -> Result<ValidationRecord, Error> {
     validate_sources(&Sources::open(dirs)?, &Plan::qwen4())
 }
 
+/// Validates the checkpoints, then scans every expert scale and n-gram value, without writing.
+///
+/// This reads about 23 GB, so unlike [`validate`] it is not fast. Finding bad values is not an
+/// error here: the result holds them with the histograms, and [`ValueScan::ensure_clean`] turns
+/// them into one.
+///
+/// # Errors
+///
+/// Fails on anything [`validate`] refuses, or if a read fails.
+pub fn scan_checkpoint(dirs: CheckpointDirs<'_>) -> Result<ValueScan, Error> {
+    scan_with(dirs, &Plan::qwen4())
+}
+
+/// Validates and scans with a given plan.
+fn scan_with(dirs: CheckpointDirs<'_>, plan: &Plan) -> Result<ValueScan, Error> {
+    let sources = Sources::open(dirs)?;
+    validate_sources(&sources, plan)?;
+    let mut scanner = ValueScanner::new();
+    let mut buffer = vec![0u8; STREAM_BYTES];
+    for layer in 0..plan.layers {
+        for expert in 0..plan.experts_per_layer {
+            let blob = &mut buffer[..EXPERT_STRIDE];
+            read_expert_values((&sources.qwen, layer, expert), blob)?;
+            let values = &blob[EXPERT_VALUES_OFFSET..EXPERT_VALUES_OFFSET + EXPERT_VALUES_BYTES];
+            scanner.add_expert(((layer, expert), values));
+        }
+    }
+
+    for shard in 0..plan.ngram_shards {
+        let name = ngram_shard_name(shard);
+        let bytes = plan.ngram_shard_rows * NGRAM_ROW_BYTES;
+        let mut position = 0;
+        while position < bytes {
+            let chunk = &mut buffer[..STREAM_BYTES.min(bytes - position)];
+            sources.qwen.read_range((&name, position, chunk))?;
+            scanner.add_ngram(chunk);
+            position += chunk.len();
+        }
+    }
+
+    let mut scale = [0u8; 4];
+    sources.qwen.read((&ngram_scale_name(), &mut scale))?;
+    scanner.add_ngram_scale(f32::from_le_bytes(scale));
+    Ok(scanner.scan())
+}
+
+/// Reads an expert's block scales and scalars to their places in a blob.
+fn read_expert_values(
+    (qwen, layer, expert): (&SafetensorsIndex, usize, usize),
+    blob: &mut [u8],
+) -> Result<(), Error> {
+    for projection in Projection::ALL {
+        let scales = projection.scales_offset();
+        let name = expert_name((layer, expert, projection, "weight_scale"));
+        qwen.read((
+            &name,
+            &mut blob[scales..scales + crate::pack::EXPERT_SCALES_BYTES],
+        ))?;
+        let scalars = projection.scalars_offset();
+        for (position, suffix) in SCALAR_SUFFIXES.into_iter().enumerate() {
+            let name = expert_name((layer, expert, projection, suffix));
+            let start = scalars + position * 4;
+            qwen.read((&name, &mut blob[start..start + 4]))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Converts the checkpoints into a pack.
 ///
-/// Nothing is created until validation passes. The pack is written to `<output>.partial`, flushed,
+/// Nothing is created until validation passes. Every expert scale and n-gram value is scanned while
+/// copying, and any bad one refuses the conversion once those sections are done. The pack is written to `<output>.partial`, flushed,
 /// and renamed to `output` only on success; on failure the partial file is removed.
 ///
 /// # Errors
 ///
-/// Fails if `output` exists, on anything [`validate`] refuses, or on an I/O error.
+/// Fails if `output` exists, on anything [`validate`] refuses, on a bad expert scale or n-gram value,
+/// or on an I/O error.
 pub fn convert(params: ConvertParams<'_>) -> Result<ConvertReport, Error> {
     run(params, &Plan::qwen4())
 }
@@ -997,6 +1071,7 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
         sources: &sources,
         writer: PackWriter::create(&partial)?,
         buffer: vec![0; STREAM_BYTES],
+        scanner: ValueScanner::new(),
         progress,
         bytes_done: 0,
         bytes_total,
@@ -1006,8 +1081,9 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
         sync_parent(output)?;
         Ok(finished)
     });
-    let finished = result.inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
+    let (finished, scan) = result.inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
     Ok(ConvertReport {
+        scan,
         file_bytes: finished.file_bytes,
         source_bytes: bytes_total,
         validated,
@@ -1034,6 +1110,8 @@ struct Copier<'a, 'b> {
     writer: PackWriter,
     /// The one buffer used for all tensor data.
     buffer: Vec<u8>,
+    /// What has been seen of the expert scales and n-gram values.
+    scanner: ValueScanner,
     /// The caller's callback.
     progress: &'b mut dyn FnMut(&Progress),
     /// Source bytes copied so far.
@@ -1047,9 +1125,11 @@ impl Copier<'_, '_> {
     fn copy_all(
         mut self,
         (plan, validated): (&Plan, ValidationRecord),
-    ) -> Result<FinishedPack, Error> {
+    ) -> Result<(FinishedPack, ValueScan), Error> {
         self.copy_experts(plan)?;
         self.copy_ngram(plan)?;
+        let scan = self.scanner.scan();
+        scan.ensure_clean()?;
         let qwen = &self.sources.qwen;
         self.copy_named((qwen, SectionKind::Dense, &plan.dense))?;
         self.copy_named((qwen, SectionKind::Mtp, &plan.mtp))?;
@@ -1058,7 +1138,7 @@ impl Copier<'_, '_> {
         self.copy_named((dflash, SectionKind::Dflash, &plan.dflash))?;
         self.copy_blobs(&plan.blobs)?;
         self.report(Stage::Finishing);
-        self.writer.finish(validated)
+        Ok((self.writer.finish(validated)?, scan))
     }
 
     /// Reports progress.
@@ -1077,6 +1157,9 @@ impl Copier<'_, '_> {
         for layer in 0..plan.layers {
             for expert in 0..plan.experts_per_layer {
                 self.fill_expert_blob((layer, expert))?;
+                let values =
+                    &self.buffer[EXPERT_VALUES_OFFSET..EXPERT_VALUES_OFFSET + EXPERT_VALUES_BYTES];
+                self.scanner.add_expert(((layer, expert), values));
                 self.writer.write(&self.buffer[..EXPERT_STRIDE])?;
                 let payload = crate::pack::EXPERT_PAYLOAD_BYTES + crate::pack::EXPERT_SCALARS_BYTES;
                 self.bytes_done += payload as u64;
@@ -1099,21 +1182,9 @@ impl Copier<'_, '_> {
                 &name,
                 &mut blob[codes..codes + crate::pack::EXPERT_CODES_BYTES],
             ))?;
-            let scales = projection.scales_offset();
-            let name = expert_name((layer, expert, projection, "weight_scale"));
-            qwen.read((
-                &name,
-                &mut blob[scales..scales + crate::pack::EXPERT_SCALES_BYTES],
-            ))?;
-            let scalars = projection.scalars_offset();
-            for (position, suffix) in SCALAR_SUFFIXES.into_iter().enumerate() {
-                let name = expert_name((layer, expert, projection, suffix));
-                let start = scalars + position * 4;
-                qwen.read((&name, &mut blob[start..start + 4]))?;
-            }
         }
 
-        Ok(())
+        read_expert_values((qwen, layer, expert), blob)
     }
 
     /// Writes the n-gram shards as one array, then the scale as its own section.
@@ -1162,6 +1233,14 @@ impl Copier<'_, '_> {
             let take = STREAM_BYTES.min(bytes - position);
             source.read_range((name, position, &mut self.buffer[..take]))?;
             self.writer.write(&self.buffer[..take])?;
+            match (kind, self.buffer[..take].first_chunk::<4>()) {
+                (SectionKind::NgramTable, _) => self.scanner.add_ngram(&self.buffer[..take]),
+                (SectionKind::NgramScale, Some(scale)) => {
+                    self.scanner.add_ngram_scale(f32::from_le_bytes(*scale));
+                }
+                _ => {}
+            }
+
             position += take;
             self.bytes_done += take as u64;
             self.report(Stage::Copying(kind));
@@ -1251,7 +1330,27 @@ mod tests {
             return 0.25f32.to_le_bytes().to_vec();
         }
 
-        fill_bytes(&tensor.name, usize::try_from(tensor.byte_len()).unwrap())
+        if tensor.name.ends_with(SCALAR_SUFFIXES[0]) || tensor.name.ends_with(SCALAR_SUFFIXES[1]) {
+            return 1.5f32.to_le_bytes().to_vec();
+        }
+
+        let mut bytes = fill_bytes(&tensor.name, usize::try_from(tensor.byte_len()).unwrap());
+        if tensor.name.ends_with(".weight_scale") {
+            for byte in &mut bytes {
+                *byte %= 0x7f;
+            }
+        }
+
+        if tensor.name.contains(".shard_") {
+            for byte in bytes
+                .iter_mut()
+                .filter(|byte| crate::nvfp4::is_e4m3_nan(**byte))
+            {
+                *byte = 0;
+            }
+        }
+
+        bytes
     }
 
     /// Turns expected tensors into raw ones.
@@ -1727,6 +1826,162 @@ mod tests {
                     .any(|problem| problem.contains("unexpected"))
             );
             assert!(error.to_string().contains("201 problem(s), showing 64"));
+        }
+    }
+
+    mod value_refusals {
+        use super::*;
+
+        /// A fixture with a tensor's bytes edited.
+        fn with_edit(label: &str, (name, offset, bytes): (&str, usize, &[u8])) -> Fixture {
+            let mut fixture = Fixture::new(label);
+            let tensor = fixture
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.0 == name)
+                .unwrap();
+            tensor.3[offset..offset + bytes.len()].copy_from_slice(bytes);
+            fixture
+        }
+
+        /// The name of a block-scale tensor in the small plan.
+        fn scales_name() -> String {
+            expert_name((1, 0, Projection::Down, "weight_scale"))
+        }
+
+        #[test]
+        fn refuses_every_bad_block_scale_byte_and_leaves_no_output() {
+            for bad in [0x7f, 0x80, 0xb8, 0xfe, 0xff] {
+                let label = format!("value-scale-{bad}");
+                let fixture = with_edit(&label, (&scales_name(), 9, &[bad]));
+                fixture.assert_refused(&format!(
+                    "layer 1 expert 0 down_proj weight_scale offset 9: expected 0x00..=0x7e, \
+                     found byte {bad:#04x}"
+                ));
+            }
+        }
+
+        #[test]
+        fn accepts_the_boundary_block_scales() {
+            for good in [0x00, 0x7e] {
+                let label = format!("value-boundary-{good}");
+                let fixture = with_edit(&label, (&scales_name(), 9, &[good]));
+                let report = fixture.convert().unwrap();
+                assert!(report.scan.down.block_scales.count(good) >= 1);
+                assert_eq!(report.scan.total_problems, 0);
+                assert!(fixture.output().exists());
+            }
+        }
+
+        #[test]
+        fn refuses_every_bad_scalar_and_leaves_no_output() {
+            for suffix in SCALAR_SUFFIXES {
+                for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let name = expert_name((0, 1, Projection::Up, suffix));
+                    let label = format!("value-scalar-{suffix}-{}", bad.to_bits());
+                    let fixture = with_edit(&label, (&name, 0, &bad.to_le_bytes()));
+                    fixture.assert_refused(&format!("layer 0 expert 1 up_proj {suffix}"));
+                }
+            }
+        }
+
+        #[test]
+        fn refuses_ngram_nan_codes_and_leaves_no_output() {
+            for bad in [0x7f, 0xff] {
+                let label = format!("value-ngram-{bad}");
+                let offset = NGRAM_ROW_BYTES + 5;
+                let fixture = with_edit(&label, (&ngram_shard_name(1), offset, &[bad]));
+                fixture.assert_refused(&format!(
+                    "n-gram row 41 value 5: expected a number, found NaN code {bad:#04x}"
+                ));
+            }
+        }
+
+        #[test]
+        fn accepts_negative_ngram_values() {
+            let name = ngram_shard_name(0);
+            let fixture = with_edit("value-ngram-negative", (&name, 0, &[0x80, 0xb8, 0xfe]));
+            let report = fixture.convert().unwrap();
+            assert!(report.scan.ngram.count(0xfe) >= 1);
+            assert!(fixture.output().exists());
+        }
+
+        #[test]
+        fn reports_every_kind_of_problem_at_once_with_the_total() {
+            let mut fixture = with_edit("value-all", (&scales_name(), 0, &[0xff; 300]));
+            let scalar = expert_name((0, 0, Projection::Gate, "input_scale"));
+            let tensor = fixture
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.0 == scalar)
+                .unwrap();
+            tensor.3 = (-1f32).to_le_bytes().to_vec();
+            let shard = ngram_shard_name(0);
+            let tensor = fixture
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.0 == shard)
+                .unwrap();
+            tensor.3[0] = 0x7f;
+            let error = fixture.convert().unwrap_err();
+            let Error::Validation { total, problems } = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(*total, 302);
+            assert!(problems.len() <= MAX_REPORTED_PROBLEMS);
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains("weight_scale offset"))
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains("input_scale"))
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains("n-gram row 0 value 0"))
+            );
+            fixture.assert_no_output();
+        }
+
+        #[test]
+        fn keeps_the_fast_validation_from_reading_the_values() {
+            let fixture = with_edit("value-validate", (&scales_name(), 9, &[0xff]));
+            fixture.write();
+            let (qwen, dflash) = (fixture.qwen_dir(), fixture.dflash_dir());
+            let dirs = CheckpointDirs {
+                checkpoint: &qwen,
+                dflash: &dflash,
+            };
+            let sources = Sources::open(dirs).unwrap();
+            super::super::validate_sources(&sources, &fixture.plan).unwrap();
+            let scan = scan_with(dirs, &fixture.plan).unwrap();
+            assert_eq!(scan.total_problems, 1);
+            assert_eq!(scan.down.block_scales.count(0xff), 1);
+        }
+    }
+
+    mod scan_with_plan {
+        use super::*;
+
+        #[test]
+        fn agrees_with_the_scan_of_the_pack_it_converts_to() {
+            let fixture = Fixture::new("scan-agrees");
+            let report = fixture.convert().unwrap();
+            let (qwen, dflash, output) =
+                (fixture.qwen_dir(), fixture.dflash_dir(), fixture.output());
+            let dirs = CheckpointDirs {
+                checkpoint: &qwen,
+                dflash: &dflash,
+            };
+            let from_checkpoint = scan_with(dirs, &fixture.plan).unwrap();
+            let pack = Pack::open_shaped((&output, fixture.plan.pack_shape())).unwrap();
+            let from_pack = pack.scan_values().unwrap();
+            assert_eq!(from_checkpoint, from_pack);
+            assert_eq!(from_checkpoint, report.scan);
         }
     }
 

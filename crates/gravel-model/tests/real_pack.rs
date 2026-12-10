@@ -16,13 +16,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gravel_model::convert::{CheckpointDirs, ConvertParams, Stage, convert, validate};
+use gravel_model::convert::{
+    CheckpointDirs, ConvertParams, Stage, convert, scan_checkpoint, validate,
+};
 use gravel_model::geometry::{
     EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS, NGRAM_ROWS, NGRAM_SHARD_ROWS,
 };
 use gravel_model::pack::{
-    CHECKPOINT_TENSORS, DFLASH_TENSORS, MANIFEST_DIGEST, NGRAM_ROW_BYTES, Pack, Projection,
-    SectionKind,
+    ByteHistogram, CHECKPOINT_TENSORS, DFLASH_TENSORS, MANIFEST_DIGEST, NGRAM_ROW_BYTES, Pack,
+    Projection, ProjectionScan, SectionKind, ValueScan,
 };
 use gravel_model::safetensors::SafetensorsIndex;
 
@@ -189,6 +191,115 @@ fn compare_named((pack, index): (&Pack, &SafetensorsIndex), kind: SectionKind) -
     }
 
     compared
+}
+
+/// Prints a histogram's summary and every byte value seen.
+fn print_histogram(label: &str, histogram: &ByteHistogram) {
+    let seen: Vec<String> = histogram
+        .nonzero()
+        .map(|(byte, count)| format!("{byte:02x}:{count}"))
+        .collect();
+    println!(
+        "{label}: total {} min {:?} max {:?} zero {} 0x7f {} 0xff {} sign-bit {}",
+        histogram.total(),
+        histogram.min(),
+        histogram.max(),
+        histogram.count(0),
+        histogram.count(0x7f),
+        histogram.count(0xff),
+        histogram.sign_bit_count()
+    );
+    println!("{label} histogram: {}", seen.join(" "));
+}
+
+/// Prints a whole scan.
+fn print_scan(scan: &ValueScan) {
+    for projection in Projection::ALL {
+        let ProjectionScan {
+            block_scales,
+            global_scale,
+            input_scale,
+        } = scan.projection(projection);
+        print_histogram(projection.name(), block_scales);
+        println!("{} weight_scale_2: {global_scale:?}", projection.name());
+        println!("{} input_scale: {input_scale:?}", projection.name());
+    }
+
+    print_histogram("n-gram", &scan.ngram);
+    println!("n-gram scale: {}", scan.ngram_scale);
+}
+
+/// Asserts everything the hardware requires of a scan's values.
+fn assert_values_are_clean(scan: &ValueScan) {
+    assert_eq!(scan.total_problems, 0, "{:?}", scan.problems);
+    scan.ensure_clean().unwrap();
+    for projection in Projection::ALL {
+        let values = scan.projection(projection);
+        let scales = &values.block_scales;
+        assert_eq!(scales.total(), 10_240 * 65_536, "{}", projection.name());
+        assert_eq!(scales.count(0x7f), 0, "{}", projection.name());
+        assert_eq!(scales.sign_bit_count(), 0, "{}", projection.name());
+        for scalars in [values.global_scale, values.input_scale] {
+            assert_eq!(scalars.count, 10_240);
+            assert_eq!((scalars.non_finite, scalars.non_positive), (0, 0));
+        }
+    }
+
+    assert_eq!(scan.ngram.total(), (NGRAM_ROWS * NGRAM_ROW_BYTES) as u64);
+    assert_eq!((scan.ngram.count(0x7f), scan.ngram.count(0xff)), (0, 0));
+    assert!(scan.ngram_scale.is_finite() && scan.ngram_scale > 0.0);
+}
+
+#[test]
+#[ignore = "needs the real checkpoints and the pack; reads about 46 GB"]
+fn real_scales_and_ngram_values_are_clean_in_the_checkpoint_and_the_pack() {
+    let (qwen_dir, dflash_dir) = (checkpoint(), dflash());
+    let dirs = CheckpointDirs {
+        checkpoint: &qwen_dir,
+        dflash: &dflash_dir,
+    };
+    let started = Instant::now();
+    let from_checkpoint = scan_checkpoint(dirs).unwrap();
+    println!("scanned the checkpoint in {:?}", started.elapsed());
+    print_scan(&from_checkpoint);
+    assert_values_are_clean(&from_checkpoint);
+
+    let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+    let started = Instant::now();
+    let from_pack = pack.scan_values().unwrap();
+    println!("scanned the pack in {:?}", started.elapsed());
+    assert_values_are_clean(&from_pack);
+    assert_eq!(from_checkpoint, from_pack);
+}
+
+/// Removes a file when dropped, so a failing test leaves no 48 GB behind.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
+#[test]
+#[ignore = "needs the real checkpoints, the pack and about 48 GB of free disk"]
+fn real_conversion_with_the_value_scan_reproduces_the_existing_pack() {
+    let (qwen_dir, dflash_dir) = (checkpoint(), dflash());
+    let output = models().join("qwen4-35b-a3b.scan-check.gravel");
+    let _cleanup = RemoveOnDrop(output.clone());
+    let report = convert(ConvertParams {
+        dirs: CheckpointDirs {
+            checkpoint: &qwen_dir,
+            dflash: &dflash_dir,
+        },
+        output: &output,
+        progress: &mut |_| {},
+    })
+    .unwrap();
+    println!("converted in {:?}", report.elapsed);
+    assert_values_are_clean(&report.scan);
+    let existing = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+    assert_eq!(report.sections, existing.sections());
 }
 
 #[test]
