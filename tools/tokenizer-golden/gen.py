@@ -327,6 +327,10 @@ TYPED = call("typed", ("s", "75001"), ("i", "5"), ("n", "1.5"), ("b", "true"), (
              ("ez", "null"), ("em", "3"), ("weird", "[4]"), ("ns", "true"), ("unknown", "{\"k\": [1.0]}"), ("text", "plain words"))
 TYPED_BAD = call("typed", ("i", "abc"), ("n", "true"), ("b", "1"), ("o", "[1]"), ("a", "{}"), ("z", "1"), ("u", "x"), ("l", "1.5"),
                  ("es", "x"), ("i2", "1.0"))
+STREAM_TOOLS = [{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
+    "path": {"type": "string"}, "content": {"type": "string"}, "n": {"type": "integer"},
+    "flag": {"type": "boolean"}, "opts": {"type": "object"}}}}}]
+LONG_VALUE = "\n".join(f"Line {i}: the quick brown fox jumps over the lazy dog, then 中文 and 😀 again." for i in range(40)) + "\n    indented = [1, 2, 3]\n"
 PARSE = {
     "text_only": ("after", [T("Hello world.")], None, "detector"),
     "thinking_prefill": ("thinking", [T("Let me think."), "</think>", T("Answer.")], None, "detector"),
@@ -378,6 +382,29 @@ PARSE = {
     "unterminated_after_good": ("after", [CALL_A, "<tool_call>", T("\n<function=g>\n")], None, "detector"),
     "unterminated_im_end": ("after", [T("pre"), "<tool_call>", T("\n<function=f>\n"), "<|im_end|>"], None, "detector"),
     "only_close": ("after", ["</tool_call>", T("x")], None, "ids"),
+    "stream_string": ("after", [call("write", ("path", "src/main.rs"), ("content", "fn main() {\n    println!(\"hi\");\n}\n"), ("n", "3"), ("flag", "true"), ("opts", '{"a": [1, 2.0]}'))], STREAM_TOOLS, "detector"),
+    "stream_long": ("after", [call("write", ("content", LONG_VALUE), ("path", "x"))], STREAM_TOOLS, "detector"),
+    "stream_unicode_split": ("after", [call("write", ("content", "😀👨‍👩‍👧‍👦 中文 e\u0301 \U0001f9d1\u200d\U0001f4bb 🇺🇸 \U0001fae0\U0001fae1\U0001fae2 ꙮ\U00010348"))], STREAM_TOOLS, "detector"),
+    "stream_escapes": ("after", [call("write", ("content", 'q"b\\s\t\x01\x7f\u2028 / \x0c\x08 end'))], STREAM_TOOLS, "detector"),
+    "stream_key_escapes": ("after", [call("escaped", ('q"k\\é', "v"))], [{"type": "function", "function": {"name": "escaped", "parameters": {"properties": {'q"k\\é': {"type": "string"}}}}}], "detector"),
+    "stream_literal_tags": ("after", [call("write", ("content", "</parameter>x\n</paramete\n<parameter=z>\ny</function>\n<tool_call><think><|im_end|>"))], STREAM_TOOLS, "ids"),
+    "stream_trailing_newlines": ("after", [call("write", ("content", "x\n\n\n"), ("path", "\n\ny"))], STREAM_TOOLS, "detector"),
+    "stream_empty": ("after", [call("write", ("content", ""), ("path", "p"))], STREAM_TOOLS, "detector"),
+    "stream_only_newlines": ("after", [call("write", ("content", "\n\n"))], STREAM_TOOLS, "detector"),
+    "stream_crlf": ("after", [call("write", ("content", "a\r\nb\rc\r\r\nd"), ("path", "\re"), nl="\r\n")], STREAM_TOOLS, "detector"),
+    "stream_cr_before_close": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=content>\nabc\r\n</parameter>\n<parameter=path>\nd\r\r\n</parameter>\n</function>\n"), "</tool_call>"]], STREAM_TOOLS, "detector"),
+    "stream_dup_string": ("after", [call("write", ("content", "one"), ("path", "p"), ("content", "two"))], STREAM_TOOLS, "detector"),
+    "stream_dup_same": ("after", [call("write", ("content", "one"), ("path", "p"), ("content", "one"), ("n", "4"))], STREAM_TOOLS, "detector"),
+    "stream_dup_buffered": ("after", [call("write", ("n", "1"), ("path", "p"), ("n", "2"))], STREAM_TOOLS, "detector"),
+    "stream_unclosed_string": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=content>\nabc\n</function>\n"), "</tool_call>"]], STREAM_TOOLS, "detector"),
+    "stream_unclosed_string_after_good": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=n>\n1\n</parameter>\n<parameter=content>\nabc\n</function>\n"), "</tool_call>"]], STREAM_TOOLS, "detector"),
+    "stream_unclosed_buffered": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=path>\nabc\n</parameter>\n<parameter=n>\n1\n</function>\n"), "</tool_call>"]], STREAM_TOOLS, "detector"),
+    "stream_key_in_suffix": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=content</function>\n"), "</tool_call>"]], STREAM_TOOLS, "detector"),
+    "stream_name_in_suffix": ("after", [["<tool_call>", T("\n<function=write</function>\n"), "</tool_call>"]], STREAM_TOOLS, "malformed"),
+    "stream_no_close_fn_after_value": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=content>\nabc\n</parameter>\n"), "</tool_call>"]], STREAM_TOOLS, "malformed"),
+    "stream_unterminated_mid_value": ("after", [T("pre"), "<tool_call>", T("\n<function=write>\n<parameter=content>\nabc def")], STREAM_TOOLS, "detector"),
+    "stream_abort_then_good": ("after", [["<tool_call>", T("\n<function=first>\n<parameter=a>\n1\n</parameter>\n"), "</tool_call>"], call("second", ("b", "2"))], STREAM_TOOLS, "ids_abort"),
+    "stream_control_in_string": ("after", [["<tool_call>", T("\n<function=write>\n<parameter=content>\nx"), "<|im_start|>", "<tool_call>", T("y\n</parameter>\n</function>\n"), "</tool_call>"]], STREAM_TOOLS, "ids"),
     "emoji_stream": ("thinking", [T("😀👨‍👩‍👧‍👦"), "</think>", T("中文😀é")], None, "detector"),
 }
 
