@@ -17,6 +17,13 @@ pub struct Cli {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Chat with the model in a terminal UI.
+    ///
+    /// Type a message and press Enter. Type /help inside for the commands and keys. It needs a
+    /// terminal: for scripts and pipes use `gravel complete`, which never opens a UI. The exit codes
+    /// are those of `gravel complete`.
+    Chat(Box<ChatArgs>),
+
     /// Request one completion and print it, without a UI.
     ///
     /// Only the answer goes to stdout, as the model produces it. Everything else goes to stderr.
@@ -107,6 +114,17 @@ impl GenerationArgs {
             seed: self.seed,
         }
     }
+}
+
+/// The arguments of `gravel chat`.
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    /// Where the model is.
+    #[command(flatten)]
+    pub server: ServerArgs,
+    /// How to generate.
+    #[command(flatten)]
+    pub generation: GenerationArgs,
 }
 
 /// The arguments of `gravel complete`.

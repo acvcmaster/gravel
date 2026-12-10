@@ -13,11 +13,14 @@ clap.workspace = true
 gravel-model.workspace = true
 gravel-server.workspace = true
 httparse.workspace = true
+ratatui.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 gravel-metrics.workspace = true

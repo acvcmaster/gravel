@@ -22,12 +22,15 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 httparse = "1"
 libc = "0.2"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [workspace.lints.rust]
 # Deny, not forbid: gravel-sys and gravel-cpu opt out with an attribute, every other crate
