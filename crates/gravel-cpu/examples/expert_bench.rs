@@ -1,6 +1,6 @@
 //! Benchmarks of the CPU expert tier on real experts from the pack.
 //!
-//! `cargo run --release -p gravel-cpu --example expert_bench -- [memory pool layer]`, by default all three.
+//! `cargo run --release -p gravel-cpu --example expert_bench -- [noise memory pool layer]`, by default all four.
 //!
 //! `layer` draws each expert at random from a set far larger than the 30 MiB L3, so its weights come from
 //! RAM, and leaves a gap between layers in which the workers spin as they do while a card runs.
@@ -86,23 +86,23 @@ fn say_load(section: &str) {
     say!("\n## {section} (loadavg {})", load.trim());
 }
 
-/// The logical CPUs of a named thread placement, with the caller's first. CPU 0 goes last among the
-/// P-cores because it takes more interrupts.
+/// The logical CPUs of a named thread placement, with the caller's first. `P` counts cores that the engine may
+/// use, and `+core0` adds the one it leaves to the system.
 fn placement(topology: &Topology, name: &str) -> Vec<usize> {
-    let mut primaries = topology.performance.clone();
-    primaries.rotate_left(1);
-    let e_cores = topology.efficiency.clone();
-    let siblings = topology.siblings.clone();
+    let cores = topology.performance.clone();
+    let efficiency = topology.efficiency.clone();
+    let reserved = topology.reserved[..1].to_vec();
     match name {
-        "P1" => primaries[..1].to_vec(),
-        "P4" => primaries[..4].to_vec(),
-        "P8" => primaries,
-        "P8+SMT=16" => [primaries, siblings].concat(),
-        "P8+E8=16" => [primaries, e_cores].concat(),
-        "all=24" => [primaries, e_cores, siblings].concat(),
-        "E1" => e_cores[..1].to_vec(),
-        "E4" => e_cores[..4].to_vec(),
-        "E8" => e_cores,
+        "P1" => cores[..1].to_vec(),
+        "P4" => cores[..4].to_vec(),
+        "P6" => cores[..6].to_vec(),
+        "P7" => cores,
+        "P7+core0" => [reserved, cores].concat(),
+        "P7+SMT=14" => [cores, topology.siblings.clone()].concat(),
+        "P7+E8=15" => [cores, efficiency].concat(),
+        "E1" => efficiency[..1].to_vec(),
+        "E4" => efficiency[..4].to_vec(),
+        "E8" => efficiency,
         _ => panic!("unknown placement {name}"),
     }
 }
@@ -114,10 +114,10 @@ fn bench_memory(topology: &Topology) {
     for name in [
         "P1",
         "P4",
-        "P8",
-        "P8+E8=16",
-        "P8+SMT=16",
-        "all=24",
+        "P7",
+        "P7+core0",
+        "P7+E8=15",
+        "P7+SMT=14",
         "E1",
         "E4",
         "E8",
@@ -166,6 +166,63 @@ fn bench_memory(topology: &Topology) {
     }
 }
 
+/// How long one noise measurement lasts.
+const NOISE_TIME: Duration = Duration::from_secs(10);
+/// The shortest gap in a spinning thread's clock that counts as time taken from it.
+const NOISE_GAP: Duration = Duration::from_micros(2);
+
+/// The gaps in a spinning thread's clock, in microseconds. Each is an interrupt, a kernel task or another
+/// process.
+fn probe_noise(cpu: usize) -> Vec<f64> {
+    gravel_cpu::topology::pin_current_thread(cpu).unwrap();
+    let mut gaps = Vec::with_capacity(1 << 20);
+    let begin = Instant::now();
+    let mut last = begin;
+    while last.duration_since(begin) < NOISE_TIME {
+        let now = Instant::now();
+        let gap = now.duration_since(last);
+        if gap >= NOISE_GAP {
+            gaps.push(gap.as_secs_f64() * 1e6);
+        }
+
+        last = now;
+    }
+
+    gaps.sort_by(f64::total_cmp);
+    gaps
+}
+
+/// Time taken from a thread that only spins, on every P-core at once, as the engine's threads do.
+fn bench_noise() {
+    say_load("noise: gaps of 2 us and more in a spinning thread, one on each P-core, 10 s each");
+    say!("cpu  gaps/s  stolen us/s  p99 gap us  longest us  gaps over 50 us");
+    for _ in 0..3 {
+        let found: Vec<(usize, Vec<f64>)> = std::thread::scope(|scope| {
+            let probes: Vec<_> = (0..16usize)
+                .step_by(2)
+                .map(|cpu| (cpu, scope.spawn(move || probe_noise(cpu))))
+                .collect();
+            probes
+                .into_iter()
+                .map(|(cpu, probe)| (cpu, probe.join().unwrap()))
+                .collect()
+        });
+        for (cpu, gaps) in found {
+            let seconds = NOISE_TIME.as_secs_f64();
+            say!(
+                "{cpu:>3} {:>7.0} {:>12.1} {:>11.1} {:>11.1} {:>8}",
+                gaps.len() as f64 / seconds,
+                gaps.iter().sum::<f64>() / seconds,
+                percentile(&gaps, 0.99),
+                gaps[gaps.len() - 1],
+                gaps.iter().filter(|gap| **gap > 50.0).count()
+            );
+        }
+
+        say!("");
+    }
+}
+
 /// The time until every thread has entered a batch, from workers spinning or woken from a futex.
 /// Each item waits for all the others, so this is the true wake latency of the slowest worker.
 fn bench_pool(topology: &Topology) {
@@ -184,7 +241,7 @@ fn bench_pool(topology: &Topology) {
             Duration::from_millis(5),
         ),
     ];
-    for name in ["P4", "P8", "P8+E8=16", "all=24"] {
+    for name in ["P4", "P7", "P7+core0", "P7+SMT=14"] {
         for (state, spin, gap) in cases {
             let cpus = placement(topology, name);
             let threads = cpus.len();
@@ -282,7 +339,7 @@ fn bench_layer(topology: &Topology) {
     let weights = [0.125f32; 8];
     say_load("layer: K cold experts for T rows, 75 us gap between layers");
     say!("placement   K  T   p50 us   p99 us  p99.9 us  share of 75 us * T (p50)");
-    for name in ["P1", "P4", "P8", "P8+E8=16", "P8+SMT=16"] {
+    for name in ["P1", "P4", "P6", "P7", "P7+core0"] {
         let cpus = placement(topology, name);
         let pool = WorkerPool::new(&PoolConfig {
             threads: cpus.len(),
@@ -346,6 +403,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let wants = |section: &str| args.is_empty() || args.iter().any(|arg| arg == section);
     let topology = Topology::detect().unwrap();
+    if wants("noise") {
+        bench_noise();
+    }
+
     if wants("memory") {
         bench_memory(&topology);
     }
