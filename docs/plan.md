@@ -191,7 +191,7 @@ Each one has a gate that must pass before the next begins.
 | **M0** | AGENTS.md, CLAUDE.md, LICENSE, `git init`, install rustup, workspace lints, download checkpoints | Empty workspace passes `build`, `test`, `clippy -D warnings`, `fmt --check` |
 | **M1** | Pack converter and scalar CPU reference model from the forward-pass spec | Matches golden logits from HF transformers on a tiny random-weight model; real-checkpoint comparison below |
 | **M2** | `gravel-sys`, kernel build, `gravel-metrics`, FP4 and E2M1 primitives | Each kernel matches the CPU reference on both cards; microbenchmarks recorded |
-| **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps. QSA kernel with FlashAttention as a measured option (see below) | Top-1 and KLD against the reference; tok/s compared with Basalt on this machine in A-B-B-A runs; FlashAttention measured and kept or dropped on the evidence |
+| **M3** | Offload mode decode: all 40 layers, SSD n-gram, CPU expert tier, learned profile, adaptive swaps. QSA kernel with FlashAttention as a measured option (see below) | Rounding-noise baseline measured first (see below), then top-1 and KLD against the reference judged by it; tok/s compared with Basalt on this machine in A-B-B-A runs; FlashAttention measured and kept or dropped on the evidence |
 | **M4** | Fast prompt path, FP4 crossover measurement, checkpoints and prefix reuse | Prefix-reuse output is bitwise equal to a cold run; prompt speed recorded |
 | **M5** | Tokenizer, chat protocol, OpenAI and Anthropic endpoints with streaming and tools, `/metrics`, console, `gravel chat` and `gravel complete` | Official OpenAI and Anthropic SDKs work end to end, including tool calls and client disconnect |
 | **M6** | DFlash 2 (first read its exact forward pass in SGLang), MTP, window policy | Greedy output bitwise identical with drafting on or off; distribution test passes; acceptance near RadixArk's figures on comparable prompts |
@@ -200,6 +200,18 @@ Each one has a gate that must pass before the next begins.
 | **M9** | Images: vision tower and preprocessor, loaded on demand | Golden embeddings match; OpenAI and Anthropic image requests work |
 
 If peer mode doesn't beat offload mode, we report that plainly and don't make it the default.
+
+### KLD baseline for rounding noise (M3, before the first whole-model comparison)
+
+The real model is sensitive to harmless rounding: one softmax rounding fix moved its logits by up to 1.69 and changed 1 of 60 top-1 tokens. Without a baseline, a KLD figure can't tell a kernel bug from noise.
+
+- **Method:** run the CPU reference on the real NVFP4 weights with the input tokens fixed, once unchanged and once per harmless variation, and compare each variation with the unchanged run.
+- **Variations, one at a time and then together:** a different choice among tied experts and tied indexer groups, a different summation order in fp32 dot products, and a different order for adding expert outputs. Seeded, with several seeds each.
+- **Report:** mean, median, p99 and worst KLD per token, and top-1 agreement, for each variation, with prose and code separate. Break top-1 changes down by the reference's margin between its first two tokens.
+- **Size:** the reference takes about 10 s per token, so start with about 128 tokens each of prose and code, and state the uncertainty. Extend it once a verified GPU path is fast enough.
+- **Use:** fix the M3 pass limits from this baseline and write them here before looking at any kernel's result. A kernel above the limits is treated as a bug until explained.
+- **It does not replace per-operation checks.** Noise can hide a small bug in a whole run, so each kernel is still compared with the reference on identical inputs, allowing one BF16 step next to a midpoint.
+- **It is not a quality measure.** It says how far apart two correct runs can be, not how close NVFP4 is to the BF16 model.
 
 ### FlashAttention in the QSA kernel (M3 option)
 
