@@ -1,4 +1,4 @@
-//! Converts the real checkpoints and compares samples of the pack against them.
+//! Converts the real checkpoints and compares every byte of the pack's contents against them.
 //!
 //! Needs `models/Qwen4-35B-A3B-NVFP4`, `models/Qwen4-35B-A3B-Dflash2` and about 47 GB of free disk.
 //! An existing `models/qwen4-35b-a3b.gravel` is checked as it is, not replaced. Run with:
@@ -17,12 +17,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gravel_model::convert::{CheckpointDirs, ConvertParams, Stage, convert, validate};
-use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, NGRAM_ROWS, NGRAM_SHARD_ROWS};
+use gravel_model::geometry::{
+    EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS, NGRAM_ROWS, NGRAM_SHARD_ROWS,
+};
 use gravel_model::pack::{
     CHECKPOINT_TENSORS, DFLASH_TENSORS, MANIFEST_DIGEST, NGRAM_ROW_BYTES, Pack, Projection,
     SectionKind,
 };
 use gravel_model::safetensors::SafetensorsIndex;
+
+/// How much of an n-gram shard to compare at once, so the test stays small next to other work.
+const COMPARE_BUFFER_BYTES: usize = 16 << 20;
 
 /// The repository's `models` directory.
 fn models() -> PathBuf {
@@ -92,24 +97,39 @@ fn compare_expert((pack, index): (&Pack, &SafetensorsIndex), (layer, expert): (u
     }
 }
 
-/// Compares sampled n-gram rows to their shards.
-fn compare_ngram(pack: &Pack, index: &SafetensorsIndex) {
+/// Compares every row of every n-gram shard, a bounded buffer at a time, returning the row count.
+fn compare_ngram(pack: &Pack, index: &SafetensorsIndex) -> usize {
     let table = pack.ngram();
     assert_eq!(table.rows, NGRAM_ROWS as u64);
-    for shard in [0, 1, 63, 64, 126, 127] {
+    let shards = NGRAM_ROWS / NGRAM_SHARD_ROWS;
+    let chunk_rows = COMPARE_BUFFER_BYTES / NGRAM_ROW_BYTES;
+    let mut expected = vec![0u8; chunk_rows * NGRAM_ROW_BYTES];
+    let mut actual = vec![0u8; chunk_rows * NGRAM_ROW_BYTES];
+    let mut compared = 0;
+    for shard in 0..shards {
         let name = format!(
             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
         );
-        for row in [0, 1, NGRAM_SHARD_ROWS / 2, NGRAM_SHARD_ROWS - 1] {
-            let mut expected = [0u8; NGRAM_ROW_BYTES];
+        assert_eq!(
+            index.tensor(&name).unwrap().byte_len,
+            NGRAM_SHARD_ROWS * NGRAM_ROW_BYTES,
+            "{name}"
+        );
+        for first_row in (0..NGRAM_SHARD_ROWS).step_by(chunk_rows) {
+            let rows = chunk_rows.min(NGRAM_SHARD_ROWS - first_row);
+            let length = rows * NGRAM_ROW_BYTES;
             index
-                .read_range((&name, row * NGRAM_ROW_BYTES, &mut expected))
+                .read_range((&name, first_row * NGRAM_ROW_BYTES, &mut expected[..length]))
                 .unwrap();
             let offset = table
-                .row_offset((shard * NGRAM_SHARD_ROWS + row) as u64)
+                .row_offset((shard * NGRAM_SHARD_ROWS + first_row) as u64)
                 .unwrap();
-            let actual = pack_bytes(pack, (offset, NGRAM_ROW_BYTES as u64));
-            assert_eq!(actual, expected, "shard {shard} row {row}");
+            pack.read((offset, &mut actual[..length])).unwrap();
+            assert!(
+                actual[..length] == expected[..length],
+                "shard {shard} differs in the {rows} rows from row {first_row}"
+            );
+            compared += rows;
         }
     }
 
@@ -119,6 +139,37 @@ fn compare_ngram(pack: &Pack, index: &SafetensorsIndex) {
         source_bytes(index, scale)
     );
     assert!(table.row_offset(NGRAM_ROWS as u64).is_none());
+    compared
+}
+
+/// Proves the comparison can fail: an expert's codes must differ from its neighbour's source.
+fn assert_neighbouring_experts_differ(pack: &Pack, index: &SafetensorsIndex) {
+    let location = pack.expert((0, 0)).unwrap();
+    let codes = location.codes(Projection::Gate);
+    let neighbour = "model.language_model.layers.0.mlp.experts.1.gate_proj.weight";
+    assert_ne!(
+        pack_bytes(pack, (codes.offset, codes.length)),
+        source_bytes(index, neighbour)
+    );
+}
+
+/// Compares every blob to the file it came from, returning how many it compared.
+fn compare_blobs(pack: &Pack, (qwen_dir, dflash_dir): (&Path, &Path)) -> usize {
+    let mut compared = 0;
+    for (name, location) in pack.tensors(SectionKind::Blobs) {
+        let source = match name.strip_prefix("dflash2/") {
+            Some(relative) => dflash_dir.join(relative),
+            None => qwen_dir.join(name),
+        };
+        assert_eq!(
+            pack_bytes(pack, (location.range.offset, location.range.length)),
+            std::fs::read(&source).unwrap(),
+            "{name}"
+        );
+        compared += 1;
+    }
+
+    compared
 }
 
 /// Compares every named tensor of a section to its checkpoint, returning how many it compared.
@@ -194,44 +245,36 @@ fn real_checkpoint_round_trips_through_the_pack() {
     let draft = SafetensorsIndex::open(&dflash_dir).unwrap();
 
     let compared = Instant::now();
-    let samples = [
-        (0, 0),
-        (0, EXPERTS_PER_LAYER - 1),
-        (1, 17),
-        (LAYERS / 2, EXPERTS_PER_LAYER / 2),
-        (LAYERS - 1, 0),
-        (LAYERS - 1, EXPERTS_PER_LAYER - 1),
-    ];
-    for sample in samples {
-        compare_expert((&pack, &qwen), sample);
+    assert_neighbouring_experts_differ(&pack, &qwen);
+    let mut experts = 0;
+    for layer in 0..LAYERS {
+        for expert in 0..EXPERTS_PER_LAYER {
+            compare_expert((&pack, &qwen), (layer, expert));
+            experts += 1;
+        }
+
+        println!("compared layer {layer} at {:?}", compared.elapsed());
     }
 
-    compare_ngram(&pack, &qwen);
+    assert_eq!(experts, EXPERTS_TOTAL);
+    let rows = compare_ngram(&pack, &qwen);
+    println!("compared {rows} n-gram rows at {:?}", compared.elapsed());
+    assert_eq!(rows, NGRAM_ROWS);
     let dense = compare_named((&pack, &qwen), SectionKind::Dense);
     let mtp = compare_named((&pack, &qwen), SectionKind::Mtp);
     let vision = compare_named((&pack, &qwen), SectionKind::Vision);
     let dflash_tensors = compare_named((&pack, &draft), SectionKind::Dflash);
     println!(
-        "compared {} experts and {dense} dense, {mtp} MTP, {vision} vision and {dflash_tensors} \
-         DFlash tensors in {:?}",
-        samples.len(),
+        "compared {experts} experts and {dense} dense, {mtp} MTP, {vision} vision and \
+         {dflash_tensors} DFlash tensors in {:?}",
         compared.elapsed()
     );
     assert_eq!(dense + mtp + vision, 894 + 31 + 333);
     assert_eq!(dflash_tensors as u64, DFLASH_TENSORS);
 
-    for (name, source) in [
-        ("tiktoken.model", qwen_dir.join("tiktoken.model")),
-        (
-            "tokenizer-compat/chat_template.jinja",
-            qwen_dir.join("tokenizer-compat/chat_template.jinja"),
-        ),
-        ("dflash2/config.json", dflash_dir.join("config.json")),
-    ] {
-        let blob = pack.tensor((SectionKind::Blobs, name)).unwrap();
-        let actual = pack_bytes(&pack, (blob.range.offset, blob.range.length));
-        assert_eq!(actual, std::fs::read(source).unwrap(), "{name}");
-    }
+    let blobs = compare_blobs(&pack, (&qwen_dir, &dflash_dir));
+    println!("compared {blobs} blobs");
+    assert_eq!(blobs, 20);
 
     let verified = Instant::now();
     pack.verify(&mut |section| println!("verified {section:?} at {:?}", verified.elapsed()))
