@@ -2,4 +2,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ngram;
 pub mod response;

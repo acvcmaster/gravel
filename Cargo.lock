@@ -325,8 +325,11 @@ dependencies = [
 name = "gravel-core"
 version = "0.1.0"
 dependencies = [
+ "gravel-kernels",
  "gravel-metrics",
+ "gravel-model",
  "gravel-server",
+ "gravel-sys",
  "gravel-tokenizer",
  "serde_json",
  "thiserror",
