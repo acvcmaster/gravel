@@ -1,13 +1,19 @@
-//! Replays routing traces through the production residency code to compare swap policies.
+//! Replays routing traces through the production residency code to compare swap policies, copy limits and
+//! initial placements.
 //!
-//! `cargo run --release -p gravel-core --example policy_replay -- TRACE.jsonl...`
+//! `cargo run --release -p gravel-core --example policy_replay -- policies TEST.jsonl... [-- LEARN.jsonl...]`
 //!
-//! Each line of a trace is one token: `{"position": n, "routing": [[[expert, weight]; 8]; 40]}`. A
-//! position of 0 starts a new text. All texts run one after the other on one card that starts with the
-//! placement that knows nothing. A copy lands one window after it was planned. The copies per window are
-//! varied, because the link sets them: one expert is 1.77 MB. A slot is busy for two windows per swap, so
-//! there are twice as many spare slots as copies, taken from the card's slots. Windows hold consecutive tokens of the text, so drafted tokens that would be
-//! rejected are not in it.
+//! - `policies` compares policies and copy limits, starting from the equal share of every layer.
+//! - `placement` compares that start with one learned from the texts after `--`, under the default policy.
+//!
+//! Each line of a trace is one token: `{"position": n, "routing": [[[expert, weight]; 8]; 40]}`. A position of
+//! 0 starts a new text. The test texts run one after the other on one card, so every text but the first is a
+//! change of text. Windows hold consecutive tokens of the text, so drafted tokens that would be rejected are
+//! not in it.
+//!
+//! A card lands as many copies per window as its link moves in 8 ms: 1.77 MB each at the measured 25.3 and
+//! 7.0 GB/s. Copies beyond that wait, and keep their slots. A slot is busy for two windows per swap, so twice as
+//! many slots as the copy limit are spare, taken from the card's slots.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -19,12 +25,17 @@
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::policy::{Heat, Policy};
 use gravel_core::experts::residency::{Load, Residency};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write;
 
-/// Copies per window compared.
-const COPIES: [usize; 4] = [8, 32, 128, 512];
+/// Copy limits compared.
+const LIMITS: [usize; 5] = [8, 16, 32, 64, 128];
+/// Tokens of a text that count as its start, when most experts are used for the first time.
+const START: usize = 256;
+
+/// A card: its name, its slots and the copies its link lands per window of 8 ms.
+const CARDS: [(&str, usize, usize); 2] = [("5070", 3400, 114), ("5060 Ti", 6000, 31)];
 
 /// Writes one line to stdout.
 macro_rules! say {
@@ -62,10 +73,7 @@ fn read_texts(path: &str) -> Vec<Vec<Token>> {
     texts
 }
 
-/// Tokens of a text that count as its start, when most experts are used for the first time.
-const START: usize = 256;
-
-/// What one replay measured.
+/// What one part of a replay measured.
 #[derive(Clone, Copy, Default)]
 struct Outcome {
     /// Expert evaluations, and those on the host.
@@ -78,39 +86,41 @@ struct Outcome {
     windows: usize,
 }
 
-/// One setting of the card.
+/// One setting of a card.
 #[derive(Clone, Copy)]
-struct Card {
+struct Setting<'a> {
     /// Slots, spares included.
     slots: usize,
+    /// Copies the link lands per window.
+    link: usize,
     /// Rows of a window.
     rows: usize,
-    /// Copies per window at most.
-    copies: usize,
+    /// Copies started per window at most.
+    limit: usize,
+    /// How experts are ranked.
+    policy: Policy,
+    /// The initial placement, most wanted first.
+    order: &'a [ExpertId],
 }
 
 /// Replays the texts one after the other. Returns each text's start and, if it is longer, the rest.
-fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<[Outcome; 2]> {
-    let spares = 2 * card.copies;
-    let mut residency = Residency::new((card.slots, spares)).unwrap();
-    let mut heat = Heat::new(policy);
-    for id in ExpertId::interleaved()
-        .into_iter()
-        .take(card.slots - spares)
-    {
-        let load = residency.start_load(id).unwrap();
+fn replay((texts, setting): (&[Vec<Token>], Setting<'_>)) -> Vec<[Outcome; 2]> {
+    let mut residency = Residency::new((setting.slots, 2 * setting.limit)).unwrap();
+    let mut heat = Heat::new(setting.policy).with_order(setting.order);
+    for id in setting.order.iter().take(residency.capacity()) {
+        let load = residency.start_load(*id).unwrap();
         residency.finish_load(load);
     }
 
     residency.begin_window(&heat);
     residency.end_window();
-    let mut in_flight: Vec<Load> = Vec::new();
+    let mut in_flight: VecDeque<Load> = VecDeque::new();
     texts
         .iter()
         .map(|text| {
             let mut outcomes = [Outcome::default(); 2];
-            for (index, window) in text.chunks(card.rows).enumerate() {
-                let outcome = &mut outcomes[usize::from(index * card.rows >= START)];
+            for (index, window) in text.chunks(setting.rows).enumerate() {
+                let outcome = &mut outcomes[usize::from(index * setting.rows >= START)];
                 residency.begin_window(&heat);
                 let uses: Vec<ExpertId> = window.iter().flatten().copied().collect();
                 let missed: Vec<ExpertId> = uses
@@ -128,13 +138,14 @@ fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<[Outcome;
                 }
 
                 residency.end_window();
-                // Last window's copies landed while this one ran.
-                for load in in_flight.drain(..) {
-                    residency.finish_load(load);
+                // What the link moved while this window ran.
+                for _ in 0..setting.link.min(in_flight.len()) {
+                    residency.finish_load(in_flight.pop_front().unwrap());
                 }
 
-                in_flight = residency.plan((&heat, &missed, card.copies));
-                outcome.copies += in_flight.len();
+                let loads = residency.plan((&heat, &missed, setting.limit));
+                outcome.copies += loads.len();
+                in_flight.extend(loads);
             }
 
             outcomes
@@ -142,65 +153,138 @@ fn replay((texts, policy, card): (&[Vec<Token>], Policy, Card)) -> Vec<[Outcome;
         .collect()
 }
 
-fn main() {
-    let texts: Vec<Vec<Token>> = std::env::args()
-        .skip(1)
-        .flat_map(|path| read_texts(&path))
-        .collect();
-    assert!(!texts.is_empty(), "name at least one trace");
-    let lengths: Vec<usize> = texts.iter().map(Vec::len).collect();
-    say!("texts of {lengths:?} tokens, in order");
+/// An initial placement from the share of each learning text that used an expert, every text counting the
+/// same. Experts that no text used follow in the order of the equal share.
+fn learned_order(texts: &[Vec<Token>]) -> Vec<ExpertId> {
+    let mut order = ExpertId::interleaved();
+    let mut shares = vec![0.0f64; order.len()];
+    for text in texts {
+        for id in text.iter().flatten() {
+            shares[id.index()] += 1.0 / text.len() as f64;
+        }
+    }
+
+    order.sort_by(|left, right| shares[right.index()].total_cmp(&shares[left.index()]));
+    order
+}
+
+/// One line of a table: for each part of each text, the host's share of evaluations, the distinct experts it
+/// runs per window, and the copies per window.
+fn describe(outcomes: Vec<[Outcome; 2]>) -> String {
+    let mut line = String::new();
+    for outcome in outcomes
+        .into_iter()
+        .flatten()
+        .filter(|part| part.windows > 0)
+    {
+        let [all, host] = outcome.evaluations.map(|count| count as f64);
+        let windows = outcome.windows as f64;
+        write!(
+            line,
+            " | {:>5.1}% {:>6.1} {:>5.1}",
+            host / all * 100.0,
+            outcome.host_experts as f64 / windows,
+            outcome.copies as f64 / windows
+        )
+        .unwrap();
+    }
+
+    line
+}
+
+/// Policies against copy limits, from the equal share.
+fn compare_policies(texts: &[Vec<Token>]) {
     let decayed = |half_life| Policy::Decayed { half_life };
-    let mixed = |slow, slow_weight| Policy::Mixed {
-        fast: 16.0,
-        slow,
-        slow_weight,
-    };
     let policies = [
         ("lru", Policy::Lru),
-        ("decayed 16", decayed(16.0)),
         ("decayed 64", decayed(64.0)),
+        ("decayed 128", decayed(128.0)),
         ("decayed 256", decayed(256.0)),
+        ("decayed 512", decayed(512.0)),
         ("decayed 1024", decayed(1024.0)),
-        ("mixed 16+256 w0.25", mixed(256.0, 0.25)),
-        ("mixed 16+1024 w0.1", mixed(1024.0, 0.1)),
+        (
+            "mixed 16+256 w0.25",
+            Policy::Mixed {
+                fast: 16.0,
+                slow: 256.0,
+                slow_weight: 0.25,
+            },
+        ),
     ];
-    say!(
-        "per text, its first {START} tokens and then the rest: host share of evaluations %, distinct host \
-         experts per window, copies per window"
-    );
-    for (slots, rows, copies) in [3400, 6000].into_iter().flat_map(|slots| {
+    let order = ExpertId::interleaved();
+    for ((name, slots, link), rows, limit) in CARDS.into_iter().flat_map(|card| {
         [1, 8]
             .into_iter()
-            .flat_map(move |rows| COPIES.map(|copies| (slots, rows, copies)))
+            .flat_map(move |rows| LIMITS.map(|limit| (card, rows, limit)))
     }) {
-        say!("-- {slots} slots, windows of {rows}, up to {copies} copies per window");
-        let card = Card {
-            slots,
-            rows,
-            copies,
-        };
-        for (name, policy) in policies {
-            let mut line = format!("{name:<20}");
-            let outcomes = replay((&texts, policy, card));
-            for outcome in outcomes
-                .into_iter()
-                .flatten()
-                .filter(|part| part.windows > 0)
-            {
-                let [all, host] = outcome.evaluations.map(|count| count as f64);
-                let windows = outcome.windows as f64;
-                write!(
-                    line,
-                    " | {:>5.1}% {:>6.1} {:>5.1}",
-                    host / all * 100.0,
-                    outcome.host_experts as f64 / windows,
-                    outcome.copies as f64 / windows
-                )
-                .unwrap();
-            }
-
-            say!("{line}");
+        say!("-- {name}: {slots} slots, {link} copies land per window, {rows} rows, limit {limit}");
+        for (policy_name, policy) in policies {
+            let setting = Setting {
+                slots,
+                link,
+                rows,
+                limit,
+                policy,
+                order: &order,
+            };
+            say!("{policy_name:<20}{}", describe(replay((texts, setting))));
         }
+    }
+}
+
+/// The equal share against a placement learned from other texts.
+fn compare_placements((texts, learning): (&[Vec<Token>], &[Vec<Token>])) {
+    let orders = [
+        ("equal share", ExpertId::interleaved()),
+        ("learned", learned_order(learning)),
+        // Not possible in practice: it shows the most that a static placement could give.
+        ("learned on the test", learned_order(texts)),
+    ];
+    for ((name, slots, link), rows, limit) in CARDS.into_iter().flat_map(|card| {
+        [1, 8]
+            .into_iter()
+            .flat_map(move |rows| [32, 64].map(|limit| (card, rows, limit)))
+    }) {
+        say!("-- {name}: {slots} slots, {link} copies land per window, {rows} rows, limit {limit}");
+        for (order_name, order) in &orders {
+            let setting = Setting {
+                slots,
+                link,
+                rows,
+                limit,
+                policy: Policy::DEFAULT,
+                order,
+            };
+            say!("{order_name:<20}{}", describe(replay((texts, setting))));
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mode, paths) = args.split_first().unwrap();
+    let mut groups = paths.split(|arg| arg == "--").map(|paths| {
+        paths
+            .iter()
+            .flat_map(|path| read_texts(path))
+            .collect::<Vec<_>>()
+    });
+    let texts = groups.next().unwrap();
+    let learning = groups.next().unwrap_or_default();
+    assert!(!texts.is_empty(), "name at least one test trace");
+    let lengths = |texts: &[Vec<Token>]| texts.iter().map(Vec::len).collect::<Vec<_>>();
+    say!(
+        "test texts of {:?} tokens in order, learning texts of {:?}",
+        lengths(&texts),
+        lengths(&learning)
+    );
+    say!(
+        "per text, its first {START} tokens and then the rest: host share of evaluations, distinct host \
+         experts per window, copies per window"
+    );
+    match mode.as_str() {
+        "policies" => compare_policies(&texts),
+        "placement" => compare_placements((&texts, &learning)),
+        _ => panic!("the first argument is `policies` or `placement`"),
     }
 }
