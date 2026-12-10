@@ -22,7 +22,7 @@ use dense_support::{
 use gravel_kernels::dense::{DenseKernels, Linear, LinearShape, RowRange, Uploader, WeightFormat};
 use gravel_kernels::fixture::bf16_bits_to_f32;
 use gravel_kernels::hyper::{HyperKernels, HyperWeights, Read, Residual, scratch_bytes};
-use gravel_model::reference::{GatedResidual, Precision, RmsNorm, Weights as _};
+use gravel_model::reference::{GatedResidual, Matrix, Precision, RmsNorm, Weights as _};
 use gravel_sys::cuda::DeviceBuffer;
 
 /// Layers with a GDN, the PLE, a QSA, and the last one.
@@ -288,11 +288,76 @@ fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 
+/// The matrix a format multiplies by: the weight, or its int8 codes times their row scales.
+fn as_stored((matrix, format): (&Matrix, WeightFormat)) -> Matrix {
+    let data = match format {
+        WeightFormat::Bf16 => matrix.data.clone(),
+        WeightFormat::Int8Rows => matrix
+            .rows_iter()
+            .flat_map(|row| {
+                let scale = row.iter().fold(0f32, |most, value| most.max(value.abs())) / 127.0;
+                row.iter()
+                    .map(move |value| (value / scale).round_ties_even() * scale)
+            })
+            .collect(),
+    };
+    Matrix {
+        rows: matrix.rows,
+        cols: matrix.cols,
+        data,
+    }
+}
+
+/// Runs `check` for both formats.
+fn for_each_format(check: &dyn Fn(WeightFormat)) {
+    [WeightFormat::Bf16, WeightFormat::Int8Rows]
+        .into_iter()
+        .for_each(check);
+}
+
 /// Checks each launch against the reference arithmetic on the values the launch really read, so that
 /// differences do not compound. This is what explains block inputs more than one step off.
 #[test]
 #[ignore = "needs both GPUs and the checkpoint"]
 fn each_stage_matches_on_identical_inputs() {
+    for_each_format(&check_stages);
+}
+
+/// Checks one token's injection weights, given what the reference makes of `inject(N)`: each must come
+/// from that BF16 value or one next to it.
+fn check_injection((name, raw, injection): (&str, &[f32], &[u16])) {
+    let precision = Precision::Bf16;
+    for (bits, actual) in to_bf16(raw).into_iter().zip(injection) {
+        let near = [bits, bits.wrapping_sub(1), bits.wrapping_add(1)];
+        let explained = near.iter().any(|bits| {
+            let scaled = precision.round(bf16_bits_to_f32(*bits) / 4.0);
+            let gate = precision.round(sigmoid(scaled));
+            ulps((to_bf16(&[2.0 * gate])[0], *actual)) <= 1
+        });
+        assert!(explained, "{name}: injection weight {actual:#x}");
+    }
+}
+
+/// Checks one token's `a`, given what the reference makes of `down(N)`: each value must come from that
+/// BF16 value or one next to it. Returns how many do not equal the reference's.
+fn check_low((name, raw, low): (&str, &[f32], &[f32])) -> usize {
+    let precision = Precision::Bf16;
+    let mut off = 0;
+    for (bits, actual) in to_bf16(raw).into_iter().zip(to_bf16(low)) {
+        let near = [bits, bits.wrapping_sub(1), bits.wrapping_add(1)].map(|bits| {
+            let scaled = precision.round(bf16_bits_to_f32(bits) / 4.0);
+            to_bf16(&[silu(scaled)])[0]
+        });
+        let explained = near.iter().any(|near| ulps((*near, actual)) <= 1);
+        assert!(explained, "{name}: a is {actual:#x}, not {:#x}", near[0]);
+        off += usize::from(near[0] != actual);
+    }
+
+    off
+}
+
+/// Checks every stage of every read in one format.
+fn check_stages(format: WeightFormat) {
     let cards = hyper();
     let precision = Precision::Bf16;
     let layers = LAYERS.iter().map(|layer| collect_layer(*layer));
@@ -301,12 +366,13 @@ fn each_stage_matches_on_identical_inputs() {
             let matrix = |part: &str| {
                 let wanted = format!("{name}.{part}");
                 let case = found.cases.iter().find(|case| case.name == wanted);
-                &case.unwrap().matrix
+                case.map(|case| as_stored((&case.matrix, format)))
             };
             let (down, up) = (
-                matrix("input_mix_weight_down"),
-                matrix("input_mix_weight_up"),
+                matrix("input_mix_weight_down").unwrap(),
+                matrix("input_mix_weight_up").unwrap(),
             );
+            let inject = matrix("block_inject_weight");
             let down_case = format!("{name}.input_mix_weight_down");
             let normed = &found
                 .cases
@@ -315,8 +381,8 @@ fn each_stage_matches_on_identical_inputs() {
                 .unwrap()
                 .inputs;
             for card in &cards {
-                let on_device = card.upload((name, WeightFormat::Bf16));
-                let [_, mixed, _, scratch] =
+                let on_device = card.upload((name, format));
+                let [_, mixed, injection, scratch] =
                     card.read((on_device.weights, &to_bf16(streams), None, TOKENS));
                 let (actual_normed, actual_low) = scratch.split_at(TOKENS * WIDTH);
                 let widen = |bits: &[u16]| -> Vec<f32> {
@@ -336,20 +402,10 @@ fn each_stage_matches_on_identical_inputs() {
                 for token in 0..TOKENS {
                     let input = &inputs[token * WIDTH..][..WIDTH];
                     let low = &lows[token * 256..][..256];
-                    let raw = precision.linear((down, input));
-                    for (actual, raw) in low.iter().zip(&raw) {
-                        // `a` is a function of a BF16 value next to the reference's, or of that one.
-                        let bits = to_bf16(&[*raw])[0];
-                        let near = [bits, bits.wrapping_sub(1), bits.wrapping_add(1)].map(|bits| {
-                            let scaled = precision.round(bf16_bits_to_f32(bits) / 4.0);
-                            to_bf16(&[silu(scaled)])[0]
-                        });
-                        let actual = to_bf16(&[*actual])[0];
-                        assert!(
-                            near.iter().any(|near| ulps((*near, actual)) <= 1),
-                            "{name}: a"
-                        );
-                        raw_off += usize::from(near[0] != actual);
+                    raw_off += check_low((name, &precision.linear((&down, input)), low));
+                    if let Some(inject) = &inject {
+                        let raw = precision.linear((inject, input));
+                        check_injection((name, &raw, &injection[token * 4..][..4]));
                     }
 
                     // What one stream adds to `x` if `up(a)` is `bits`.
@@ -357,7 +413,7 @@ fn each_stage_matches_on_identical_inputs() {
                         let gate = precision.round(sigmoid(bf16_bits_to_f32(bits)));
                         precision.round(gate * input[place])
                     };
-                    let raw = to_bf16(&precision.linear((up, low)));
+                    let raw = to_bf16(&precision.linear((&up, low)));
                     for index in 0..HIDDEN {
                         let places = [0, 1, 2, 3].map(|stream| stream * HIDDEN + index);
                         let sum: f32 = places.iter().map(|place| term(raw[*place], *place)).sum();
@@ -390,7 +446,7 @@ fn each_stage_matches_on_identical_inputs() {
                 }
 
                 println!(
-                    "{} {name}: N {normed_off} of {} off by one, a {raw_off} of {} off, x {mixed_off} of {} off, {mixed_far} by more than one",
+                    "{} {name} {format:?}: N {normed_off} of {} off by one, a {raw_off} of {} off, x {mixed_off} of {} off, {mixed_far} by more than one",
                     card.card.name,
                     TOKENS * WIDTH,
                     TOKENS * 256,
