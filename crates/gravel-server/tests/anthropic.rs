@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 
 use common::{Sse, TestServer, parse_sse};
 use gravel_metrics::{Api, Outcome};
-use gravel_server::mock::{MOCK_MODEL, MockStep};
+use gravel_server::mock::{
+    FRAGMENTS_A as MOCK_ARGUMENTS_A, FRAGMENTS_B as MOCK_ARGUMENTS_B, MOCK_MODEL, MockStep,
+};
 use gravel_server::{BackendEvent, ContentPart, FinishReason, ImageSource, ReasoningEffort, Role};
 use serde_json::{Value, json};
 
@@ -508,4 +510,119 @@ fn a_prefilled_assistant_turn_is_passed_on_last() {
     assert_eq!(post(&server, &body).head.status, 200);
     let request = server.mock.last_chat().unwrap();
     assert_eq!(request.messages.last().unwrap().role, Role::Assistant);
+}
+
+/// A messages body whose user message is this word, with tools.
+fn scenario(word: &str) -> Value {
+    json!({"tools": tools(), "messages": [{"role": "user", "content": word}]})
+}
+
+#[test]
+fn fragmented_calls_between_text_are_sequential_blocks() {
+    let server = TestServer::start();
+    let events = stream(&server, &scenario("__interleaved__"));
+    let parsed: Vec<Value> = events.iter().map(Sse::json).collect();
+    let blocks: Vec<(u64, String)> = parsed
+        .iter()
+        .filter(|event| event["type"] == "content_block_start")
+        .map(|event| {
+            let block = &event["content_block"];
+            (
+                event["index"].as_u64().unwrap(),
+                block["type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected = ["text", "tool_use", "text", "tool_use", "text"];
+    let kinds: Vec<&str> = blocks.iter().map(|(_, kind)| kind.as_str()).collect();
+    assert_eq!(kinds, expected);
+    assert_eq!(
+        blocks.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+    let arguments = |index: u64| -> String {
+        parsed
+            .iter()
+            .filter(|event| event["index"] == index)
+            .filter_map(|event| event["delta"]["partial_json"].as_str())
+            .collect()
+    };
+    assert_eq!(arguments(1), MOCK_ARGUMENTS_A.concat());
+    assert_eq!(arguments(3), MOCK_ARGUMENTS_B.concat());
+    let stops = parsed
+        .iter()
+        .filter(|event| event["type"] == "content_block_stop")
+        .count();
+    assert_eq!(stops, 5);
+    let start = parsed
+        .iter()
+        .find(|event| event["content_block"]["type"] == "tool_use")
+        .unwrap();
+    assert_eq!(start["content_block"]["input"], json!({}));
+    let delta = &parsed[parsed.len() - 2];
+    assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+    assert_eq!(parsed.last().unwrap()["type"], "message_stop");
+}
+
+#[test]
+fn fragmented_calls_arrive_whole_in_one_body() {
+    let server = TestServer::start();
+    let body = post(&server, &message(&scenario("__interleaved__"))).json();
+    assert_eq!(body["content"][0]["text"], "First. Then. Done.");
+    assert_eq!(body["content"][1]["input"]["city"], "Zürich 東京 😀");
+    assert_eq!(body["content"][1]["input"]["q"], "a\"b\n");
+    assert_eq!(body["content"][2]["input"]["tz"], "Asia/東京");
+    assert_eq!(body["stop_reason"], "tool_use");
+}
+
+#[test]
+fn an_abort_ends_the_stream_with_an_error_event_and_no_success_marks() {
+    let server = TestServer::start();
+    let events = stream(&server, &scenario("__abort_mixed__"));
+    let kinds = names(&events);
+    assert_eq!(kinds.last(), Some(&"error"));
+    assert!(!kinds.contains(&"message_stop"), "{kinds:?}");
+    assert!(!kinds.contains(&"message_delta"), "{kinds:?}");
+    let parsed: Vec<Value> = events.iter().map(Sse::json).collect();
+    let stops = parsed
+        .iter()
+        .filter(|event| event["type"] == "content_block_stop")
+        .count();
+    assert_eq!(stops, 2, "the text and the good call, not the voided call");
+    let last = events.last().unwrap();
+    assert_eq!(last.json()["error"]["type"], "api_error");
+    let reason = last.json()["error"]["message"].as_str().unwrap().to_owned();
+    assert!(reason.contains("tool call 1"), "{reason}");
+    assert!(!last.data.contains("SECRET"), "{reason}");
+    assert_eq!(
+        server.count((Api::AnthropicMessages, Outcome::ToolCallAborted)),
+        1
+    );
+    assert_eq!(
+        server.mock.cancellations(),
+        1,
+        "the backend must be cancelled"
+    );
+}
+
+#[test]
+fn an_abort_in_one_body_leaves_the_other_call() {
+    let server = TestServer::start();
+    let response = post(&server, &message(&scenario("__abort_mixed__")));
+    assert_eq!(response.head.status, 200);
+    let body = response.json();
+    assert_eq!(body["content"].as_array().unwrap().len(), 2);
+    assert_eq!(body["content"][0]["text"], "Checking. Sorry.");
+    assert_eq!(body["content"][1]["name"], "weather");
+    assert_eq!(body["stop_reason"], "tool_use");
+    assert!(!response.text().contains("SECRET"));
+    assert_eq!(server.count((Api::AnthropicMessages, Outcome::Ok)), 1);
+}
+
+#[test]
+fn an_abort_of_the_only_output_in_one_body_finishes_normally() {
+    let server = TestServer::start();
+    let body = post(&server, &message(&scenario("__abort_only__"))).json();
+    assert_eq!(body["content"], json!([]));
+    assert_eq!(body["stop_reason"], "end_turn");
 }

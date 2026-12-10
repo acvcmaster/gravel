@@ -165,6 +165,8 @@ pub enum ReasoningEffort {
     Medium,
     /// Long reasoning.
     High,
+    /// The longest reasoning.
+    XHigh,
 }
 
 /// The sampling parameters the client set. `None` means the engine's default.
@@ -252,6 +254,27 @@ pub enum FinishReason {
     ToolCalls,
 }
 
+/// Why a tool call was voided. There is deliberately no free text here: a reason goes to the client,
+/// and must not be able to carry the model's arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolCallAbortReason {
+    /// The call's content is not valid.
+    Malformed,
+    /// Generation ended inside the call.
+    Unterminated,
+}
+
+impl ToolCallAbortReason {
+    /// The reason as shown to the client.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "the model produced a malformed tool call",
+            Self::Unterminated => "the model did not finish the tool call",
+        }
+    }
+}
+
 /// One item of a generation.
 ///
 /// The order a backend must follow:
@@ -259,8 +282,12 @@ pub enum FinishReason {
 /// 1. Send a [`Self::Usage`] with the prompt counts as soon as the prompt is tokenized, ahead of
 ///    prefill. Anthropic's `message_start` carries those counts, and waits for the first event.
 /// 2. Any number of reasoning and text deltas and tool calls. A tool call is `ToolCallStart`, any
-///    `ToolCallDelta`s, then `ToolCallEnd`, with the same `index`, and calls must not interleave:
-///    Anthropic's content blocks are strictly sequential. Indexes count up from 0.
+///    `ToolCallDelta`s, then `ToolCallEnd`, with the same `index`, and nothing else may come between
+///    them: Anthropic's content blocks are strictly sequential. Indexes count up from 0. Each delta
+///    is sent as soon as it is known, and is any piece of the JSON text.
+///    A call that proves malformed after its start ends with `ToolCallAbort` instead of
+///    `ToolCallEnd`, and generation carries on: the server cancels a stream, as its client cannot
+///    take the fragments back, while a whole response just leaves the call out.
 /// 3. A last [`Self::Usage`] (the latest one wins), then [`Self::Finish`], then end of iteration.
 ///
 /// [`Self::Error`] ends the generation at any point. When cancelled, the stream just ends.
@@ -290,6 +317,13 @@ pub enum BackendEvent {
     ToolCallEnd {
         /// The position of the call in this turn.
         index: u32,
+    },
+    /// A tool call that started has proved malformed and is void.
+    ToolCallAbort {
+        /// The position of the call in this turn.
+        index: u32,
+        /// Why.
+        reason: ToolCallAbortReason,
     },
     /// The token counts so far.
     Usage(Usage),

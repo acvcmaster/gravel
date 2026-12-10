@@ -246,6 +246,17 @@ impl MessageEncoder {
         );
     }
 
+    /// Checks that no tool call is open: its block would have to end before its arguments do.
+    fn check_no_open_tool(&self) -> Result<(), ApiError> {
+        let Some(Block::Tool(index)) = self.open else {
+            return Ok(());
+        };
+        Err(ApiError::new(
+            ErrorKind::Internal,
+            format!("the backend sent other output inside tool call {index}"),
+        ))
+    }
+
     /// Checks that a tool call event belongs to the open block, as sequential blocks require.
     fn check_open_tool(&self, index: u32) -> Result<(), ApiError> {
         if self.open == Some(Block::Tool(index)) {
@@ -275,6 +286,7 @@ impl Encoder for MessageEncoder {
         self.ensure_started(out);
         match event {
             BackendEvent::ReasoningDelta(text) => {
+                self.check_no_open_tool()?;
                 if self.open != Some(Block::Thinking) {
                     let start = json!({"type": "thinking", "thinking": "", "signature": ""});
                     self.open_block((Block::Thinking, start, out));
@@ -282,12 +294,14 @@ impl Encoder for MessageEncoder {
                 self.delta((json!({"type": "thinking_delta", "thinking": text}), out));
             }
             BackendEvent::TextDelta(text) => {
+                self.check_no_open_tool()?;
                 if self.open != Some(Block::Text) {
                     self.open_block((Block::Text, json!({"type": "text", "text": ""}), out));
                 }
                 self.delta((json!({"type": "text_delta", "text": text}), out));
             }
             BackendEvent::ToolCallStart { index, id, name } => {
+                self.check_no_open_tool()?;
                 let id = call_id((id.as_deref(), *index), &self.identity.id);
                 let start = json!({"type": "tool_use", "id": id, "name": name, "input": {}});
                 self.open_block((Block::Tool(*index), start, out));
@@ -304,7 +318,9 @@ impl Encoder for MessageEncoder {
                 self.close_block(out);
             }
             BackendEvent::Finish(reason) => self.finish = Some(reason.clone()),
-            BackendEvent::Usage(_) | BackendEvent::Error(_) => {}
+            BackendEvent::Usage(_)
+            | BackendEvent::ToolCallAbort { .. }
+            | BackendEvent::Error(_) => {}
         }
         Ok(())
     }
@@ -331,8 +347,12 @@ impl Encoder for MessageEncoder {
         push_event(out, ("message_stop", &json!({"type": "message_stop"})));
     }
 
+    /// Leaves an open block unclosed: a `content_block_stop` would present it as complete, and the
+    /// `error` event ends the message anyway.
     fn fail(&mut self, (error, out): (&ApiError, &mut Vec<u8>)) {
-        let body = error.body((Dialect::Anthropic, &self.identity.id));
+        let id = &self.identity.id;
+        let request_id = id.strip_prefix("msg_").unwrap_or(id);
+        let body = error.body((Dialect::Anthropic, request_id));
         push_event(out, ("error", &body));
     }
 }
@@ -478,12 +498,14 @@ mod tests {
                 name: "f".into(),
             };
             encoder.event((&start(0), &mut out)).unwrap();
-            encoder.event((&start(1), &mut out)).unwrap();
-            let late = BackendEvent::ToolCallDelta {
-                index: 0,
+            assert!(encoder.event((&start(1), &mut out)).is_err());
+            let text = BackendEvent::TextDelta("x".into());
+            assert!(encoder.event((&text, &mut out)).is_err());
+            let other = BackendEvent::ToolCallDelta {
+                index: 1,
                 arguments: "{".into(),
             };
-            assert!(encoder.event((&late, &mut out)).is_err());
+            assert!(encoder.event((&other, &mut out)).is_err());
         }
 
         #[test]

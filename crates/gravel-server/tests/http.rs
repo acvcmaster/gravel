@@ -634,7 +634,7 @@ fn a_stream_without_a_finish_reason_ends_with_an_error() {
     let mut client = server.client();
     let response = client.exchange((CHAT, &chat(true), ""));
     let frames = parse_sse(&response.text());
-    let failure = &frames[frames.len() - 2];
+    let failure = frames.last().unwrap();
     assert_eq!(failure.json()["error"]["type"], "server_error");
     assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 1);
     client.get("/healthz");

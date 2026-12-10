@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use gravel_metrics::Outcome;
 use serde_json::Value;
 
-use crate::backend::{BackendError, BackendEvent, CancelToken, EventStream, FinishReason, Usage};
+use crate::backend::{
+    BackendError, BackendEvent, CancelToken, EventStream, FinishReason, ToolCallAbortReason, Usage,
+};
 use crate::connection::{Exchange, Finished};
 use crate::error::{ApiError, ErrorKind};
 use crate::http::EventWriter;
@@ -73,6 +75,8 @@ pub(crate) struct Collected {
     pub usage: Usage,
     /// The finish reason, which is set by the time a renderer runs.
     pub finish: Option<FinishReason>,
+    /// Whether a tool call was voided.
+    pub aborted: bool,
 }
 
 impl Collected {
@@ -92,9 +96,30 @@ impl Collected {
                     call.arguments.push_str(&arguments);
                 }
             }
+            BackendEvent::ToolCallAbort { index, .. } => {
+                self.calls.retain(|call| call.index != index);
+                self.aborted = true;
+            }
             BackendEvent::Usage(usage) => self.usage = usage,
             BackendEvent::Finish(reason) => self.finish = Some(reason),
             BackendEvent::ToolCallEnd { .. } | BackendEvent::Error(_) => {}
+        }
+    }
+
+    /// After a voided call, what remains is a normal response: it must not ask for tool results
+    /// that nothing will produce, or fail for lack of a finish reason.
+    fn settle_after_abort(&mut self) {
+        if !self.aborted {
+            return;
+        }
+
+        let waits_for_tools = matches!(self.finish, None | Some(FinishReason::ToolCalls));
+        if waits_for_tools && self.calls.is_empty() {
+            self.finish = Some(FinishReason::Stop);
+        }
+
+        if self.finish.is_none() {
+            self.finish = Some(FinishReason::ToolCalls);
         }
     }
 }
@@ -294,6 +319,33 @@ fn no_finish() -> ApiError {
     )
 }
 
+/// Counts and logs a voided tool call.
+fn note_abort(exchange: &Exchange<'_>, (index, reason): (u32, ToolCallAbortReason)) {
+    let aborts = &exchange.shared.metrics.requests.tool_call_aborts;
+    aborts.get(exchange.api).inc();
+    tracing::warn!(
+        target: "gravel::request",
+        id = %exchange.id,
+        index,
+        reason = reason.as_str(),
+        "voided a tool call"
+    );
+}
+
+/// The error a stream ends with when one of its tool calls is voided.
+fn abort_error((index, reason): (u32, ToolCallAbortReason)) -> ApiError {
+    ApiError {
+        code: Some("tool_call_aborted"),
+        ..ApiError::new(
+            ErrorKind::Internal,
+            format!(
+                "tool call {index} was voided: {}; discard its partial arguments",
+                reason.as_str()
+            ),
+        )
+    }
+}
+
 /// Runs a generation and sends its response.
 pub(crate) fn run(exchange: &Exchange<'_>, job: Job<'_>) -> Finished {
     let Job {
@@ -349,9 +401,14 @@ fn run_collect(
             break;
         }
 
+        if let BackendEvent::ToolCallAbort { index, reason } = &event {
+            note_abort(exchange, (*index, *reason));
+        }
+
         collected.add(event);
     }
     drop(watcher);
+    collected.settle_after_abort();
     let usage = Some(collected.usage);
     if cancel.is_cancelled() || failure == Some(BackendError::Cancelled) {
         return cancelled((usage, timing.ttft));
@@ -406,7 +463,7 @@ fn run_stream(
     encoder.start(&mut pump.buffer);
     let mut timing = Timing::new(exchange);
     let (ending, usage) = if pump.flush(&*encoder) {
-        stream_events(events, (&mut pump, &mut *encoder, &mut timing))
+        stream_events((events, exchange), (&mut pump, &mut *encoder, &mut timing))
     } else {
         (StreamEnd::Cancelled, Usage::default())
     };
@@ -417,6 +474,7 @@ fn run_stream(
             writer.abandon();
             return cancelled((usage, ttft));
         }
+        StreamEnd::Aborted => Outcome::ToolCallAborted,
         StreamEnd::Finished => {
             encoder.finish(&mut pump.buffer);
             Outcome::Ok
@@ -448,6 +506,8 @@ enum StreamEnd {
     Cancelled,
     /// The backend failed.
     Failed(ApiError),
+    /// A tool call was voided, and the error frame went out.
+    Aborted,
 }
 
 /// Moves encoded bytes to the socket.
@@ -478,7 +538,7 @@ impl Pump<'_> {
 
 /// Forwards events until the end of the generation.
 fn stream_events(
-    events: EventStream,
+    (events, exchange): (EventStream, &Exchange<'_>),
     (pump, encoder, timing): (&mut Pump<'_>, &mut (dyn Encoder + '_), &mut Timing<'_>),
 ) -> (StreamEnd, Usage) {
     let mut usage = Usage::default();
@@ -493,6 +553,19 @@ fn stream_events(
             BackendEvent::Error(BackendError::Cancelled) => return (StreamEnd::Cancelled, usage),
             BackendEvent::Error(error) => {
                 return (StreamEnd::Failed(ApiError::from(error)), usage);
+            }
+            BackendEvent::ToolCallAbort { index, reason } => {
+                note_abort(exchange, (*index, *reason));
+                let error = abort_error((*index, *reason));
+                encoder.fail((&error, &mut pump.buffer));
+                if !pump.flush(encoder) {
+                    return (StreamEnd::Cancelled, usage);
+                }
+
+                // Nothing more can be sent, so the backend should stop now. Raised before `events`
+                // is dropped, for a backend that looks at the token as its stream goes away.
+                pump.cancel.cancel();
+                return (StreamEnd::Aborted, usage);
             }
             BackendEvent::Usage(latest) => usage = *latest,
             BackendEvent::Finish(_) => finished = true,
@@ -575,6 +648,59 @@ mod tests {
             assert_eq!(collected.text, "t");
             assert_eq!(collected.calls[0].arguments, "{\"a\":1}");
             assert_eq!(collected.finish, Some(FinishReason::ToolCalls));
+        }
+    }
+
+    mod settle_after_abort {
+        use super::*;
+
+        /// Collects a call at each index, voids index 0, then applies a finish reason.
+        fn collected((calls, finish): (u32, Option<FinishReason>)) -> Collected {
+            let mut collected = Collected::default();
+            for index in 0..calls {
+                collected.add(BackendEvent::ToolCallStart {
+                    index,
+                    id: None,
+                    name: "f".into(),
+                });
+            }
+            collected.add(BackendEvent::ToolCallAbort {
+                index: 0,
+                reason: ToolCallAbortReason::Malformed,
+            });
+            collected.finish = finish;
+            collected.settle_after_abort();
+            collected
+        }
+
+        #[test]
+        fn a_lone_voided_call_finishes_normally() {
+            let result = collected((1, Some(FinishReason::ToolCalls)));
+            assert_eq!(result.calls, []);
+            assert_eq!(result.finish, Some(FinishReason::Stop));
+            assert_eq!(collected((1, None)).finish, Some(FinishReason::Stop));
+        }
+
+        #[test]
+        fn other_calls_keep_their_finish_reason() {
+            let result = collected((2, Some(FinishReason::ToolCalls)));
+            assert_eq!(result.calls.len(), 1);
+            assert_eq!(result.calls[0].index, 1);
+            assert_eq!(result.finish, Some(FinishReason::ToolCalls));
+            assert_eq!(collected((2, None)).finish, Some(FinishReason::ToolCalls));
+        }
+
+        #[test]
+        fn a_limit_reached_stays_reported() {
+            let result = collected((1, Some(FinishReason::Length)));
+            assert_eq!(result.finish, Some(FinishReason::Length));
+        }
+
+        #[test]
+        fn does_nothing_without_an_abort() {
+            let mut untouched = Collected::default();
+            untouched.settle_after_abort();
+            assert_eq!(untouched.finish, None);
         }
     }
 }

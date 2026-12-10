@@ -113,10 +113,10 @@ pub(crate) fn completion_body(identity: &Identity, collected: &Collected) -> Val
     })
 }
 
-/// The error frame and the end of a failed stream. The SDKs raise on the `error` key.
+/// The error frame of a failed stream. The `OpenAI` SDK raises on the `error` member. There is no
+/// `[DONE]` after it, which would tell a client that reads only the framing that all went well.
 fn push_failure(error: &ApiError, (id, out): (&str, &mut Vec<u8>)) {
     push_data(out, &error.body((Dialect::OpenAi, id)));
-    out.extend_from_slice(DONE);
 }
 
 /// A stream chunk of an object type, with `usage: null` whenever a usage chunk will follow.
@@ -217,7 +217,9 @@ impl Encoder for ChatEncoder {
                 }]);
                 push_data(out, &self.chunk((choices, None)));
             }
-            BackendEvent::ToolCallEnd { .. } | BackendEvent::Error(_) => {}
+            BackendEvent::ToolCallEnd { .. }
+            | BackendEvent::ToolCallAbort { .. }
+            | BackendEvent::Error(_) => {}
         }
         Ok(())
     }

@@ -358,6 +358,150 @@ def check_anthropic(base):
         check("anthropic mid-stream error", "mid-stream" in str(error), str(error))
 
 
+ARGUMENTS_A = '{"city":"Zürich 東京 😀","q":"a\\"b\\n"}'
+ARGUMENTS_B = '{"tz":"Asia/東京"}'
+
+
+def ask(word):
+    """A conversation that picks a mock scenario."""
+    return [{"role": "user", "content": word}]
+
+
+def check_openai_fragments(base):
+    """`client.chat.completions.stream` puts fragmented, multi-byte arguments back together exactly."""
+    client = openai.OpenAI(base_url=f"{base}/v1", api_key=KEY, max_retries=0)
+    deltas = {}
+    done = {}
+    order = []
+    with client.chat.completions.stream(model="any", messages=ask("__interleaved__"), tools=openai_tools()) as stream:
+        for event in stream:
+            if event.type == "content.delta":
+                if order[-1:] != ["text"]:
+                    order.append("text")
+            if event.type == "tool_calls.function.arguments.delta":
+                deltas.setdefault(event.index, []).append(event.arguments_delta)
+                if order[-1:] != [f"call{event.index}"]:
+                    order.append(f"call{event.index}")
+            if event.type == "tool_calls.function.arguments.done":
+                done[event.index] = event.arguments
+        final = stream.get_final_completion()
+    message = final.choices[0].message
+    calls = message.tool_calls
+    check("openai helper order", order == ["text", "call0", "text", "call1", "text"], str(order))
+    check("openai helper fragments", len(deltas[0]) > 3, str(deltas[0]))
+    check("openai helper arguments.delta joined", "".join(deltas[0]) == ARGUMENTS_A and "".join(deltas[1]) == ARGUMENTS_B)
+    check("openai helper arguments.done", done == {0: ARGUMENTS_A, 1: ARGUMENTS_B}, str(done))
+    check("openai helper final arguments", calls[0].function.arguments == ARGUMENTS_A and calls[1].function.arguments == ARGUMENTS_B, calls[0].function.arguments)
+    check("openai helper parsed", json.loads(calls[0].function.arguments) == {"city": "Zürich 東京 😀", "q": 'a"b\n'})
+    check("openai helper final text and finish", message.content == "First. Then. Done." and final.choices[0].finish_reason == "tool_calls", repr(message.content))
+
+    reply = client.chat.completions.create(model="any", messages=ask("__interleaved__"), tools=openai_tools())
+    check("openai whole body arguments", reply.choices[0].message.tool_calls[0].function.arguments == ARGUMENTS_A)
+    reply = client.chat.completions.create(model="any", messages=ask("__abort_mixed__"), tools=openai_tools())
+    choice = reply.choices[0]
+    check("openai whole body keeps the good call", [c.function.name for c in choice.message.tool_calls] == ["weather"] and choice.finish_reason == "tool_calls", choice.message.content)
+    reply = client.chat.completions.create(model="any", messages=ask("__abort_only__"), tools=openai_tools())
+    choice = reply.choices[0]
+    check("openai whole body lone abort", choice.message.tool_calls is None and choice.finish_reason == "stop", f"finish={choice.finish_reason} content={choice.message.content!r}")
+
+
+def describe(error):
+    """Says how an SDK surfaced an abort."""
+    return (
+        f"{type(error).__module__}.{type(error).__name__}: {error} "
+        f"| status_code={getattr(error, 'status_code', None)} code={getattr(error, 'code', None)} "
+        f"type={getattr(error, 'type', None)} body={getattr(error, 'body', None)}"
+    )
+
+
+def check_openai_abort(base):
+    """Records how the SDK surfaces an abort, raw and through the helper."""
+    client = openai.OpenAI(base_url=f"{base}/v1", api_key=KEY, max_retries=0)
+    seen = []
+    finishes = []
+    try:
+        for chunk in client.chat.completions.create(model="any", messages=ask("__abort_mixed__"), tools=openai_tools(), stream=True):
+            seen.append(chunk)
+            finishes += [c.finish_reason for c in chunk.choices if c.finish_reason]
+        check("openai raw abort raises", False)
+    except openai.APIError as error:
+        print(f"     openai raw abort, after {len(seen)} chunks: {describe(error)}")
+        check("openai raw abort raises", error.code == "tool_call_aborted")
+        check("openai raw abort has no finish", finishes == [], str(finishes))
+        check("openai raw abort hides the arguments", "SECRET" not in str(error) and "SECRET" not in str(error.body))
+    fragments = []
+    try:
+        with client.chat.completions.stream(model="any", messages=ask("__abort_only__"), tools=openai_tools()) as stream:
+            for event in stream:
+                if event.type == "tool_calls.function.arguments.delta":
+                    fragments.append(event.arguments_delta)
+            stream.get_final_completion()
+        check("openai helper abort raises", False)
+    except openai.APIError as error:
+        print(f"     openai helper abort, after fragments {fragments}: {describe(error)}")
+        check("openai helper abort raises", error.code == "tool_call_aborted")
+    return 2
+
+
+def check_anthropic_fragments(base):
+    """`messages.stream` puts fragmented, multi-byte arguments back together exactly."""
+    client = anthropic.Anthropic(base_url=base, api_key=KEY, max_retries=0)
+    common = {"model": "any", "max_tokens": 100, "tools": anthropic_tools()}
+    partials = {}
+    snapshots = {}
+    stops = []
+    with client.messages.stream(messages=ask("__interleaved__"), **common) as stream:
+        blocks = -1
+        for event in stream:
+            if event.type == "content_block_start":
+                blocks += 1
+            if event.type == "input_json":
+                partials.setdefault(blocks, []).append(event.partial_json)
+                snapshots[blocks] = event.snapshot
+            if event.type == "content_block_stop":
+                stops.append(event.content_block.type)
+        final = stream.get_final_message()
+    check("anthropic helper block order", stops == ["text", "tool_use", "text", "tool_use", "text"], str(stops))
+    check("anthropic helper input_json fragments", len(partials[1]) > 3, str(partials[1]))
+    check("anthropic helper input_json joined", "".join(partials[1]) == ARGUMENTS_A and "".join(partials[3]) == ARGUMENTS_B)
+    check("anthropic helper snapshot", snapshots[1] == json.loads(ARGUMENTS_A), str(snapshots[1]))
+    uses = [block for block in final.content if block.type == "tool_use"]
+    check("anthropic helper final input", uses[0].input == json.loads(ARGUMENTS_A) and uses[1].input == json.loads(ARGUMENTS_B), str(uses[0].input))
+    check("anthropic helper final stop", final.stop_reason == "tool_use" and [b.text for b in final.content if b.type == "text"] == ["First. ", "Then. ", "Done."])
+
+    reply = client.messages.create(messages=ask("__abort_mixed__"), **common)
+    check("anthropic whole body keeps the good call", [b.type for b in reply.content] == ["text", "tool_use"] and reply.stop_reason == "tool_use")
+    reply = client.messages.create(messages=ask("__abort_only__"), **common)
+    check("anthropic whole body lone abort", reply.content == [] and reply.stop_reason == "end_turn", f"stop={reply.stop_reason} content={reply.content}")
+
+
+def check_anthropic_abort(base):
+    """Records how the SDK surfaces an abort, raw and through the helper."""
+    client = anthropic.Anthropic(base_url=base, api_key=KEY, max_retries=0)
+    common = {"model": "any", "max_tokens": 100, "tools": anthropic_tools()}
+    kinds = []
+    try:
+        for event in client.messages.create(messages=ask("__abort_mixed__"), stream=True, **common):
+            kinds.append(event.type)
+        check("anthropic raw abort raises", False)
+    except anthropic.APIError as error:
+        print(f"     anthropic raw abort, after {kinds}: {describe(error)}")
+        check("anthropic raw abort raises", "tool call 1" in str(error))
+        check("anthropic raw abort has no message_stop", "message_stop" not in kinds and "message_delta" not in kinds)
+        check("anthropic raw abort hides the arguments", "SECRET" not in str(error))
+    kinds = []
+    try:
+        with client.messages.stream(messages=ask("__abort_only__"), **common) as stream:
+            for event in stream:
+                kinds.append(event.type)
+            stream.get_final_message()
+        check("anthropic helper abort raises", False)
+    except anthropic.APIError as error:
+        print(f"     anthropic helper abort, after {kinds}: {describe(error)}")
+        check("anthropic helper abort raises", "tool call 0" in str(error))
+    return 2
+
+
 def scrape(base):
     """Reads `/metrics`, without any key."""
     with urllib.request.urlopen(f"{base}/metrics", timeout=5) as response:
@@ -446,8 +590,18 @@ def main():
         print(f"openai {openai.__version__}, anthropic {anthropic.__version__}, server at {address}")
         check_openai(base)
         check_anthropic(base)
+        check_openai_fragments(base)
+        aborts_openai = check_openai_abort(base)
+        check_anthropic_fragments(base)
+        aborts_anthropic = check_anthropic_abort(base)
         check_disconnects(base)
         check_metrics(base)
+        value = sample(base, "gravel_requests_total", {"api": "openai_chat", "outcome": "tool_call_aborted"})
+        check("metrics counted openai aborts", value == aborts_openai, str(value))
+        value = sample(base, "gravel_requests_total", {"api": "anthropic_messages", "outcome": "tool_call_aborted"})
+        check("metrics counted anthropic aborts", value == aborts_anthropic, str(value))
+        value = sample(base, "gravel_tool_call_aborts_total", {"api": "openai_chat"})
+        check("metrics counted voided calls with whole bodies", value == aborts_openai + 2, str(value))
     finally:
         server.terminate()
         server.wait()

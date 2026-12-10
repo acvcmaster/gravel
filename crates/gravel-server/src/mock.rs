@@ -2,8 +2,10 @@
 //!
 //! Without a script it answers from the last user message. These words in it pick a behaviour:
 //! `__wait_cancel__` (stream until cancelled), `__stream_error__` (fail in mid-stream),
-//! `__reject__` (a 400 from `chat`), `__overload__` (a 503 or 529 from `chat`) and `__parallel__`
-//! (call every tool).
+//! `__reject__` (a 400 from `chat`), `__overload__` (a 503 or 529 from `chat`), `__parallel__`
+//! (call every tool), `__interleaved__` (text around two calls with fragmented, multi-byte
+//! arguments), `__abort_mixed__` (text, a good call, then a voided one) and `__abort_only__` (just a
+//! voided call).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,8 +15,8 @@ use std::time::Duration;
 
 use crate::backend::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
-    EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, Role, ToolChoice,
-    Usage,
+    EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, Role,
+    ToolCallAbortReason, ToolChoice, Usage,
 };
 
 /// The model id the mock reports.
@@ -203,6 +205,97 @@ fn words(text: &str, emit: impl Fn(String) -> BackendEvent) -> Vec<MockStep> {
 /// The arguments the mock passes to every tool, in two deltas.
 const TOOL_ARGUMENTS: [&str; 2] = ["{\"city\":", "\"Paris\"}"];
 
+/// The argument fragments of the first call of `__interleaved__`, cut at awkward places.
+pub const FRAGMENTS_A: [&str; 7] = [
+    "",
+    "{\"ci",
+    "ty\":\"Z",
+    "ü",
+    "rich 東",
+    "京 😀\",\"q\":\"a\\\"b\\n\"",
+    "}",
+];
+
+/// The argument fragments of the second call of `__interleaved__`.
+pub const FRAGMENTS_B: [&str; 3] = ["{\"tz\":", "\"Asia/東京\"", "}"];
+
+/// A fragment of a voided call, which must never reach an error message.
+pub const VOIDED_FRAGMENT: &str = "{\"city\":\"SECRET-PARTIAL";
+
+/// Yields an event.
+fn emit(event: BackendEvent) -> MockStep {
+    MockStep::Emit(event)
+}
+
+/// Emits a complete tool call from fragments.
+fn fragmented_call((index, name, fragments): (u32, &str, &[&str]), steps: &mut Vec<MockStep>) {
+    steps.push(emit(BackendEvent::ToolCallStart {
+        index,
+        id: None,
+        name: name.to_owned(),
+    }));
+    steps.extend(fragments.iter().map(|arguments| {
+        emit(BackendEvent::ToolCallDelta {
+            index,
+            arguments: (*arguments).to_owned(),
+        })
+    }));
+    steps.push(emit(BackendEvent::ToolCallEnd { index }));
+}
+
+/// Emits the start of a call, a fragment, and its abort.
+fn voided_call((index, name): (u32, &str), steps: &mut Vec<MockStep>) {
+    steps.push(emit(BackendEvent::ToolCallStart {
+        index,
+        id: None,
+        name: name.to_owned(),
+    }));
+    steps.push(emit(BackendEvent::ToolCallDelta {
+        index,
+        arguments: VOIDED_FRAGMENT.to_owned(),
+    }));
+    steps.push(emit(BackendEvent::ToolCallAbort {
+        index,
+        reason: ToolCallAbortReason::Malformed,
+    }));
+}
+
+/// The steps of the scenarios with fragmented or voided tool calls, if the text asks for one.
+fn tool_scenario(last_user: &str, usage: Usage) -> Option<Vec<MockStep>> {
+    let text = |text: &str| emit(BackendEvent::TextDelta(text.to_owned()));
+    let mut steps = vec![emit(BackendEvent::Usage(usage))];
+    let used = Usage {
+        completion_tokens: 9,
+        ..usage
+    };
+    let known = ["__interleaved__", "__abort_mixed__", "__abort_only__"];
+    if !known.iter().any(|word| last_user.contains(word)) {
+        return None;
+    }
+
+    if last_user.contains("__interleaved__") {
+        steps.push(text("First. "));
+        fragmented_call((0, "weather", &FRAGMENTS_A), &mut steps);
+        steps.push(text("Then. "));
+        fragmented_call((1, "time", &FRAGMENTS_B), &mut steps);
+        steps.push(text("Done."));
+    }
+
+    if last_user.contains("__abort_mixed__") {
+        steps.push(text("Checking. "));
+        fragmented_call((0, "weather", &FRAGMENTS_B), &mut steps);
+        voided_call((1, "time"), &mut steps);
+        steps.push(text("Sorry."));
+    }
+
+    if last_user.contains("__abort_only__") {
+        voided_call((0, "weather"), &mut steps);
+    }
+
+    finish(&mut steps, (used, FinishReason::ToolCalls));
+    Some(steps)
+}
+
 /// Emits one tool call.
 fn tool_call((index, name): (u32, &str), steps: &mut Vec<MockStep>) {
     steps.push(MockStep::Emit(BackendEvent::ToolCallStart {
@@ -313,6 +406,10 @@ fn chat_steps(request: &ChatRequest) -> Result<Vec<MockStep>, BackendError> {
         prompt_tokens: prompt_tokens(request),
         ..Usage::default()
     };
+    if let Some(steps) = tool_scenario(&last_user, usage) {
+        return Ok(steps);
+    }
+
     let mut steps = vec![MockStep::Emit(BackendEvent::Usage(usage))];
     if last_user.contains("__wait_cancel__") {
         steps.push(MockStep::Emit(BackendEvent::TextDelta(

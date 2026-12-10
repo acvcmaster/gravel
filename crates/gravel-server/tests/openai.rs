@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 
 use common::{TestServer, parse_sse};
 use gravel_metrics::{Api, Outcome};
-use gravel_server::mock::MOCK_MODEL;
+use gravel_server::mock::{
+    FRAGMENTS_A as MOCK_ARGUMENTS_A, FRAGMENTS_B as MOCK_ARGUMENTS_B, MOCK_MODEL,
+};
 use gravel_server::{ContentPart, ImageSource, ReasoningEffort, ResponseFormat, Role, ToolChoice};
 use serde_json::{Value, json};
 
@@ -413,9 +415,9 @@ fn a_failure_in_mid_stream_is_an_error_frame() {
     let response = post(&server, (CHAT, &body));
     assert_eq!(response.head.status, 200);
     let frames = parse_sse(&response.text());
-    assert_eq!(frames.last().unwrap().data, "[DONE]");
-    let error = frames[frames.len() - 2].json();
+    let error = frames.last().unwrap().json();
     assert_eq!(error["error"]["message"], "the mock failed in mid-stream");
+    assert!(!response.text().contains("[DONE]"));
     assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 1);
 }
 
@@ -517,4 +519,179 @@ fn text_with_special_characters_survives_the_framing() {
     ]);
     let frames = stream(&server, &chat(&json!({"stream": true})));
     assert_eq!(deltas(&frames, "content"), tricky);
+}
+
+/// A chat body whose user message is this word, with tools.
+fn scenario(word: &str, stream: bool) -> Value {
+    chat(&json!({
+        "stream": stream,
+        "tools": tools(),
+        "messages": [{"role": "user", "content": word}],
+    }))
+}
+
+/// The arguments of each call in streamed frames, by index, in order of arrival.
+fn streamed_calls(frames: &[Value]) -> Vec<(u64, String, String)> {
+    let mut calls: Vec<(u64, String, String)> = Vec::new();
+    for call in frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["delta"]["tool_calls"].get(0))
+    {
+        let index = call["index"].as_u64().unwrap();
+        let fragment = call["function"]["arguments"].as_str().unwrap();
+        if let Some(name) = call["function"]["name"].as_str() {
+            assert_eq!(call["type"], "function");
+            assert!(call["id"].as_str().is_some());
+            assert_eq!(
+                fragment, "",
+                "the first chunk of a call has no arguments yet"
+            );
+            calls.push((index, name.to_owned(), String::new()));
+            continue;
+        }
+
+        assert!(call.get("id").is_none() && call.get("type").is_none());
+        let open = calls.last_mut().unwrap();
+        assert_eq!(open.0, index);
+        open.2.push_str(fragment);
+    }
+    calls
+}
+
+#[test]
+fn fragmented_calls_between_text_stream_in_order_and_intact() {
+    let server = TestServer::start();
+    let frames = stream(&server, &scenario("__interleaved__", true));
+    let kinds: Vec<&str> = frames
+        .iter()
+        .map(|frame| &frame["choices"][0]["delta"])
+        .filter_map(|delta| {
+            if delta["tool_calls"].is_array() {
+                return Some("call");
+            }
+
+            let has_text = delta["content"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty());
+            has_text.then_some("text")
+        })
+        .collect();
+    let mut runs = kinds.clone();
+    runs.dedup();
+    assert_eq!(runs, ["text", "call", "text", "call", "text"]);
+    assert_eq!(deltas(&frames, "content"), "First. Then. Done.");
+    let calls = streamed_calls(&frames);
+    let (first, second) = (MOCK_ARGUMENTS_A.concat(), MOCK_ARGUMENTS_B.concat());
+    assert_eq!(calls[0], (0, "weather".to_owned(), first.clone()));
+    assert_eq!(calls[1], (1, "time".to_owned(), second));
+    let parsed: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(parsed["city"], "Zürich 東京 😀");
+    assert_eq!(parsed["q"], "a\"b\n");
+    assert_eq!(
+        frames.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+}
+
+#[test]
+fn fragmented_calls_arrive_whole_in_one_body() {
+    let server = TestServer::start();
+    let body = post(&server, (CHAT, &scenario("__interleaved__", false))).json();
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["content"], "First. Then. Done.");
+    assert_eq!(
+        message["tool_calls"][0]["function"]["arguments"],
+        MOCK_ARGUMENTS_A.concat()
+    );
+    assert_eq!(
+        message["tool_calls"][1]["function"]["arguments"],
+        MOCK_ARGUMENTS_B.concat()
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+}
+
+#[test]
+fn an_abort_ends_the_stream_with_an_error_and_no_success_marks() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    let response = client.exchange((CHAT, &scenario("__abort_mixed__", true), ""));
+    assert_eq!(response.head.status, 200);
+    let text = response.text();
+    assert!(!text.contains("[DONE]"), "{text}");
+    assert!(!text.contains(r#""finish_reason":"tool_calls""#), "{text}");
+    assert!(!text.contains(r#""finish_reason":"stop""#), "{text}");
+    assert!(
+        !text.contains("Sorry."),
+        "nothing may follow the abort: {text}"
+    );
+    let frames = parse_sse(&text);
+    let error = frames.last().unwrap().json();
+    assert_eq!(error["error"]["type"], "server_error");
+    assert_eq!(error["error"]["code"], "tool_call_aborted");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("tool call 1"), "{message}");
+    assert!(!frames.last().unwrap().data.contains("SECRET"), "{message}");
+    assert!(
+        text.contains("SECRET"),
+        "the fragment did go out before the abort"
+    );
+    assert_eq!(server.count((Api::OpenAiChat, Outcome::ToolCallAborted)), 1);
+    assert_eq!(server.count((Api::OpenAiChat, Outcome::Error)), 0);
+    assert_eq!(
+        server
+            .metrics
+            .requests
+            .tool_call_aborts
+            .get(Api::OpenAiChat)
+            .get(),
+        1
+    );
+    assert_eq!(
+        server.mock.cancellations(),
+        1,
+        "the backend must be cancelled"
+    );
+    client.get("/healthz");
+    assert_eq!(
+        client.read_response().head.status,
+        200,
+        "the body ended cleanly"
+    );
+}
+
+#[test]
+fn an_abort_in_one_body_leaves_the_other_call() {
+    let server = TestServer::start();
+    let response = post(&server, (CHAT, &scenario("__abort_mixed__", false)));
+    assert_eq!(response.head.status, 200);
+    let body = response.json();
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["content"], "Checking. Sorry.");
+    let calls = message["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], "weather");
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert!(!response.text().contains("SECRET"));
+    assert_eq!(server.count((Api::OpenAiChat, Outcome::Ok)), 1);
+    assert_eq!(server.mock.cancellations(), 0);
+    assert_eq!(
+        server
+            .metrics
+            .requests
+            .tool_call_aborts
+            .get(Api::OpenAiChat)
+            .get(),
+        1
+    );
+}
+
+#[test]
+fn an_abort_of_the_only_output_in_one_body_finishes_normally() {
+    let server = TestServer::start();
+    let response = post(&server, (CHAT, &scenario("__abort_only__", false)));
+    assert_eq!(response.head.status, 200);
+    let body = response.json();
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
 }

@@ -106,7 +106,8 @@ fn reasoning_effort(object: &Object) -> Result<Option<ReasoningEffort>, ApiError
             "none" => Ok(ReasoningEffort::Off),
             "minimal" | "low" => Ok(ReasoningEffort::Low),
             "medium" => Ok(ReasoningEffort::Medium),
-            "high" | "xhigh" => Ok(ReasoningEffort::High),
+            "high" => Ok(ReasoningEffort::High),
+            "xhigh" => Ok(ReasoningEffort::XHigh),
             other => Err(ApiError::invalid(
                 "reasoning_effort",
                 format!("unknown reasoning_effort {other:?}"),
@@ -223,7 +224,10 @@ fn message(value: &Value, index: usize) -> Result<Message, ApiError> {
     match role {
         Role::Assistant => {
             parsed.tool_calls = tool_calls(object, &param)?;
-            parsed.reasoning = opt_str(object, "reasoning_content")?.map(str::to_owned);
+            let reasoning = opt_str(object, "reasoning_content")?;
+            let reasoning =
+                reasoning.map_or_else(|| opt_str(object, "reasoning"), |r| Ok(Some(r)))?;
+            parsed.reasoning = reasoning.map(str::to_owned);
         }
         Role::Tool => {
             parsed.tool_call_id = Some(req_str(object, "tool_call_id")?.to_owned());

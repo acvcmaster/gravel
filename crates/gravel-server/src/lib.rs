@@ -20,6 +20,6 @@ mod server;
 pub use backend::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
     EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, ResponseFormat,
-    Role, Sampling, ToolCall, ToolChoice, ToolDefinition, Usage,
+    Role, Sampling, ToolCall, ToolCallAbortReason, ToolChoice, ToolDefinition, Usage,
 };
 pub use server::{ApiKey, Server, ServerConfig, ServerError, ServerHandle, ServerParts};

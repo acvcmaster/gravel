@@ -297,7 +297,8 @@ fn effort_of(text: &str) -> Result<ReasoningEffort, ApiError> {
     match text {
         "low" => Ok(ReasoningEffort::Low),
         "medium" => Ok(ReasoningEffort::Medium),
-        "high" | "xhigh" | "max" => Ok(ReasoningEffort::High),
+        "high" => Ok(ReasoningEffort::High),
+        "xhigh" | "max" => Ok(ReasoningEffort::XHigh),
         other => Err(ApiError::invalid(
             "output_config.effort",
             format!("unknown effort {other:?}"),
