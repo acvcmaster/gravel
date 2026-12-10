@@ -38,7 +38,8 @@ For each `model.language_model.layers.L.mlp.experts.E.{gate,up,down}_proj`:
 | `input_scale` | F32 scalar | activation scale for W4A4 paths | same |
 
 `value = e2m1(code) * e4m3(weight_scale) * weight_scale_2`, low nibble first (verified, see `gravel_model::nvfp4`).
-1.6875 MiB per expert excluding scalars. Other text tensors are BF16. The n-gram table is FP8 E4M3 with one F32 scale,
+1.6875 MiB per expert excluding scalars. Other text tensors are BF16, except the I64 `layer_multipliers`,
+`ngram_heads_vocab_sizes` and `ngram_heads_offsets`. The n-gram table is FP8 E4M3 with one F32 scale of shape `[1]`,
 `ple.ple_embedding.ngram_embedding.shard_{0..127}.weight` concatenated on dim 0 (verify `shard_N` shapes from headers).
 
 ## Norms
