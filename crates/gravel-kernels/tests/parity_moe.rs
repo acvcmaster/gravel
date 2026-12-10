@@ -23,11 +23,12 @@
 #![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 #![allow(clippy::print_stdout, reason = "tests report their measured errors")]
 
+use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::expert::{WeightShape, tile_weights};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout, MissEntry};
 use gravel_kernels::moe::{
-    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeTrace, MoeWeights, MoeWindow, NOT_RESIDENT,
-    SLOT_SCALARS, SLOT_STRIDE, Stage,
+    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeTrace, MoeUpload, MoeWeights, MoeWindow,
+    NOT_RESIDENT, SLOT_SCALARS, SLOT_STRIDE, Stage,
 };
 use gravel_kernels::params::moe::{MoeParams, MoeTileParams};
 use gravel_model::pack::{Pack, Projection, SectionKind};
@@ -139,6 +140,19 @@ fn real_inputs() -> Vec<u16> {
     let bytes: Vec<u8> = inputs.iter().flat_map(|half| half.to_le_bytes()).collect();
     fs::write(cache, bytes).unwrap();
     inputs
+}
+
+/// A matrix with each row rounded to int8 by the contract's rule: codes of `max_abs / 127`, to nearest
+/// with ties to even. Written here again so that the kernels' rounding is checked, not trusted.
+fn int8_rows(mut matrix: Matrix) -> Matrix {
+    for row in matrix.data.chunks_exact_mut(matrix.cols) {
+        let scale = row.iter().fold(0f32, |most, v| most.max(v.abs())) / 127.0;
+        for v in row.iter_mut().filter(|_| scale > 0.0) {
+            *v = (*v / scale).round_ties_even().clamp(-127.0, 127.0) * scale;
+        }
+    }
+
+    matrix
 }
 
 /// One layer of the scalar model.
@@ -318,7 +332,7 @@ impl Stages {
 
 impl Scalar {
     /// Loads a layer.
-    fn load((weights, shape, layer): (&Nvfp4Weights, &Shape, usize)) -> Self {
+    fn load((weights, shape, layer, format): (&Nvfp4Weights, &Shape, usize, WeightFormat)) -> Self {
         let name = format!("model.language_model.layers.{layer}.mlp");
         let matrix = |suffix: &str, rows: usize, cols: usize| Matrix {
             rows,
@@ -328,13 +342,17 @@ impl Scalar {
                 .unwrap()
                 .data,
         };
+        let shared = |suffix: &str, rows: usize, cols: usize| match format {
+            WeightFormat::Bf16 => matrix(suffix, rows, cols),
+            WeightFormat::Int8Rows => int8_rows(matrix(suffix, rows, cols)),
+        };
         Self {
             layer,
             moe: Moe::load((weights, &name, layer, shape)).unwrap(),
             shared: ExpertWeights {
-                gate: matrix("shared_expert.gate_proj", WIDTH, HIDDEN),
-                up: matrix("shared_expert.up_proj", WIDTH, HIDDEN),
-                down: matrix("shared_expert.down_proj", HIDDEN, WIDTH),
+                gate: shared("shared_expert.gate_proj", WIDTH, HIDDEN),
+                up: shared("shared_expert.up_proj", WIDTH, HIDDEN),
+                down: shared("shared_expert.down_proj", HIDDEN, WIDTH),
             },
             switch: matrix("shared_expert_gate", 1, HIDDEN),
             experts: BTreeMap::new(),
@@ -470,30 +488,25 @@ impl Rig {
         self.load_dense((pack, layer))
     }
 
-    /// Loads a layer's dense weights.
+    /// Loads a layer's dense weights, with the shared expert in BF16.
     fn load_dense(&self, (pack, layer): (&Pack, usize)) -> MoeLayer {
-        let tensor = |suffix: &str| {
-            let name = format!("model.language_model.layers.{layer}.mlp.{suffix}.weight");
-            let location = pack.tensor((SectionKind::Dense, &name)).unwrap();
-            let mut bytes = vec![0u8; usize::try_from(location.range.length).unwrap()];
-            pack.read((location.range.offset, &mut bytes)).unwrap();
-            bytes
+        with_weights((pack, layer), |weights| {
+            MoeLayer::upload((&self.context, u32::try_from(layer).unwrap(), weights)).unwrap()
+        })
+    }
+
+    /// Loads a layer's dense weights through the dense uploader, in either format.
+    fn load_dense_as(&self, (pack, layer, format): (&Pack, usize, WeightFormat)) -> MoeLayer {
+        let dense = DenseKernels::load(&self.context).unwrap();
+        let upload = MoeUpload {
+            context: &self.context,
+            stream: &self.stream,
+            uploader: &Uploader::new((&self.context, &dense, 4 << 20)).unwrap(),
+            format,
         };
-        let (router, gate, up, down, switch) = (
-            tensor("gate"),
-            tensor("shared_expert.gate_proj"),
-            tensor("shared_expert.up_proj"),
-            tensor("shared_expert.down_proj"),
-            tensor("shared_expert_gate"),
-        );
-        let weights = MoeWeights {
-            router: &router,
-            shared_gate: &gate,
-            shared_up: &up,
-            shared_down: &down,
-            shared_switch: &switch,
-        };
-        MoeLayer::upload((&self.context, u32::try_from(layer).unwrap(), &weights)).unwrap()
+        with_weights((pack, layer), |weights| {
+            MoeLayer::upload_as(&upload, (u32::try_from(layer).unwrap(), weights)).unwrap()
+        })
     }
 
     /// Writes a layer's residency row, with `missing` experts absent.
@@ -553,6 +566,32 @@ impl Rig {
         self.y.read((0, out.as_mut_slice())).unwrap();
         out
     }
+}
+
+/// Reads a layer's dense weights from the pack and hands them to `load`.
+fn with_weights<T>((pack, layer): (&Pack, usize), load: impl Fn(&MoeWeights<'_>) -> T) -> T {
+    let tensor = |suffix: &str| {
+        let name = format!("model.language_model.layers.{layer}.mlp.{suffix}.weight");
+        let location = pack.tensor((SectionKind::Dense, &name)).unwrap();
+        let mut bytes = vec![0u8; usize::try_from(location.range.length).unwrap()];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
+    let (router, gate, up, down, switch) = (
+        tensor("gate"),
+        tensor("shared_expert.gate_proj"),
+        tensor("shared_expert.up_proj"),
+        tensor("shared_expert.down_proj"),
+        tensor("shared_expert_gate"),
+    );
+    let weights = MoeWeights {
+        router: &router,
+        shared_gate: &gate,
+        shared_up: &up,
+        shared_down: &down,
+        shared_switch: &switch,
+    };
+    load(&weights)
 }
 
 /// Reads an expert's payload and scalars from the pack.
@@ -624,9 +663,11 @@ struct Expected {
 }
 
 /// Computes the scalar side of a layer.
-fn expect((weights, shape, layer, inputs): (&Nvfp4Weights, &Shape, usize, &[u16])) -> Expected {
+fn expect(
+    (weights, shape, layer, inputs, format): (&Nvfp4Weights, &Shape, usize, &[u16], WeightFormat),
+) -> Expected {
     let inputs = inputs[layer * ROWS * HIDDEN..(layer + 1) * ROWS * HIDDEN].to_vec();
-    let mut scalar = Scalar::load((weights, shape, layer));
+    let mut scalar = Scalar::load((weights, shape, layer, format));
     let (mut contract, mut reference) = (Vec::new(), Vec::new());
     for row in inputs.as_chunks::<HIDDEN>().0 {
         let row: Vec<f32> = row.iter().map(|half| value(*half)).collect();
@@ -710,10 +751,8 @@ fn compiled_kernels_take_the_rust_parameter_sizes() {
     }
 }
 
-/// Every window size from 1 to 8 and one larger one, with every expert resident.
-#[test]
-#[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
-fn the_block_matches_the_contract_on_real_weights() {
+/// Checks every window size from 1 to 8 and one larger one, with every expert resident.
+fn check_block(format: WeightFormat) {
     let inputs = real_inputs();
     let pack = open_pack();
     let shape = Shape::from_dir(&checkpoint()).unwrap();
@@ -721,16 +760,18 @@ fn the_block_matches_the_contract_on_real_weights() {
     let rigs: Vec<Rig> = (0..2).map(Rig::open).collect();
     let mut failures = 0;
     for layer in LAYERS {
-        let mut expected = expect((&weights, &shape, layer, &inputs));
+        let mut expected = expect((&weights, &shape, layer, &inputs, format));
         let mut apart = Distance::default();
         apart.add((&expected.contract, &expected.reference));
         println!(
-            "layer {layer}: contract against the reference block: {}",
+            "layer {layer} {format:?}: contract against the reference block: {}",
             apart.describe()
         );
         let mut outputs = Vec::new();
         for rig in &rigs {
-            let block = rig.load_layer((&pack, layer));
+            rig.load_layer((&pack, layer));
+            let block = rig.load_dense_as((&pack, layer, format));
+            assert_eq!(block.format(), format);
             rig.reside((layer, &[]));
             let mut distance = Distance::default();
             let mut stages = Stages::default();
@@ -783,6 +824,21 @@ fn the_block_matches_the_contract_on_real_weights() {
     }
 
     assert_eq!(failures, 0, "outputs or hidden values outside their bounds");
+}
+
+/// The block with the shared expert in BF16.
+#[test]
+#[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
+fn the_block_matches_the_contract_on_real_weights() {
+    check_block(WeightFormat::Bf16);
+}
+
+/// The block with the shared expert in int8 rows. The distance to the reference then includes what the
+/// rounding of the weights costs.
+#[test]
+#[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
+fn the_block_matches_the_contract_with_an_int8_shared_expert() {
+    check_block(WeightFormat::Int8Rows);
 }
 
 /// Orders logits as the router does: larger first, then the lowest expert. Both zeros are equal.
@@ -936,33 +992,57 @@ fn a_row_has_the_same_bits_alone_and_in_any_window() {
     let pack = open_pack();
     for ordinal in 0..2 {
         let rig = Rig::open(ordinal);
-        let block = rig.load_layer((&pack, layer));
+        let plain = rig.load_layer((&pack, layer));
         rig.reside((layer, &[]));
-        let run = |rows: &[u16]| rig.run(&rig.window((&block, rows, 1, PATIENT_NS)));
-        let alone: Vec<u16> = inputs
-            .as_chunks::<HIDDEN>()
-            .0
-            .iter()
-            .flat_map(|row| run(row))
-            .collect();
-        assert!(run(&inputs) == alone, "{}: all rows at once", rig.name);
-        for rows in 2..=8 {
-            let range = (ROWS - rows) * HIDDEN..ROWS * HIDDEN;
-            assert!(
-                run(&inputs[range.clone()]) == alone[range],
-                "{}: T={rows}",
-                rig.name
-            );
-        }
-
-        let repeated = run(&inputs[..HIDDEN].repeat(ROWS));
+        let through = |block: &MoeLayer| rig.run(&rig.window((block, &inputs, 1, PATIENT_NS)));
+        let [bf16, int8] = [WeightFormat::Bf16, WeightFormat::Int8Rows]
+            .map(|format| rig.load_dense_as((&pack, layer, format)));
         assert!(
-            repeated == alone[..HIDDEN].repeat(ROWS),
-            "{}: one row {ROWS} times",
+            through(&plain) == through(&bf16),
+            "{}: two ways to upload BF16",
             rig.name
         );
-        println!("{}: every window gives the same bits", rig.name);
+        assert!(
+            through(&bf16) != through(&int8),
+            "{}: int8 changes something",
+            rig.name
+        );
+        for block in [&bf16, &int8] {
+            same_bits((&rig, block, &inputs));
+        }
     }
+}
+
+/// Checks one block for [`a_row_has_the_same_bits_alone_and_in_any_window`].
+fn same_bits((rig, block, inputs): (&Rig, &MoeLayer, &[u16])) {
+    let run = |rows: &[u16]| rig.run(&rig.window((block, rows, 1, PATIENT_NS)));
+    let alone: Vec<u16> = inputs
+        .as_chunks::<HIDDEN>()
+        .0
+        .iter()
+        .flat_map(|row| run(row))
+        .collect();
+    assert!(run(inputs) == alone, "{}: all rows at once", rig.name);
+    for rows in 2..=8 {
+        let range = (ROWS - rows) * HIDDEN..ROWS * HIDDEN;
+        assert!(
+            run(&inputs[range.clone()]) == alone[range],
+            "{}: T={rows}",
+            rig.name
+        );
+    }
+
+    let repeated = run(&inputs[..HIDDEN].repeat(ROWS));
+    assert!(
+        repeated == alone[..HIDDEN].repeat(ROWS),
+        "{}: one row {ROWS} times",
+        rig.name
+    );
+    println!(
+        "{} {:?}: every window gives the same bits",
+        rig.name,
+        block.format()
+    );
 }
 
 /// What the stub host does.
@@ -1093,7 +1173,7 @@ fn misses_go_through_the_mailbox_and_failures_are_reported() {
     let weights = Nvfp4Weights::open((&checkpoint(), &shape)).unwrap();
     let layer = 3;
     let rows = 8;
-    let mut expected = expect((&weights, &shape, layer, &inputs));
+    let mut expected = expect((&weights, &shape, layer, &inputs, WeightFormat::Bf16));
     let window_rows = expected.inputs[..rows * HIDDEN].to_vec();
     let routings: Vec<_> = window_rows
         .as_chunks::<HIDDEN>()
