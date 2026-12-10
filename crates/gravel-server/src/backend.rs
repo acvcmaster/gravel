@@ -120,6 +120,10 @@ pub struct ToolDefinition {
     pub parameters: Value,
     /// Whether the client asked for strict adherence to the schema (`OpenAI`'s `strict`).
     pub strict: bool,
+    /// The whole tool object in `OpenAI` form, with every field and in the client's key order. The
+    /// official Qwen4 encoder prints this object into the prompt, so render from it to match its
+    /// tokens. An Anthropic tool is converted to this form.
+    pub raw: Value,
 }
 
 /// Whether and which tool the model must call.

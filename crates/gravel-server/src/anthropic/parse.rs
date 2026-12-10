@@ -246,11 +246,23 @@ fn tools(object: &Object) -> Result<Vec<ToolDefinition>, ApiError> {
             let parameters = field(tool, "input_schema")
                 .cloned()
                 .ok_or_else(|| ApiError::invalid("tools", "a tool needs an input_schema"))?;
+            let name = req_str(tool, "name")?;
+            let description = opt_str(tool, "description")?;
+            let strict = opt_bool(tool, "strict")?.unwrap_or(false);
+            let mut function = json!({"name": name});
+            if let Some(description) = description {
+                function["description"] = json!(description);
+            }
+            function["parameters"] = parameters.clone();
+            if strict {
+                function["strict"] = json!(true);
+            }
             Ok(ToolDefinition {
-                name: req_str(tool, "name")?.to_owned(),
-                description: opt_str(tool, "description")?.map(str::to_owned),
+                name: name.to_owned(),
+                description: description.map(str::to_owned),
                 parameters,
-                strict: opt_bool(tool, "strict")?.unwrap_or(false),
+                strict,
+                raw: json!({"type": "function", "function": function}),
             })
         })
         .collect()
@@ -502,6 +514,21 @@ mod tests {
             assert_eq!(
                 request.messages[0].content[1],
                 ContentPart::Image(ImageSource::Url("http://example.invalid/a.png".into()))
+            );
+        }
+
+        #[test]
+        fn converts_a_tool_to_the_openai_form() {
+            let request = parse(&json!({"tools": [{
+                "name": "f",
+                "description": "d",
+                "input_schema": {"type": "object", "z": 1, "a": 2},
+                "cache_control": {"type": "ephemeral"},
+            }]}))
+            .unwrap();
+            assert_eq!(
+                request.tools[0].raw.to_string(),
+                r#"{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","z":1,"a":2}}}"#
             );
         }
 

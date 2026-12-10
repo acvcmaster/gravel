@@ -237,8 +237,8 @@ fn message(value: &Value, index: usize) -> Result<Message, ApiError> {
 fn tools(object: &Object) -> Result<Vec<ToolDefinition>, ApiError> {
     opt_array(object, "tools")?
         .iter()
-        .map(|tool| {
-            let tool = as_object(tool, "tools")?;
+        .map(|raw| {
+            let tool = as_object(raw, "tools")?;
             if opt_str(tool, "type")? != Some("function") {
                 return Err(ApiError::unsupported(
                     "tools",
@@ -256,6 +256,7 @@ fn tools(object: &Object) -> Result<Vec<ToolDefinition>, ApiError> {
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 strict: opt_bool(function, "strict")?.unwrap_or(false),
+                raw: raw.clone(),
             })
         })
         .collect()
@@ -463,10 +464,21 @@ mod tests {
             assert_eq!(request.reasoning, Some(ReasoningEffort::High));
             assert!(!request.parallel_tool_calls);
             assert_eq!(request.tool_choice, ToolChoice::Named("f".into()));
+            assert_eq!(request.tools[0].raw["function"]["name"], "f");
             assert_eq!(
                 request.tools[0].parameters.to_string(),
                 r#"{"type":"object","z":1,"a":2}"#
             );
+        }
+
+        #[test]
+        fn keeps_the_whole_tool_object_in_the_client_order() {
+            let text = r#"{"strict":true,"type":"function","extra":1,"function":{"name":"f","z":2,"description":"d"}}"#;
+            let body = format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],"tools":[{text}]}}"#
+            );
+            let parsed = chat(body.as_bytes()).unwrap();
+            assert_eq!(parsed.request.tools[0].raw.to_string(), text);
         }
 
         #[test]
