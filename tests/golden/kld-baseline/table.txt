@@ -1,0 +1,90 @@
+{
+  "warehouse": "north",
+  "generated": "2026-11-30T06:15:00Z",
+  "currency": "EUR",
+  "items": [
+    {
+      "sku": "A-1042",
+      "name": "Hex bolt M8x40",
+      "category": "fasteners",
+      "stock": 1250,
+      "price": 0.18,
+      "location": "Porto",
+      "reorder": false
+    },
+    {
+      "sku": "A-1077",
+      "name": "Washer M8",
+      "category": "fasteners",
+      "stock": 8400,
+      "price": 0.03,
+      "location": "Porto",
+      "reorder": false
+    },
+    {
+      "sku": "B-2210",
+      "name": "Linear bearing 12 mm",
+      "category": "motion",
+      "stock": 64,
+      "price": 7.95,
+      "location": "Leipzig",
+      "reorder": false
+    },
+    {
+      "sku": "B-2214",
+      "name": "Lead screw 300 mm",
+      "category": "motion",
+      "stock": 22,
+      "price": 18.4,
+      "location": "Leipzig",
+      "reorder": true
+    },
+    {
+      "sku": "C-3301",
+      "name": "Stepper motor NEMA 17",
+      "category": "electrical",
+      "stock": 41,
+      "price": 13.75,
+      "location": "Gdansk",
+      "reorder": true
+    },
+    {
+      "sku": "C-3309",
+      "name": "Limit switch",
+      "category": "electrical",
+      "stock": 310,
+      "price": 1.12,
+      "location": "Gdansk",
+      "reorder": false
+    },
+    {
+      "sku": "D-4005",
+      "name": "Silicone gasket",
+      "category": "seals",
+      "stock": 0,
+      "price": 2.35,
+      "location": "Porto",
+      "reorder": true
+    },
+    {
+      "sku": "D-4011",
+      "name": "O-ring 22x2",
+      "category": "seals",
+      "stock": 975,
+      "price": 0.11,
+      "location": "Leipzig",
+      "reorder": false
+    }
+  ]
+}
+
+| SKU | Name | Stock | Price (EUR) | Value (EUR) |
+|---|---|---|---|---|
+| A-1042 | Hex bolt M8x40 | 1250 | 0.18 | 225.00 |
+| A-1077 | Washer M8 | 8400 | 0.03 | 252.00 |
+| B-2210 | Linear bearing 12 mm | 64 | 7.95 | 508.80 |
+| B-2214 | Lead screw 300 mm | 22 | 18.40 | 404.80 |
+| C-3301 | Stepper motor NEMA 17 | 41 | 13.75 | 563.75 |
+| C-3309 | Limit switch | 310 | 1.12 | 347.20 |
+| D-4005 | Silicone gasket | 0 | 2.35 | 0.00 |
+| D-4011 | O-ring 22x2 | 975 | 0.11 | 107.25 |
