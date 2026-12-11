@@ -68,8 +68,8 @@ layers, all experts resident). It needs the fifth layer: with four, no state com
 **With experts missing on the card, which is the normal case, no two runs of decode windows are sure to give the same bits**, with
 or without reuse, because the swap thread decides what the CPU runs. That is so for the last window of every prompt as well.
 
-**The gate in `docs/plan.md`, "bitwise equal to a cold run", is therefore met only for the first three rows.** A second chat turn
-over 320 tokens is in the last two. To meet it there, a cold run would have to be cut where turns end, which it cannot know, or
+**The gate in `docs/plan.md` asks for what always holds, and for the first three rows.** It used to ask for "bitwise equal to a cold
+run" everywhere, and the owner relaxed it on 2026-12-11. A second chat turn over 320 tokens is in the last two rows. To be equal there, a cold run would have to be cut where turns end, which it cannot know, or
 reuse would have to go back to a multiple of the chunk and run a pass, about 445 ms instead of a few windows. In the tests, the
 logits of such a turn differ from a cold run's by about 4e-3 to 6e-3 (relative error after five layers), which is one BF16 step.
 

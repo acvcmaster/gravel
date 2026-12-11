@@ -95,5 +95,5 @@ for each layer:
 2. A timing of each part. The sizes are chosen from whole passes so far.
 3. The FP4 tensor core for the experts. It rounds activations to 4 bits (W4A4), and that rule is inferred, so its accuracy is checked before
    its speed counts.
-4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). The gate is that reuse gives the same
-   bits as a cold run. That holds only for the cases above, so the gate as written is not met for a typical second turn.
+4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). What is equal bit
+   for bit, and what is not, is in `prefix-reuse.md`.
