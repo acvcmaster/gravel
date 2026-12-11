@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gravel_cpu::{ExpertError, KernelVariant, Topology};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_metrics::{
@@ -69,9 +70,15 @@ impl CardRunner {
     ///
     /// # Errors
     ///
-    /// Fails if the model does not fit, with the numbers, and reports any failure of the pack, the drive
-    /// or the driver.
+    /// Fails if the model does not fit or the CPU is unsuitable, with the numbers, and reports any
+    /// failure of the pack, the drive or the driver.
     pub fn load((options, pack): (&CardOptions, &Pack)) -> Result<Self, DecodeError> {
+        // Refuse an unsuitable CPU before 18 GB are read. The engine detects the layout again when it loads.
+        Topology::detect()?;
+        if !KernelVariant::Avx2.is_supported() {
+            return Err(ExpertError::Unsupported(KernelVariant::Avx2).into());
+        }
+
         let context = open_card(options.card)?;
         tracing::info!(
             "loading the model on card {}, {}",
