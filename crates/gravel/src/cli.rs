@@ -2,8 +2,10 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use gravel_core::experts::placement::Shares;
 use gravel_server::{ReasoningEffort, Sampling};
 
 /// A block of gravel, drawn in the top-level help. Dense characters are the lit face, which suits a
@@ -108,9 +110,18 @@ pub enum Command {
 /// server can be told from none, and refused.
 #[derive(Clone, Debug, Default, Args)]
 pub struct CardArgs {
-    /// The card to use, as CUDA numbers them. 0 by default.
-    #[arg(long, value_name = "N", requires = "pack")]
-    pub gpu: Option<u32>,
+    /// The card to use, as CUDA numbers them, or two: MAIN,PEER. 0 by default.
+    ///
+    /// The first card runs the model. A second one runs experts that the first has no room for. Both orders work.
+    #[arg(long, value_name = "N[,M]", requires = "pack")]
+    pub gpu: Option<Gpus>,
+
+    /// The percentage of the routed experts on each of two cards, for example 35,65.
+    ///
+    /// What is left of 100 runs in RAM. A share that does not fit its card is refused. Without this option the first
+    /// card is filled first, then the second.
+    #[arg(long, value_name = "MAIN,PEER", requires = "pack")]
+    pub peer_alloc: Option<Shares>,
 
     /// The most tokens of a conversation, prompt and answer together. 32768 by default.
     #[arg(
@@ -129,7 +140,46 @@ pub struct CardArgs {
 impl CardArgs {
     /// Whether any option was given.
     pub fn is_given(&self) -> bool {
-        self.gpu.is_some() || self.context.is_some() || self.dense.is_some()
+        self.gpu.is_some()
+            || self.peer_alloc.is_some()
+            || self.context.is_some()
+            || self.dense.is_some()
+    }
+}
+
+/// The value of `--gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gpus {
+    /// The card that runs the model.
+    pub main: u32,
+    /// The card that runs only experts.
+    pub peer: Option<u32>,
+}
+
+impl FromStr for Gpus {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let number = |text: &str| {
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("'{text}' is not the number of a card"))
+        };
+        let Some((main, peer)) = text.split_once(',') else {
+            return Ok(Self {
+                main: number(text)?,
+                peer: None,
+            });
+        };
+        let (main, peer) = (number(main)?, number(peer)?);
+        if main == peer {
+            return Err(format!("card {main} cannot be both cards"));
+        }
+
+        Ok(Self {
+            main,
+            peer: Some(peer),
+        })
     }
 }
 
@@ -539,8 +589,37 @@ mod tests {
             let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
             assert_eq!(
                 (local.server.card.gpu, local.server.card.dense),
-                (Some(1), Some(Dense::Int8))
+                (
+                    Some(Gpus {
+                        main: 1,
+                        peer: None
+                    }),
+                    Some(Dense::Int8)
+                )
             );
+            let two = complete(&["--pack", "p", "--gpu", "1,0", "--peer-alloc", "30,50", "hi"]);
+            assert_eq!(
+                two.server.card.gpu,
+                Some(Gpus {
+                    main: 1,
+                    peer: Some(0)
+                })
+            );
+            assert_eq!(two.server.card.peer_alloc, "30,50".parse().ok());
+            for (option, value) in [
+                ("--gpu", "0,0"),
+                ("--gpu", "0,1,2"),
+                ("--gpu", "x"),
+                ("--peer-alloc", "60,50"),
+                ("--peer-alloc", "35"),
+            ] {
+                assert_eq!(
+                    refusal(&["gravel", "complete", "--pack", "p", option, value, "hi"]),
+                    ErrorKind::ValueValidation,
+                    "{option} {value}"
+                );
+            }
+
             assert_eq!(
                 refusal(&[
                     "gravel", "complete", "--url", "http://x", "--pack", "p", "hi"

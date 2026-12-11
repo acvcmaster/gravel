@@ -26,7 +26,7 @@ use gravel_server::{
 use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
-pub use card::{CardOptions, CardRunner};
+pub use card::{CardOptions, CardRunner, PeerOptions};
 pub use probe::GpuProbe;
 pub use worker::Runner;
 
