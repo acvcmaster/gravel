@@ -216,10 +216,10 @@ impl Bench {
             EngineBackend::with_runner((tokenizer, Arc::clone(&metrics)), || Ok((script, CONTEXT)))
                 .unwrap();
         Self {
+            gate,
             backend,
             seen,
             metrics,
-            gate,
         }
     }
 
