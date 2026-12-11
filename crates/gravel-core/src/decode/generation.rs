@@ -153,7 +153,10 @@ impl Generation {
         self.check_sequence(engine)?;
         let pass = engine
             .prompt_size()
-            .filter(|size| left >= size.shortest)
+            .filter(|size| {
+                // The tokens of images cannot run through windows.
+                left >= size.shortest || engine.has_images_in(&(self.fed..self.prompt.len()))
+            })
             .map(|size| size.pass.min(left));
         if let Some(rows) = pass {
             self.feed_pass((engine, rows))?;

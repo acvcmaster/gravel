@@ -44,6 +44,9 @@ pub enum DecodeError {
     /// The n-gram rows of a window did not arrive.
     #[error(transparent)]
     Ngram(#[from] NgramError),
+    /// The vision tower failed.
+    #[error(transparent)]
+    Vision(#[from] crate::vision::TowerError),
     /// The CPU layout is unknown.
     #[error(transparent)]
     Topology(#[from] TopologyError),

@@ -4,20 +4,23 @@ use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::mailbox::Mailbox;
-use gravel_model::geometry::{LAYERS, STREAM_WIDTH, VOCAB};
+use gravel_kernels::qsa::NO_PLACE;
+use gravel_model::geometry::{HIDDEN, LAYERS, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, Device, init};
 use gravel_sys::nvml::Nvml;
 use gravel_sys::pinned::{PinPool, PinnedRegion};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
 use super::plan::{MemoryPlan, PlanRequest};
-use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
+use super::prompt::{ImageRun, Pass, PassParts, PromptPath, PromptSize};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
-use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
+use super::window::{CardWindow, ControlWords, Families, HeadRows, PLACES_BEFORE, WindowSetup};
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
@@ -25,12 +28,15 @@ use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest};
 use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
+use crate::vision::{CardVision, PreparedImage, PromptImages, Region, TowerError};
 
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
 const HOST_MARGIN: Duration = Duration::from_secs(5);
 /// The longest a pass of the prompt path may take. The slowest are seconds, over a slow link.
 const PASS_LIMIT: Duration = Duration::from_secs(120);
+/// The longest the vision tower may take for the images of a pass. The largest image took 25 s on the 5070.
+const TOWER_LIMIT: Duration = Duration::from_secs(300);
 /// Pinned memory is accounted in steps of this.
 const PIN_STEP: usize = 2 << 20;
 
@@ -118,6 +124,9 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// Whether prompts may have images. The vision tower borrows the ring of the prompt path, so it needs one, and its kernels
+    /// come out of the reserve: no expert slot is lost to it.
+    pub vision: bool,
 }
 
 impl EngineConfig {
@@ -136,6 +145,7 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            vision: false,
         }
     }
 }
@@ -260,6 +270,12 @@ pub struct Engine {
     context: NgramContext,
     /// The tokens of a window that is not committed yet.
     open: Option<Vec<u32>>,
+    /// The vision tower, if it is configured.
+    vision: Option<CardVision>,
+    /// The images of the sequence.
+    images: Arc<PromptImages>,
+    /// The rows of images whose tokens have not all run, by their index.
+    encoded: BTreeMap<usize, Vec<u16>>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
     host: Arc<HostWeights>,
 }
@@ -354,8 +370,18 @@ impl Engine {
             .prompt
             .map(|size| PromptPath::new((context, &card, size, plan.slots)))
             .transpose()?;
+        let vision = match (config.vision, &prompt) {
+            (false, _) => None,
+            (true, Some(_)) => Some(CardVision::new((context, pack))?),
+            (true, None) => {
+                return Err(DecodeError::Misuse("images need the prompt path"));
+            }
+        };
 
         Ok(Self {
+            vision,
+            images: Arc::default(),
+            encoded: BTreeMap::new(),
             plan,
             card,
             experts,
@@ -437,7 +463,89 @@ impl Engine {
         self.position = 0;
         self.context = NgramContext::START;
         self.open = None;
+        self.images = Arc::default();
+        self.encoded.clear();
         Ok(self.sequence)
+    }
+
+    /// Gives the sequence the images of its prompt. Starting a sequence forgets them.
+    ///
+    /// This has to come before any token, reused ones included. The same tokens with other images are another prompt, so whatever
+    /// decides what can be reused has to see the images too: see [`PromptImages::shared_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the sequence has tokens already, or there are images and they are not configured.
+    pub fn set_images(&mut self, images: Arc<PromptImages>) -> Result<()> {
+        if self.open.is_some() || self.position > 0 {
+            return Err(DecodeError::Misuse(
+                "the images of a prompt come before its first token",
+            ));
+        }
+
+        if self.vision.is_none() && !images.is_empty() {
+            return Err(DecodeError::Misuse("images are not configured"));
+        }
+
+        self.images = images;
+        self.encoded.clear();
+        Ok(())
+    }
+
+    /// Whether any token of this range is an image's. Those only run through [`Self::prompt`].
+    #[must_use]
+    pub fn has_images_in(&self, range: &Range<usize>) -> bool {
+        self.images.touches(range)
+    }
+
+    /// The rotary positions of the next `rows` tokens, after those of the tokens before them.
+    fn places(&self, rows: usize) -> Vec<[u32; 3]> {
+        (self.position..self.position + rows + PLACES_BEFORE)
+            .map(|shifted| match shifted.checked_sub(PLACES_BEFORE) {
+                None => [NO_PLACE; 3],
+                Some(index) => self
+                    .images
+                    .positions()
+                    .at(index)
+                    .map(|place| u32::try_from(place).unwrap_or(NO_PLACE)),
+            })
+            .collect()
+    }
+
+    /// Runs the images that have tokens in this range and are not encoded yet through the vision tower. It works in the
+    /// ring, so no pass may be under way.
+    fn encode_images(&mut self, range: &Range<usize>) -> Result<()> {
+        self.encoded
+            .retain(|index, _| self.images.images()[*index].span.end() > range.start);
+        let images = Arc::clone(&self.images);
+        let mut waiting: Vec<(usize, &PreparedImage)> = images
+            .images()
+            .iter()
+            .enumerate()
+            .filter(|(_, placed)| placed.span.first < range.end && placed.span.end() > range.start)
+            .filter(|(index, _)| !self.encoded.contains_key(index))
+            .map(|(index, placed)| (index, &*placed.image))
+            .collect();
+        while !waiting.is_empty() {
+            let (Some(vision), Some(prompt)) = (&self.vision, &self.prompt) else {
+                return Err(DecodeError::Misuse("images are not configured"));
+            };
+            let (buffer, offset, bytes) = prompt.ring_region(&self.experts);
+            let region = Region {
+                buffer,
+                offset,
+                bytes,
+            };
+            let all: Vec<&PreparedImage> = waiting.iter().map(|(_, image)| *image).collect();
+            let count = CardVision::batch((&all, bytes))?;
+            let rows = vision
+                .encode((region, &self.card.stream, (&all[..count], TOWER_LIMIT)))?
+                .ok_or(DecodeError::Stuck(TOWER_LIMIT))?;
+            let indexes = waiting.drain(..count).map(|(index, _)| index);
+            self.encoded.extend(indexes.zip(rows));
+        }
+
+        Ok(())
     }
 
     /// The number of the current sequence.
@@ -511,6 +619,12 @@ impl Engine {
     pub fn window(&mut self, request: &WindowRequest<'_>) -> Result<WindowOutput> {
         self.check(request.tokens)?;
         request.sampling.check()?;
+        if self.has_images_in(&(self.position..self.position + request.tokens.len())) {
+            return Err(DecodeError::Misuse(
+                "the tokens of images run through the prompt path only",
+            ));
+        }
+
         let chosen = request.choose.range(request.tokens.len());
         let sampled = request.sampling.temperature > 0.0;
         if sampled && chosen.is_some_and(|(_, count)| count != request.uniforms.len()) {
@@ -535,7 +649,10 @@ impl Engine {
                 | DecodeError::NgramFault
                 | DecodeError::Experts { .. }
                 | DecodeError::Mailbox { .. }
-                | DecodeError::NotFinite { .. },
+                | DecodeError::NotFinite { .. }
+                | DecodeError::Vision(
+                    TowerError::Read(_) | TowerError::Tensor(..) | TowerError::Room(..),
+                ),
             ) => Health::SequenceLost,
             Some(_) => Health::Broken,
         };
@@ -557,8 +674,17 @@ impl Engine {
             })?,
             tokens: [0; WINDOW_ROWS],
             uniforms: [0.0; WINDOW_ROWS],
+            places: [[NO_PLACE; 3]; PLACES_BEFORE + WINDOW_ROWS],
         };
         words.tokens[..request.tokens.len()].copy_from_slice(request.tokens);
+        for (word, place) in words
+            .places
+            .iter_mut()
+            .zip(self.places(request.tokens.len()))
+        {
+            *word = place;
+        }
+
         for (word, uniform) in words.uniforms.iter_mut().zip(request.uniforms) {
             *word = *uniform;
         }
@@ -671,6 +797,8 @@ impl Engine {
     /// Runs a checked pass.
     fn run_prompt(&mut self, request: &PromptRequest<'_>) -> Result<Option<u32>> {
         let rows = request.tokens.len();
+        let range = self.position..self.position + rows;
+        self.encode_images(&range)?;
         self.experts.begin_window(&self.card.stream)?;
         let window = self.next_window();
         let uniform = request.choose.map_or(0.0, |(_, uniform)| uniform);
@@ -680,7 +808,21 @@ impl Engine {
             sampling: Sampling::GREEDY,
             uniforms: &[uniform],
         })?)?;
+        let places = self.places(rows);
+        let runs: Vec<ImageRun<'_>> = self
+            .encoded
+            .iter()
+            .filter_map(|(index, rows)| {
+                let span = self.images.images()[*index].span;
+                let (first, end) = (span.first.max(range.start), span.end().min(range.end));
+                let rows = rows.get((first - span.first) * HIDDEN..(end - span.first) * HIDDEN)?;
+                let first = first - range.start;
+                Some(ImageRun { first, rows })
+            })
+            .collect();
         let pass = Pass {
+            places: &places,
+            images: &runs,
             tokens: request.tokens,
             position: self.position,
             window,

@@ -12,10 +12,12 @@ use gravel_server::{
 };
 use gravel_tokenizer::{
     Content, ContentPart as Part, Conversation, JsonValue, Message, ParserConfig, ReasoningEffort,
-    Role, SamplingDefaults, Tokenizer, ToolCall, ids,
+    Role, SamplingDefaults, Tokenizer, ToolCall, ids, message_order,
 };
 
+use super::images;
 use crate::decode::GenerationOptions;
+use crate::vision::ImageFile;
 
 /// A chat prompt and how to read its answer.
 #[derive(Clone, Debug)]
@@ -24,6 +26,8 @@ pub struct ChatPrompt {
     pub tokens: Vec<u32>,
     /// How to parse the answer.
     pub parser: ParserConfig,
+    /// The images, in the order of their tokens.
+    pub images: Vec<ImageFile>,
 }
 
 /// Refuses a field of the request.
@@ -68,41 +72,42 @@ fn check(request: &ChatRequest) -> Result<(), BackendError> {
 }
 
 /// Translates a message's content. Parts stay apart, because each is tokenized on its own.
-fn content(parts: &[ContentPart]) -> Result<Content, BackendError> {
-    let mut texts = parts
-        .iter()
-        .map(|part| match part {
-            ContentPart::Text(text) => Ok(text.clone()),
-            ContentPart::Image(_) => Err(refuse(("messages", "images are not supported yet"))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(match texts.len() {
-        0 => Content::None,
-        1 => Content::Text(texts.swap_remove(0)),
-        _ => Content::Parts(texts.into_iter().map(Part::Text).collect()),
-    })
+fn content(parts: &[ContentPart]) -> Content {
+    match parts {
+        [] => Content::None,
+        [ContentPart::Text(text)] => Content::Text(text.clone()),
+        _ => Content::Parts(
+            parts
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text(text) => Part::Text(text.clone()),
+                    ContentPart::Image(_) => Part::Image,
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// Translates a message. The model's format has no mark for a failed tool result, so that only its
 /// content tells.
-fn message(message: &ApiMessage) -> Result<Message, BackendError> {
+fn message(message: &ApiMessage) -> Message {
     let calls = message.tool_calls.iter().map(|call| ToolCall {
         id: Some(call.id.clone()),
         name: call.name.clone(),
         arguments: JsonValue::String(call.arguments.clone()),
     });
-    Ok(Message {
+    Message {
         role: match message.role {
             ApiRole::System => Role::System,
             ApiRole::User => Role::User,
             ApiRole::Assistant => Role::Assistant,
             ApiRole::Tool => Role::Tool,
         },
-        content: content(&message.content)?,
+        content: content(&message.content),
         reasoning: message.reasoning.clone(),
         tool_calls: calls.collect(),
         tool_call_id: message.tool_call_id.clone(),
-    })
+    }
 }
 
 /// Translates the effort. The model has no medium level, and uses high for it.
@@ -133,11 +138,7 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| refuse(("tools", error.to_string())))?;
     let conversation = Conversation {
-        messages: request
-            .messages
-            .iter()
-            .map(message)
-            .collect::<Result<_, _>>()?,
+        messages: request.messages.iter().map(message).collect(),
         tools,
         reasoning_effort: request.reasoning.map(effort),
         ..Conversation::default()
@@ -145,8 +146,11 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
     let rendered = tokenizer
         .render_prompt(&conversation)
         .map_err(|error| refuse(("messages", error.to_string())))?;
+    let order = message_order(&conversation.messages);
+    let files = images::files((&request.messages, &order))?;
     Ok(ChatPrompt {
-        tokens: rendered.ids,
+        tokens: images::expand((tokenizer, rendered.ids, &files))?,
+        images: files,
         parser: ParserConfig {
             start: rendered.start,
             tools: Arc::from(conversation.tools),

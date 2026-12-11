@@ -10,6 +10,7 @@ use gravel_server::{BackendError, BackendEvent, CancelToken};
 use super::answer::{Answer, Next};
 use crate::decode::{DecodeError, Finish, GenerationOptions, WINDOW_ROWS};
 use crate::response::ResponseError;
+use crate::vision::PromptImages;
 
 /// What generates tokens, one sequence at a time. The card does, and scripts do in tests.
 pub trait Runner {
@@ -19,6 +20,15 @@ pub trait Runner {
     ///
     /// Fails if the sequence cannot start.
     fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<(), DecodeError>;
+
+    /// Gives the sequence that has just begun the images of its prompt. Only called if there are any.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it does not take images.
+    fn set_images(&mut self, _images: &Arc<PromptImages>) -> Result<(), DecodeError> {
+        Err(DecodeError::Misuse("images are not configured"))
+    }
 
     /// Runs the next part of the prompt and returns its tokens, or `None` after the last.
     ///
@@ -48,6 +58,8 @@ pub trait Runner {
 pub struct Job {
     /// The prompt.
     pub prompt: Vec<u32>,
+    /// Its images, which its tokens do not tell apart.
+    pub images: Arc<PromptImages>,
     /// How to generate.
     pub options: GenerationOptions,
     /// Puts the answer together.
@@ -130,6 +142,10 @@ impl<R: Runner> Run<'_, R> {
         let pipeline = &self.metrics.pipeline;
         self.runner
             .begin((&self.job.prompt, self.job.options.clone()))?;
+        if !self.job.images.is_empty() {
+            self.runner.set_images(&self.job.images)?;
+        }
+
         loop {
             self.check_cancel()?;
             let window = Instant::now();

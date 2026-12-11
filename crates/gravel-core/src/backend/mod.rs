@@ -5,6 +5,7 @@
 
 mod answer;
 mod card;
+mod images;
 mod probe;
 mod prompt;
 mod stop;
@@ -31,6 +32,7 @@ pub use probe::GpuProbe;
 pub use worker::Runner;
 
 use crate::decode::DecodeError;
+use crate::vision::ImageFile;
 use prompt::Room;
 use worker::{Job, work};
 
@@ -156,19 +158,22 @@ impl EngineBackend {
     /// Queues a request that was rendered.
     fn submit(
         &self,
-        (prompt, options, request): (Vec<u32>, AnswerOptions, Limits<'_>),
+        (prompt, options, request): ((Vec<u32>, &[ImageFile]), AnswerOptions, Limits<'_>),
     ) -> Result<EventStream, BackendError> {
+        let (prompt, files) = prompt;
         let room = Room {
             prompt: prompt.len(),
             max_tokens: request.max_tokens,
             context: self.context,
         };
         let generation = prompt::options(request.sampling, room)?;
+        let images = images::prepare((&prompt, files))?;
         let answer = Answer::new(&self.tokenizer, options);
         let first = BackendEvent::Usage(answer.usage());
         let (events, received) = channel();
         let job = Job {
             prompt,
+            images,
             options: generation,
             answer,
             cancel: request.cancel.clone(),
@@ -222,7 +227,7 @@ impl Backend for EngineBackend {
             max_tokens: request.max_tokens,
             cancel: &request.cancel,
         };
-        self.submit((rendered.tokens, options, limits))
+        self.submit(((rendered.tokens, &rendered.images), options, limits))
     }
 
     fn complete(&self, request: CompletionRequest) -> Result<EventStream, BackendError> {
@@ -240,7 +245,7 @@ impl Backend for EngineBackend {
             max_tokens: request.max_tokens,
             cancel: &request.cancel,
         };
-        self.submit((tokens, options, limits))
+        self.submit(((tokens, &[]), options, limits))
     }
 
     fn count_tokens(&self, request: &ChatRequest) -> Result<u64, BackendError> {

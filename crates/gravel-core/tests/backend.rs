@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use gravel_core::backend::{EngineBackend, Runner};
 use gravel_core::decode::{DecodeError, Finish, GenerationOptions};
+use gravel_core::vision::PromptImages;
 use gravel_metrics::Registry;
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
@@ -30,6 +31,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 struct Seen {
     /// The prompt of every sequence.
     prompts: Vec<Vec<u32>>,
+    /// The images of every sequence that had some.
+    images: Vec<Arc<PromptImages>>,
     /// The options of every sequence.
     options: Vec<GenerationOptions>,
     /// Prompt windows run.
@@ -71,6 +74,11 @@ impl Runner for Script {
         self.forced = None;
         self.count = 0;
         self.finish = None;
+        Ok(())
+    }
+
+    fn set_images(&mut self, images: &Arc<PromptImages>) -> Result<(), DecodeError> {
+        self.seen.lock().unwrap().images.push(Arc::clone(images));
         Ok(())
     }
 
@@ -547,5 +555,127 @@ mod complete {
             let prompt = &bench.seen.lock().unwrap().prompts[0];
             assert_eq!(*prompt, tokenizer().encode_text("once upon a time"));
         }
+    }
+}
+
+mod images {
+    use super::*;
+    use gravel_server::ToolCall;
+
+    /// Encodes a file as base64.
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        bytes
+            .chunks(3)
+            .flat_map(|chunk| {
+                let group = chunk
+                    .iter()
+                    .chain(&[0; 2])
+                    .take(3)
+                    .fold(0usize, |group, byte| group << 8 | usize::from(*byte));
+                (0..=chunk.len())
+                    .map(move |digit| char::from(DIGITS[group >> (18 - 6 * digit) & 63]))
+            })
+            .collect()
+    }
+
+    /// A test image as a content part.
+    fn image(name: &str) -> ContentPart {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden/vision")
+            .join(name);
+        ContentPart::Image(ImageSource::Base64 {
+            media_type: "image/png".to_owned(),
+            data: base64(&std::fs::read(path).unwrap()),
+        })
+    }
+
+    /// The tokens of `small.png`, which is resized to 224x352.
+    const SMALL: usize = 77;
+    /// The tokens of `tall.png`, which is resized to 416x160.
+    const TALL: usize = 65;
+
+    #[test]
+    fn take_their_tokens_in_the_prompt_and_in_every_count() {
+        let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END]]);
+        let plain = bench.backend.count_tokens(&request(true)).unwrap();
+        let mut with = request(true);
+        with.messages[0].content.push(image("small.png"));
+        let count = bench.backend.count_tokens(&with).unwrap();
+        // The pads, and a control token on either side.
+        assert_eq!(count - plain, SMALL as u64 + 2);
+
+        let events = bench.chat(with);
+        let Some(BackendEvent::Usage(usage)) = events.first() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(usage.prompt_tokens, count);
+        let seen = bench.seen.lock().unwrap();
+        let prompt = &seen.prompts[0];
+        let start = prompt
+            .iter()
+            .position(|id| *id == ids::VISION_START)
+            .unwrap();
+        let pads = &prompt[start + 1..=start + SMALL];
+        assert!(pads.iter().all(|id| *id == ids::IMAGE_PAD));
+        assert_eq!(prompt[start + SMALL + 1], ids::VISION_END);
+        assert_eq!(seen.images[0].images()[0].span.first, start + 1);
+        drop(seen);
+
+        // A request without images does not hear of any.
+        bench.chat(request(true));
+        assert_eq!(bench.seen.lock().unwrap().images.len(), 1);
+    }
+
+    /// The prompt has tool results in the order of their calls, whatever order the client sent them in, so the images have to
+    /// follow.
+    #[test]
+    fn of_tool_results_go_to_the_results_they_came_with() {
+        let bench = Bench::new(&[&[THOUGHT, END]]);
+        let call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            name: "look".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let mut calls = Message::new(Role::Assistant, Vec::new());
+        calls.tool_calls = vec![call("a"), call("b")];
+        let result = |id: &str, name: &str| {
+            let mut message = Message::new(Role::Tool, vec![image(name)]);
+            message.tool_call_id = Some(id.to_owned());
+            message
+        };
+        let mut asked = request(true);
+        asked
+            .messages
+            .extend([calls, result("b", "small.png"), result("a", "tall.png")]);
+        bench.chat(asked);
+        let seen = bench.seen.lock().unwrap();
+        let tokens: Vec<usize> = seen.images[0]
+            .images()
+            .iter()
+            .map(|placed| placed.span.grid.tokens())
+            .collect();
+        assert_eq!(tokens, [TALL, SMALL]);
+    }
+
+    #[test]
+    fn that_do_not_fit_the_context_are_refused_with_the_numbers() {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2048, 2048)
+            .write_to(&mut file, image::ImageFormat::Png)
+            .unwrap();
+        let bench = Bench::new(&[]);
+        let mut large = request(true);
+        large.messages[0]
+            .content
+            .push(ContentPart::Image(ImageSource::Base64 {
+                media_type: "image/png".to_owned(),
+                data: base64(&file.into_inner()),
+            }));
+        let Err(BackendError::ContextLengthExceeded(message)) = bench.backend.chat(large) else {
+            panic!("a prompt of over 4,096 tokens was taken");
+        };
+        assert!(message.contains("4096"), "{message}");
     }
 }

@@ -19,6 +19,7 @@ use crate::decode::{
 };
 use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::NgramSnapshot;
+use crate::vision::PromptImages;
 
 /// RAM to leave available.
 const KEEP_FREE: u64 = 1 << 30;
@@ -95,6 +96,7 @@ impl CardRunner {
         let config = EngineConfig {
             format: options.format,
             prompt: Some(PROMPT),
+            vision: true,
             ..EngineConfig::new(options.context)
         };
         let engine = Engine::load((&context, pack, &host, &config))?;
@@ -167,6 +169,10 @@ impl Runner for CardRunner {
         self.generation = None;
         self.generation = Some(Generation::begin((&mut self.engine, prompt, options))?);
         Ok(())
+    }
+
+    fn set_images(&mut self, images: &Arc<PromptImages>) -> Result<(), DecodeError> {
+        self.engine.set_images(Arc::clone(images))
     }
 
     fn feed(&mut self) -> Result<Option<usize>, DecodeError> {

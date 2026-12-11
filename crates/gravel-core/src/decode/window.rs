@@ -86,7 +86,13 @@ pub(super) struct ControlWords {
     pub tokens: [u32; WINDOW_ROWS],
     /// A random number in `[0, 1)` for each chosen row.
     pub uniforms: [f32; WINDOW_ROWS],
+    /// The rotary positions of the rows, after those of the [`PLACES_BEFORE`] tokens before them.
+    pub places: [[u32; 3]; PLACES_BEFORE + WINDOW_ROWS],
 }
+
+/// Tokens before a window whose rotary positions it needs: an indexer group that it completes is rotated by the position of
+/// its first token.
+pub(super) const PLACES_BEFORE: usize = 3;
 
 /// Offset of [`ControlWords::position`].
 const POSITION_AT: usize = std::mem::offset_of!(ControlWords, position);
@@ -94,6 +100,8 @@ const POSITION_AT: usize = std::mem::offset_of!(ControlWords, position);
 const TOKENS_AT: usize = std::mem::offset_of!(ControlWords, tokens);
 /// Offset of [`ControlWords::uniforms`].
 const UNIFORMS_AT: usize = std::mem::offset_of!(ControlWords, uniforms);
+/// Offset of [`ControlWords::places`].
+const PLACES_AT: usize = std::mem::offset_of!(ControlWords, places);
 
 /// Buffers that the blocks of a window share.
 struct Buffers {
@@ -451,7 +459,10 @@ impl CardWindow {
         });
         if let Some((weights, state)) = first {
             let window = self.sparse((weights, state, rows));
-            self.kernels.qsa.rotations((&self.stream, &window))?;
+            let places = self.buffers.control.ptr().offset(PLACES_AT);
+            self.kernels
+                .qsa
+                .rotations_at((&self.stream, &window, places))?;
         }
 
         let lookup = Lookup {
