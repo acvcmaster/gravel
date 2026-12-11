@@ -75,6 +75,8 @@ pub(super) struct Sequence {
     pub position: usize,
     /// The last committed tokens, for the n-gram hash.
     pub context: NgramContext,
+    /// Whether a failure lost it, so that only a new one can follow.
+    pub is_lost: bool,
 }
 
 impl Sequence {
@@ -84,6 +86,7 @@ impl Sequence {
             number,
             position: 0,
             context: NgramContext::START,
+            is_lost: false,
         }
     }
 

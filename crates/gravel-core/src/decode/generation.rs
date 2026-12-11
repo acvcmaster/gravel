@@ -1,10 +1,13 @@
 //! A prompt and the tokens that follow it.
 
+mod together;
+
 use gravel_kernels::head::Sampling;
 
 use super::WINDOW_ROWS;
 use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
+pub use together::Step;
 
 /// How to generate.
 #[derive(Clone, Debug, PartialEq)]
