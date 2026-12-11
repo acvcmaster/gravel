@@ -92,6 +92,8 @@ pub mod head;
 pub mod hyper;
 #[path = "params/moe.rs"]
 pub mod moe;
+#[path = "params/mtp.rs"]
+pub mod mtp;
 #[path = "params/ple.rs"]
 pub mod ple;
 #[path = "params/qsa.rs"]
@@ -106,6 +108,7 @@ pub const FAMILIES: &[&[StructLayout]] = &[
     head::STRUCTS,
     hyper::STRUCTS,
     moe::STRUCTS,
+    mtp::STRUCTS,
     ple::STRUCTS,
     qsa::STRUCTS,
 ];
