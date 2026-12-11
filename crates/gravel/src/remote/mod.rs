@@ -94,6 +94,8 @@ pub struct RemoteBackend {
     info: ModelInfo,
     /// The state of the connection.
     link: Link,
+    /// Whether to ask for streams that can be resumed.
+    resumable: bool,
 }
 
 impl RemoteBackend {
@@ -120,7 +122,13 @@ impl RemoteBackend {
             key,
             info,
             link: Link::default(),
+            resumable: false,
         })
+    }
+
+    /// Sets whether to ask for streams that can be resumed. They are not by default.
+    pub fn resumable(self, resumable: bool) -> Self {
+        Self { resumable, ..self }
     }
 
     /// The state of the connection.
@@ -138,7 +146,11 @@ impl RemoteBackend {
             path,
             body,
             key: self.key.as_ref(),
-            headers: if stream { RESUMABLE } else { "" },
+            headers: if stream && self.resumable {
+                RESUMABLE
+            } else {
+                ""
+            },
             connect: CONNECT_TIMEOUT,
             patience: None,
         };

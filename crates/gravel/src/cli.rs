@@ -173,6 +173,13 @@ pub struct ServerArgs {
     #[arg(long, value_name = "FILE", conflicts_with = "url")]
     pub pack: Option<PathBuf>,
 
+    /// Pick an answer up again if the connection to the server is lost.
+    ///
+    /// The server then goes on generating without a client for up to 5 minutes, which keeps others waiting
+    /// if this command is killed. Servers that cannot do this ignore it.
+    #[arg(long, conflicts_with = "pack")]
+    pub resumable: bool,
+
     /// How to run it.
     #[command(flatten)]
     pub card: CardArgs,
@@ -269,7 +276,7 @@ pub struct CompleteArgs {
     pub raw: bool,
 
     /// Ask for the whole answer at once instead of a stream.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resumable")]
     pub no_stream: bool,
 
     /// Print one JSON object at the end instead of text.
@@ -543,6 +550,24 @@ mod tests {
             assert_eq!(
                 refusal(&["gravel", "complete", "--gpu", "1", "hi"]),
                 ErrorKind::MissingRequiredArgument
+            );
+        }
+
+        #[test]
+        fn resumes_only_when_asked_and_only_from_a_server() {
+            assert!(!complete(&["--url", "http://x", "hi"]).server.resumable);
+            assert!(
+                complete(&["--url", "http://x", "--resumable", "hi"])
+                    .server
+                    .resumable
+            );
+            assert_eq!(
+                refusal(&["gravel", "complete", "--pack", "p", "--resumable", "hi"]),
+                ErrorKind::ArgumentConflict
+            );
+            assert_eq!(
+                refusal(&["gravel", "complete", "--no-stream", "--resumable", "hi"]),
+                ErrorKind::ArgumentConflict
             );
         }
 

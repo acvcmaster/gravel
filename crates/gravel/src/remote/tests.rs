@@ -57,6 +57,7 @@ fn unchecked(addr: SocketAddr) -> RemoteBackend {
         key: None,
         info: wire::model_info(br#"{"data": [{"id": "m"}]}"#).unwrap(),
         link: Link::default(),
+        resumable: false,
     }
 }
 
@@ -518,7 +519,7 @@ mod resume {
             script(&mock, rich_script());
             // The second connection breaks as well.
             let (addr, count) = flaky((server.addr(), vec![cut, HEAD + 150]));
-            let backend = unchecked(addr);
+            let backend = unchecked(addr).resumable(true);
             let events: Vec<_> = backend.chat(ask("hi")).unwrap().collect();
             let wanted = rich_script();
             // A break after the finish reason may cost the usage, which follows it.
@@ -543,6 +544,21 @@ mod resume {
     }
 
     #[test]
+    fn does_not_happen_unless_asked_for() {
+        let (server, mock) = serve(None);
+        let (addr, count) = flaky((server.addr(), vec![HEAD + 250]));
+        let backend = unchecked(addr);
+        let events: Vec<_> = backend.chat(ask("__wait_cancel__")).unwrap().collect();
+        assert!(
+            matches!(events.last(), Some(BackendEvent::Error(_))),
+            "{events:?}"
+        );
+        assert!(backend.link().is_lost());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        wait_for(|| mock.cancellations() == 1);
+    }
+
+    #[test]
     fn follows_an_answer_that_is_still_coming() {
         let (server, mock) = serve(None);
         let (gate, wait) = std::sync::mpsc::channel();
@@ -554,7 +570,7 @@ mod resume {
         ]);
         // Cut in the middle of the first text, so that its event comes again as a whole.
         let (addr, count) = flaky((server.addr(), vec![HEAD + 250]));
-        let backend = unchecked(addr);
+        let backend = unchecked(addr).resumable(true);
         let mut events = backend.chat(ask("hi")).unwrap();
         assert_eq!(events.next(), Some(text("one ")));
         gate.send(()).unwrap();
@@ -567,7 +583,7 @@ mod resume {
     fn stops_the_generation_when_cancelled_after_coming_back() {
         let (server, mock) = serve(None);
         let (addr, count) = flaky((server.addr(), vec![HEAD + 250]));
-        let backend = unchecked(addr);
+        let backend = unchecked(addr).resumable(true);
         let request = ask("__wait_cancel__");
         let cancel = request.cancel.clone();
         let mut events = backend.chat(request).unwrap();
@@ -585,7 +601,8 @@ mod resume {
                        Transfer-Encoding: chunked\r\n\r\n\
                        37\r\nid: 1\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
         let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let backend = unchecked(replay(vec![vec![stream.to_vec()], vec![gone.to_vec()]]));
+        let backend =
+            unchecked(replay(vec![vec![stream.to_vec()], vec![gone.to_vec()]])).resumable(true);
         let events: Vec<_> = backend.chat(ask("hi")).unwrap().collect();
         assert_eq!(events[0], text("a"));
         assert!(

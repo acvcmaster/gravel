@@ -22,8 +22,8 @@ const KEY_VARIABLE: &str = "GRAVEL_API_KEY";
 /// A choice that was checked, but not acted on yet.
 #[derive(Debug)]
 pub enum Selection {
-    /// A running server.
-    Remote(Endpoint, Option<Key>),
+    /// A running server, and whether to resume its streams.
+    Remote(Endpoint, Option<Key>, bool),
     /// The engine in this process.
     Local(CardOptions),
 }
@@ -96,13 +96,13 @@ impl Selection {
             .map(Key::new)
             .transpose()
             .map_err(Failure::Usage)?;
-        Ok(Self::Remote(endpoint, key))
+        Ok(Self::Remote(endpoint, key, args.resumable))
     }
 
     /// Makes the backend ready.
     pub fn open(self) -> anyhow::Result<Source> {
-        let (endpoint, key) = match self {
-            Self::Remote(endpoint, key) => (endpoint, key),
+        let (endpoint, key, resumable) = match self {
+            Self::Remote(endpoint, key, resumable) => (endpoint, key, resumable),
             Self::Local(options) => {
                 return Ok(Source {
                     backend: load_engine((options, Arc::new(Registry::new())))?,
@@ -117,10 +117,12 @@ impl Selection {
             );
         }
 
-        let backend = RemoteBackend::connect((endpoint, key)).map_err(|error| match error {
-            RemoteError::Connection(message) => Failure::Connection(message),
-            RemoteError::Backend(error) => Failure::from_backend(&error, false),
-        })?;
+        let backend = RemoteBackend::connect((endpoint, key))
+            .map_err(|error| match error {
+                RemoteError::Connection(message) => Failure::Connection(message),
+                RemoteError::Backend(error) => Failure::from_backend(&error, false),
+            })?
+            .resumable(resumable);
         Ok(Source {
             link: backend.link(),
             backend: Arc::new(backend),
@@ -148,6 +150,7 @@ mod tests {
             let mut args = ServerArgs {
                 url: None,
                 pack: None,
+                resumable: false,
                 card: CardArgs {
                     gpu: Some(1),
                     context: Some(4096),
