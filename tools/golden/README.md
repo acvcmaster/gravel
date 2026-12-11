@@ -13,10 +13,18 @@ tools/golden/.venv/bin/pip install -r tools/golden/requirements.txt
 
 `.venv` is gitignored. Tests never touch the network or this environment; only regenerating does.
 
+For `vision.py`, also the two packages below. No torchvision names this torch as its own yet, hence `--no-deps`; its resize is torch's.
+
+```sh
+tools/golden/.venv/bin/pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torchvision==0.29.2+cpu
+tools/golden/.venv/bin/pip install --no-deps pillow==13.0.0
+```
+
 ## Use
 
 ```sh
 tools/golden/.venv/bin/python tools/golden/generate.py                  # rewrites tests/golden/tiny-*
+tools/golden/.venv/bin/python -I tools/golden/vision.py                 # rewrites tests/golden/vision, needs the checkpoint
 tools/golden/.venv/bin/python -I tools/golden/encode_prompt.py models/Qwen4-35B-A3B-NVFP4 "Some text"
 ```
 
@@ -37,6 +45,16 @@ mid-sequence, twice in a row and (in `tiny-f32`) first.
 the Rust reference on the real checkpoint: `{prompt}.tokens`, `{prompt}.top_ids` and `{prompt}.top_logits` `[T, 100]`. The same
 run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safetensors` (57 MB, gitignored), as
 `{prompt}.tokens` and `{prompt}.logits` `[T, 248320]`. No Hugging Face run backs these: they pin the reference for later kernels.
+
+`vision/` comes from `vision.py`, which runs the official preprocessing and the official tower on the real weights.
+
+- The images: several shapes, transparency, grey, a palette, EXIF orientation, and each format that is accepted.
+- `expected.safetensors`: for each image `{name}.grid`, and `{name}.patches`, the FNV-1a hash of its 8-bit values in patch order. For the
+  four that run through the tower, `{name}.embeddings` has every 4th token of the FP32 run, and `{name}.bf16_error` the largest and the median
+  relative error of the official BF16 run on those rows: that run is off by 2% for a typical token and by up to 13%, so it is a
+  yardstick and not a target. `resize.*` are hashes of resized patterns, `positions.*` the output of `get_rope_index`, `rotations.*` the text
+  model's cosines and sines.
+- `tiny-text.safetensors`: the logits of `tiny-f32` over a prompt with the rows and the positions of two images.
 
 ## Choices that matter
 
