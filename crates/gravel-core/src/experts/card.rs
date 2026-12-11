@@ -10,7 +10,7 @@ use super::policy::{Heat, Policy};
 use super::residency::{Residency, SlotCountError};
 use super::store::HostStore;
 use super::swapper::{SwapSetup, Swapper};
-use gravel_cpu::Topology;
+use gravel_cpu::{Topology, TopologyError};
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, Stream};
@@ -43,6 +43,9 @@ pub enum CardError {
         /// Rows of the window.
         rows: usize,
     },
+    /// There is no CPU for the swap thread.
+    #[error(transparent)]
+    Topology(#[from] TopologyError),
     /// The swap thread could not start.
     #[error("cannot start the swap thread: {0}")]
     Thread(std::io::Error),
@@ -156,13 +159,11 @@ impl CardTier {
     ///
     /// # Errors
     ///
-    /// Fails if the slot count cannot work, the card has too little memory, or a copy fails.
+    /// Fails if the slot count cannot work, the card has too little memory, a copy fails, or the CPU layout has no
+    /// place for the swap thread.
     pub fn new(setup: &CardSetup<'_>) -> Result<Self, CardError> {
         let ordinal = setup.context.device().ordinal() as usize;
-        // On a machine whose layout cannot be read the thread is not pinned.
-        let cpu = Topology::detect()
-            .ok()
-            .and_then(|topology| topology.engine().swap.get(ordinal).copied());
+        let cpu = Topology::detect()?.engine().swap_cpu(ordinal);
         Self::with_swap_cpu((setup, cpu))
     }
 
