@@ -3,19 +3,8 @@
 How several sequences generate at the same time on one card. The state rules are those of `decode-contract.md`, the prompt path is in
 `prompt-path.md`. **Calculated** means worked out from known sizes or measured numbers. Nothing here is tuned.
 
-## State of the work (2026-12-11)
-
-**Built:** mixed windows and their graphs, the state and the memory plan of up to 8 slots, the scheduler, `gravel serve --slots N`, and the
-handling of failures below.
-
-**Not built yet:** the prompt path for several slots, because it has to follow the work on prefix reuse in `generation.rs` and `prompt.rs`.
-
-- With `--slots 2` or more, `CardRunner` loads no prompt path, so **every prompt goes through windows of 8 tokens**, which is several
-  times slower for long ones. `Engine::prompt` refuses any slot but the first, because its commit tables hold the first slot's state only.
-- The scheduler already shares the time with passes and lets prompts take turns. This is tested with a scripted engine. The shorter pass
-  while others decode is only a flag that the engine does not use yet.
-- Reuse of a prefix for each slot: a history and snapshots per slot, and an admission that prefers the free slot with the longest common
-  prefix.
+Everything here is built, apart from what it says is not. `gravel serve --slots N` turns it on, and the default of 1 runs the kernels, graphs and
+buffers from before. The tests are `decode_batch.rs`, `slots.rs` and, for the kernels, `batch.rs`.
 
 ## Words
 
@@ -80,7 +69,8 @@ Two things do change bits:
 
 - **Where an expert runs.** The CPU quantizes activations and the card does not. Swaps are asynchronous, so even two runs of one request
   alone can differ. This is why the gate says "when placement is frozen". `EngineConfig::copies_per_window = 0` freezes it.
-- **How a long prompt is cut into chunks.** The cut depends on the prompt alone, whoever else is running (see "Scheduling").
+- **How a long prompt is cut into chunks.** The cut depends on the prompt and on what is reused of it, whoever else is running (see
+  "Scheduling"). Reuse has its own rules, in `prefix-reuse.md`.
 
 **Random numbers belong to a slot.** A generation has its own generator, seeded by its request, and draws one number for each chosen token.
 Temperature, top-k and top-p are per row too. So with frozen placement, the same request with the same seed gives the same tokens alone and
@@ -95,6 +85,7 @@ Calculated, for the whole model:
 | Recurrent state of a slot | 64.6 MB, or 36 expert slots |
 | KV of a slot | 21.1 KB per token of context and 5.2 MB: 697 MB at 32K, or 393 expert slots |
 | Window buffers for 16 rows instead of 8 | once, whatever the number of slots |
+| Snapshots for prefix reuse, in pinned RAM | 2 for each slot, 130 MB. One slot alone has 4 |
 
 **Every slot gets the full context.** `--context` stays what one request can use, and `--slots` multiplies it. All of it is allocated at startup
 according to `MemoryPlan`, and refused with the numbers if it doesn't fit. Admission is then one question: is a slot free?
@@ -116,7 +107,8 @@ Not chosen:
 
 One thread, as before. Between two pieces of work it drops cancelled requests, admits new ones and picks the next piece:
 
-1. **Admission.** A free slot takes the oldest waiting request. The queue of 32 stays in front.
+1. **Admission.** The oldest waiting request goes to the free slot that reuses the most of its prompt. If none reuses any, it goes to the one that
+   took its last request the longest ago, so that the newer conversations stay. The queue of 32 stays in front.
 2. **A mixed window** has a row for every slot that decodes. The rest of the 16 rows goes to prompts too short for the prompt path, up to 8
    tokens each, in turn. With at most 8 slots nobody who decodes waits for a place, and at least one such prompt moves.
 3. **A pass of the prompt path** runs alone, because it queues everything at once and waits.
@@ -139,10 +131,12 @@ a chunk to a window.
 - **A failed pass** leaves layers at different positions, but only those of its own slot.
 - **A failure of the driver** breaks the engine and ends every request, as before.
 
-## Prefix reuse and drafting
+## Prefix reuse, a second card and drafting
 
-- The engine has a **current slot**. `begin_sequence`, `window`, `commit`, `prompt` and the rest of the interface for one sequence work on it, so code
-  for one sequence, such as snapshots, works for every slot after `select`.
+- The engine has a **current slot**. `begin_sequence`, `resume`, `window`, `commit`, `prompt`, `take_snapshot` and the rest of the interface for one
+  sequence work on it, so code for one sequence works for every slot after `select`.
+- **Each slot has its own history and snapshots.** A request that ends leaves its sequence in the slot, and the next one starts from it.
+- **In peer mode** the second card's buffers and graphs are for 16 rows too. Nothing else differs.
 - A draft window in a batch is a segment of several rows with `Choose::All` and then a commit of its own number of rows. Who drafts has to
   divide the 16 rows. This is not built.
 
