@@ -144,5 +144,21 @@ pub enum DecodeError {
     Broken,
 }
 
+impl DecodeError {
+    /// Whether the card and the host are in order after this failure of a window, so that at most the sequences in
+    /// it are lost.
+    #[must_use]
+    pub fn spares_the_engine(&self) -> bool {
+        matches!(
+            self,
+            Self::Ngram(_)
+                | Self::NgramFault
+                | Self::Experts { .. }
+                | Self::Mailbox { .. }
+                | Self::NotFinite { .. }
+        )
+    }
+}
+
 /// The result of an engine operation.
 pub type Result<T> = std::result::Result<T, DecodeError>;

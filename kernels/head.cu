@@ -284,7 +284,7 @@ __device__ __forceinline__ unsigned pick(const HeadSampleParams &p, SampleMemory
 }
 
 /// Ranks one row's best 64 logits, samples a token and reports the probabilities of its candidates.
-extern "C" __global__ void head_sample(HeadSampleParams p) {
+__device__ __forceinline__ void sample_row(const HeadSampleParams &p) {
   __shared__ SampleMemory memory;
   const unsigned row = blockIdx.x;
   const unsigned t = threadIdx.x;
@@ -343,4 +343,27 @@ extern "C" __global__ void head_sample(HeadSampleParams p) {
   }
 
   p.probabilities[at] = static_cast<float>(probability);
+}
+
+/// Rows that share their settings.
+extern "C" __global__ void head_sample(HeadSampleParams p) { sample_row(p); }
+
+/// Rows with settings of their own.
+extern "C" __global__ void head_sample_batch(HeadBatchSampleParams p) {
+  const HeadChoice choice = p.choices[blockIdx.x];
+  HeadSampleParams selection = p.selection;
+  selection.top_k = choice.top_k;
+  selection.temperature = choice.temperature;
+  selection.top_p = choice.top_p;
+  sample_row(selection);
+}
+
+/// Copies one chosen row of hidden values, one block per row.
+extern "C" __global__ void head_gather(HeadGatherParams p) {
+  const unsigned row = p.choices[blockIdx.x].row;
+  const uint4 *from =
+      reinterpret_cast<const uint4 *>(p.hidden + static_cast<unsigned long long>(row) * HEAD_HIDDEN);
+  uint4 *to = reinterpret_cast<uint4 *>(p.gathered +
+                                        static_cast<unsigned long long>(blockIdx.x) * HEAD_HIDDEN);
+  to[threadIdx.x] = from[threadIdx.x];
 }

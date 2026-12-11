@@ -36,4 +36,34 @@ param_structs! {
         /// The probability the sampled ranks must reach.
         top_p: f32 => "float",
     }
+
+    /// How one row of a mixed window gets its token.
+    struct HeadChoice {
+        /// The window row.
+        row: u32 => "unsigned",
+        /// Ranks that can be sampled, 1 to 64.
+        top_k: u32 => "unsigned",
+        /// The temperature, or 0 for the best token.
+        temperature: f32 => "float",
+        /// The probability the sampled ranks must reach.
+        top_p: f32 => "float",
+    }
+
+    /// Bringing the rows that get a token together.
+    struct HeadGatherParams {
+        /// The final mixer's output, BF16 `[tokens, 2048]`.
+        hidden: u64 => "const unsigned short *",
+        /// The chosen rows, `[rows]`.
+        choices: u64 => "const HeadChoice *",
+        /// Receives them, BF16 `[rows, 2048]`.
+        gathered: u64 => "unsigned short *",
+    }
+
+    /// [`HeadSampleParams`] with settings for each row.
+    struct HeadBatchSampleParams {
+        /// The selection. Its settings are not read.
+        selection: HeadSampleParams => "HeadSampleParams",
+        /// The settings, `[rows]`.
+        choices: u64 => "const HeadChoice *",
+    }
 }

@@ -48,4 +48,36 @@ param_structs! {
         /// Padding.
         reserved: u32 => "unsigned",
     }
+
+    /// One sequence's state of one layer.
+    struct GdnSlotMemory {
+        /// `S`, as in [`GdnLayerMemory`].
+        state: u64 => "float *",
+        /// The last 3 rows of the projection, as in [`GdnLayerMemory`].
+        history: u64 => "unsigned short *",
+    }
+
+    /// [`GdnDeltaParams`] for a mixed window.
+    struct GdnBatchParams {
+        /// The whole window. Its state, history and tokens are not read.
+        window: GdnDeltaParams => "GdnDeltaParams",
+        /// The state of each slot, in device memory.
+        slots: u64 => "const GdnSlotMemory *",
+        /// The segments.
+        batch: u64 => "const BatchWindow *",
+    }
+
+    /// [`GdnCommitParams`] for a mixed window.
+    struct GdnBatchCommitParams {
+        /// A device table with one entry per layer. Their state and history are not read.
+        layers: u64 => "const GdnLayerMemory *",
+        /// The state of each slot for each layer, `[layers, slots]`.
+        slots: u64 => "const GdnSlotMemory *",
+        /// The segments that keep rows, with how many.
+        batch: u64 => "const BatchWindow *",
+        /// Layers in the table.
+        layer_count: u32 => "unsigned",
+        /// Slots of each layer.
+        slot_count: u32 => "unsigned",
+    }
 }

@@ -125,7 +125,7 @@ pub const fn format_name(format: WeightFormat) -> &'static str {
 pub fn experts(
     (free, context, format): (usize, usize, WeightFormat),
 ) -> Result<usize, crate::decode::PlanError> {
-    let config = engine_config((format, context));
+    let config = engine_config((format, context, 1));
     let plan = plan_card((free.saturating_sub(PINNING), &config))?;
     let spares = 2 * config.copies_per_window;
     Ok(plan.slots.saturating_sub(spares).min(EXPERTS_TOTAL))

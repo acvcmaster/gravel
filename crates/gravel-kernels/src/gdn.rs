@@ -10,7 +10,11 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
-use crate::params::gdn::{GdnCommitParams, GdnDeltaParams, GdnLayerMemory};
+use crate::params::batch::BATCH_SEGMENTS;
+use crate::params::gdn::{
+    GdnBatchCommitParams, GdnBatchParams, GdnCommitParams, GdnDeltaParams, GdnLayerMemory,
+    GdnSlotMemory,
+};
 use crate::{KernelError, Result, width};
 
 /// The kernels of this family.
@@ -232,11 +236,11 @@ impl GdnWindow {
         })
     }
 
-    /// The addresses the kernels take.
-    fn memory(&self, state: &GdnState) -> GdnLayerMemory {
+    /// The addresses the kernels take. Without a state, its addresses are 0.
+    fn memory(&self, state: Option<&GdnState>) -> GdnLayerMemory {
         GdnLayerMemory {
-            state: state.recurrent.ptr().0,
-            history: state.history.ptr().0,
+            state: state.map_or(0, |state| state.recurrent.ptr().0),
+            history: state.map_or(0, |state| state.history.ptr().0),
             projected: self.projected.ptr().0,
             keys: self.keys.ptr().0,
             changes: self.changes.ptr().0,
@@ -288,7 +292,7 @@ impl GdnCommitTable {
     pub fn new((context, layers): (&Context, &[(&GdnState, &GdnWindow)])) -> Result<Self> {
         let entries: Vec<GdnLayerMemory> = layers
             .iter()
-            .map(|(state, window)| window.memory(state))
+            .map(|(state, window)| window.memory(Some(state)))
             .collect();
         let count = u32::try_from(layers.len()).unwrap_or(u32::MAX);
         let capacity = layers.iter().map(|(_, window)| window.capacity).min();
@@ -307,6 +311,89 @@ impl GdnCommitTable {
             capacity,
         })
     }
+}
+
+/// The state of every slot for every layer, in device tables, for mixed windows.
+#[derive(Debug)]
+pub struct GdnSlots {
+    /// The states, `[layers, slots]`.
+    states: DeviceBuffer,
+    /// The layers' windows, for the commit.
+    windows: DeviceBuffer,
+    /// Layers.
+    layers: u32,
+    /// Slots.
+    slots: u32,
+    /// The most rows a window can have.
+    capacity: usize,
+}
+
+impl GdnSlots {
+    /// Writes the tables, from each layer's window and the state of every slot for it. The buffers must outlive
+    /// every launch that uses the tables.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no layer, if a layer has another number of slots than the first, or none, or more
+    /// than 8, and if the driver refuses.
+    pub fn new((context, layers): (&Context, &[(&GdnWindow, Vec<&GdnState>)])) -> Result<Self> {
+        let slots = layers.first().map_or(0, |(_, states)| states.len());
+        let same = layers.iter().all(|(_, states)| states.len() == slots);
+        if slots == 0 || slots > BATCH_SEGMENTS || !same {
+            return Err(KernelError::Invalid {
+                kernel: "gdn",
+                reason: format!("{} layers with {slots} slots in the first", layers.len()),
+            });
+        }
+
+        let states: Vec<GdnSlotMemory> = layers
+            .iter()
+            .flat_map(|(_, states)| states)
+            .map(|state| GdnSlotMemory {
+                state: state.recurrent.ptr().0,
+                history: state.history.ptr().0,
+            })
+            .collect();
+        let windows: Vec<GdnLayerMemory> = layers
+            .iter()
+            .map(|(window, _)| window.memory(None))
+            .collect();
+        let state_buffer = context.alloc(states.len() * size_of::<GdnSlotMemory>())?;
+        state_buffer.write_structs((0, &states))?;
+        let window_buffer = context.alloc(windows.len() * size_of::<GdnLayerMemory>())?;
+        window_buffer.write_structs((0, &windows))?;
+        Ok(Self {
+            states: state_buffer,
+            windows: window_buffer,
+            layers: width(layers.len()),
+            slots: width(slots),
+            capacity: layers
+                .iter()
+                .map(|(window, _)| window.capacity)
+                .min()
+                .unwrap_or(0),
+        })
+    }
+
+    /// The slots' states for a layer.
+    fn states_of(&self, layer: usize) -> DevicePtr {
+        self.states
+            .ptr()
+            .offset(layer * self.slots as usize * size_of::<GdnSlotMemory>())
+    }
+}
+
+/// What turns a [`GdnForward`] into one of a mixed window. The state that it names is then not used.
+#[derive(Clone, Copy, Debug)]
+pub struct GdnBatch<'a> {
+    /// The slots.
+    pub slots: &'a GdnSlots,
+    /// The layer's place in them.
+    pub layer: usize,
+    /// The segments, a [`crate::params::batch::BatchWindow`] in device memory.
+    pub batch: DevicePtr,
+    /// The most segments that the launch has to cover. Fewer may be in `batch`.
+    pub segments: u32,
 }
 
 /// One window of one layer.
@@ -329,6 +416,20 @@ pub struct GdnForward<'a> {
 }
 
 impl GdnForward<'_> {
+    /// The parameters of the recurrence.
+    fn delta(&self) -> GdnDeltaParams {
+        GdnDeltaParams {
+            memory: self.window.memory(Some(self.state)),
+            conv: self.layer.conv.ptr().0,
+            a_log: self.layer.a_log.ptr().0,
+            dt_bias: self.layer.dt_bias.ptr().0,
+            norm: self.layer.norm.ptr().0,
+            gated: self.scratch.gated.ptr().0,
+            tokens: self.tokens,
+            reserved: 0,
+        }
+    }
+
     /// Checks that the window fits the buffers.
     fn check(&self) -> Result<()> {
         let capacity = self.window.capacity.min(self.scratch.capacity);
@@ -348,6 +449,15 @@ fn check_rows((kernel, rows, capacity): (&'static str, u32, usize)) -> Result<()
     Ok(())
 }
 
+/// The launch of a kernel with a block for each value head of `units` windows or layers.
+fn head_dims(units: u32) -> Dims {
+    Dims {
+        blocks: units * width(HEADS),
+        threads: THREADS,
+        shared_bytes: 0,
+    }
+}
+
 /// The kernels of this family, loaded on one context.
 #[derive(Clone, Debug)]
 pub struct GdnKernels {
@@ -355,6 +465,10 @@ pub struct GdnKernels {
     delta: Function,
     /// `gdn_commit`.
     commit: Function,
+    /// `gdn_delta_batch`.
+    delta_batch: Function,
+    /// `gdn_commit_batch`.
+    commit_batch: Function,
     /// The products.
     dense: DenseKernels,
 }
@@ -370,6 +484,8 @@ impl GdnKernels {
         Ok(Self {
             delta: gdn.function("gdn_delta")?,
             commit: gdn.function("gdn_commit")?,
+            delta_batch: gdn.function("gdn_delta_batch")?,
+            commit_batch: gdn.function("gdn_commit_batch")?,
             dense: DenseKernels::load(context)?,
         })
     }
@@ -380,6 +496,8 @@ impl GdnKernels {
         vec![
             (&self.delta, size_of::<GdnDeltaParams>()),
             (&self.commit, size_of::<GdnCommitParams>()),
+            (&self.delta_batch, size_of::<GdnBatchParams>()),
+            (&self.commit_batch, size_of::<GdnBatchCommitParams>()),
         ]
     }
 
@@ -406,22 +524,7 @@ impl GdnKernels {
     /// Fails if the window does not fit its buffers or the driver refuses.
     pub fn recur(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
         forward.check()?;
-        let params = GdnDeltaParams {
-            memory: forward.window.memory(forward.state),
-            conv: forward.layer.conv.ptr().0,
-            a_log: forward.layer.a_log.ptr().0,
-            dt_bias: forward.layer.dt_bias.ptr().0,
-            norm: forward.layer.norm.ptr().0,
-            gated: forward.scratch.gated.ptr().0,
-            tokens: forward.tokens,
-            reserved: 0,
-        };
-        let dims = Dims {
-            blocks: width(HEADS),
-            threads: THREADS,
-            shared_bytes: 0,
-        };
-        Ok(stream.launch((&self.delta, dims, &params))?)
+        Ok(stream.launch((&self.delta, head_dims(1), &forward.delta()))?)
     }
 
     /// Queues the output projection. Follows [`Self::recur`].
@@ -468,12 +571,53 @@ impl GdnKernels {
             rows,
             reserved: 0,
         };
-        let dims = Dims {
-            blocks: table.layers * width(HEADS),
-            threads: THREADS,
-            shared_bytes: 0,
+        Ok(stream.launch((&self.commit, head_dims(table.layers), &params))?)
+    }
+
+    /// Queues the whole block for a mixed window, in three launches like [`Self::forward`]. No committed state
+    /// is changed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit its buffers or the driver refuses.
+    pub fn forward_batch(
+        &self,
+        (stream, forward, batch): (&Stream, &GdnForward<'_>, &GdnBatch<'_>),
+    ) -> Result<()> {
+        self.project((stream, forward))?;
+        let params = GdnBatchParams {
+            window: forward.delta(),
+            slots: batch.slots.states_of(batch.layer).0,
+            batch: batch.batch.0,
         };
-        Ok(stream.launch((&self.commit, dims, &params))?)
+        stream.launch((&self.delta_batch, head_dims(batch.segments), &params))?;
+        self.project_out((stream, forward))
+    }
+
+    /// Queues the commit of a mixed window to every layer, in one launch. `batch` has the segments that keep
+    /// rows, `segments` of them, each with the number of rows to keep instead of all its rows, at least 1.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses.
+    pub fn commit_batch(
+        &self,
+        (stream, slots, batch, segments): (&Stream, &GdnSlots, DevicePtr, u32),
+    ) -> Result<()> {
+        if segments == 0 {
+            return Ok(());
+        }
+
+        check_rows(("gdn_commit_batch", segments, slots.capacity))?;
+        let params = GdnBatchCommitParams {
+            layers: slots.windows.ptr().0,
+            slots: slots.states.ptr().0,
+            batch: batch.0,
+            layer_count: slots.layers,
+            slot_count: slots.slots,
+        };
+        let dims = head_dims(segments * slots.layers);
+        Ok(stream.launch((&self.commit_batch, dims, &params))?)
     }
 }
 
