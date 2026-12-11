@@ -1,0 +1,122 @@
+# Peer mode (M8)
+
+The main card runs the model. Routed experts are split between its memory, the second card (the **peer**) and RAM. This file says
+how the cards work together and why. The rules shared with one-card mode are in `decode-contract.md`. **Calculated** means worked out from
+measured numbers in `kernel-measurements.md`.
+
+## Parts
+
+| Part | File |
+|---|---|
+| Kernels of the exchange | `kernels/peer.cu`, and `moe_plan_peer` and `moe_combine_peer` in `kernels/moe.cu` |
+| Layout of the exchange memory, the peer's launches | `gravel-kernels/src/moe/peer.rs` |
+| The peer as a card: slots, swaps, graphs, what happens when it fails | `gravel-core/src/experts/peer.rs` |
+| Both cards behind the calls that one card has | `gravel-core/src/experts/tiers.rs` |
+| Who gets how many experts | `gravel-core/src/experts/placement.rs` |
+
+## The exchange
+
+Memory mapped for both cards, one part per layer. The payload goes through host memory because the cards have no peer-to-peer access.
+
+1. **`moe_plan_peer` on the main card** sorts each selection into three tiers: its own slot, the peer, or RAM. For the peer it writes the jobs
+   and runs, ready to execute, the inputs of the rows that need them, and then one 64-bit **doorbell** with the window number and the counts.
+   Every layer rings it, also with a count of 0, because the peer has to know that it can go on.
+2. **`peer_fetch` on the peer** waits for the doorbell and copies jobs, runs and inputs into its VRAM, since the expert kernels read an input
+   once per expert and tile.
+3. **`moe_gate_up` and `moe_down` on the peer** are the main card's kernels with the same parameter struct, without a shared expert. The same
+   code on the same inputs is what makes an expert's rows equal bit for bit on both cards.
+4. **`peer_reply` on the peer** adds up each row's outputs, FP32 in ascending expert order, writes them to the mapped memory and then the reply
+   word.
+5. **`moe_combine_peer` on the main card** adds its own partial, the peer's, the CPU's and the shared expert, and rounds once. A row
+   without peer experts does not wait for the peer.
+
+All of this is queued before the window starts and fits into a captured graph on each card.
+
+### One graph per window, not a polling kernel that never ends
+
+| | Persistent kernel | Queued per window (chosen) |
+|---|---|---|
+| Launch cost per layer | none | 4 launches, 1 to 3 µs each if not overlapped, so 0.16 to 0.48 ms per window (calculated; an upper bound, as graphs launch faster) |
+| Size of the work | must be scheduled by hand inside one kernel | each launch has its own grid |
+| If the host dies or a word is lost | the card stays busy until something stops it | every wait is bounded, and the stream ends by itself |
+| Swaps and tables | need their own protocol inside the kernel | ordered by the stream, as on the main card |
+
+The launch cost is the price of never hanging a card. Merging `peer_fetch` with gate+up is the first thing to try if it matters.
+
+### What is batched and what is not
+
+- **One exchange per layer is the minimum.** The inputs of a layer depend on the output of the one before it.
+- **All rows of a window travel together,** and all experts of a layer run in one launch. A round trip costs 10 to 11 µs for 1 row and 39 to
+  49 µs for 8, so a row costs half as much in a window of 8.
+- **Everything else is per window:** one launch of the peer's graph, one boundary for both tables, one reading of the times.
+
+### Mapped loads and stores, not copies
+
+Kernels write and read the mapped memory with 16-byte accesses. That was measured as about 3 times faster than copies for 1 row and about equal for
+8, and it is the only form that works inside a graph without the host.
+
+## Nothing waits for ever
+
+| Wait | Limit | Then |
+|---|---|---|
+| Peer for a doorbell | that of the kernels that wait for the host | the peer skips the rest of the window at once |
+| Main card for a reply | `PeerConfig::deadline` (20 ms, not tuned) | it asks the CPU. For the rest of that window the limit is a sixteenth |
+| Main card for the CPU | unchanged | a fault, and the window is lost |
+| Host for the peer's stream after a window | the engine's limit for a window | the peer is **lost** |
+
+- **The CPU fallback is a second miss mailbox per layer,** with the same layout and the same service. Its entries and inputs are what the main card
+  wrote for the peer, so asking the CPU is a single word. Its partial sums have their own place, so a late peer cannot write into them.
+- **A lost peer** (a driver error, or a stream that does not finish) is not used again. The main card's copy of its table is emptied, and its
+  experts become ordinary CPU misses. The engine goes on, slower, and logs it once.
+- **A deadline miss changes bits,** because the CPU adds in another order inside an expert. The output stays correct up to rounding.
+
+## Equal bits with and without the peer
+
+An expert's output has the same bits on either card. The **sum** over experts does not: one card computes `((o0 + o1) + o2) + ...` in ascending
+order, and two partial sums are added in another order. FP32 addition is not associative, so a few BF16 outputs round differently, and the
+router's ties turn some of that into another expert. With partial sums only a tolerance is possible.
+
+So there are two forms of the reply, `ReplyForm`:
+
+| | `Sums` (default) | `Outputs` |
+|---|---|---|
+| The peer sends back | one row of 8 KB per window row | one row of 8 KB per expert and window row |
+| The main card adds | partial sums | every output in ascending order, as if it had run them |
+| Bits | those of another order of adding | **those of one card that holds the experts of both** |
+| Back per layer, 8 rows, 65% on the peer, over 7 GB/s (calculated) | 64 KB, 9 µs | 340 KB, 49 µs |
+
+`Outputs` costs about 1.6 ms more per window (calculated), so it is for checking and not for speed.
+
+**When the bits are equal:** with `Outputs`, a frozen placement (`copies_per_window: 0`), the same experts in RAM with and without the peer, and
+no deadline miss. The comparison is with one card that holds the main card's and the peer's experts together. One card with fewer experts runs
+the rest on the CPU, whose sums inside an expert have another order, so that comparison can only have a tolerance in any form.
+
+## Placement
+
+- **Counts are fixed at startup.** `--peer-alloc MAIN,PEER` gives percentages of the 10,240 experts. The boundaries are rounded to whole experts, so
+  shares that add up to 100 cover every expert. Refused with the numbers: a total over 100, a share of 0, and a share that does not fit its
+  card after dense weights, KV, scratch, the prompt ring and the spare slots. Without the option the main card fills first, then the peer.
+- **Each card is one `CardTier`** with its own slots, spares, swap thread and link.
+- **The peer ranks below the main card.** Its swap thread learns from the same routes and also sees the main card's table. An expert that the main
+  card holds is worth nothing to the peer, so it is the first to be replaced. One that leaves the main card is a candidate at once. The hottest
+  experts therefore end on the main card and the next on the peer.
+- **During such an exchange** an expert is on both cards, and the one it replaced is in RAM only, until the peer's copy lands a window or two
+  later. The counts per card never change. The expert that is in RAM meanwhile was the coldest of the main card.
+- **The main card has two tables,** its own and a copy of the peer's, both changed on its stream at the same window boundary as the peer's.
+
+## Prompts
+
+`decode::prompt` streams every expert that is not on the main card into its ring, as in one-card mode. This is correct in peer mode without a
+change, since the pass never looks at the peer's table. The peer idles meanwhile.
+
+**The better design** lets the peer run its own experts for a chunk. 512 rows are 2 MB of inputs and 4 MB of sums per layer. Over the peer's 7 GB/s
+that is 0.3 and 0.6 ms, or 36 ms for 40 layers, which is a ceiling of about 14,000 tok/s if nothing overlaps. The two directions of the link can
+overlap, and then it is about 21,000. Both are calculated, for a chunk that uses the peer in every row. The target is 16,500. It needs
+exchange memory of 6 MB for each chunk in flight, copies instead of mapped accesses at this size, and a ring only for what is in RAM. The
+streaming path costs a copy of about 4,400 to 5,500 experts per pass instead.
+
+## Metrics
+
+Per tier: percent, count and GiB at the start, and hits. For the peer: round trip (doorbell to reply seen, on the main card's clock), how long the
+main card really waited, the peer's own time from doorbell to reply, and deadline misses. The kernels write the times next to the doorbell, and
+the host reads them between windows.
