@@ -15,6 +15,17 @@ below, **inferred** that no source states it, and **decision** that Gravel does 
 
 No code was copied. Gravel's kernels and reference are written from the maths below.
 
+## Checked against other implementations
+
+`tools/golden/dflash.py` and `mtp.py` run SpecForge's and Transformers' own code on the real weights and made-up inputs, on CPU. The references are
+`gravel_model::drafting`, and their `#[ignore]`d tests compare them:
+
+- **DFlash 2:** in fp32 every part agrees with SpecForge to 3e-6 (relative error norm), with 12 context positions and with 2,060, which is more than the
+  window. A window that is one cell shorter gives 1.8e-3. In BF16 the reference is nearer to fp32 than SpecForge is.
+- **MTP:** in fp32 the reference agrees with Transformers to 2e-6. In BF16 it is as near to fp32 as Transformers on every row except one, whose router has a
+  tie at the cut.
+- **Not checked by this:** which hidden states the target gives the drafter. Only acceptance on real text can show that.
+
 ## DFlash 2
 
 ### What it reads from the target
@@ -103,8 +114,8 @@ selector in higher precision.
 - **Chain:** Transformers drafts one token per MTP layer, and this model has one. SGLang applies the same layer again: the next step takes the token just
   drafted and the **streams that the layer left** (8,192 values, before its mixer) in place of the target's (read, `_set_hc_logits_hidden_states`).
 - **Cells:** cell `i` is made from the target's streams at position `i` and the token at `i + 1`. Cells that a chain made from its own streams are made
-  again from the target's once their tokens are accepted. Transformers rotates by `i + 1` and other code by `i`. Only differences of positions matter in
-  both attention and indexer, so Gravel uses `i` (inferred).
+  again from the target's once their tokens are accepted. Transformers rotates by `i + 1`. Only differences of positions matter
+  in both attention and indexer, so Gravel uses `i`. Measured with Transformers in fp32: the two differ by 3.7e-7.
 - **The sources disagree on `pre_fc_norm_hidden`.** Transformers normalizes each of the four streams on its own, SGLang all 8,192 values together. The
   target's own norms of streams are per stream. Gravel follows Transformers unless measured acceptance says otherwise.
 - **Experts:** the layer has 256 of its own, stored in BF16 as `[256, 1024, 2048]` and `[256, 2048, 512]`, 1.5 GiB. No NVFP4 version of them was published.

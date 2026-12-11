@@ -14,8 +14,6 @@ use crate::safetensors::{Dtype, SafetensorsIndex};
 
 /// The layer's tensors.
 const LAYER: &str = "mtp.layers.0";
-/// The graph's dtype.
-const PRECISION: Precision = Precision::Bf16;
 
 /// Which form of the layer's experts to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,16 +212,24 @@ pub struct Mtp {
     mixer: GatedResidual,
     /// The rotary embedding.
     rope: Rope,
+    /// The graph's dtype.
+    precision: Precision,
 }
 
 impl Mtp {
-    /// Loads the layer from the checkpoint in `directory`.
+    /// Loads the layer from the checkpoint in `directory`. The model is BF16; fp32 is for comparing the maths with other
+    /// implementations, without their rounding.
     ///
     /// # Errors
     ///
     /// Fails if a tensor is missing, has another shape or cannot be read.
-    pub fn load((directory, format): (&Path, ExpertFormat)) -> Result<Self, Error> {
-        let shape = Shape::from_dir(directory)?;
+    pub fn load(
+        (directory, format, precision): (&Path, ExpertFormat, Precision),
+    ) -> Result<Self, Error> {
+        let shape = Shape {
+            precision,
+            ..Shape::from_dir(directory)?
+        };
         let weights = MtpWeights {
             index: SafetensorsIndex::open(directory)?,
             format,
@@ -235,7 +241,7 @@ impl Mtp {
                 weight: vector(name)?,
                 group: HIDDEN,
                 epsilon: shape.epsilon,
-                precision: PRECISION,
+                precision,
             })
         };
         let matrix = |name: &str| {
@@ -265,7 +271,8 @@ impl Mtp {
             ))?,
             experts: Moe::load((&weights, &format!("{LAYER}.mlp"), 0, &shape))?,
             mixer: GatedResidual::load((&weights, "mtp.hyper_connection_mixer", &shape, false))?,
-            rope: Rope::new((shape.rope_theta, shape.rope_dim, PRECISION)),
+            rope: Rope::new((shape.rope_theta, shape.rope_dim, precision)),
+            precision,
             weights,
         })
     }
@@ -279,7 +286,7 @@ impl Mtp {
         &self,
         (state, streams, embedding): (&mut MtpState, &[f32], &[f32]),
     ) -> Result<MtpStep, Error> {
-        let token = PRECISION.linear((
+        let token = self.precision.linear((
             &self.embedding_projection,
             &self.embedding_norm.apply(embedding),
         ));
@@ -290,7 +297,10 @@ impl Mtp {
             .0
             .iter()
             .flat_map(|stream| {
-                PRECISION.plus((&PRECISION.linear((&self.hidden_projection, stream)), &token))
+                self.precision.plus((
+                    &self.precision.linear((&self.hidden_projection, stream)),
+                    &token,
+                ))
             })
             .collect();
         debug_assert_eq!(fused.len(), STREAM_WIDTH);
