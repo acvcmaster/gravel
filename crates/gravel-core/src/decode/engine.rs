@@ -3,8 +3,9 @@
 use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
+use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::mailbox::Mailbox;
-use gravel_model::geometry::{LAYERS, STREAM_WIDTH, VOCAB};
+use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, Device, init};
 use gravel_sys::nvml::Nvml;
@@ -21,9 +22,12 @@ use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
+use crate::experts::peer::{PeerCard, PeerConfig, PeerSetup};
+use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest};
+use crate::experts::tiers::Tiers;
 use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
 
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
@@ -118,6 +122,8 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// A second card for experts. Its windows are captured, and its experts swapped, as the main card's are.
+    pub peer: Option<PeerConfig>,
 }
 
 impl EngineConfig {
@@ -136,6 +142,7 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            peer: None,
         }
     }
 }
@@ -236,8 +243,8 @@ pub struct Engine {
     plan: MemoryPlan,
     /// The card's side of a window.
     card: CardWindow,
-    /// The card's experts.
-    experts: CardTier,
+    /// The experts on the cards.
+    experts: Tiers,
     /// The prompt path, if it is configured.
     prompt: Option<PromptPath>,
     /// Runs the experts the card lacks.
@@ -282,6 +289,77 @@ fn free_bytes(context: &Context) -> Result<usize> {
     Ok(usize::try_from(free).unwrap_or(usize::MAX))
 }
 
+/// Plans the main card's memory, and with a second card how many experts each of them holds.
+fn split(
+    request: &PlanRequest,
+    peer: Option<&PeerConfig>,
+) -> Result<(MemoryPlan, Option<Placement>)> {
+    let plan = MemoryPlan::new(request)?;
+    let Some(peer) = peer else {
+        return Ok((plan, None));
+    };
+    let total = request.layers * EXPERTS_PER_LAYER;
+    let fits = plan.slots - request.spares;
+    let main = Room {
+        free: plan.free,
+        other: plan.free - plan.unused() - fits * SLOT_STRIDE,
+        experts: fits,
+    };
+    let room = peer.room((free_bytes(&peer.context)?, WINDOW_ROWS, request.spares));
+    let placement = Placement::new((total, peer.shares, [main, room]))?;
+    let plan = MemoryPlan::new(&PlanRequest {
+        slots: Some(placement.main + request.spares),
+        ..*request
+    })?;
+    Ok((plan, Some(placement)))
+}
+
+/// Fills the slots of the main card, and of the second one if the experts are split over two. That card waits for
+/// the main one longer than the main one waits for the host.
+fn load_tiers(
+    (context, store, config, plan): (
+        &Context,
+        &Arc<HostStore>,
+        &EngineConfig,
+        (&MemoryPlan, Option<Placement>),
+    ),
+) -> Result<Tiers> {
+    let (plan, placement) = plan;
+    let order = ExpertId::interleaved();
+    let setup = CardSetup {
+        context,
+        store,
+        slots: plan.slots,
+        ring: config.prompt.map_or(0, |size| size.ring),
+        copies_per_window: config.copies_per_window,
+        policy: config.policy,
+        order: &order,
+    };
+    let main = CardTier::new(&setup)?;
+    let (Some(peer), Some(placement)) = (&config.peer, placement) else {
+        return Ok(Tiers::new((main, None)));
+    };
+    let setup = PeerSetup {
+        config: peer,
+        tier: CardSetup {
+            context: &peer.context,
+            slots: placement.peer + 2 * config.copies_per_window,
+            ring: 0,
+            ..setup
+        },
+        main: context,
+        rows: WINDOW_ROWS,
+        layers: config.layers,
+        limit: (config.ngram.timeout + HOST_MARGIN) * 2,
+    };
+    let mut peer = PeerCard::new((&setup, &main))?;
+    if config.graphs {
+        peer.capture()?;
+    }
+
+    Ok(Tiers::new((main, Some(peer))))
+}
+
 impl Engine {
     /// Loads the dense weights onto a card, fills the rest of it with experts and captures the graphs.
     /// This pins the calling thread to a core: see the module's documentation.
@@ -300,7 +378,7 @@ impl Engine {
         config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
         let families = Families::load(context)?;
         let spares = 2 * config.copies_per_window;
-        let plan = MemoryPlan::new(&PlanRequest {
+        let request = PlanRequest {
             free: free_bytes(context)?,
             format: config.format,
             context: config.context,
@@ -309,7 +387,8 @@ impl Engine {
             spares,
             layers: config.layers,
             prompt: config.prompt,
-        })?;
+        };
+        let (plan, placement) = split(&request, config.peer.as_ref())?;
         let stream = context.stream()?;
         let weights = {
             let uploader = Uploader::new((context, &families.dense, STAGING_BYTES))?;
@@ -322,23 +401,16 @@ impl Engine {
             };
             DenseWeights::load((&target, config.layers))?
         };
-        let experts = CardTier::new(&CardSetup {
-            context,
-            store: &host.store,
-            slots: plan.slots,
-            ring: config.prompt.map_or(0, |size| size.ring),
-            copies_per_window: config.copies_per_window,
-            policy: config.policy,
-            order: &ExpertId::interleaved(),
-        })?;
+        let limit = config.ngram.timeout + HOST_MARGIN;
+        let experts = load_tiers((context, &host.store, config, (&plan, placement)))?;
         let pool = WorkerPool::new(&decode_pool(&Topology::detect()?))?;
         let executor = PartialExecutor::detect((pool, WINDOW_ROWS))?;
         let service = MissService::new((Arc::clone(&host.store), executor, WINDOW_ROWS));
         let report = RouteReport::new(WINDOW_ROWS);
-        let limit = config.ngram.timeout + HOST_MARGIN;
         let setup = WindowSetup {
             context,
-            card: &experts,
+            card: experts.main(),
+            peer: experts.link(),
             layout: service.layout(),
             report: &report,
             embedding: host.embedding.view(),
@@ -396,9 +468,35 @@ impl Engine {
     #[must_use]
     pub fn expert_counters(&self) -> ExpertSnapshot {
         ExpertSnapshot {
-            card: self.experts.counters(),
+            card: self.experts.main().counters(),
             host: self.service.counters(),
+            peer: self.experts.peer_counters(),
         }
+    }
+
+    /// Bytes of the expert slots on the second card, if there is one.
+    #[must_use]
+    pub fn peer_bytes(&self) -> Option<usize> {
+        self.experts.peer().map(|peer| peer.tier().slots().len())
+    }
+
+    /// Takes the mean round trip to the second card of each window since the last call.
+    pub fn take_round_trips(&mut self) -> Vec<Duration> {
+        self.experts.take_round_trips()
+    }
+
+    /// Stops using the second card, as the engine does by itself when that card fails. The CPU then runs its experts.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the main card does, which breaks the engine.
+    pub fn disconnect_peer(&mut self) -> Result<()> {
+        let result = self
+            .experts
+            .disconnect_peer(&self.card.stream)
+            .map_err(DecodeError::from);
+        self.note_failure(result.as_ref().err());
+        result
     }
 
     /// What happened to the n-gram rows, readable from any thread.
@@ -416,6 +514,7 @@ impl Engine {
     /// Runs windows launch by launch from now on, which can be timed and compared with the graphs.
     pub fn discard_graphs(&mut self) {
         self.card.discard_graphs();
+        self.experts.discard_graphs();
     }
 
     /// Drops the sequence and starts an empty one. Returns its number, which later calls can be checked
@@ -584,6 +683,8 @@ impl Engine {
         let prepared = Instant::now();
         let window = self.next_window();
         self.card.write_control(&self.control(request)?)?;
+        self.experts
+            .launch_peer((&self.card.stream, window, rows, None))?;
         self.card.launch(rows)?;
         if let Some((first, count)) = chosen {
             self.card.choose(HeadRows {
@@ -602,7 +703,7 @@ impl Engine {
         let served = Instant::now();
         let experts = self.service.counters().busy.saturating_sub(busy);
         let routes = self.report.read((self.card.routes(), rows))?;
-        self.experts.end_window((routes, rows))?;
+        self.experts.end_window((&self.card.stream, routes, rows))?;
         delivered?;
         self.check_faults((window, failure))?;
         let tokens = match chosen {
@@ -691,7 +792,7 @@ impl Engine {
         };
         let mut parts = PassParts {
             card: &self.card,
-            experts: &self.experts,
+            experts: self.experts.main(),
             store: &self.host.store,
             ngram: &mut self.ngram,
         };
@@ -717,7 +818,8 @@ impl Engine {
             return Err(DecodeError::Misuse("a prompt pass missed an expert"));
         }
 
-        self.experts.end_window(prompt.routes(rows)?)?;
+        let (routes, rows) = prompt.routes(rows)?;
+        self.experts.end_window((&self.card.stream, routes, rows))?;
         let Some(_) = request.choose else {
             return Ok(None);
         };
@@ -741,7 +843,13 @@ impl Engine {
     fn serve(&mut self, window: u32) -> Result<Option<DecodeError>> {
         let deadline = Instant::now() + self.limit;
         let mut late = false;
-        let Self { card, service, .. } = self;
+        let Self {
+            card,
+            service,
+            experts,
+            ..
+        } = self;
+        let views: Vec<_> = experts.mailboxes(card.mailboxes()).collect();
         let mut done = || {
             if card.stream.is_idle()? {
                 return Ok(true);
@@ -750,11 +858,12 @@ impl Engine {
             late = Instant::now() > deadline;
             Ok(late)
         };
-        let served = service.serve((card.mailboxes(), window, &mut done))?;
+        let served = service.serve_all((&views, window, &mut done))?;
         if late {
             return Err(DecodeError::Stuck(self.limit));
         }
 
+        experts.settle(&card.stream)?;
         Ok(served
             .failure
             .map(|(layer, status)| DecodeError::Experts { layer, status }))
@@ -770,10 +879,13 @@ impl Engine {
             return Err(error);
         }
 
-        let (view, layout) = (self.card.mailboxes(), self.service.layout());
-        let fault = (0..LAYERS).find_map(|layer| {
-            let fault = Mailbox::new((view, layout, layer)).fault(window)?;
-            Some(DecodeError::Mailbox { layer, fault })
+        let layout = self.service.layout();
+        let mut views = self.experts.mailboxes(self.card.mailboxes());
+        let fault = views.find_map(|view| {
+            (0..LAYERS).find_map(|layer| {
+                let fault = Mailbox::new((view, layout, layer)).fault(window)?;
+                Some(DecodeError::Mailbox { layer, fault })
+            })
         });
         fault.map_or(Ok(()), Err)
     }
@@ -909,6 +1021,8 @@ impl Engine {
             let window = self.next_window();
             self.card.write_control(&self.control(&request)?)?;
             self.service.warm_up();
+            self.experts
+                .launch_peer((&self.card.stream, window, rows, Some(layer)))?;
             self.card.layer((layer, rows, false))?;
             self.card.inject(rows)?;
             let failure = self.serve(window)?;
@@ -919,7 +1033,7 @@ impl Engine {
         self.card.mix((rows, false))?;
         self.card.stream.sync()?;
         let routes = self.report.read((self.card.routes(), rows))?;
-        self.experts.end_window((routes, rows))?;
+        self.experts.end_window((&self.card.stream, routes, rows))?;
         Ok(streams)
     }
 }

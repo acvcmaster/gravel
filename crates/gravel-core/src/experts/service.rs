@@ -145,19 +145,39 @@ impl MissService {
         &mut self,
         (view, window, done): (&HostView, u32, &mut dyn FnMut() -> Result<bool, CudaError>),
     ) -> Result<Served, CudaError> {
+        self.serve_all((&[view], window, done))
+    }
+
+    /// As [`Self::serve`], for several regions of mailboxes with the same layout. Each is in the order of the layers,
+    /// and they are independent of each other.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::serve`].
+    pub fn serve_all(
+        &mut self,
+        (views, window, done): (
+            &[&HostView],
+            u32,
+            &mut dyn FnMut() -> Result<bool, CudaError>,
+        ),
+    ) -> Result<Served, CudaError> {
         let mut served = Served::default();
-        let mut next = 0;
+        let mut next = vec![0; views.len()];
         loop {
             for _ in 0..POLLS_PER_DONE_CHECK {
-                let posted = (next..LAYERS).find_map(|layer| {
-                    let request = Mailbox::new((view, self.layout, layer)).request(window)?;
-                    Some((layer, request))
+                let posted = views.iter().enumerate().find_map(|(index, view)| {
+                    (next[index]..LAYERS).find_map(|layer| {
+                        let request = Mailbox::new((view, self.layout, layer)).request(window)?;
+                        Some((index, layer, request))
+                    })
                 });
-                let Some((layer, request)) = posted else {
+                let Some((index, layer, request)) = posted else {
                     std::hint::spin_loop();
                     continue;
                 };
-                next = layer + 1;
+                let view = views[index];
+                next[index] = layer + 1;
                 served.requests += 1;
                 if let Err(status) = self.answer((view, layer, request)) {
                     served.failure.get_or_insert((layer, status));
