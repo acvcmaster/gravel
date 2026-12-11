@@ -15,6 +15,7 @@ mod http;
 mod json;
 pub mod mock;
 mod openai;
+mod replay;
 mod server;
 
 pub use backend::{

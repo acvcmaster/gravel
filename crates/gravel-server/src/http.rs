@@ -487,6 +487,9 @@ fn http_date(now: SystemTime) -> String {
     )
 }
 
+/// The response header with the id of a resumable stream.
+const STREAM_HEADER: &str = "x-gravel-stream";
+
 /// The head of a response.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResponseHead<'a> {
@@ -500,6 +503,8 @@ pub(crate) struct ResponseHead<'a> {
     pub request_id: &'a str,
     /// The `Allow` header of a 405.
     pub allow: Option<&'a str>,
+    /// The id to resume this stream with.
+    pub stream_id: Option<&'a str>,
 }
 
 impl ResponseHead<'_> {
@@ -509,9 +514,12 @@ impl ResponseHead<'_> {
         let allow = self
             .allow
             .map_or_default(|methods| format!("Allow: {methods}\r\n"));
+        let stream_id = self
+            .stream_id
+            .map_or_default(|id| format!("{STREAM_HEADER}: {id}\r\n"));
         format!(
             "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: gravel\r\nContent-Type: {}\r\n{framing}\
-             Connection: {connection}\r\nrequest-id: {}\r\nx-request-id: {}\r\n{allow}\r\n",
+             Connection: {connection}\r\nrequest-id: {}\r\nx-request-id: {}\r\n{allow}{stream_id}\r\n",
             self.status,
             reason(self.status),
             http_date(SystemTime::now()),

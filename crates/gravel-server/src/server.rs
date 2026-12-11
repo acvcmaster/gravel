@@ -14,6 +14,7 @@ use crate::backend::Backend;
 use crate::connection;
 use crate::error::{ApiError, Dialect, ErrorKind};
 use crate::http::{ResponseHead, linger_close};
+use crate::replay::Replays;
 
 /// The most connection-refusing threads at once. Further refused connections are just closed.
 const MAX_REFUSERS: usize = 16;
@@ -76,6 +77,9 @@ pub struct ServerConfig {
     /// The socket read timeout, which bounds how late the shutdown flag and the end of a request
     /// are noticed. A disconnect is noticed at once regardless.
     pub poll_interval: Duration,
+    /// How long a client may stay away from a resumable stream. After that its generation is cancelled, or
+    /// its answer forgotten.
+    pub resume_window: Duration,
 }
 
 impl Default for ServerConfig {
@@ -91,6 +95,7 @@ impl Default for ServerConfig {
             write_timeout: Duration::from_secs(30),
             keepalive_interval: Duration::from_secs(15),
             poll_interval: Duration::from_millis(50),
+            resume_window: Duration::from_secs(300),
         }
     }
 }
@@ -133,6 +138,8 @@ pub(crate) struct Shared {
     pub backend: Arc<dyn Backend>,
     /// The metrics.
     pub metrics: Arc<Registry>,
+    /// The streams that clients can come back to.
+    pub replays: Replays,
     /// Raised when the server shuts down.
     pub shutdown: AtomicBool,
     /// The open connections.
@@ -215,6 +222,7 @@ impl Server {
                 config,
                 backend,
                 metrics,
+                replays: Replays::default(),
                 shutdown: AtomicBool::new(false),
                 active: AtomicUsize::new(0),
                 refusers: AtomicUsize::new(0),
@@ -369,6 +377,7 @@ fn refuse(stream: TcpStream, shared: &Arc<Shared>) {
                 close: true,
                 request_id: &id,
                 allow: None,
+                stream_id: None,
             };
             let _ = head.write_full((&stream, body.as_bytes(), false));
             linger_close(&stream);

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gravel_metrics::Outcome;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::backend::{
     BackendError, BackendEvent, CancelToken, EventStream, FinishReason, ToolCallAbortReason, Usage,
@@ -14,7 +14,11 @@ use crate::backend::{
 use crate::connection::{Exchange, Finished};
 use crate::error::{ApiError, ErrorKind};
 use crate::http::EventWriter;
+use crate::replay::{End, Replay};
 use crate::server::Shared;
+
+/// The request header that asks for a resumable stream.
+const RESUMABLE_HEADER: &str = "x-gravel-resumable";
 
 /// Turns events into SSE bytes for one API.
 pub(crate) trait Encoder {
@@ -162,13 +166,18 @@ impl Watcher {
     /// Starts watching. If the thread cannot start, a disconnect is noticed at the next write only.
     fn start(
         exchange: &Exchange<'_>,
-        (cancel, writer): (&CancelToken, Option<&Arc<EventWriter>>),
+        (cancel, writer, replay): (
+            &CancelToken,
+            Option<&Arc<EventWriter>>,
+            Option<&Arc<Replay>>,
+        ),
     ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let context = WatchContext {
             shared: Arc::clone(exchange.shared),
             cancel: cancel.clone(),
             writer: writer.cloned(),
+            replay: replay.cloned(),
             done: Arc::clone(&done),
         };
         let started = exchange.stream.try_clone().and_then(|stream| {
@@ -198,6 +207,8 @@ struct WatchContext {
     cancel: CancelToken,
     /// The stream to send keep-alive frames on, if the response is streaming.
     writer: Option<Arc<EventWriter>>,
+    /// If the stream is resumable, where it goes on without the client.
+    replay: Option<Arc<Replay>>,
     /// Raised when the request ended.
     done: Arc<AtomicBool>,
 }
@@ -215,9 +226,24 @@ fn watch(stream: &TcpStream, context: &WatchContext) {
             return;
         }
 
+        if let Some(replay) = &context.replay {
+            if replay.is_abandoned(config.resume_window) {
+                context.cancel.cancel();
+                return;
+            }
+
+            if !replay.has_original() {
+                std::thread::sleep(config.poll_interval);
+                continue;
+            }
+        }
+
         match stream.peek(&mut byte) {
             Ok(0) => {
-                raise_unless_done(context);
+                if client_left(context) {
+                    continue;
+                }
+
                 return;
             }
             Ok(_) => std::thread::sleep(config.poll_interval),
@@ -226,7 +252,10 @@ fn watch(stream: &TcpStream, context: &WatchContext) {
                 | std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::Interrupted => {}
                 _ => {
-                    raise_unless_done(context);
+                    if client_left(context) {
+                        continue;
+                    }
+
                     return;
                 }
             },
@@ -239,18 +268,25 @@ fn watch(stream: &TcpStream, context: &WatchContext) {
         let Some(writer) = &context.writer else {
             continue;
         };
-        if writer.keepalive_if_due(config.keepalive_interval).is_err() {
-            context.cancel.cancel();
+        if writer.keepalive_if_due(config.keepalive_interval).is_err() && !client_left(context) {
             return;
         }
     }
 }
 
-/// Raises the cancel token, unless the request already ended and it no longer matters.
-fn raise_unless_done(context: &WatchContext) {
+/// Reacts to the client going away: a resumable stream goes on without it, and anything else is cancelled,
+/// unless it already ended and it no longer matters. Returns whether there is still something to watch.
+fn client_left(context: &WatchContext) -> bool {
+    if let Some(replay) = &context.replay {
+        replay.leave_original();
+        return true;
+    }
+
     if !context.done.load(Ordering::Relaxed) {
         context.cancel.cancel();
     }
+
+    false
 }
 
 /// Times the outputs of a generation.
@@ -346,6 +382,18 @@ fn abort_error((index, reason): (u32, ToolCallAbortReason)) -> ApiError {
     }
 }
 
+/// Whether the client asks for a stream it can come back to.
+fn wants_resumable(exchange: &Exchange<'_>) -> Result<bool, ApiError> {
+    match exchange.head.header(RESUMABLE_HEADER) {
+        None | Some(b"false") => Ok(false),
+        Some(b"true") => Ok(true),
+        Some(_) => Err(ApiError::invalid(
+            RESUMABLE_HEADER,
+            format!("{RESUMABLE_HEADER} must be true or false"),
+        )),
+    }
+}
+
 /// Runs a generation and sends its response.
 pub(crate) fn run(exchange: &Exchange<'_>, job: Job<'_>) -> Finished {
     let Job {
@@ -353,10 +401,21 @@ pub(crate) fn run(exchange: &Exchange<'_>, job: Job<'_>) -> Finished {
         cancel,
         mode,
     } = job;
+    let resumable = match (wants_resumable(exchange), &mode) {
+        (Ok(true), Mode::Collect(_)) => {
+            return exchange.send_error(&ApiError::invalid(
+                RESUMABLE_HEADER,
+                "only a stream can be resumable",
+            ));
+        }
+        (Ok(resumable), _) => resumable,
+        (Err(error), _) => return exchange.send_error(&error),
+    };
     let in_flight = &exchange.shared.metrics.requests.in_flight;
     in_flight.add(1);
     let finished = match mode {
-        Mode::Stream(encoder) => run_stream(exchange, (start, &cancel, encoder)),
+        Mode::Stream(encoder) if resumable => run_resumable(exchange, (start, &cancel, encoder)),
+        Mode::Stream(encoder) => run_stream(exchange, (start, &cancel, encoder, None)),
         Mode::Collect(render) => run_collect(exchange, (start, &cancel, render)),
     };
     in_flight.add(-1);
@@ -383,7 +442,7 @@ fn run_collect(
     exchange: &Exchange<'_>,
     (start, cancel, render): (Start<'_>, &CancelToken, Render<'_>),
 ) -> Finished {
-    let watcher = Watcher::start(exchange, (cancel, None));
+    let watcher = Watcher::start(exchange, (cancel, None, None));
     let events = match start_backend(exchange, (start, cancel)) {
         Ok(events) => events,
         Err(finished) => return finished,
@@ -428,24 +487,145 @@ fn run_collect(
     Finished { usage, ..finished }
 }
 
-/// Streams a generation as server-sent events.
-fn run_stream(
+/// Streams a generation that goes on if the client leaves, and can be read again.
+fn run_resumable(
     exchange: &Exchange<'_>,
-    (start, cancel, mut encoder): (Start<'_>, &CancelToken, Box<dyn Encoder + '_>),
+    (start, cancel, encoder): (Start<'_>, &CancelToken, Box<dyn Encoder + '_>),
 ) -> Finished {
+    let (replays, window) = (
+        &exchange.shared.replays,
+        exchange.shared.config.resume_window,
+    );
+    replays.sweep(window);
+    let replay = Arc::new(Replay::new(cancel.clone()));
+    let id = match replays.add(&replay) {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::error!(%error, "cannot make a stream id");
+            let error = ApiError::new(ErrorKind::Internal, "cannot make the stream resumable");
+            return exchange.send_error(&error);
+        }
+    };
+    let finished = run_stream(exchange, (start, cancel, encoder, Some((&replay, &id))));
+    replay.leave_original();
+    // What was refused or cancelled has no end to come back for.
+    let end = if finished.status == 200 {
+        End::Complete
+    } else {
+        replays.remove(&id);
+        End::Cut
+    };
+    replay.end(end);
+    replays.sweep(window);
+    finished
+}
+
+/// The error for a stream that is not there, or not any more.
+fn no_stream() -> ApiError {
+    ApiError::new(
+        ErrorKind::NotFound,
+        "no such stream: it was stopped, or nobody came back for it in time",
+    )
+}
+
+/// Serves `DELETE /v1/streams/{id}`: stops the generation and forgets the stream.
+pub(crate) fn stop(exchange: &Exchange<'_>, id: &str) -> Finished {
+    let replays = &exchange.shared.replays;
+    let Some(replay) = replays.find(id) else {
+        return exchange.send_error(&no_stream());
+    };
+    replay.cancel.cancel();
+    replays.remove(id);
+    exchange.send_json((200, &json!({"id": id, "object": "stream", "deleted": true})));
+    Finished::plain(200, Outcome::Ok)
+}
+
+/// The last event a returning client has, from the standard header. 0 without one.
+fn last_event(exchange: &Exchange<'_>) -> Option<usize> {
+    let Some(value) = exchange.head.header("last-event-id") else {
+        return Some(0);
+    };
+    std::str::from_utf8(value).ok()?.trim().parse().ok()
+}
+
+/// Serves `GET /v1/streams/{id}`: sends the events after the last one the client has, and then those to
+/// come.
+pub(crate) fn resume(exchange: &Exchange<'_>, id: &str) -> Finished {
+    let config = &exchange.shared.config;
+    exchange.shared.replays.sweep(config.resume_window);
+    let Some(replay) = exchange.shared.replays.find(id) else {
+        return exchange.send_error(&no_stream());
+    };
+    let Some(mut reader) = last_event(exchange).and_then(|last| replay.read_after(last)) else {
+        return exchange.send_error(&ApiError::invalid(
+            "last-event-id",
+            "last-event-id is not the number of an event of this stream",
+        ));
+    };
     let chunked = exchange.head.minor == 1;
     let Ok(writer) = EventWriter::new(exchange.stream, chunked) else {
         return cancelled((None, None));
     };
     let writer = Arc::new(writer);
-    let watcher = Watcher::start(exchange, (cancel, Some(&writer)));
+    let gone = CancelToken::new();
+    let _watcher = Watcher::start(exchange, (&gone, Some(&writer), None));
+    let mut head = exchange.response_head((200, "text/event-stream"));
+    head.close = head.close || !chunked;
+    head.stream_id = Some(id);
+    let mut connected = writer.start(&head).is_ok();
+    let mut complete = false;
+    while connected && !complete {
+        let batch = reader.next_batch(config.poll_interval);
+        connected = !gone.is_cancelled() && writer.send(&batch.bytes).is_ok();
+        writer.set_keepalive(batch.keepalive);
+        if batch.end == Some(End::Cut) {
+            break;
+        }
+
+        complete = batch.end == Some(End::Complete);
+    }
+
+    if !complete || writer.end().is_err() {
+        writer.abandon();
+        return cancelled((None, None));
+    }
+
+    Finished {
+        close: !chunked,
+        ..Finished::plain(200, Outcome::Ok)
+    }
+}
+
+/// Where a resumable stream is kept, and its id.
+type Resumable<'a> = (&'a Arc<Replay>, &'a str);
+
+/// Streams a generation as server-sent events. If it is resumable, it goes on without the client.
+fn run_stream(
+    exchange: &Exchange<'_>,
+    (start, cancel, mut encoder, resumable): (
+        Start<'_>,
+        &CancelToken,
+        Box<dyn Encoder + '_>,
+        Option<Resumable<'_>>,
+    ),
+) -> Finished {
+    let replay = resumable.map(|(replay, _)| replay);
+    let chunked = exchange.head.minor == 1;
+    let Ok(writer) = EventWriter::new(exchange.stream, chunked) else {
+        return cancelled((None, None));
+    };
+    let writer = Arc::new(writer);
+    let watcher = Watcher::start(exchange, (cancel, Some(&writer), replay));
     let events = match start_backend(exchange, (start, cancel)) {
         Ok(events) => events,
         Err(finished) => return finished,
     };
     let mut head = exchange.response_head((200, "text/event-stream"));
     head.close = head.close || !chunked;
-    if writer.start(&head).is_err() {
+    head.stream_id = resumable.map(|(_, id)| id);
+    // A client that left before this does not know the id, so it cannot come back.
+    let left = replay.is_some_and(|replay| !replay.has_original());
+    if left || writer.start(&head).is_err() {
         cancel.cancel();
         return cancelled((None, None));
     }
@@ -453,6 +633,7 @@ fn run_stream(
     let mut pump = Pump {
         writer: &writer,
         cancel,
+        replay: replay.map(Arc::as_ref),
         buffer: Vec::with_capacity(1024),
     };
     encoder.start(&mut pump.buffer);
@@ -479,8 +660,13 @@ fn run_stream(
             error.outcome()
         }
     };
-    if !pump.flush(&*encoder) || writer.end().is_err() {
+    let sent = pump.flush(&*encoder) && pump.has_client() && writer.end().is_ok();
+    if !sent {
         writer.abandon();
+    }
+
+    // The answer of a resumable stream is complete whether or not the client is there.
+    if !sent && replay.is_none() {
         return cancelled((usage, ttft));
     }
 
@@ -489,7 +675,7 @@ fn run_stream(
         outcome,
         usage,
         ttft,
-        close: !chunked,
+        close: !chunked || !sent,
     }
 }
 
@@ -511,14 +697,32 @@ struct Pump<'a> {
     writer: &'a EventWriter,
     /// Raised if a write fails.
     cancel: &'a CancelToken,
+    /// Where the events are kept, if the stream is resumable.
+    replay: Option<&'a Replay>,
     /// The frames of the current event.
     buffer: Vec<u8>,
 }
 
 impl Pump<'_> {
-    /// Sends the buffer now and refreshes the keep-alive frame. On a write failure, raises the
-    /// cancel token and returns false.
+    /// Whether the client is still there, as far as is known.
+    fn has_client(&self) -> bool {
+        self.replay.is_none_or(Replay::has_original)
+    }
+
+    /// Sends the buffer now and refreshes the keep-alive frame. On a write failure, a resumable stream goes
+    /// on without the client. Any other raises the cancel token and returns false.
     fn flush(&mut self, encoder: &(dyn Encoder + '_)) -> bool {
+        if let Some(replay) = self.replay {
+            let numbered = replay.push((&self.buffer, encoder.keepalive()));
+            self.buffer.clear();
+            self.writer.set_keepalive(encoder.keepalive());
+            if replay.has_original() && self.writer.send(&numbered).is_err() {
+                replay.leave_original();
+            }
+
+            return true;
+        }
+
         let sent = self.writer.send(&self.buffer);
         self.buffer.clear();
         self.writer.set_keepalive(encoder.keepalive());
@@ -588,8 +792,6 @@ fn stream_events(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     mod push_event {

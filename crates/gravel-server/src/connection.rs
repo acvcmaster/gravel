@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::anthropic;
 use crate::backend::Usage;
 use crate::error::{ApiError, Dialect, ErrorKind};
+use crate::generation;
 use crate::http::{Conn, Head, ReadError, ReadLimits, ResponseHead, linger_close};
 use crate::openai;
 use crate::server::Shared;
@@ -30,6 +31,10 @@ enum Route<'a> {
     Messages,
     /// `POST /v1/messages/count_tokens`.
     CountTokens,
+    /// `GET /v1/streams/{id}`.
+    ResumeStream(&'a str),
+    /// `DELETE /v1/streams/{id}`.
+    StopStream(&'a str),
     /// `GET /healthz`.
     Healthz,
     /// `GET /metrics`.
@@ -60,6 +65,15 @@ impl<'a> Route<'a> {
             "/v1/models" => pick(get, Self::Models, "GET, HEAD"),
             "/healthz" => pick(get, Self::Healthz, "GET, HEAD"),
             "/metrics" => pick(get, Self::Metrics, "GET, HEAD"),
+            path if path.starts_with("/v1/streams/") => {
+                let id = &path["/v1/streams/".len()..];
+                match head.method.as_str() {
+                    _ if id.is_empty() || id.contains('/') => Self::Unknown,
+                    "GET" => Self::ResumeStream(id),
+                    "DELETE" => Self::StopStream(id),
+                    _ => Self::WrongMethod("GET, DELETE"),
+                }
+            }
             path => match path.strip_prefix("/v1/models/") {
                 Some(id) if !id.is_empty() && !id.contains('/') => {
                     pick(get, Self::Model(id), "GET, HEAD")
@@ -77,7 +91,12 @@ impl<'a> Route<'a> {
             Self::Models | Self::Model(_) => Api::OpenAiModels,
             Self::Messages => Api::AnthropicMessages,
             Self::CountTokens => Api::AnthropicCountTokens,
-            Self::Healthz | Self::Metrics | Self::WrongMethod(_) | Self::Unknown => Api::Other,
+            Self::ResumeStream(_)
+            | Self::StopStream(_)
+            | Self::Healthz
+            | Self::Metrics
+            | Self::WrongMethod(_)
+            | Self::Unknown => Api::Other,
         }
     }
 }
@@ -153,6 +172,7 @@ impl Exchange<'_> {
             close: self.closes(),
             request_id: &self.id,
             allow: None,
+            stream_id: None,
         }
     }
 
@@ -232,6 +252,7 @@ fn refuse_unparsed(shared: &Arc<Shared>, (stream, error): (&TcpStream, &ApiError
         close: true,
         request_id: &id,
         allow: None,
+        stream_id: None,
     };
     let body = error.body((Dialect::OpenAi, &id)).to_string();
     let _ = head.write_full((stream, body.as_bytes(), false));
@@ -355,6 +376,8 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
         Route::Model(id) => openai::model(exchange, id),
         Route::Messages => anthropic::messages(exchange, body),
         Route::CountTokens => anthropic::count_tokens(exchange, body),
+        Route::ResumeStream(id) => generation::resume(exchange, id),
+        Route::StopStream(id) => generation::stop(exchange, id),
         Route::WrongMethod(allow) => {
             let error = ApiError::new(ErrorKind::MethodNotAllowed, "method not allowed");
             let status = error.status(exchange.dialect);
@@ -434,6 +457,8 @@ mod tests {
             assert_eq!(of("POST", "/v1/messages/count_tokens"), "CountTokens");
             assert_eq!(of("GET", "/v1/models"), "Models");
             assert_eq!(of("GET", "/v1/models/m"), "Model(\"m\")");
+            assert_eq!(of("GET", "/v1/streams/a"), "ResumeStream(\"a\")");
+            assert_eq!(of("DELETE", "/v1/streams/a"), "StopStream(\"a\")");
             assert_eq!(of("GET", "/metrics"), "Metrics");
             assert_eq!(of("HEAD", "/healthz"), "Healthz");
         }

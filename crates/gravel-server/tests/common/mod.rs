@@ -253,6 +253,8 @@ impl Client {
 pub struct Sse {
     /// The `event:` field.
     pub event: Option<String>,
+    /// The `id:` field.
+    pub id: Option<usize>,
     /// The `data:` field as text.
     pub data: String,
 }
@@ -275,8 +277,10 @@ pub fn parse_sse(text: &str) -> Vec<Sse> {
         .map(|frame| {
             let mut event = None;
             let mut data = None;
+            let mut id = None;
             for line in frame.lines() {
                 match line.split_once(": ") {
+                    Some(("id", value)) => id = Some(value.parse().unwrap()),
                     Some(("event", value)) => event = Some(value.to_owned()),
                     Some(("data", value)) => {
                         assert!(data.replace(value.to_owned()).is_none(), "two data lines");
@@ -286,6 +290,7 @@ pub fn parse_sse(text: &str) -> Vec<Sse> {
             }
             Sse {
                 event,
+                id,
                 data: data.unwrap_or_else(|| panic!("no data in {frame:?}")),
             }
         })
