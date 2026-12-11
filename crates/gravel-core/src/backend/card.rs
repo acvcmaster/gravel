@@ -116,8 +116,7 @@ impl CardRunner {
         let config = EngineConfig {
             format: options.format,
             sequences: options.slots,
-            // The prompt path runs in the first slot only, so several slots feed their prompts through windows.
-            prompt: (options.slots == 1).then_some(PROMPT),
+            prompt: Some(PROMPT),
             snapshots,
             ..EngineConfig::new(options.context)
         };
@@ -188,7 +187,7 @@ impl CardRunner {
     }
 
     /// Runs the next part of a slot's prompt, or its next token if there is none, with nothing else in the window.
-    fn alone(&mut self, slot: usize) -> Result<Step, DecodeError> {
+    fn alone(&mut self, (slot, others_wait): (usize, bool)) -> Result<Step, DecodeError> {
         let Self {
             generations,
             engine,
@@ -199,7 +198,7 @@ impl CardRunner {
             .and_then(Option::as_mut)
             .ok_or(DecodeError::Misuse("no sequence was started"))?;
         engine.select(slot)?;
-        let fed = generation.feed(engine)?.unwrap_or(0);
+        let fed = generation.feed_part((engine, others_wait))?.unwrap_or(0);
         // The last part of a prompt chooses the first token, which then comes without a window.
         let token = match generation.left() {
             0 => generation.next_token(engine)?,
@@ -233,19 +232,21 @@ impl Runner for CardRunner {
     }
 
     fn needs_pass(&self, slot: usize) -> bool {
-        let left = self.generations[slot].as_ref().map_or(0, Generation::left);
-        self.engine
-            .prompt_size()
-            .is_some_and(|size| left >= size.shortest)
+        self.generations[slot]
+            .as_ref()
+            .is_some_and(|generation| generation.needs_pass(&self.engine))
     }
 
-    fn pass(&mut self, (slot, _others_wait): (usize, bool)) -> Result<Step, DecodeError> {
-        self.alone(slot)
+    fn pass(&mut self, pass: (usize, bool)) -> Result<Step, DecodeError> {
+        self.alone(pass)
     }
 
     fn step(&mut self, slots: &[usize]) -> Vec<Result<Step, DecodeError>> {
         if self.generations.len() == 1 {
-            return slots.iter().map(|slot| self.alone(*slot)).collect();
+            return slots
+                .iter()
+                .map(|slot| self.alone((*slot, false)))
+                .collect();
         }
 
         let mut taken: Vec<(usize, Generation)> = slots

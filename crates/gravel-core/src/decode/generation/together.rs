@@ -69,6 +69,13 @@ impl Generation {
         }
 
         let is_prompt = self.left() > 0;
+        // A pass that ended the prompt, or a window of its own, has chosen it already.
+        if !is_prompt && self.generated == 0 {
+            return Err(DecodeError::Misuse(
+                "the first token was not taken from the generation",
+            ));
+        }
+
         let tokens = if is_prompt {
             self.prompt[self.fed..self.fed + rows].to_vec()
         } else {
@@ -115,6 +122,8 @@ impl Generation {
     /// Runs one window for several generations, each in its slot of an engine for several sequences, and returns what
     /// each got, in order. One that fails is over, and the others are not touched by it.
     ///
+    /// If [`Self::feed`] ended the prompt, [`Self::next_token`] has to give the first token before.
+    ///
     /// Those that decode get a row each, and prompts share the rest of the window, the first ones first.
     pub fn step_together(
         (engine, generations): (&mut Engine, &mut [(usize, &mut Self)]),
@@ -131,8 +140,18 @@ impl Generation {
             }
 
             let (slot, generation) = &mut generations[index];
+            // As when it runs alone, a snapshot is taken before the window that ends a prompt.
+            let ends_prompt = rows == left[index];
             let part = engine
                 .check_sequence((*slot, generation.sequence, rows))
+                .and_then(|()| {
+                    if !ends_prompt {
+                        return Ok(());
+                    }
+
+                    engine.select(*slot)?;
+                    engine.take_snapshot()
+                })
                 .and_then(|()| generation.part((index, *slot, rows)));
             match part {
                 Ok(part) => parts.push(part),

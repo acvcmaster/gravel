@@ -934,11 +934,6 @@ impl Engine {
         let Some(size) = self.prompt_size() else {
             return Err(DecodeError::Misuse("the prompt path is not configured"));
         };
-        // The path commits to the state of the first slot only.
-        if self.slot != 0 {
-            return Err(DecodeError::Misuse("the prompt path runs in slot 0 only"));
-        }
-
         self.check_tokens((self.slot, request.tokens, size.pass))?;
         if let Some((sampling, _)) = &request.choose {
             sampling.check()?;

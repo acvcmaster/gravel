@@ -22,7 +22,7 @@ mod decode_support;
 use decode_support::{WIDTH, models, tokenizer};
 use gravel_core::decode::{
     Choose, DecodeError, Engine, EngineConfig, Generation, GenerationOptions, HostRequest,
-    HostWeights, Segment, WindowRequest, open_card,
+    HostWeights, PromptRequest, PromptSize, Segment, WindowRequest, open_card,
 };
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
@@ -45,10 +45,10 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    load(LAYERS)
+    load((LAYERS, 0))
 }
 
-fn load(layers: usize) -> Setup {
+fn load((layers, snapshots): (usize, usize)) -> Setup {
     let context = open_card(0).unwrap();
     let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
     let host = HostWeights::load(&HostRequest {
@@ -57,7 +57,7 @@ fn load(layers: usize) -> Setup {
         keep_free: 2 << 30,
         threads: 4,
         layers,
-        snapshots: 0,
+        snapshots,
     })
     .unwrap();
     Setup {
@@ -349,6 +349,216 @@ fn sampled_answers_are_those_of_each_slot_alone_with_graphs_and_without() {
     }
 }
 
+/// A prompt and the greedy tokens after it. Its passes go through the prompt path, its tail through a window.
+struct Long {
+    prompt: Vec<u32>,
+    tokens: Vec<u32>,
+}
+
+/// Prompt tokens of a pass in the next test.
+const PASS: usize = 512;
+
+/// Runs some tokens of a prompt as a pass of the current slot.
+fn pass(engine: &mut Engine, tokens: &[u32]) {
+    let request = PromptRequest {
+        tokens,
+        choose: None,
+    };
+    engine.prompt(&request).unwrap();
+}
+
+/// A prompt through passes and its last tokens through a window, on an engine with one sequence.
+fn long_alone((engine, prompt): (&mut Engine, &[u32])) -> Long {
+    engine.begin_sequence().unwrap();
+    let body = (prompt.len() - 1) / 8 * 8;
+    for tokens in prompt[..body].chunks(PASS) {
+        pass(engine, tokens);
+    }
+
+    let mut next = prompt[body..].to_vec();
+    let tokens = (0..ANSWER)
+        .map(|_| {
+            let output = engine
+                .window(&WindowRequest {
+                    tokens: &next,
+                    choose: Choose::Last,
+                    sampling: Sampling::GREEDY,
+                    uniforms: &[],
+                })
+                .unwrap();
+            engine.commit(next.len()).unwrap();
+            next.clone_from(&output.tokens);
+            output.tokens[0]
+        })
+        .collect();
+    Long {
+        prompt: prompt.to_vec(),
+        tokens,
+    }
+}
+
+/// Passes run for one slot between windows of the others. Each slot must end as if it had been alone. The fifth layer is
+/// there because its state depends on what attention in the fourth one gave.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn passes_of_one_slot_leave_the_others_alone() {
+    const DEEP: usize = 5;
+    let setup = load((DEEP, 0));
+    let config = |sequences| EngineConfig {
+        // Few, so that the passes stream experts in. The windows then need the CPU too.
+        slots: Some(FEW),
+        sequences,
+        layers: DEEP,
+        copies_per_window: 0,
+        prompt: Some(PromptSize {
+            chunk: 256,
+            pass: PASS,
+            ring: 256,
+            shortest: 1,
+        }),
+        ..EngineConfig::new(4096)
+    };
+    let tokenizer = tokenizer();
+    let text = tokenizer.encode_text(include_str!("../src/decode/engine.rs"));
+    // The longest passes 2,048 tokens, from where attention selects groups.
+    let prompts: Vec<&[u32]> = [(0, 700), (900, 2300), (3300, 40), (3400, 1111)]
+        .iter()
+        .map(|(start, length)| &text[*start..][..*length])
+        .collect();
+    let want: Vec<Long> = {
+        let mut engine = setup.engine(&config(1));
+        prompts
+            .iter()
+            .map(|prompt| long_alone((&mut engine, prompt)))
+            .collect()
+    };
+    let mut engine = setup.engine(&config(SLOTS));
+    for slot in 0..SLOTS {
+        engine.select(slot).unwrap();
+        engine.begin_sequence().unwrap();
+    }
+
+    let mut fed = [0; SLOTS];
+    let mut got: Vec<Vec<u32>> = vec![Vec::new(); SLOTS];
+    let mut mixed_after_passes = 0;
+    while got.iter().any(|tokens| tokens.len() < ANSWER) {
+        // One pass for each slot whose prompt is not through, then a window for all the others.
+        let mut ready: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut passes = 0;
+        for (slot, long) in want.iter().enumerate() {
+            let body = (long.prompt.len() - 1) / 8 * 8;
+            if fed[slot] < body {
+                engine.select(slot).unwrap();
+                let rows = PASS.min(body - fed[slot]);
+                pass(&mut engine, &long.prompt[fed[slot]..][..rows]);
+                fed[slot] += rows;
+                passes += 1;
+                continue;
+            }
+
+            match got[slot].last() {
+                None => ready.push((slot, long.prompt[body..].to_vec())),
+                Some(_) if got[slot].len() == ANSWER => {}
+                Some(last) => ready.push((slot, vec![*last])),
+            }
+        }
+
+        if ready.is_empty() {
+            continue;
+        }
+
+        let segments: Vec<Segment<'_>> = ready
+            .iter()
+            .map(|(slot, tokens)| greedy((*slot, tokens, Choose::Last)))
+            .collect();
+        let output = engine.window_batch(&segments).unwrap();
+        let rows: Vec<usize> = ready.iter().map(|(_, tokens)| tokens.len()).collect();
+        engine.commit_batch(&rows).unwrap();
+        mixed_after_passes += usize::from(passes > 0);
+        for ((slot, _), tokens) in ready.iter().zip(output.segments) {
+            got[*slot].extend(tokens.unwrap());
+        }
+    }
+
+    println!("{mixed_after_passes} windows between passes");
+    assert!(mixed_after_passes >= 3);
+    for (slot, long) in want.iter().enumerate() {
+        assert_eq!(got[slot], long.tokens, "slot {slot}");
+    }
+}
+
+/// A long prompt in slices, with windows of another slot in between, against the same prompt in whole passes: the state, the
+/// snapshots and the tokens after it are the same.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn slices_of_a_pass_leave_the_bits_of_the_whole_pass() {
+    const DEEP: usize = 5;
+    let setup = load((DEEP, 6));
+    let config = |sequences| EngineConfig {
+        slots: Some(DEEP * 256),
+        sequences,
+        layers: DEEP,
+        copies_per_window: 0,
+        snapshots: 2,
+        prompt: Some(PromptSize {
+            chunk: 256,
+            pass: 2048,
+            ring: 256,
+            shortest: 320,
+        }),
+        ..EngineConfig::new(4096)
+    };
+    let text = tokenizer().encode_text(include_str!("../src/decode/engine.rs"));
+    let options = |max_tokens| GenerationOptions {
+        sampling: Sampling {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+        },
+        seed: 5,
+        max_tokens,
+        stop: Vec::new(),
+    };
+    let rest = |engine: &mut Engine, generation: &mut Generation| -> Vec<u32> {
+        std::iter::from_fn(|| generation.next_token(engine).unwrap()).collect()
+    };
+    // The second one is the first with other tokens near its end, so it starts from a snapshot.
+    let first = text[..3400].to_vec();
+    let mut second = text[..3400].to_vec();
+    second[3395..].reverse();
+    let mut whole = setup.engine(&config(1));
+    let mut cut = setup.engine(&config(2));
+    let mut neighbour = {
+        let start = (&mut cut, &text[3500..3540], options(2000));
+        Generation::start(start).unwrap()
+    };
+    neighbour.next_token(&mut cut).unwrap();
+    for (prompt, reused) in [(&first, 0), (&second, 3392)] {
+        let mut expected = Generation::start((&mut whole, &prompt[..], options(ANSWER))).unwrap();
+        assert_eq!(expected.reused(), reused);
+        cut.select(1).unwrap();
+        let mut generation = Generation::begin((&mut cut, &prompt[..], options(ANSWER))).unwrap();
+        assert_eq!(generation.reused(), reused);
+        let mut parts = Vec::new();
+        while generation.left() > 0 {
+            cut.select(1).unwrap();
+            parts.extend(generation.feed_part((&mut cut, true)).unwrap());
+            cut.select(0).unwrap();
+            neighbour.next_token(&mut cut).unwrap();
+        }
+
+        println!("reused {reused}, then {parts:?}");
+        assert!(reused > 0 || parts.len() > 3, "{parts:?}");
+        cut.select(1).unwrap();
+        let same = whole.committed_state().unwrap() == cut.committed_state().unwrap();
+        assert!(same, "the state after the prompt differs");
+        assert_eq!(
+            rest(&mut cut, &mut generation),
+            rest(&mut whole, &mut expected)
+        );
+    }
+}
+
 /// A request of the whole model's test: its prompt, how it samples, and the step at which it arrives.
 struct Request {
     prompt: Vec<u32>,
@@ -371,11 +581,12 @@ fn requests() -> Vec<Request> {
         (1, 40, sampled, 12),
         (65, 30, sampled, 14),
         (90, 33, Sampling::GREEDY, 20),
+        (1700, 24, Sampling::GREEDY, 22),
     ]
     .into_iter()
     .enumerate()
     .map(|(index, (length, max_tokens, sampling, arrives))| Request {
-        prompt: all[index * 500..][..length].to_vec(),
+        prompt: all[index * 300..][..length].to_vec(),
         options: GenerationOptions {
             sampling,
             seed: 1000 + index as u64,
@@ -391,13 +602,19 @@ fn requests() -> Vec<Request> {
 #[test]
 #[ignore = "needs a GPU, the pack and 20 GB of free RAM"]
 fn the_whole_model_answers_a_batch_as_it_answers_each_alone() {
-    let setup = load(40);
+    let setup = load((40, 0));
     let config = |sequences| EngineConfig {
         format: WeightFormat::Int8Rows,
         // As many as both engines have room for: the placement has to be the same.
         slots: Some(3000),
         sequences,
         copies_per_window: 0,
+        prompt: Some(PromptSize {
+            chunk: 512,
+            pass: 4096,
+            ring: 288,
+            shortest: 320,
+        }),
         ..EngineConfig::new(4096)
     };
     let requests = requests();
@@ -417,7 +634,7 @@ fn the_whole_model_answers_a_batch_as_it_answers_each_alone() {
     let mut got = vec![Vec::new(); requests.len()];
     let mut waiting: Vec<usize> = (0..requests.len()).rev().collect();
     let mut running: Vec<Option<(usize, Generation)>> = (0..SLOTS).map(|_| None).collect();
-    let (mut step, mut widest) = (0, 0);
+    let (mut step, mut widest, mut passes) = (0, 0, 0);
     while !waiting.is_empty() || running.iter().any(Option::is_some) {
         for (slot, place) in running.iter_mut().enumerate() {
             let is_due = waiting
@@ -436,12 +653,30 @@ fn the_whole_model_answers_a_batch_as_it_answers_each_alone() {
             *place = Some((request, generation));
         }
 
+        // A slot whose prompt needs a pass gets a slice of it, and the others their window.
+        let mut sliced = [false; SLOTS];
+        for (slot, place) in running.iter_mut().enumerate() {
+            if let Some((request, generation)) = place
+                && generation.needs_pass(&engine)
+            {
+                engine.select(slot).unwrap();
+                let fed = generation.feed_part((&mut engine, true)).unwrap();
+                passes += usize::from(fed.is_some());
+                // The pass that ends a prompt chooses its first token.
+                if generation.left() == 0 {
+                    got[*request].extend(generation.next_token(&mut engine).unwrap());
+                }
+
+                sliced[slot] = true;
+            }
+        }
+
         let mut names = Vec::new();
         let mut together: Vec<(usize, &mut Generation)> = running
             .iter_mut()
             .enumerate()
             .filter_map(|(slot, running)| {
-                let (request, generation) = running.as_mut()?;
+                let (request, generation) = running.as_mut().filter(|_| !sliced[slot])?;
                 names.push((slot, *request));
                 Some((slot, generation))
             })
@@ -462,7 +697,8 @@ fn the_whole_model_answers_a_batch_as_it_answers_each_alone() {
     }
 
     let counters = engine.expert_counters();
-    println!("{step} windows of up to {widest} requests, {counters:?}");
+    println!("{step} windows of up to {widest} requests and {passes} slices, {counters:?}");
+    assert!(passes > 1, "the long prompt was not cut");
     assert_eq!(widest, SLOTS);
     assert_eq!(counters.card.copies_started, 0, "not frozen");
     assert!(counters.host.evaluations > 0, "no expert on the CPU");

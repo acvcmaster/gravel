@@ -359,6 +359,16 @@ impl CardWindow {
         self.mixed.is_some()
     }
 
+    /// The state of every sequence.
+    pub fn sequences(&self) -> &[SequenceState] {
+        &self.sequences
+    }
+
+    /// The number of the current one.
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
     /// Makes a sequence the current one.
     pub fn select(&mut self, sequence: usize) {
         self.current = sequence;
