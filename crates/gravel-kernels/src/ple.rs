@@ -22,7 +22,11 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
-use crate::params::ple::{PleCommitParams, PleConvParams, PleGateParams, PleRowsParams};
+use crate::params::batch::BATCH_SEGMENTS;
+use crate::params::ple::{
+    PleBatchCommitParams, PleBatchConvParams, PleCommitParams, PleConvParams, PleGateParams,
+    PleRowsParams,
+};
 use crate::{KernelError, Result, width};
 
 /// The compiled kernels.
@@ -296,6 +300,49 @@ impl PleState {
     }
 }
 
+/// The histories of every slot, in a device table, for mixed windows.
+#[derive(Debug)]
+pub struct PleSlots {
+    /// The addresses.
+    histories: DeviceBuffer,
+}
+
+impl PleSlots {
+    /// Writes the table. The states must outlive every launch that uses it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there are not between 1 and 8 slots, or the driver refuses.
+    pub fn new((context, states): (&Context, &[&PleState])) -> Result<Self> {
+        check_tokens(("a table of slots", states.len(), BATCH_SEGMENTS))?;
+        let addresses: Vec<u64> = states.iter().map(|state| state.history.ptr().0).collect();
+        let histories = context.alloc(addresses.len() * size_of::<u64>())?;
+        histories.write((0, addresses.as_slice()))?;
+        Ok(Self { histories })
+    }
+}
+
+/// What turns a [`PleForward`] into one of a mixed window. The state that it names is then not used.
+#[derive(Clone, Copy, Debug)]
+pub struct PleBatch<'a> {
+    /// The slots.
+    pub slots: &'a PleSlots,
+    /// The segments, a [`crate::params::batch::BatchWindow`] in device memory.
+    pub batch: DevicePtr,
+}
+
+/// The commit of a mixed window.
+#[derive(Clone, Copy, Debug)]
+pub struct PleBatchCommit<'a> {
+    /// The slots, and the segments that keep rows, each with the number of rows to keep instead of all its
+    /// rows, at least 1.
+    pub batch: PleBatch<'a>,
+    /// The window's buffers, as [`PleKernels::forward_batch`] left them.
+    pub window: &'a PleWindow,
+    /// How many segments there are.
+    pub segments: u32,
+}
+
 /// What one window computes on the way to its output, and what a commit needs.
 #[derive(Debug)]
 pub struct PleWindow {
@@ -389,6 +436,10 @@ pub struct PleKernels {
     conv: Function,
     /// `ple_commit`.
     commit: Function,
+    /// `ple_conv_batch`.
+    conv_batch: Function,
+    /// `ple_commit_batch`.
+    commit_batch: Function,
 }
 
 /// Checks a number of tokens, and converts it for a launch.
@@ -426,6 +477,8 @@ impl PleKernels {
             gate: ple.function("ple_gate")?,
             conv: ple.function("ple_conv")?,
             commit: ple.function("ple_commit")?,
+            conv_batch: ple.function("ple_conv_batch")?,
+            commit_batch: ple.function("ple_commit_batch")?,
         })
     }
 
@@ -438,6 +491,8 @@ impl PleKernels {
             (&self.gate, size_of::<PleGateParams>()),
             (&self.conv, size_of::<PleConvParams>()),
             (&self.commit, size_of::<PleCommitParams>()),
+            (&self.conv_batch, size_of::<PleBatchConvParams>()),
+            (&self.commit_batch, size_of::<PleBatchCommitParams>()),
         ]
     }
 
@@ -447,6 +502,33 @@ impl PleKernels {
     ///
     /// Fails if the tokens do not fit the window or the mailbox, or the driver refuses a launch.
     pub fn forward(&self, (stream, run): (&Stream, &PleForward<'_>)) -> Result<()> {
+        let (tokens, conv) = self.before_convolution((stream, run))?;
+        Ok(stream.launch((&self.conv, dims((32 * tokens, 256)), &conv))?)
+    }
+
+    /// As [`Self::forward`], for a mixed window.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_batch(
+        &self,
+        (stream, run, batch): (&Stream, &PleForward<'_>, &PleBatch<'_>),
+    ) -> Result<()> {
+        let (tokens, window) = self.before_convolution((stream, run))?;
+        let conv = PleBatchConvParams {
+            window,
+            histories: batch.slots.histories.ptr().0,
+            batch: batch.batch.0,
+        };
+        Ok(stream.launch((&self.conv_batch, dims((32 * tokens, 256)), &conv))?)
+    }
+
+    /// Queues everything before the convolution. Returns the tokens and the convolution's parameters.
+    fn before_convolution(
+        &self,
+        (stream, run): (&Stream, &PleForward<'_>),
+    ) -> Result<(u32, PleConvParams)> {
         let limit = run.window.capacity.min(run.mailbox.capacity);
         let tokens = check_tokens(("a window", run.tokens, limit))?;
         self.queue_rows((stream, run, tokens))?;
@@ -480,7 +562,7 @@ impl PleKernels {
             history: run.state.history.ptr().0,
             weights: run.weights.conv.ptr().0,
         };
-        Ok(stream.launch((&self.conv, dims((32 * tokens, 256)), &conv))?)
+        Ok((tokens, conv))
     }
 
     /// Queues the kernel that waits for the rows and decodes them.
@@ -518,5 +600,24 @@ impl PleKernels {
             reserved: 0,
         };
         Ok(stream.launch((&self.commit, dims((32, 256)), &params))?)
+    }
+
+    /// Queues the commit of a mixed window, in one launch. No segments queue nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses the launch.
+    pub fn commit_batch(&self, (stream, commit): (&Stream, &PleBatchCommit<'_>)) -> Result<()> {
+        if commit.segments == 0 {
+            return Ok(());
+        }
+
+        let params = PleBatchCommitParams {
+            normed: commit.window.normed.ptr().0,
+            histories: commit.batch.slots.histories.ptr().0,
+            batch: commit.batch.batch.0,
+        };
+        let dims = dims((32 * commit.segments, 256));
+        Ok(stream.launch((&self.commit_batch, dims, &params))?)
     }
 }
