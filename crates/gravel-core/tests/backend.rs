@@ -36,6 +36,8 @@ struct Seen {
     windows: usize,
     /// Tokens generated.
     generated: Vec<u32>,
+    /// Tokens that each prompt to come reuses, as far as it has them. None after that.
+    reuse: VecDeque<usize>,
 }
 
 /// An engine that says what it is told to.
@@ -61,17 +63,21 @@ struct Script {
 }
 
 impl Runner for Script {
-    fn begin(&mut self, (prompt, options): (&[u32], GenerationOptions)) -> Result<(), DecodeError> {
+    fn begin(
+        &mut self,
+        (prompt, options): (&[u32], GenerationOptions),
+    ) -> Result<usize, DecodeError> {
         let mut seen = self.seen.lock().unwrap();
         seen.prompts.push(prompt.to_vec());
         seen.options.push(options.clone());
-        self.left = prompt.len();
+        let reused = seen.reuse.pop_front().unwrap_or(0).min(prompt.len() - 1);
+        self.left = prompt.len() - reused;
         self.options = Some(options);
         self.current = self.answers.pop_front().unwrap_or_default().into();
         self.forced = None;
         self.count = 0;
         self.finish = None;
-        Ok(())
+        Ok(reused)
     }
 
     fn feed(&mut self) -> Result<Option<usize>, DecodeError> {
@@ -481,6 +487,123 @@ mod chat {
         );
         let next = told(&bench.chat(request(true)));
         assert_eq!(next.finish, Some(FinishReason::Stop));
+    }
+}
+
+mod reuse {
+    use super::*;
+    use gravel_metrics::CacheResult;
+
+    /// The usages of an answer, in order.
+    fn usages(events: &[BackendEvent]) -> Vec<Usage> {
+        let usages = events.iter().filter_map(|event| match event {
+            BackendEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        });
+        usages.collect()
+    }
+
+    #[test]
+    fn is_reported_before_the_answer_and_after_it() {
+        for stream in [true, false] {
+            let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END]]);
+            bench.seen.lock().unwrap().reuse = [0, 5].into();
+            let cold = usages(&bench.chat(request(stream)));
+            assert!(cold.iter().all(|usage| usage.cached_prompt_tokens == 0));
+
+            let warm = bench.chat(request(stream));
+            let seen = usages(&warm);
+            let cached: Vec<u64> = seen
+                .iter()
+                .map(|usage| usage.cached_prompt_tokens)
+                .collect();
+            assert_eq!(cached, [0, 5, 5], "{stream}");
+            assert!(matches!(
+                warm[..2],
+                [BackendEvent::Usage(_), BackendEvent::Usage(_)]
+            ));
+            let last = told(&warm).usage;
+            assert_eq!(last.prompt_tokens, cold[0].prompt_tokens);
+            assert_eq!(last.completion_tokens, 2);
+        }
+    }
+
+    #[test]
+    fn counts_in_the_metrics_and_leaves_fewer_tokens_to_run() {
+        let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END], &[THOUGHT, END]]);
+        bench.seen.lock().unwrap().reuse = [0, 5, 7].into();
+        let prompt = told(&bench.chat(request(true))).usage.prompt_tokens;
+        bench.chat(request(true));
+        bench.chat(request(true));
+        let memory = &bench.metrics.memory;
+        assert_eq!(memory.prefix_cache_lookups.get(CacheResult::Hit).get(), 2);
+        assert_eq!(memory.prefix_cache_lookups.get(CacheResult::Miss).get(), 1);
+        assert_eq!(memory.prefix_cache_tokens.get(), 12);
+        let run = bench.metrics.pipeline.prefill_tokens.get();
+        assert_eq!(run, 3 * prompt - 12);
+    }
+
+    #[test]
+    fn does_not_raise_the_token_cap() {
+        let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END], &[THOUGHT, END]]);
+        let completion = |words: usize| CompletionRequest {
+            prompt: " a".repeat(words),
+            sampling: Sampling::default(),
+            stop: Vec::new(),
+            max_tokens: None,
+            stream: true,
+            cancel: CancelToken::new(),
+        };
+        // The tokens of the longest prompt that fits.
+        let count = |words: usize| tokenizer().encode_text(&" a".repeat(words)).len();
+        let per_word = count(100) / 100;
+        assert_eq!(count(CONTEXT / per_word), CONTEXT);
+        let full = CONTEXT / per_word;
+        bench.seen.lock().unwrap().reuse = [0, CONTEXT, CONTEXT].into();
+        for _ in 0..2 {
+            let events = bench.backend.complete(completion(full)).unwrap();
+            let usage = told(&events.collect::<Vec<_>>()).usage;
+            assert_eq!(usage.prompt_tokens, CONTEXT as u64);
+            // Only the token that the last row chooses fits, and it is never run.
+            assert_eq!(usage.completion_tokens, 1);
+        }
+
+        let limits: Vec<usize> = {
+            let seen = bench.seen.lock().unwrap();
+            seen.options
+                .iter()
+                .map(|options| options.max_tokens)
+                .collect()
+        };
+        assert_eq!(limits, [1, 1]);
+        // One token more is refused with the numbers, however much could be reused.
+        let error = bench.backend.complete(completion(full + 1)).err().unwrap();
+        let BackendError::ContextLengthExceeded(why) = &error else {
+            panic!("{error:?}");
+        };
+        let numbers = [(CONTEXT + per_word).to_string(), CONTEXT.to_string()];
+        assert!(numbers.iter().all(|number| why.contains(number)), "{why}");
+        let mut limited = completion(full);
+        limited.max_tokens = Some(2);
+        assert!(matches!(
+            bench.backend.complete(limited).err(),
+            Some(BackendError::ContextLengthExceeded(_))
+        ));
+        assert_eq!(bench.seen.lock().unwrap().prompts.len(), 2);
+    }
+
+    #[test]
+    fn is_known_even_if_the_request_is_cancelled() {
+        let bench = Bench::build((&[&[THOUGHT, END]], true));
+        bench.seen.lock().unwrap().reuse = [5].into();
+        let running = request(true);
+        let cancel = running.cancel.clone();
+        let mut events = bench.backend.chat(running).unwrap();
+        let first = [events.next().unwrap(), events.next().unwrap()];
+        assert_eq!(usages(&first)[1].cached_prompt_tokens, 5);
+        cancel.cancel();
+        assert_eq!(events.next(), None);
+        let _ = bench.gate.send(());
     }
 }
 

@@ -20,8 +20,13 @@ use crate::decode::{
 use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::NgramSnapshot;
 
-/// RAM to leave available.
-const KEEP_FREE: u64 = 1 << 30;
+/// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
+/// with 1 GiB here the development machine swapped. Not measured further.
+const KEEP_FREE: u64 = 2 << 30;
+/// Snapshots for prefix reuse, 64.5 MB each. One is where the last turn began, one where the turn before did, and
+/// two are spread over the rest, for a conversation that shares only its start. More would mostly save parts of
+/// long prompts that are rarely left in the middle. Reasoned, not measured.
+const SNAPSHOTS: usize = 4;
 /// Threads that read the pack.
 const READERS: usize = 6;
 
@@ -91,14 +96,21 @@ impl CardRunner {
             keep_free: KEEP_FREE,
             threads: READERS,
             layers: LAYERS,
+            snapshots: SNAPSHOTS,
         })?);
         let config = EngineConfig {
             format: options.format,
             prompt: Some(PROMPT),
+            snapshots: SNAPSHOTS,
             ..EngineConfig::new(options.context)
         };
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
+        tracing::info!(
+            "{} B of RAM are pinned for the experts and the embedding, and {} B for {SNAPSHOTS} snapshots of prefix reuse",
+            HostWeights::bytes(LAYERS),
+            HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS))
+        );
         Ok(Self {
             generation: None,
             experts: engine.expert_counters(),
@@ -146,7 +158,7 @@ impl CardRunner {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
 
-        let pinned = HostWeights::bytes(LAYERS);
+        let pinned = HostWeights::bytes(LAYERS) + HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS));
         metrics.memory.pinned_ram.set(gauge(pinned));
         metrics.memory.kv_cells_total.set(gauge(plan.context));
         metrics.pipeline.slots_total.set(1);
@@ -163,10 +175,13 @@ impl CardRunner {
 }
 
 impl Runner for CardRunner {
-    fn begin(&mut self, (prompt, options): (&[u32], GenerationOptions)) -> Result<(), DecodeError> {
+    fn begin(
+        &mut self,
+        (prompt, options): (&[u32], GenerationOptions),
+    ) -> Result<usize, DecodeError> {
         self.generation = None;
-        self.generation = Some(Generation::begin((&mut self.engine, prompt, options))?);
-        Ok(())
+        let generation = Generation::begin((&mut self.engine, prompt, options))?;
+        Ok(self.generation.insert(generation).reused())
     }
 
     fn feed(&mut self) -> Result<Option<usize>, DecodeError> {

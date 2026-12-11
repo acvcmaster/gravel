@@ -100,6 +100,11 @@ impl Answer {
         self.usage
     }
 
+    /// Sets how many of the prompt's tokens did not have to run.
+    pub fn set_cached(&mut self, tokens: u64) {
+        self.usage.cached_prompt_tokens = tokens;
+    }
+
     /// Takes a generated token. Returns the events it makes available and what to do next.
     ///
     /// # Errors

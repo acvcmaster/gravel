@@ -180,6 +180,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         keep_free: 1 << 30,
         threads: 6,
         layers: LAYERS,
+        snapshots: 0,
     })?);
     let hosted = start.elapsed();
     let config = EngineConfig {

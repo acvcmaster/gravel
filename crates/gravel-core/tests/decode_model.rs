@@ -61,6 +61,7 @@ fn setup() -> &'static Setup {
             keep_free: 2 << 30,
             threads: 6,
             layers: LAYERS,
+            snapshots: 0,
         })
         .unwrap();
         println!(

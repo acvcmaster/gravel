@@ -110,6 +110,7 @@ fn main() {
             keep_free: 1 << 30,
             threads: 6,
             layers: LAYERS,
+            snapshots: 0,
         })
         .unwrap(),
     );
