@@ -24,6 +24,16 @@
 /// Bytes of one step of the shared expert's BF16 weights, which are a `dense_tile.cuh` chunk.
 #define MOE_BF16_STEP_BYTES DENSE_CHUNK_BYTES
 
+/// Waits for every thread of the block.
+#define BARRIER() asm volatile("bar.sync 0;" ::: "memory")
+
+/// Reads the global nanosecond timer.
+__device__ __forceinline__ unsigned long long now_ns() {
+  unsigned long long value;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
+  return value;
+}
+
 /// Rounds to BF16 and back.
 __device__ __forceinline__ float round_bf16(float value) { return bf16_to_f32(f32_to_bf16(value)); }
 
@@ -56,6 +66,23 @@ __device__ __forceinline__ void load_words(unsigned out[4], const void *from) {
   asm("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
       : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
       : "l"(from));
+}
+
+/// Loads 16 bytes in one access from memory that another device writes. Unlike `load_words`, it keeps its place
+/// after a wait.
+__device__ __forceinline__ void load_mapped(unsigned out[4], const void *from) {
+  asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
+               : "l"(from)
+               : "memory");
+}
+
+/// Stores 16 bytes in one access.
+__device__ __forceinline__ void store_words(void *to, const unsigned in[4]) {
+  asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(to), "r"(in[0]), "r"(in[1]), "r"(in[2]), "r"(in[3])
+               : "memory");
 }
 
 /// One thread's undecoded share of a step of NVFP4 weights.

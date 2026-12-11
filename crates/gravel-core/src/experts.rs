@@ -6,23 +6,29 @@
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
 //! - [`card`]: one card's slots, its swaps on their own thread and stream, and its table upload.
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
+//! - [`placement`]: how many experts each tier gets.
+//! - [`peer`]: a second card that runs only experts.
+//! - [`tiers`]: the main card and the peer behind the calls for one card.
 //! - [`counters`]: what happened, for the metrics.
 //!
-//! # Ready for a second card, not built for it
+//! # With a second card
 //!
 //! The store belongs to no card: any card copies from it. Everything else about a card is one
-//! [`card::CardTier`], so a peer is a second one with its own slots, table and swaps. The miss service
-//! answers a list of `(row, expert, weight)` with a partial sum, which is what a peer will also do, so a
-//! dispatcher can split that list between the peer and the CPU without changing either.
+//! [`card::CardTier`], so a peer is a second one with its own slots, table and swaps, which also knows what the
+//! main card holds. The main card's kernels split a window's experts between the cards and the CPU. The design is in
+//! `docs/spec/peer-mode.md`.
 
 pub mod card;
 pub mod counters;
+pub mod peer;
+pub mod placement;
 pub mod policy;
 pub mod residency;
 pub mod ring;
 pub mod service;
 pub mod store;
 mod swapper;
+pub mod tiers;
 
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS};
 

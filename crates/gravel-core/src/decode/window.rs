@@ -24,6 +24,7 @@ use gravel_kernels::head::{
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::MailboxLayout;
+use gravel_kernels::moe::peer::PeerLink;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
 use gravel_kernels::params::moe::MoeParams;
 use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
@@ -169,6 +170,8 @@ pub(super) struct WindowSetup<'a> {
     pub context: &'a Context,
     /// Its experts.
     pub card: &'a CardTier,
+    /// The second card, if there is one.
+    pub peer: Option<PeerLink>,
     /// The layout of the miss mailboxes.
     pub layout: MailboxLayout,
     /// Where routes are reported.
@@ -297,7 +300,13 @@ impl CardWindow {
                             partial: DevicePtr::NULL,
                             rows: small(rows),
                         };
-                        MoeKernels::params((&layer.experts, &moe_scratch, &tier, &window))
+                        let mut params =
+                            MoeKernels::params((&layer.experts, &moe_scratch, &tier, &window))?;
+                        if let Some(peer) = &setup.peer {
+                            peer.attach(&mut params)?;
+                        }
+
+                        Ok(params)
                     })
                     .collect::<gravel_kernels::Result<Vec<_>>>()
             })

@@ -19,6 +19,8 @@ use crate::decode::{
     HostWeights, PromptSize, open_card,
 };
 use crate::experts::counters::ExpertSnapshot;
+use crate::experts::peer::PeerConfig;
+use crate::experts::placement::Shares;
 use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
 
 /// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
@@ -46,10 +48,21 @@ pub struct CardOptions {
     pub pack: PathBuf,
     /// The CUDA ordinal of the card.
     pub card: u32,
+    /// A second card for experts.
+    pub peer: Option<PeerOptions>,
     /// Tokens of context.
     pub context: usize,
     /// How dense weights are stored.
     pub format: WeightFormat,
+}
+
+/// How to use a second card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerOptions {
+    /// The CUDA ordinal of the card.
+    pub card: u32,
+    /// The share of the experts on each card. Without it the main card is filled first, then this one.
+    pub shares: Option<Shares>,
 }
 
 /// The engine and its current sequence.
@@ -60,6 +73,8 @@ pub struct CardRunner {
     engine: Engine,
     /// The card, for its metrics.
     card: u32,
+    /// The second card.
+    peer: Option<u32>,
     /// The expert counters published last.
     experts: ExpertSnapshot,
     /// The n-gram counters published last.
@@ -111,6 +126,21 @@ impl CardRunner {
             options.card,
             context.device().name()?
         );
+        let peer = options
+            .peer
+            .map(|peer| -> Result<PeerConfig, DecodeError> {
+                let context = open_card(peer.card)?;
+                tracing::info!(
+                    "running experts on card {} too, {}",
+                    peer.card,
+                    context.device().name()?
+                );
+                Ok(PeerConfig {
+                    shares: peer.shares,
+                    ..PeerConfig::new(context)
+                })
+            })
+            .transpose()?;
         let host = Arc::new(HostWeights::load(&HostRequest {
             pack,
             context: &context,
@@ -119,7 +149,10 @@ impl CardRunner {
             layers: LAYERS,
             snapshots: SNAPSHOTS,
         })?);
-        let config = engine_config((options.format, options.context));
+        let config = EngineConfig {
+            peer,
+            ..engine_config((options.format, options.context))
+        };
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         tracing::info!(
@@ -133,6 +166,7 @@ impl CardRunner {
             ngram: engine.ngram_counters().snapshot(),
             engine,
             card: options.card,
+            peer: options.peer.map(|peer| peer.card),
         })
     }
 
@@ -146,18 +180,25 @@ impl CardRunner {
     #[expect(clippy::cast_precision_loss, reason = "a share for display")]
     pub fn publish_plan(&self, metrics: &Registry) {
         let plan = self.engine.plan();
-        let resident =
-            usize::try_from(self.engine.expert_counters().card.capacity).unwrap_or(usize::MAX);
-        let tiers = [
-            (Tier::Main, resident),
-            (Tier::Ram, EXPERTS_TOTAL.saturating_sub(resident)),
+        let counters = self.engine.expert_counters();
+        let count = |capacity: u64| usize::try_from(capacity).unwrap_or(usize::MAX);
+        let main = count(counters.card.capacity);
+        let peer = counters.peer.map(|peer| count(peer.card.capacity));
+        let on_cards = main.saturating_add(peer.unwrap_or(0));
+        let tiers: Vec<TierPlacement> = [
+            Some((Tier::Main, main)),
+            peer.map(|peer| (Tier::Peer, peer)),
+            Some((Tier::Ram, EXPERTS_TOTAL.saturating_sub(on_cards))),
         ]
+        .into_iter()
+        .flatten()
         .map(|(tier, experts)| TierPlacement {
             tier,
             percent: experts as f64 * 100.0 / EXPERTS_TOTAL as f64,
             experts: gauge(experts),
             bytes: gauge(experts.saturating_mul(SLOT_STRIDE)),
-        });
+        })
+        .collect();
         for tier in &tiers {
             metrics.record_placement(tier);
         }
@@ -172,6 +213,11 @@ impl CardRunner {
             (VramPurpose::Kv, plan.kv),
         ] {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
+        }
+
+        if let (Some(card), Some(bytes)) = (self.peer, self.engine.peer_bytes()) {
+            let gpu = GpuId::new(usize::try_from(card).unwrap_or(usize::MAX));
+            metrics.record_vram(((gpu, VramPurpose::Experts), gauge(bytes)));
         }
 
         let pinned = HostWeights::bytes(LAYERS) + HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS));
@@ -238,6 +284,26 @@ impl Runner for CardRunner {
             .hits
             .get(Tier::Ram)
             .add(now.host.evaluations - before.host.evaluations);
+        if let (Some(now), Some(before)) = (now.peer, before.peer) {
+            experts
+                .hits
+                .get(Tier::Peer)
+                .add(now.evaluations - before.evaluations);
+            experts
+                .swaps
+                .add(now.card.copies_landed - before.card.copies_landed);
+            experts
+                .bytes_moved
+                .get(Tier::Peer)
+                .add(now.card.copied_bytes - before.card.copied_bytes);
+            experts
+                .deadline_misses
+                .add(now.deadline_misses - before.deadline_misses);
+            for round_trip in self.engine.take_round_trips() {
+                experts.peer_round_trip.observe_duration(round_trip);
+            }
+        }
+
         experts
             .swaps
             .add(now.card.copies_landed - before.card.copies_landed);

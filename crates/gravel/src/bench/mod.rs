@@ -74,7 +74,7 @@ trait Machine {
     /// Loads an engine.
     fn load(&mut self, setting: &Setting) -> anyhow::Result<Arc<dyn Backend>>;
 
-    /// What reads the sensors of the setting's card.
+    /// What reads the sensors of the setting's card, or of the main one of two.
     fn sensors(
         &self,
         setting: &Setting,
@@ -86,7 +86,7 @@ struct Local<'a>(&'a BenchArgs);
 
 impl Machine for Local<'_> {
     fn load(&mut self, setting: &Setting) -> anyhow::Result<Arc<dyn Backend>> {
-        let options = card_options((&self.0.pack, &setting.card()));
+        let options = card_options((&self.0.pack, &setting.card()))?;
         load_engine((options, Arc::new(Registry::new())))
     }
 
@@ -94,7 +94,7 @@ impl Machine for Local<'_> {
         &self,
         setting: &Setting,
     ) -> anyhow::Result<Box<dyn Fn() -> Option<Telemetry> + Send + Sync>> {
-        let probe = GpuProbe::open(setting.gpu).context("cannot read the card's sensors")?;
+        let probe = GpuProbe::open(setting.gpu.main).context("cannot read the card's sensors")?;
         Ok(Box::new(move || probe.sample().ok()))
     }
 }

@@ -27,7 +27,7 @@ use gravel_server::{
 use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
-pub use card::{CardOptions, CardRunner};
+pub use card::{CardOptions, CardRunner, PeerOptions};
 pub(crate) use card::{KEEP_FREE, SNAPSHOTS, engine_config};
 pub use gravel_sys::nvml::Telemetry;
 pub use probe::GpuProbe;

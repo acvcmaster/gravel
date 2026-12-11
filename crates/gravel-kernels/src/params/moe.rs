@@ -49,6 +49,37 @@ param_structs! {
         jobs: u32 => "unsigned",
         /// Evaluations posted to the host.
         misses: u32 => "unsigned",
+        /// On a peer, the blocks of its reply that are done.
+        replied: u32 => "unsigned",
+    }
+
+    /// One card's addresses of one layer's exchange with the other card. The layout is in `moe::peer`.
+    struct PeerAddresses {
+        /// On the main card, this layer's row of the peer's residency table, `[256]`; 0 if there is no peer.
+        residency: u64 => "const unsigned *",
+        /// The doorbell: the window, then 16 bits of runs and 16 bits of jobs.
+        doorbell: u64 => "unsigned long long *",
+        /// The reply line: the window, then a status.
+        reply: u64 => "unsigned *",
+        /// Times in nanoseconds. The main card's: doorbell, start of its wait, end of its wait. The peer's:
+        /// doorbell seen, reply.
+        times: u64 => "unsigned long long *",
+        /// The peer's jobs.
+        jobs: u64 => "MoeJob *",
+        /// The peer's runs, `[rows * 8]`.
+        runs: u64 => "MoeRun *",
+        /// What the peer computed, FP32: `[rows, 2048]`, or `[rows, 8, 2048]` with `outputs` set.
+        partial: u64 => "float *",
+        /// In this card's own memory: the last window in which the other card was late.
+        late: u64 => "unsigned *",
+        /// Longest wait of the main card for the peer in nanoseconds.
+        deadline_ns: u64 => "unsigned long long",
+        /// Whether the peer sends every expert's output instead of their sum.
+        outputs: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+        /// The mailbox that asks the host for the peer's share. Its entries and inputs are also the peer's.
+        fallback: MailboxAddresses => "MailboxAddresses",
     }
 
     /// One layer's expert block. Every kernel of the block takes this struct.
@@ -59,7 +90,8 @@ param_structs! {
         y: u64 => "unsigned short *",
         /// Router weights, BF16 `[256, 2048]`, row-major.
         router: u64 => "const unsigned short *",
-        /// Shared expert gate, tile-major as in `kernels/dense_tile.cuh`, BF16 or int8.
+        /// Shared expert gate, tile-major as in `kernels/dense_tile.cuh`, BF16 or int8; 0 on a peer, which
+        /// does not run the shared expert.
         shared_gate_weights: u64 => "const unsigned char *",
         /// Shared expert up, in the same format.
         shared_up_weights: u64 => "const unsigned char *",
@@ -107,7 +139,9 @@ param_structs! {
         logits: u64 => "unsigned short *",
         /// The layer's miss mailbox.
         mailbox: MailboxAddresses => "MailboxAddresses",
-        /// Longest wait for the host in nanoseconds.
+        /// The layer's exchange with the other card, all 0 without one.
+        peer: PeerAddresses => "PeerAddresses",
+        /// Longest wait for the host in nanoseconds, or on a peer for the main card.
         timeout_ns: u64 => "unsigned long long",
         /// Rows in the window.
         rows: u32 => "unsigned",

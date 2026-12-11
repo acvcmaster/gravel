@@ -7,7 +7,8 @@ use gravel_core::doctor::{
     Asked, Choice, DoctorRequest, Finding, Suggestion, Verdict, Wish, examine, format_name,
 };
 
-use crate::cli::{CardArgs, DoctorArgs};
+use crate::cli::{CardArgs, DoctorArgs, Gpus};
+use crate::failure::Failure;
 use crate::source::card_options;
 
 /// What stands for the pack if there is none.
@@ -116,21 +117,22 @@ fn section((suggestion, program, pack): (&Suggestion, &str, Option<&Path>)) -> S
 }
 
 /// What to check, from the arguments.
-fn wish(args: &DoctorArgs) -> Wish {
-    let defaults = card_options((&PathBuf::new(), &CardArgs::default()));
+fn wish(args: &DoctorArgs) -> Result<Wish, Failure> {
+    let defaults = card_options((&PathBuf::new(), &CardArgs::default()))?;
     let given = card_options((
         &PathBuf::new(),
         &CardArgs {
-            gpu: args.gpu,
+            gpu: args.gpu.map(|main| Gpus { main, peer: None }),
+            peer_alloc: None,
             context: args.context,
             dense: args.dense,
         },
-    ));
-    Wish {
+    ))?;
+    Ok(Wish {
         card: args.gpu,
         context: Asked::or_default((args.context.map(|_| given.context), defaults.context)),
         format: Asked::or_default((args.dense.map(|_| given.format), defaults.format)),
-    }
+    })
 }
 
 /// Runs the command. It fails if anything is in the engine's way.
@@ -138,7 +140,7 @@ pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let request = DoctorRequest {
         pack: args.pack.as_deref(),
         checksums: args.checksums,
-        wish: wish(args),
+        wish: wish(args)?,
     };
     let mut bad = 0;
     let mut written = Ok(());
@@ -255,7 +257,11 @@ mod tests {
                             other => panic!("{other:?}"),
                         };
                         assert_eq!(found, std::path::absolute(path).unwrap());
-                        assert_eq!((card.gpu, card.context), (Some(3), Some(5000)));
+                        let gpu = Gpus {
+                            main: 3,
+                            peer: None,
+                        };
+                        assert_eq!((card.gpu, card.context), (Some(gpu), Some(5000)));
                         assert_eq!(card.dense, Some(Dense::Int8));
                     }
                 }
@@ -313,7 +319,7 @@ mod tests {
             let of = |line: &[&str]| {
                 let line = ["gravel", "doctor"].iter().chain(line);
                 match Cli::try_parse_from(line).unwrap().command {
-                    Command::Doctor(args) => wish(&args),
+                    Command::Doctor(args) => wish(&args).unwrap(),
                     other => panic!("{other:?}"),
                 }
             };
