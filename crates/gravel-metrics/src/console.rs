@@ -82,7 +82,7 @@ pub struct RequestLine<'a> {
     pub cached_tokens: u64,
     /// Generated tokens.
     pub completion_tokens: u64,
-    /// Time to the first generated output, if there was one.
+    /// Time to the first generated output of a stream, if there was one.
     pub ttft: Option<Duration>,
     /// Total time.
     pub duration: Duration,
@@ -110,7 +110,10 @@ impl fmt::Display for RequestLine<'_> {
             None => f.write_str("-")?,
         }
         write!(f, " dur={:.1}ms", self.duration.as_secs_f64() * 1e3)?;
-        let generating = self.duration.saturating_sub(self.ttft.unwrap_or_default());
+        // Without the first output's time there is no telling the prompt from the answer.
+        let generating = self
+            .ttft
+            .map_or(Duration::ZERO, |ttft| self.duration.saturating_sub(ttft));
         if self.completion_tokens > 1 && !generating.is_zero() {
             let tokens = per_second(((self.completion_tokens - 1) as f64, generating));
             write!(f, " decode={tokens:.1}tok/s")?;
@@ -470,6 +473,12 @@ mod tests {
                 "req-1 api=openai_chat outcome=ok status=200 prompt=10 cached=4 completion=21 \
                  ttft=100.0ms dur=1100.0ms decode=20.0tok/s"
             );
+        }
+
+        #[test]
+        fn has_no_decode_rate_for_a_whole_response() {
+            let text = line(None).to_string();
+            assert!(text.ends_with("ttft=- dur=1100.0ms"), "{text}");
         }
 
         #[test]

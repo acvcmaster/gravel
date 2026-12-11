@@ -377,7 +377,8 @@ fn start_backend(
     })
 }
 
-/// Collects a generation and sends it as one body.
+/// Collects a generation and sends it as one body. Its outputs are not timed: a backend may hold them all
+/// until the end, and the client sees none before that.
 fn run_collect(
     exchange: &Exchange<'_>,
     (start, cancel, render): (Start<'_>, &CancelToken, Render<'_>),
@@ -387,7 +388,6 @@ fn run_collect(
         Ok(events) => events,
         Err(finished) => return finished,
     };
-    let mut timing = Timing::new(exchange);
     let mut collected = Collected::default();
     let mut failure = None;
     for event in events {
@@ -395,7 +395,6 @@ fn run_collect(
             break;
         }
 
-        timing.observe(&event);
         if let BackendEvent::Error(error) = event {
             failure = Some(error);
             break;
@@ -411,7 +410,7 @@ fn run_collect(
     collected.settle_after_abort();
     let usage = Some(collected.usage);
     if cancel.is_cancelled() || failure == Some(BackendError::Cancelled) {
-        return cancelled((usage, timing.ttft));
+        return cancelled((usage, None));
     }
 
     let result = match failure {
@@ -426,11 +425,7 @@ fn run_collect(
         }
         Err(error) => exchange.send_error(&error),
     };
-    Finished {
-        usage,
-        ttft: timing.ttft,
-        ..finished
-    }
+    Finished { usage, ..finished }
 }
 
 /// Streams a generation as server-sent events.

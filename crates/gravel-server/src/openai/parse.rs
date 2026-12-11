@@ -404,6 +404,8 @@ pub(crate) fn completion(body: &[u8]) -> Result<ParsedCompletion, ApiError> {
     )?;
     let none: [Value; 0] = [];
     refuse_unless_neutral(&object, ("suffix", &none, "no insertion mode"))?;
+    let raw = "raw completions have no reasoning";
+    refuse_unless_neutral(&object, ("reasoning_effort", &none, raw))?;
     let (stream, include_usage) = stream_flags(&object)?;
     Ok(ParsedCompletion {
         request: CompletionRequest {
@@ -594,6 +596,10 @@ mod tests {
                 (json!({"prompt": "a", "echo": true}), "echo"),
                 (json!({"prompt": "a", "best_of": 2}), "best_of"),
                 (json!({"prompt": "a", "suffix": "b"}), "suffix"),
+                (
+                    json!({"prompt": "a", "reasoning_effort": "low"}),
+                    "reasoning_effort",
+                ),
                 (json!({"prompt": "a", "logprobs": 1}), "logprobs"),
                 (json!({"prompt": "a", "n": 3}), "n"),
             ];

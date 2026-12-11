@@ -608,7 +608,8 @@ fn requests_count_by_api_and_outcome_with_tokens_and_latency() {
     let tokens = &server.metrics.requests.tokens;
     assert_eq!(tokens.get((Api::OpenAiChat, TokenKind::Prompt)).get(), 4);
     assert!(tokens.get((Api::OpenAiChat, TokenKind::Completion)).get() > 0);
-    assert_eq!(server.metrics.requests.ttft.snapshot().count(), 3);
+    // Only the stream: a whole response has no first output to time.
+    assert_eq!(server.metrics.requests.ttft.snapshot().count(), 1);
     assert!(server.metrics.requests.inter_token.snapshot().count() > 0);
     assert_eq!(server.metrics.requests.duration.snapshot().count(), 5);
     assert_eq!(server.metrics.requests.in_flight.get(), 0);

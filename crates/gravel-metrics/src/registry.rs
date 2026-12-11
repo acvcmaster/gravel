@@ -21,7 +21,7 @@ pub struct RequestMetrics {
     pub in_flight: Gauge,
     /// Time from arrival to the start of processing, recorded by the engine.
     pub queue: Histogram,
-    /// Time from arrival to the first generated output, recorded by the server.
+    /// Time from arrival to the first generated output of a stream, recorded by the server.
     pub ttft: Histogram,
     /// Time between generated outputs of one request, recorded by the server.
     pub inter_token: Histogram,
