@@ -156,7 +156,14 @@ checkpoint. The checkpoint's `config.json` files are only compared against those
 it reads four small tensors, whose values define the n-gram hash: the three `I64` buffers and the scale.
 
 The converter writes to `<output>.partial`, flushes, and renames only on success. It removes the partial file on failure and
-refuses an output that already exists.
+refuses an output that already exists, both at the start and when renaming.
+
+- **Space:** before writing, it works out the exact size of the pack and refuses if the filesystem has less available to an
+  unprivileged user. The blocks of a partial file left by an interrupted conversion count as available. The space is not
+  reserved, so a disk that fills up later still fails the conversion, which then removes the partial file.
+- **Concurrent conversions:** it holds an exclusive lock on the partial file until it is renamed or removed, and a second
+  conversion to the same output is refused. The lock ends with the process, so a partial file left by an interrupted
+  conversion is overwritten.
 
 ## Value rules
 
