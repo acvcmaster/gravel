@@ -36,6 +36,9 @@ pub enum Finish {
 /// while let Some(token) = generation.next_token(&mut engine)? { ... }
 /// ```
 ///
+/// [`Self::begin`] and [`Self::feed`] do what [`Self::start`] does in steps, so that a long prompt can be
+/// given up halfway.
+///
 /// Dropping it cancels the generation. The engine can start another at once.
 #[derive(Debug)]
 pub struct Generation {
@@ -43,10 +46,16 @@ pub struct Generation {
     options: GenerationOptions,
     /// The engine's number of the sequence.
     sequence: u64,
+    /// The prompt.
+    prompt: Vec<u32>,
+    /// Prompt tokens that were run.
+    fed: usize,
     /// The state of the random numbers.
     random: u64,
     /// The last token, not yet run.
     last: Option<u32>,
+    /// What the next token will be, whatever the model chooses.
+    forced: Option<u32>,
     /// Tokens generated.
     generated: usize,
     /// Why it ended.
@@ -74,13 +83,26 @@ fn uniform(state: &mut u64) -> f32 {
 }
 
 impl Generation {
-    /// Starts a sequence and feeds the prompt in windows of 8. The first token is chosen by the last of
-    /// them and comes out of the first [`Self::next_token`].
+    /// Starts a sequence and feeds the whole prompt.
     ///
     /// # Errors
     ///
-    /// Fails if the prompt is empty or fills the context, and reports any failure of a window.
+    /// As [`Self::begin`] and [`Self::feed`].
     pub fn start(
+        (engine, prompt, options): (&mut Engine, &[u32], GenerationOptions),
+    ) -> Result<Self> {
+        let mut generation = Self::begin((engine, prompt, options))?;
+        while generation.feed(engine)?.is_some() {}
+
+        Ok(generation)
+    }
+
+    /// Starts a sequence without running anything. [`Self::feed`] then has to run the prompt.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the prompt is empty or does not fit the context, and if the engine is broken.
+    pub fn begin(
         (engine, prompt, options): (&mut Engine, &[u32], GenerationOptions),
     ) -> Result<Self> {
         options.sampling.check()?;
@@ -99,27 +121,60 @@ impl Generation {
             });
         }
 
-        let sequence = engine.begin_sequence()?;
-        let mut generation = Self {
+        Ok(Self {
             random: options.seed,
             options,
-            sequence,
+            sequence: engine.begin_sequence()?,
+            prompt: prompt.to_vec(),
+            fed: 0,
             last: None,
+            forced: None,
             generated: 0,
             finish: None,
             timing: WindowTiming::default(),
-        };
-        let windows = prompt.len().div_ceil(WINDOW_ROWS);
-        for (index, tokens) in prompt.chunks(WINDOW_ROWS).enumerate() {
-            let choose = if index + 1 == windows {
-                Choose::Last
-            } else {
-                Choose::None
-            };
-            generation.last = generation.run((engine, tokens, choose))?;
+        })
+    }
+
+    /// Runs the next window of the prompt, of up to 8 tokens, and returns how many it had, or `None` when
+    /// the whole prompt has run. The last window also chooses the first token, which comes out of the
+    /// first [`Self::next_token`].
+    ///
+    /// # Errors
+    ///
+    /// Reports any failure of a window, and then the generation is over. Fails if the engine has started
+    /// another sequence since.
+    pub fn feed(&mut self, engine: &mut Engine) -> Result<Option<usize>> {
+        let end = self.prompt.len().min(self.fed + WINDOW_ROWS);
+        if self.fed == end {
+            return Ok(None);
         }
 
-        Ok(generation)
+        self.check_sequence(engine)?;
+        let choose = if end == self.prompt.len() {
+            Choose::Last
+        } else {
+            Choose::None
+        };
+        let tokens = self.prompt[self.fed..end].to_vec();
+        self.last = self.run((engine, &tokens, choose))?;
+        self.fed = end;
+        Ok(Some(tokens.len()))
+    }
+
+    /// Makes the next token this one, whatever the model chooses. The model still runs as usual.
+    pub fn force(&mut self, token: u32) {
+        self.forced = Some(token);
+    }
+
+    /// Checks that the engine still runs this sequence.
+    fn check_sequence(&self, engine: &Engine) -> Result<()> {
+        if engine.sequence() == self.sequence {
+            return Ok(());
+        }
+
+        Err(DecodeError::Misuse(
+            "the engine is running another sequence",
+        ))
     }
 
     /// Runs and commits a window, and returns the token it chose.
@@ -154,10 +209,9 @@ impl Generation {
             return Ok(None);
         }
 
-        if engine.sequence() != self.sequence {
-            return Err(DecodeError::Misuse(
-                "the engine is running another sequence",
-            ));
+        self.check_sequence(engine)?;
+        if self.fed < self.prompt.len() {
+            return Err(DecodeError::Misuse("the prompt has not been fed"));
         }
 
         if self.generated > 0 {
@@ -168,9 +222,11 @@ impl Generation {
             self.last = self.run((engine, &[last], Choose::Last))?;
         }
 
-        let Some(token) = self.last else {
+        let Some(chosen) = self.last else {
             return Err(DecodeError::Misuse("the generation failed earlier"));
         };
+        let token = self.forced.take().unwrap_or(chosen);
+        self.last = Some(token);
         self.generated += 1;
         self.finish = match () {
             () if self.options.stop.contains(&token) => Some(Finish::Stop),
