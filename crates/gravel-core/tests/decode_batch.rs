@@ -57,6 +57,7 @@ fn load(layers: usize) -> Setup {
         keep_free: 2 << 30,
         threads: 4,
         layers,
+        snapshots: 0,
     })
     .unwrap();
     Setup {

@@ -31,6 +31,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// A piece of work that the engine was asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Work {
+    /// A sequence in a slot, and how many tokens it reuses.
+    Begin(usize, usize),
     /// A pass for a slot, and whether others waited.
     Pass(usize, bool),
     /// A window with the rows that each slot got.
@@ -68,6 +70,8 @@ struct Echo {
     manner: Manner,
     /// The slots.
     lines: Vec<Option<Line>>,
+    /// The last prompt of each slot.
+    last: Vec<Vec<u32>>,
     /// The token that makes a sequence fail after two tokens.
     poison: u32,
     /// What it did.
@@ -122,19 +126,31 @@ impl Runner for Echo {
         self.manner.slots
     }
 
+    fn reusable(&self, (slot, prompt): (usize, &[u32])) -> usize {
+        let last = &self.last[slot];
+        if prompt.len() > last.len() && prompt.starts_with(last) {
+            return last.len();
+        }
+
+        0
+    }
+
     fn begin(
         &mut self,
         (slot, prompt, options): (usize, &[u32], GenerationOptions),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<usize, DecodeError> {
         assert!(self.lines[slot].is_none(), "slot {slot} is in use");
+        let reused = self.reusable((slot, prompt));
+        self.log.lock().unwrap().push(Work::Begin(slot, reused));
+        self.last[slot] = prompt.to_vec();
         self.lines[slot] = Some(Line {
             prompt: prompt.to_vec(),
             options,
-            fed: 0,
+            fed: reused,
             told: 0,
             finish: None,
         });
-        Ok(())
+        Ok(reused)
     }
 
     fn needs_pass(&self, slot: usize) -> bool {
@@ -232,6 +248,7 @@ impl Bench {
         let echo = Echo {
             manner,
             lines: (0..manner.slots).map(|_| None).collect(),
+            last: vec![Vec::new(); manner.slots],
             poison: tokenizer.encode_text(POISON)[0],
             log: Arc::clone(&log),
         };
@@ -340,7 +357,7 @@ fn requests_share_windows_and_a_late_one_joins() {
         .iter()
         .map(|work| match work {
             Work::Window(shares) => shares.len(),
-            Work::Pass(..) => 0,
+            Work::Pass(..) | Work::Begin(..) => 0,
         })
         .max();
     assert_eq!(widest, Some(3));
@@ -371,6 +388,7 @@ fn decoding_goes_on_between_the_passes_of_a_long_prompt() {
         match work {
             Work::Pass(_, true) => runs.push(0),
             Work::Pass(_, false) => break,
+            Work::Begin(..) => {}
             Work::Window(_) => *runs.last_mut().unwrap() += 1,
         }
     }
@@ -412,7 +430,7 @@ fn long_prompts_take_turns() {
         .iter()
         .filter_map(|work| match work {
             Work::Pass(slot, _) => Some(*slot),
-            Work::Window(_) => None,
+            Work::Window(_) | Work::Begin(..) => None,
         })
         .collect();
     // Every pass of a prompt that is longer than one, as nobody decodes before the prompts are done.
@@ -447,12 +465,45 @@ fn a_full_window_still_moves_every_prompt() {
     }
 
     for work in bench.log() {
-        let Work::Window(shares) = work else {
-            panic!("a pass for a short prompt");
+        let shares = match work {
+            Work::Window(shares) => shares,
+            Work::Begin(..) => continue,
+            Work::Pass(..) => panic!("a pass for a short prompt"),
         };
         let rows: usize = shares.iter().map(|(_, rows)| rows).sum();
         assert!((1..=ROWS).contains(&rows), "{shares:?}");
     }
+}
+
+#[test]
+fn a_conversation_goes_back_to_its_slot_and_a_new_one_takes_the_oldest() {
+    let bench = Bench::new(Manner {
+        slots: 3,
+        pass: QUICK,
+        window: QUICK,
+    });
+    let texts: Vec<String> = (0..4).map(|number| text((number, 30))).collect();
+    let run = |prompt: &str| {
+        told(bench.backend.complete(request((prompt, None))).unwrap());
+        bench.wait_until_idle();
+        let begun = bench.log().into_iter().rev().find_map(|work| match work {
+            Work::Begin(slot, reused) => Some((slot, reused > 0)),
+            _ => None,
+        });
+        begun.unwrap()
+    };
+    let first: Vec<(usize, bool)> = texts[..3].iter().map(|text| run(text)).collect();
+    let mut slots: Vec<usize> = first.iter().map(|(slot, _)| *slot).collect();
+    assert!(first.iter().all(|(_, reused)| !reused), "{first:?}");
+    // The first conversation goes on, although its slot is not the one that has been idle for the shortest time.
+    let longer = format!("{} z", texts[0]);
+    assert_eq!(run(&longer), (slots[0], true));
+    // The second one is now the oldest, so it makes room. The others stay.
+    assert_eq!(run(&texts[3]), (slots[1], false));
+    assert_eq!(run(&format!("{} z", texts[2])), (slots[2], true));
+    assert_eq!(run(&format!("{longer} z")), (slots[0], true));
+    slots.sort_unstable();
+    assert_eq!(slots, [0, 1, 2]);
 }
 
 /// Clients with prompts of all lengths, some of which go away and some of which break.
@@ -519,7 +570,7 @@ fn a_crowd_gets_its_own_answers_up_to_the_slot_limit() {
         .iter()
         .map(|work| match work {
             Work::Window(shares) => shares.len(),
-            Work::Pass(..) => 1,
+            Work::Pass(..) | Work::Begin(..) => 1,
         })
         .max()
         .unwrap();

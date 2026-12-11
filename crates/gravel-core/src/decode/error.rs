@@ -35,6 +35,21 @@ pub enum DecodeError {
     /// The experts could not be loaded into RAM.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The machine has too little free RAM. Nothing was pinned.
+    #[error(
+        "too little RAM: {weights} B for the experts and the embedding, {snapshots} B for the snapshots of prefix \
+         reuse and {keep_free} B that must stay free, but only {available} B are available"
+    )]
+    NotEnoughRam {
+        /// Bytes of the experts and the embedding.
+        weights: usize,
+        /// Bytes of the snapshots.
+        snapshots: usize,
+        /// Bytes that must stay available to everything else.
+        keep_free: u64,
+        /// What the kernel says is available.
+        available: u64,
+    },
     /// RAM could not be pinned.
     #[error(transparent)]
     Pin(#[from] PinError),

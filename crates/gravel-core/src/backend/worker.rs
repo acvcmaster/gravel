@@ -1,11 +1,12 @@
 //! The engine's thread: it takes requests into slots and generates their answers together. See "Scheduling" in
 //! `docs/spec/batching.md`.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use gravel_metrics::{Registry, WindowSize};
+use gravel_metrics::{CacheResult, Registry, WindowSize};
 use gravel_server::{BackendError, BackendEvent, CancelToken};
 
 use super::answer::{Answer, Next};
@@ -17,12 +18,16 @@ pub trait Runner {
     /// How many sequences can run at once, at least 1.
     fn slots(&self) -> usize;
 
-    /// Drops the last sequence of a slot and starts one, without running anything.
+    /// How many tokens of a prompt a free slot would reuse from its last sequence.
+    fn reusable(&self, start: (usize, &[u32])) -> usize;
+
+    /// Starts a sequence in a slot in place of its last one, without running anything. Returns how many tokens of the
+    /// prompt it reuses from that one, which then do not run.
     ///
     /// # Errors
     ///
     /// Fails if the sequence cannot start.
-    fn begin(&mut self, start: (usize, &[u32], GenerationOptions)) -> Result<(), DecodeError>;
+    fn begin(&mut self, start: (usize, &[u32], GenerationOptions)) -> Result<usize, DecodeError>;
 
     /// Whether the next part of the slot's prompt is long enough for a pass of its own.
     fn needs_pass(&self, slot: usize) -> bool;
@@ -103,6 +108,20 @@ impl Job {
         Ok(())
     }
 
+    /// Counts the reused tokens and tells the client. The usage it has so far was sent before the engine had looked.
+    fn note_reused(&mut self, (reused, metrics): (usize, &Registry)) -> Result<(), JobError> {
+        let memory = &metrics.memory;
+        let result = if reused > 0 {
+            CacheResult::Hit
+        } else {
+            CacheResult::Miss
+        };
+        memory.prefix_cache_lookups.get(result).inc();
+        memory.prefix_cache_tokens.add(reused as u64);
+        self.answer.set_cached(reused as u64);
+        self.send(vec![BackendEvent::Usage(self.answer.usage())])
+    }
+
     /// Reports how the job failed, if it did.
     fn report(self, outcome: Result<(), JobError>) {
         let error = match outcome {
@@ -133,6 +152,10 @@ struct Scheduler<'a, R> {
     next_pass: usize,
     /// The slot that is first in line for rows of a window.
     next_window: usize,
+    /// For each slot, how many jobs had been admitted when it last took one.
+    taken: Vec<u64>,
+    /// Jobs admitted so far.
+    admitted: u64,
     /// How long windows may still take before the next pass. A pass sets it to its own time.
     owed: Duration,
 }
@@ -147,8 +170,19 @@ impl<R: Runner> Scheduler<'_, R> {
             .collect()
     }
 
+    /// The free slot that reuses the most of a prompt. Of those that reuse the same, such as none, it is the one whose
+    /// last conversation is the oldest, and the first one while there are unused ones.
+    fn best_slot(&self, prompt: &[u32]) -> Option<usize> {
+        (0..self.jobs.len())
+            .filter(|slot| self.jobs[*slot].is_none())
+            .max_by_key(|slot| {
+                let reused = self.runner.reusable((*slot, prompt));
+                (reused, Reverse((self.taken[*slot], *slot)))
+            })
+    }
+
     /// Takes a job into a free slot, unless nobody waits for it any more.
-    fn admit(&mut self, job: Job) {
+    fn admit(&mut self, mut job: Job) {
         self.metrics
             .requests
             .queue
@@ -157,16 +191,21 @@ impl<R: Runner> Scheduler<'_, R> {
             return;
         }
 
-        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+        let Some(slot) = self.best_slot(&job.prompt) else {
             return;
         };
-        let begun = self.runner.begin((slot, &job.prompt, job.options.clone()));
+        self.admitted += 1;
+        self.taken[slot] = self.admitted;
+        let begun = self
+            .runner
+            .begin((slot, &job.prompt, job.options.clone()))
+            .map_err(JobError::from)
+            .and_then(|reused| job.note_reused((reused, self.metrics)));
         self.jobs[slot] = Some(job);
-        if let Err(error) = begun {
-            self.leave((slot, Err(error.into())));
-        }
-
         self.count_active();
+        if let Err(error) = begun {
+            self.leave((slot, Err(error)));
+        }
     }
 
     /// Ends a slot's job.
@@ -288,6 +327,8 @@ pub fn work(runner: &mut impl Runner, (queue, metrics): (&Receiver<Job>, &Arc<Re
         jobs: (0..slots).map(|_| None).collect(),
         next_pass: 0,
         next_window: 0,
+        taken: vec![0; slots],
+        admitted: 0,
         owed: Duration::ZERO,
     };
     let mut is_open = true;

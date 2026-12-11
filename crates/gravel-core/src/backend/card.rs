@@ -20,10 +20,27 @@ use crate::decode::{
 use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::NgramSnapshot;
 
-/// RAM to leave available.
-const KEEP_FREE: u64 = 1 << 30;
+/// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
+/// with 1 GiB here the development machine swapped. Not measured further.
+const KEEP_FREE: u64 = 2 << 30;
+/// Snapshots for prefix reuse, 64.5 MB each. One is where the last turn began, one where the turn before did, and
+/// two are spread over the rest, for a conversation that shares only its start. More would mostly save parts of
+/// long prompts that are rarely left in the middle. Reasoned, not measured.
+const SNAPSHOTS: usize = 4;
+/// Snapshots for each slot if there are several: where the last turn began, and one before it. Fewer, because they are
+/// pinned RAM for every slot, 129 MB each. Reasoned, not measured.
+const SNAPSHOTS_OF_MANY: usize = 2;
 /// Threads that read the pack.
 const READERS: usize = 6;
+
+/// Snapshots for each of some slots.
+const fn snapshots_of(slots: usize) -> usize {
+    if slots > 1 {
+        SNAPSHOTS_OF_MANY
+    } else {
+        SNAPSHOTS
+    }
+}
 
 /// How long prompts run. Measured on the 5070 with int8 weights (`docs/spec/prompt-path.md`).
 const PROMPT: PromptSize = PromptSize {
@@ -87,22 +104,31 @@ impl CardRunner {
             options.card,
             context.device().name()?
         );
+        let snapshots = snapshots_of(options.slots);
         let host = Arc::new(HostWeights::load(&HostRequest {
             pack,
             context: &context,
             keep_free: KEEP_FREE,
             threads: READERS,
             layers: LAYERS,
+            snapshots: snapshots * options.slots,
         })?);
         let config = EngineConfig {
             format: options.format,
             sequences: options.slots,
             // The prompt path runs in the first slot only, so several slots feed their prompts through windows.
             prompt: (options.slots == 1).then_some(PROMPT),
+            snapshots,
             ..EngineConfig::new(options.context)
         };
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
+        tracing::info!(
+            "{} B of RAM are pinned for the experts and the embedding, and {} B for {} snapshots of prefix reuse",
+            HostWeights::bytes(LAYERS),
+            options.slots * HostWeights::snapshot_bytes((snapshots, LAYERS)),
+            snapshots * options.slots
+        );
         Ok(Self {
             generations: (0..engine.slots()).map(|_| None).collect(),
             experts: engine.expert_counters(),
@@ -150,7 +176,9 @@ impl CardRunner {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
 
-        let pinned = HostWeights::bytes(LAYERS);
+        let slots = self.generations.len();
+        let snapshots = slots * HostWeights::snapshot_bytes((snapshots_of(slots), LAYERS));
+        let pinned = HostWeights::bytes(LAYERS) + snapshots;
         metrics.memory.pinned_ram.set(gauge(pinned));
         metrics
             .memory
@@ -190,15 +218,18 @@ impl Runner for CardRunner {
         self.generations.len()
     }
 
+    fn reusable(&self, start: (usize, &[u32])) -> usize {
+        self.engine.reusable(start)
+    }
+
     fn begin(
         &mut self,
         (slot, prompt, options): (usize, &[u32], GenerationOptions),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<usize, DecodeError> {
         self.generations[slot] = None;
         self.engine.select(slot)?;
         let generation = Generation::begin((&mut self.engine, prompt, options))?;
-        self.generations[slot] = Some(generation);
-        Ok(())
+        Ok(self.generations[slot].insert(generation).reused())
     }
 
     fn needs_pass(&self, slot: usize) -> bool {

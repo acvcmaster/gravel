@@ -261,7 +261,7 @@ impl Engine {
 
         queued?;
         for (segment, kept) in open.iter().zip(kept) {
-            self.sequences[segment.slot].advance(&segment.tokens[..*kept]);
+            self.advance((segment.slot, &segment.tokens[..*kept]));
         }
 
         Ok(())
@@ -396,6 +396,7 @@ mod tests {
             keep_free: 2 << 30,
             threads: 4,
             layers: LAYERS,
+            snapshots: 0,
         })
         .unwrap();
         let config = EngineConfig {

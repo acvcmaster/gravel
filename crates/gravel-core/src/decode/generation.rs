@@ -7,6 +7,7 @@ use gravel_kernels::head::Sampling;
 use super::WINDOW_ROWS;
 use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
+use super::prompt::PromptSize;
 pub use together::Step;
 
 /// How to generate.
@@ -51,7 +52,9 @@ pub struct Generation {
     sequence: u64,
     /// The prompt.
     prompt: Vec<u32>,
-    /// Prompt tokens that were run.
+    /// Prompt tokens that did not have to run.
+    reused: usize,
+    /// Prompt tokens that are committed, the reused ones included.
     fed: usize,
     /// The state of the random numbers.
     random: u64,
@@ -65,6 +68,36 @@ pub struct Generation {
     finish: Option<Finish>,
     /// Timing of the last window.
     timing: WindowTiming,
+}
+
+/// The next part of a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    /// Tokens for a pass of the prompt path.
+    Pass(usize),
+    /// Tokens for a decode window.
+    Window(usize),
+}
+
+/// Cuts the next part off the `left` tokens of a prompt.
+///
+/// With prefix reuse, a pass never ends the prompt: a window of up to 8 tokens does. The snapshot before that
+/// window serves both a prompt that continues this one and the same prompt again, which needs a token to run.
+/// And every prompt is cut after each whole pass, if any tokens follow, so that those snapshots are what a cold run
+/// of another prompt would have made.
+fn cut((left, size, reuses): (usize, Option<PromptSize>, bool)) -> Piece {
+    let window = Piece::Window(left.min(WINDOW_ROWS));
+    let Some(size) = size.filter(|size| left >= size.shortest) else {
+        return window;
+    };
+    if left > size.pass {
+        return Piece::Pass(size.pass);
+    }
+
+    match left.checked_sub(if reuses { WINDOW_ROWS } else { 0 }) {
+        None | Some(0) => window,
+        Some(rows) => Piece::Pass(rows),
+    }
 }
 
 /// One `SplitMix64` step.
@@ -100,7 +133,8 @@ impl Generation {
         Ok(generation)
     }
 
-    /// Starts a sequence without running anything. [`Self::feed`] then has to run the prompt.
+    /// Starts a sequence without running anything. [`Self::feed`] then has to run the prompt, or what is left of it
+    /// after [`Self::reused`].
     ///
     /// # Errors
     ///
@@ -124,12 +158,14 @@ impl Generation {
             });
         }
 
+        let reused = engine.resume(prompt)?;
         Ok(Self {
             random: options.seed,
             options,
-            sequence: engine.begin_sequence()?,
+            sequence: engine.sequence(),
             prompt: prompt.to_vec(),
-            fed: 0,
+            reused,
+            fed: reused,
             last: None,
             forced: None,
             generated: 0,
@@ -143,6 +179,8 @@ impl Generation {
     /// window of up to 8. The last part also chooses the first token, which comes out of the
     /// first [`Self::next_token`].
     ///
+    /// With prefix reuse, the engine keeps a snapshot between passes and before the last part.
+    ///
     /// # Errors
     ///
     /// Reports any failure of a window, and then the generation is over. Fails if the engine has started
@@ -154,16 +192,24 @@ impl Generation {
         }
 
         self.check_sequence(engine)?;
-        let pass = engine
-            .prompt_size()
-            .filter(|size| left >= size.shortest)
-            .map(|size| size.pass.min(left));
-        if let Some(rows) = pass {
-            self.feed_pass((engine, rows))?;
-            return Ok(Some(rows));
+        let piece = cut((left, engine.prompt_size(), engine.reuses_prefixes()));
+        let rows = match piece {
+            // What was reused is covered by a snapshot or by the end of the last answer.
+            Piece::Pass(rows) => {
+                if self.fed > self.reused {
+                    engine.take_snapshot()?;
+                }
+
+                self.feed_pass((engine, rows))?;
+                return Ok(Some(rows));
+            }
+            Piece::Window(rows) => rows,
+        };
+        if rows == left {
+            engine.take_snapshot()?;
         }
 
-        let end = self.fed + left.min(WINDOW_ROWS);
+        let end = self.fed + rows;
         let choose = if end == self.prompt.len() {
             Choose::Last
         } else {
@@ -186,6 +232,12 @@ impl Generation {
         })?;
         self.fed = end;
         Ok(())
+    }
+
+    /// Prompt tokens that were reused from the last sequence and did not have to run.
+    #[must_use]
+    pub fn reused(&self) -> usize {
+        self.reused
     }
 
     /// Makes the next token this one, whatever the model chooses. The model still runs as usual.
@@ -284,6 +336,60 @@ impl Generation {
 
 #[cfg(test)]
 mod tests {
+    mod cut {
+        use super::super::{Piece, PromptSize, cut};
+
+        const SIZE: PromptSize = PromptSize {
+            chunk: 512,
+            pass: 4096,
+            ring: 288,
+            shortest: 320,
+        };
+
+        /// Where a prompt is cut from a position on, with prefix reuse.
+        fn cuts((mut at, length): (usize, usize)) -> Vec<usize> {
+            let mut cuts = Vec::new();
+            while at < length {
+                at += match cut((length - at, Some(SIZE), true)) {
+                    Piece::Pass(rows) | Piece::Window(rows) => rows,
+                };
+                cuts.push(at);
+            }
+
+            assert_eq!(at, length);
+            cuts
+        }
+
+        #[test]
+        fn ends_a_prompt_with_a_window_only_if_it_may_be_reused() {
+            assert_eq!(cut((4096, Some(SIZE), false)), Piece::Pass(4096));
+            assert_eq!(cut((4096, Some(SIZE), true)), Piece::Pass(4088));
+            assert_eq!(cut((4097, Some(SIZE), true)), Piece::Pass(4096));
+            assert_eq!(cut((320, Some(SIZE), true)), Piece::Pass(312));
+            assert_eq!(cut((319, Some(SIZE), true)), Piece::Window(8));
+            assert_eq!(cut((3, None, true)), Piece::Window(3));
+            let any = PromptSize {
+                shortest: 1,
+                ..SIZE
+            };
+            assert_eq!(cut((8, Some(any), true)), Piece::Window(8));
+            assert_eq!(cut((9, Some(any), true)), Piece::Pass(1));
+            assert_eq!(cut((8, Some(any), false)), Piece::Pass(8));
+        }
+
+        #[test]
+        fn goes_on_from_any_cut_as_a_cold_run_does() {
+            for length in [100, 320, 4096, 4097, 4104, 4105, 8200, 12_000, 12_289] {
+                let cold = cuts((0, length));
+                let whole = (1..).map(|pass| pass * 4096).take_while(|at| *at < length);
+                assert!(whole.into_iter().all(|at| cold.contains(&at)), "{length}");
+                for (index, at) in cold.iter().enumerate() {
+                    assert_eq!(cuts((*at, length)), cold[index + 1..], "{length} from {at}");
+                }
+            }
+        }
+    }
+
     mod uniform {
         use super::super::uniform;
 

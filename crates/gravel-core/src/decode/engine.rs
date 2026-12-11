@@ -19,8 +19,10 @@ use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
 use super::mixed::MixedWords;
 use super::plan::{MemoryPlan, PlanRequest, window_rows};
+use super::prefix::{History, Start};
 use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::sequence::Sequence;
+use super::snapshots::{Snapshots, read_state};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
 use crate::experts::ExpertId;
@@ -28,10 +30,10 @@ use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
-use crate::experts::store::{HostStore, LoadRequest};
+use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
 pub use batch::{BatchOutput, Segment};
 
-use crate::ngram::{NgramConfig, NgramCounters, NgramStore, NgramWindow};
+use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
 
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
@@ -47,6 +49,8 @@ pub struct HostWeights {
     store: Arc<HostStore>,
     /// The embedding, BF16 `[248320, 2048]`, mapped for every card.
     embedding: PinnedRegion,
+    /// What may be pinned: the two above, and the snapshots of the engines.
+    pool: PinPool,
 }
 
 /// How to fill [`HostWeights`].
@@ -62,6 +66,25 @@ pub struct HostRequest<'a> {
     pub threads: usize,
     /// Layers whose experts to load, from the first. All 40, except in tests.
     pub layers: usize,
+    /// Snapshots to leave room for, of every sequence of all engines together. See [`EngineConfig::snapshots`].
+    pub snapshots: usize,
+}
+
+/// Refuses weights and snapshots that would leave too little RAM.
+fn check_ram((weights, snapshots, keep_free, available): (usize, usize, u64, u64)) -> Result<()> {
+    let needed = (weights as u64)
+        .saturating_add(snapshots as u64)
+        .saturating_add(keep_free);
+    if needed > available {
+        return Err(DecodeError::NotEnoughRam {
+            weights,
+            snapshots,
+            keep_free,
+            available,
+        });
+    }
+
+    Ok(())
 }
 
 impl HostWeights {
@@ -72,13 +95,25 @@ impl HostWeights {
             + EMBEDDING_BYTES.next_multiple_of(PIN_STEP)
     }
 
+    /// Bytes that `snapshots` snapshots of a number of layers pin, beside [`Self::bytes`].
+    #[must_use]
+    pub fn snapshot_bytes((snapshots, layers): (usize, usize)) -> usize {
+        Snapshots::bytes((snapshots, layers))
+    }
+
     /// Pins and fills the memory: 18.1 GB for the whole model.
     ///
     /// # Errors
     ///
-    /// Fails if the RAM does not suffice, with the numbers, or the pack cannot be read.
+    /// Fails if the RAM does not suffice, with the numbers and before anything is pinned, or the pack cannot be
+    /// read.
     pub fn load(request: &HostRequest<'_>) -> Result<Self> {
-        let pool = PinPool::new(Self::bytes(request.layers));
+        let weights = Self::bytes(request.layers);
+        // Each is rounded up by itself, so that the sequences and engines can share them out in any way.
+        let snapshots = request.snapshots * Self::snapshot_bytes((1, request.layers));
+        let available = available_bytes().ok_or(StoreError::UnknownRam)?;
+        check_ram((weights, snapshots, request.keep_free, available))?;
+        let pool = PinPool::new(weights + snapshots);
         let embedding = pool.pin((request.context, EMBEDDING_BYTES))?;
         load_embedding((request.pack, embedding.view()))?;
         let store = HostStore::load(&LoadRequest {
@@ -86,12 +121,13 @@ impl HostWeights {
             context: request.context,
             pool: &pool,
             layers: request.layers,
-            keep_free: request.keep_free,
+            keep_free: request.keep_free + snapshots as u64,
             threads: request.threads,
         })?;
         Ok(Self {
             store: Arc::new(store),
             embedding,
+            pool,
         })
     }
 
@@ -127,6 +163,10 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// Snapshots of each sequence's state to keep in RAM, so that a [`super::Generation`] can start from the tokens it has in
+    /// common with the last one. They are pinned when the engine loads, out of [`HostRequest::snapshots`]. 0 turns
+    /// prefix reuse off, and every generation starts cold.
+    pub snapshots: usize,
 }
 
 impl EngineConfig {
@@ -146,8 +186,17 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            snapshots: 0,
         }
     }
+}
+
+/// What can be reused of a sequence.
+struct Prefix {
+    /// The committed tokens, and where snapshots of them are.
+    history: History,
+    /// The snapshots.
+    snapshots: Snapshots,
 }
 
 /// Which rows of a window get a token.
@@ -341,6 +390,8 @@ pub struct Engine {
     window: u32,
     /// A window that is not committed yet.
     open: Option<Vec<OpenSegment>>,
+    /// What can be reused in each slot, or nothing if prefix reuse is not configured.
+    prefixes: Vec<Prefix>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
     host: Arc<HostWeights>,
 }
@@ -443,6 +494,20 @@ impl Engine {
             .map(|size| PromptPath::new((context, &card, size, plan.slots)))
             .transpose()?;
 
+        let slots = if config.snapshots > 0 {
+            config.sequences
+        } else {
+            0
+        };
+        let prefixes = (0..slots)
+            .map(|_| {
+                let size = (config.snapshots, config.layers);
+                Ok(Prefix {
+                    history: History::new((config.snapshots, config.context)),
+                    snapshots: Snapshots::new((&host.pool, context, size))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             plan,
             card,
@@ -458,6 +523,7 @@ impl Engine {
             begun: 0,
             window: 0,
             open: None,
+            prefixes,
             host: Arc::clone(host),
         })
     }
@@ -529,7 +595,117 @@ impl Engine {
         self.begun += 1;
         self.sequences[self.slot] = Sequence::start(self.begun);
         self.open = None;
+        if let Some(prefix) = self.prefixes.get_mut(self.slot) {
+            prefix.history.clear();
+        }
+
         Ok(self.begun)
+    }
+
+    /// Starts a sequence with as many tokens of a prompt as can be reused from the last one, and returns how many
+    /// that is. At least one is always left to run. Without prefix reuse, after a lost sequence, and if nothing
+    /// fits, it is [`Self::begin_sequence`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the engine is broken or the driver refuses.
+    pub fn resume(&mut self, prompt: &[u32]) -> Result<usize> {
+        let slot = self.slot;
+        let position = match (self.start((slot, prompt)), self.prefixes.get_mut(slot)) {
+            (Start::Live, Some(_)) => self.sequences[slot].position,
+            (Start::Point(point), Some(prefix)) => {
+                // Until everything is back in place, the state belongs to no sequence.
+                self.health = Health::Broken;
+                self.card.stream.sync()?;
+                prefix.snapshots.restore((&self.card, point))?;
+                prefix.history.rewind(point);
+                self.health = Health::Ready;
+                point.position
+            }
+            _ => {
+                self.begin_sequence()?;
+                return Ok(0);
+            }
+        };
+        // A window that was never committed changed nothing.
+        self.open = None;
+        self.begun += 1;
+        self.sequences[slot] = Sequence {
+            number: self.begun,
+            position,
+            context: NgramContext::after(&prompt[..position]),
+            is_lost: false,
+        };
+        Ok(position)
+    }
+
+    /// Where a prompt would start in a slot.
+    fn start(&self, (slot, prompt): (usize, &[u32])) -> Start {
+        if self.check_health(slot).is_err() {
+            return Start::Cold;
+        }
+
+        self.prefixes
+            .get(slot)
+            .map_or(Start::Cold, |prefix| prefix.history.start(prompt))
+    }
+
+    /// How many tokens of a prompt [`Self::resume`] would reuse if this were the current slot.
+    #[must_use]
+    pub fn reusable(&self, (slot, prompt): (usize, &[u32])) -> usize {
+        match self.start((slot, prompt)) {
+            Start::Cold => 0,
+            Start::Live => self.sequences[slot].position,
+            Start::Point(point) => point.position,
+        }
+    }
+
+    /// Whether prefix reuse is configured.
+    #[must_use]
+    pub fn reuses_prefixes(&self) -> bool {
+        !self.prefixes.is_empty()
+    }
+
+    /// Keeps a snapshot of the committed tokens, unless there is one or prefix reuse is off. If no slot is free, the
+    /// least useful snapshot makes room for it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the sequence is lost, and if the driver refuses, which breaks the engine.
+    pub fn take_snapshot(&mut self) -> Result<()> {
+        self.check_health(self.slot)?;
+        let Some(prefix) = self.prefixes.get_mut(self.slot) else {
+            return Ok(());
+        };
+        if !prefix.history.is_new_point() {
+            return Ok(());
+        }
+
+        self.health = Health::Broken;
+        self.card.stream.sync()?;
+        let point = prefix.history.add_point();
+        prefix.snapshots.save((&self.card, point))?;
+        self.health = Health::Ready;
+        Ok(())
+    }
+
+    /// The bytes of the committed state, apart from a few cells of incomplete groups. For comparing two ways to the
+    /// same position.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a copy does.
+    pub fn committed_state(&self) -> Result<Vec<u8>> {
+        self.card.stream.sync()?;
+        read_state((&self.card, self.position()))
+    }
+
+    /// Takes over tokens that were committed to a slot's sequence.
+    fn advance(&mut self, (slot, tokens): (usize, &[u32])) {
+        self.sequences[slot].advance(tokens);
+        if let Some(prefix) = self.prefixes.get_mut(slot) {
+            prefix.history.commit(tokens);
+        }
     }
 
     /// The number of the current sequence.
@@ -555,19 +731,24 @@ impl Engine {
         self.check_tokens((self.slot, tokens, WINDOW_ROWS))
     }
 
-    /// Checks that at most `limit` tokens of a slot's sequence may run now.
-    fn check_tokens(&self, (slot, tokens, limit): (usize, &[u32], usize)) -> Result<()> {
-        let sequence = &self.sequences[slot];
+    /// Checks that a slot's sequence is intact.
+    fn check_health(&self, slot: usize) -> Result<()> {
         if self.health == Health::Broken {
             return Err(DecodeError::Broken);
         }
 
-        if sequence.is_lost {
+        if self.sequences[slot].is_lost {
             return Err(DecodeError::Misuse(
                 "the sequence was lost to a failure: begin a new one",
             ));
         }
 
+        Ok(())
+    }
+
+    /// Checks that at most `limit` tokens of a slot's sequence may run now.
+    fn check_tokens(&self, (slot, tokens, limit): (usize, &[u32], usize)) -> Result<()> {
+        self.check_health(slot)?;
         if self.open.is_some() {
             return Err(DecodeError::Misuse("the last window is not committed"));
         }
@@ -583,7 +764,7 @@ impl Engine {
 
         // The kernels do not check this, and would write cells out of bounds. It counts every row, drafts
         // included, because they write cells before they are accepted or not.
-        let needed = sequence.position + rows;
+        let needed = self.sequences[slot].position + rows;
         if needed > self.plan.context {
             return Err(DecodeError::ContextFull {
                 needed,
@@ -777,7 +958,7 @@ impl Engine {
         }
 
         let token = result?;
-        self.sequences[self.slot].advance(request.tokens);
+        self.advance((self.slot, request.tokens));
         Ok(token)
     }
 
@@ -942,7 +1123,7 @@ impl Engine {
         self.note_failure(committed.as_ref().err());
         committed?;
         for open in self.open.take().unwrap_or_default() {
-            self.sequences[open.slot].advance(&open.tokens[..rows]);
+            self.advance((open.slot, &open.tokens[..rows]));
         }
 
         Ok(())
@@ -1071,5 +1252,43 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Kernels may still be reading memory that the fields free. Their waits are bounded.
         let _ = self.card.stream.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod snapshot_bytes {
+        use super::super::HostWeights;
+
+        #[test]
+        fn leave_room_for_any_split_between_sequences() {
+            for layers in [4, 5, 40] {
+                let one = HostWeights::snapshot_bytes((1, layers));
+                for (sequences, each) in [(1, 4), (2, 2), (4, 2), (8, 2), (3, 5)] {
+                    let pinned = sequences * HostWeights::snapshot_bytes((each, layers));
+                    assert!(pinned <= sequences * each * one, "{sequences} x {each}");
+                }
+            }
+
+            // What one slot with 4 snapshots pins is what it was.
+            let four = HostWeights::snapshot_bytes((4, 40));
+            assert_eq!(4 * HostWeights::snapshot_bytes((1, 40)), four);
+        }
+    }
+
+    mod check_ram {
+        use super::super::{DecodeError, check_ram};
+
+        #[test]
+        fn counts_the_weights_the_snapshots_and_what_stays_free() {
+            assert!(check_ram((100, 20, 5, 125)).is_ok());
+            let error = check_ram((100, 20, 5, 124)).unwrap_err();
+            for number in ["100 B", "20 B", "5 B", "124 B"] {
+                assert!(error.to_string().contains(number), "{error}");
+            }
+
+            assert!(matches!(error, DecodeError::NotEnoughRam { .. }));
+            assert!(check_ram((100, 20, u64::MAX, 125)).is_err());
+        }
     }
 }

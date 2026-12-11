@@ -100,8 +100,9 @@ pub enum Command {
 
     /// Build a .gravel pack from the two checkpoints, or check them.
     ///
-    /// Without --check this writes the pack, with progress on stderr. An interrupted conversion
-    /// leaves OUTPUT.partial behind, which the next one overwrites.
+    /// Without --check this writes the pack, about 47.7 GB, with progress on stderr. It refuses to start
+    /// if the disk has no room for the whole pack, or if another conversion to the same output is
+    /// running. An interrupted conversion leaves OUTPUT.partial behind, which the next one overwrites.
     Convert(ConvertArgs),
 }
 

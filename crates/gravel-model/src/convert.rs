@@ -12,6 +12,7 @@
 //! renamed only on success. [`scan_checkpoint`] runs the same scan without writing, and
 //! [`Pack::scan_values`](crate::pack::Pack::scan_values) runs it on an existing pack.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,13 +27,16 @@ use crate::geometry::{
 };
 use crate::pack::{
     EXPERT_STRIDE, EXPERT_VALUES_BYTES, EXPERT_VALUES_OFFSET, FinishedPack, MAX_REPORTED_PROBLEMS,
-    NGRAM_ROW_BYTES, PackWriter, Projection, STREAM_BYTES, Section, SectionKind, TensorSpec,
-    ValidationRecord, ValueScan, ValueScanner, Xxh64,
+    NGRAM_ROW_BYTES, PackSizer, PackWriter, Projection, STREAM_BYTES, Section, SectionKind,
+    TensorSpec, ValidationRecord, ValueScan, ValueScanner, Xxh64,
 };
+use crate::partial::{PartialFile, free_bytes};
 use crate::safetensors::{Dtype, Error, SafetensorsIndex, io_error};
 
 /// The largest opaque file accepted. The largest real one is about 13 MiB.
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+/// The size of the n-gram scale, an F32.
+const NGRAM_SCALE_BYTES: usize = 4;
 /// The prefix of the n-gram tensors.
 const NGRAM_PREFIX: &str = "ple.ple_embedding";
 /// The pack-name prefix of opaque files from the `DFlash` 2 checkpoint.
@@ -269,6 +273,15 @@ impl Expected {
         self.shape
             .iter()
             .fold(self.dtype.size() as u64, |size, &dim| size * dim as u64)
+    }
+
+    /// How a pack describes it.
+    fn spec(&self) -> TensorSpec<'_> {
+        TensorSpec {
+            name: &self.name,
+            dtype: self.dtype,
+            shape: &self.shape,
+        }
     }
 }
 
@@ -723,6 +736,40 @@ impl<'a> Sources<'a> {
             .sum();
         tensors + blobs
     }
+
+    /// The exact size of the pack a plan makes, given files that passed validation. It adds the
+    /// sections in the order [`Copier::copy_all`] writes them.
+    fn pack_bytes(&self, plan: &Plan) -> Result<u64, Error> {
+        let mut sizer = PackSizer::new();
+        let experts = plan.layers * plan.experts_per_layer;
+        sizer.add_aligned((experts * EXPERT_STRIDE) as u64);
+        let rows = plan.ngram_shards * plan.ngram_shard_rows;
+        sizer.add_aligned((rows * NGRAM_ROW_BYTES) as u64);
+        sizer.add_aligned(NGRAM_SCALE_BYTES as u64);
+        for (kind, tensors) in [
+            (SectionKind::Dense, &plan.dense),
+            (SectionKind::Mtp, &plan.mtp),
+            (SectionKind::Vision, &plan.vision),
+            (SectionKind::Dflash, &plan.dflash),
+        ] {
+            for tensor in tensors {
+                sizer.add_tensor((kind, tensor.spec()));
+            }
+        }
+
+        for blob in &plan.blobs {
+            let path = self.blob_path(blob);
+            let bytes = std::fs::metadata(&path).map_err(io_error(&path))?.len();
+            let spec = TensorSpec {
+                name: &blob.name,
+                dtype: Dtype::U8,
+                shape: &[usize::try_from(bytes).unwrap_or(usize::MAX)],
+            };
+            sizer.add_tensor((SectionKind::Blobs, spec));
+        }
+
+        Ok(sizer.finish())
+    }
 }
 
 /// Compares a checkpoint's tensors to the expected ones, in both directions.
@@ -1033,29 +1080,48 @@ fn read_expert_values(
 /// Converts the checkpoints into a pack.
 ///
 /// Nothing is created until validation passes. Every expert scale and n-gram value is scanned while
-/// copying, and any bad one refuses the conversion once those sections are done. The pack is written to `<output>.partial`, flushed,
-/// and renamed to `output` only on success; on failure the partial file is removed.
+/// copying, and any bad one refuses the conversion once those sections are done. The pack is written
+/// to `<output>.partial`, flushed, and renamed to `output` only on success; on failure the partial file
+/// is removed. One left by an interrupted conversion is overwritten.
 ///
 /// # Errors
 ///
-/// Fails if `output` exists, on anything [`validate`] refuses, on a bad expert scale or n-gram value,
-/// or on an I/O error.
+/// Fails if `output` exists at the start or at the end, on anything [`validate`] refuses, if another
+/// conversion to `output` is running, if the disk has no room for the whole pack, on a bad expert scale
+/// or n-gram value, or on an I/O error.
 pub fn convert(params: ConvertParams<'_>) -> Result<ConvertReport, Error> {
     run(params, &Plan::qwen4())
 }
 
+/// Refuses an output path that is taken, even by a dangling symbolic link.
+fn ensure_absent(output: &Path) -> Result<(), Error> {
+    match output.symlink_metadata() {
+        Ok(_) => Err(Error::OutputExists(output.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(output)(error)),
+    }
+}
+
+/// Finds the free bytes of the filesystem that holds a file. Tests replace [`free_bytes`].
+type FreeBytes<'a> = &'a dyn Fn(&File) -> std::io::Result<u64>;
+
 /// Converts with a given plan.
 fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
+    run_with(params, (plan, &free_bytes))
+}
+
+/// Converts with a given plan and way to find the free space.
+fn run_with(
+    params: ConvertParams<'_>,
+    (plan, free_bytes): (&Plan, FreeBytes<'_>),
+) -> Result<ConvertReport, Error> {
     let started = Instant::now();
     let ConvertParams {
         dirs,
         output,
         progress,
     } = params;
-    if output.exists() {
-        return Err(Error::OutputExists(output.to_path_buf()));
-    }
-
+    ensure_absent(output)?;
     progress(&Progress {
         stage: Stage::Validating,
         bytes_done: 0,
@@ -1063,25 +1129,40 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
     });
     let sources = Sources::open(dirs)?;
     let validated = validate_sources(&sources, plan)?;
-    let mut partial = output.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
+    let needed = sources.pack_bytes(plan)?;
+    // From here on, every return removes the partial file by dropping it, and only then unlocks it.
+    let partial = PartialFile::claim(output)?;
+    // Another conversion may have finished between the check above and the lock.
+    ensure_absent(output)?;
+    let reclaimable = partial.reclaimable_bytes()?;
+    let free = free_bytes(partial.file()).map_err(io_error(partial.path()))?;
+    if free.saturating_add(reclaimable) < needed {
+        return Err(Error::NoSpace {
+            path: output.to_path_buf(),
+            needed,
+            free,
+            reclaimable,
+        });
+    }
+
+    // The clone shares the lock, which lasts until both are closed.
+    let file = partial
+        .file()
+        .try_clone()
+        .map_err(io_error(partial.path()))?;
     let bytes_total = sources.source_bytes(plan);
     let copier = Copier {
         sources: &sources,
-        writer: PackWriter::create(&partial)?,
+        writer: PackWriter::new(partial.path(), file)?,
         buffer: vec![0; STREAM_BYTES],
         scanner: ValueScanner::new(),
         progress,
         bytes_done: 0,
         bytes_total,
     };
-    let result = copier.copy_all((plan, validated)).and_then(|finished| {
-        std::fs::rename(&partial, output).map_err(io_error(output))?;
-        sync_parent(output)?;
-        Ok(finished)
-    });
-    let (finished, scan) = result.inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
+    let (finished, scan) = copier.copy_all((plan, validated))?;
+    partial.publish(output)?;
+    sync_parent(output)?;
     Ok(ConvertReport {
         scan,
         file_bytes: finished.file_bytes,
@@ -1098,7 +1179,7 @@ fn sync_parent(path: &Path) -> Result<(), Error> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let parent = parent.unwrap_or_else(|| Path::new("."));
-    let directory = std::fs::File::open(parent).map_err(io_error(parent))?;
+    let directory = File::open(parent).map_err(io_error(parent))?;
     directory.sync_all().map_err(io_error(parent))
 }
 
@@ -1200,7 +1281,7 @@ impl Copier<'_, '_> {
         self.writer.end_section()?;
         let kind = SectionKind::NgramScale;
         self.writer.begin_section(kind)?;
-        self.stream((qwen, kind, &ngram_scale_name(), 4))?;
+        self.stream((qwen, kind, &ngram_scale_name(), NGRAM_SCALE_BYTES))?;
         self.writer.end_section()
     }
 
@@ -1211,11 +1292,7 @@ impl Copier<'_, '_> {
     ) -> Result<(), Error> {
         self.writer.begin_section(kind)?;
         for tensor in tensors {
-            self.writer.begin_tensor(TensorSpec {
-                name: &tensor.name,
-                dtype: tensor.dtype,
-                shape: &tensor.shape,
-            })?;
+            self.writer.begin_tensor(tensor.spec())?;
             let bytes = usize::try_from(tensor.byte_len()).unwrap_or(usize::MAX);
             self.stream((source, kind, &tensor.name, bytes))?;
         }
@@ -1477,9 +1554,38 @@ mod tests {
             std::fs::write(dflash.join("config.json"), config.to_string()).unwrap();
         }
 
+        /// The temporary file's path.
+        fn partial(&self) -> PathBuf {
+            self.dir.0.join("out.gravel.partial")
+        }
+
+        /// The predicted size of the pack, from checkpoints already written.
+        fn pack_bytes(&self) -> u64 {
+            let (qwen, dflash) = (self.qwen_dir(), self.dflash_dir());
+            let sources = Sources::open(CheckpointDirs {
+                checkpoint: &qwen,
+                dflash: &dflash,
+            });
+            sources.unwrap().pack_bytes(&self.plan).unwrap()
+        }
+
+        /// Asserts that the output is a pack with correct checksums.
+        fn assert_valid_output(&self) {
+            let pack = Pack::open_shaped((&self.output(), self.plan.pack_shape())).unwrap();
+            pack.verify(&mut |_| {}).unwrap();
+        }
+
         /// Writes the checkpoints and converts them.
         fn convert(&self) -> Result<ConvertReport, Error> {
             self.write();
+            self.convert_with((&free_bytes, &mut |_| {}))
+        }
+
+        /// Converts checkpoints already written, with a given free space and progress callback.
+        fn convert_with(
+            &self,
+            (free_bytes, progress): (FreeBytes<'_>, &mut dyn FnMut(&Progress)),
+        ) -> Result<ConvertReport, Error> {
             let (qwen, dflash, output) = (self.qwen_dir(), self.dflash_dir(), self.output());
             let params = ConvertParams {
                 dirs: CheckpointDirs {
@@ -1487,9 +1593,9 @@ mod tests {
                     dflash: &dflash,
                 },
                 output: &output,
-                progress: &mut |_| {},
+                progress,
             };
-            run(params, &self.plan)
+            run_with(params, (&self.plan, free_bytes))
         }
 
         /// Asserts that a conversion was refused, left nothing behind, and said `needle`.
@@ -1502,7 +1608,7 @@ mod tests {
         /// Asserts that neither the pack nor its temporary file exists.
         fn assert_no_output(&self) {
             assert!(!self.output().exists());
-            assert!(!self.dir.0.join("out.gravel.partial").exists());
+            assert!(!self.partial().exists());
         }
     }
 
@@ -1672,6 +1778,173 @@ mod tests {
             assert!(error.contains("tiktoken.model"), "{error}");
             assert!(partial_seen);
             fixture.assert_no_output();
+        }
+    }
+
+    mod space {
+        use super::*;
+
+        #[test]
+        fn predicts_the_exact_size_of_the_pack() {
+            let fixture = Fixture::new("space-exact");
+            let report = fixture.convert().unwrap();
+            assert_eq!(fixture.pack_bytes(), report.file_bytes);
+        }
+
+        #[test]
+        fn predicts_the_exact_size_when_the_directory_spans_pages() {
+            let mut fixture = Fixture::new("space-directory");
+            for index in 0..150 {
+                let name = format!("model.visual.extra.{index}.weight");
+                fixture.plan.vision.push(bf16(&name, &[index + 1, 3]));
+            }
+
+            fixture.tensors = raw(&fixture.plan.checkpoint_tensors());
+            let report = fixture.convert().unwrap();
+            let directory = report.sections.last().unwrap();
+            assert!(directory.length > crate::pack::PAGE_BYTES);
+            assert_eq!(fixture.pack_bytes(), report.file_bytes);
+        }
+
+        #[test]
+        fn refuses_one_byte_too_few_with_the_numbers_and_leaves_nothing() {
+            let fixture = Fixture::new("space-short");
+            fixture.write();
+            let needed = fixture.pack_bytes();
+            let free = needed - 1;
+            let result = fixture.convert_with((&|_| Ok(free), &mut |progress| {
+                assert_eq!(progress.stage, Stage::Validating, "nothing is copied");
+            }));
+            let error = result.unwrap_err().to_string();
+            for part in [
+                format!("needs {needed} bytes"),
+                format!("has {free} available"),
+                fixture.output().display().to_string(),
+            ] {
+                assert!(error.contains(&part), "wanted {part} in: {error}");
+            }
+
+            fixture.assert_no_output();
+        }
+
+        #[test]
+        fn accepts_exactly_enough() {
+            let fixture = Fixture::new("space-enough");
+            fixture.write();
+            let needed = fixture.pack_bytes();
+            let report = fixture.convert_with((&|_| Ok(needed), &mut |_| {}));
+            assert_eq!(report.unwrap().file_bytes, needed);
+        }
+
+        #[test]
+        fn counts_a_stale_partial_file_as_available_and_overwrites_it() {
+            let fixture = Fixture::new("space-stale");
+            fixture.write();
+            let needed = fixture.pack_bytes();
+            let stale = vec![0xaa; usize::try_from(needed).unwrap() + 12_345];
+            std::fs::write(fixture.partial(), &stale).unwrap();
+            let free = |file: &File| {
+                assert_eq!(file.metadata()?.len(), stale.len() as u64, "still intact");
+                Ok(0)
+            };
+            let report = fixture.convert_with((&free, &mut |_| {})).unwrap();
+            assert_eq!(report.file_bytes, needed);
+            fixture.assert_valid_output();
+            assert!(!fixture.partial().exists());
+        }
+
+        #[test]
+        fn counts_only_the_blocks_a_stale_partial_file_has() {
+            let fixture = Fixture::new("space-sparse");
+            fixture.write();
+            let sparse = File::create(fixture.partial()).unwrap();
+            sparse.set_len(fixture.pack_bytes() * 2).unwrap();
+            let error = fixture.convert_with((&|_| Ok(0), &mut |_| {})).unwrap_err();
+            assert!(matches!(error, Error::NoSpace { .. }), "{error}");
+            fixture.assert_no_output();
+        }
+    }
+
+    mod concurrent {
+        use super::*;
+
+        /// Plenty of free space.
+        const PLENTY: FreeBytes<'static> = &|_| Ok(u64::MAX);
+
+        #[test]
+        fn refuses_a_second_conversion_while_the_first_one_finishes() {
+            let fixture = Fixture::new("concurrent-second");
+            fixture.write();
+            let mut refused = 0;
+            let report = fixture.convert_with((PLENTY, &mut |progress| {
+                let due = matches!(
+                    progress.stage,
+                    Stage::Copying(SectionKind::Mtp) | Stage::Finishing
+                );
+                if !due {
+                    return;
+                }
+
+                let before = std::fs::metadata(fixture.partial()).unwrap().len();
+                let error = fixture.convert_with((PLENTY, &mut |_| {})).unwrap_err();
+                assert!(matches!(error, Error::ConversionRunning(_)), "{error}");
+                let after = std::fs::metadata(fixture.partial()).unwrap().len();
+                assert_eq!(before, after);
+                refused += 1;
+            }));
+            assert_eq!(report.unwrap().file_bytes, fixture.pack_bytes());
+            assert_eq!(refused, 2);
+            fixture.assert_valid_output();
+        }
+
+        #[test]
+        fn refuses_when_the_other_conversion_finished_during_validation() {
+            let fixture = Fixture::new("concurrent-finished");
+            fixture.write();
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                assert_eq!(progress.stage, Stage::Validating, "nothing is copied");
+                fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+            }));
+            assert!(matches!(result, Err(Error::OutputExists(_))));
+            assert!(!fixture.partial().exists());
+            fixture.assert_valid_output();
+        }
+
+        #[test]
+        fn releases_the_lock_after_success_and_after_failure() {
+            let fixture = Fixture::new("concurrent-release");
+            fixture.write();
+            fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+            File::open(fixture.output()).unwrap().try_lock().unwrap();
+            std::fs::remove_file(fixture.output()).unwrap();
+
+            let mut held = None;
+            let doomed = fixture.qwen_dir().join("tiktoken.model");
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                if progress.stage == Stage::Copying(SectionKind::Mtp) {
+                    held = Some(File::open(fixture.partial()).unwrap());
+                    std::fs::remove_file(&doomed).unwrap();
+                }
+            }));
+            assert!(result.is_err());
+            held.unwrap().try_lock().unwrap();
+            fixture.assert_no_output();
+            std::fs::write(&doomed, b"back").unwrap();
+            fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+        }
+
+        #[test]
+        fn keeps_an_output_that_appears_during_the_conversion() {
+            let fixture = Fixture::new("concurrent-output");
+            fixture.write();
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                if progress.stage == Stage::Finishing {
+                    std::fs::write(fixture.output(), b"precious").unwrap();
+                }
+            }));
+            assert!(matches!(result, Err(Error::OutputExists(_))));
+            assert_eq!(std::fs::read(fixture.output()).unwrap(), b"precious");
+            assert!(!fixture.partial().exists());
         }
     }
 

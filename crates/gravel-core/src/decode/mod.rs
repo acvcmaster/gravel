@@ -6,6 +6,8 @@
 //!   [`Engine::window_batch`] runs a [`Segment`] of each of several sequences at once.
 //! - [`PromptSize`]: the sizes of the prompt path, which [`Engine::prompt`] runs long prompts through.
 //! - [`Generation`]: a prompt and the tokens after it, one at a time.
+//! - [`EngineConfig::snapshots`]: turns on prefix reuse, so that a [`Generation`] runs only the tokens that differ from
+//!   the sequence before it. See `docs/spec/prefix-reuse.md`.
 //! - [`MemoryPlan`]: what goes where in the card's memory.
 //!
 //! # Threads
@@ -24,8 +26,10 @@ mod error;
 mod generation;
 mod mixed;
 mod plan;
+mod prefix;
 mod prompt;
 mod sequence;
+mod snapshots;
 mod weights;
 mod window;
 
