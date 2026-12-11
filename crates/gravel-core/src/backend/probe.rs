@@ -2,7 +2,7 @@
 
 use gravel_metrics::{GpuSnapshot, Registry};
 use gravel_sys::cuda::{Device, init};
-use gravel_sys::nvml::Nvml;
+use gravel_sys::nvml::{Nvml, Telemetry};
 
 use crate::decode::DecodeError;
 
@@ -30,6 +30,15 @@ impl GpuProbe {
             bus_id: Device::get(card)?.pci_bus_id()?,
             card,
         })
+    }
+
+    /// Takes one reading, without the traffic, so that it takes no time.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses.
+    pub fn sample(&self) -> Result<Telemetry, DecodeError> {
+        Ok(self.nvml.gpu(&self.bus_id)?.sample()?)
     }
 
     /// Records one reading. It takes some tens of milliseconds, for the `PCIe` counters.

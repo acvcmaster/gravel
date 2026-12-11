@@ -1,6 +1,6 @@
 //! `NVML` telemetry: utilization, power, clocks, temperature, memory and the `PCIe` link.
 
-use std::ffi::{CStr, CString, c_int, c_uint};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint};
 use std::fs;
 use std::ptr;
 
@@ -52,6 +52,8 @@ mod ffi {
         pub fn nvmlInit_v2() -> c_int;
         /// `nvmlShutdown`.
         pub fn nvmlShutdown() -> c_int;
+        /// `nvmlSystemGetDriverVersion`.
+        pub fn nvmlSystemGetDriverVersion(version: *mut c_char, length: c_uint) -> c_int;
         /// `nvmlErrorString`.
         pub fn nvmlErrorString(result: c_int) -> *const c_char;
         /// `nvmlDeviceGetHandleByPciBusId`.
@@ -138,6 +140,23 @@ impl Nvml {
         let code = unsafe { ffi::nvmlInit_v2() };
         check(("nvmlInit", code))?;
         Ok(Self(()))
+    }
+
+    /// Returns the driver's version.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses.
+    pub fn driver_version(&self) -> Result<String> {
+        /// `NVML_SYSTEM_DRIVER_VERSION_BUFFER_SIZE`.
+        const LENGTH: c_uint = 80;
+        let mut text = [0 as c_char; LENGTH as usize];
+        // SAFETY: the buffer is writable for the length passed.
+        let code = unsafe { ffi::nvmlSystemGetDriverVersion(text.as_mut_ptr(), LENGTH) };
+        check(("nvmlSystemGetDriverVersion", code))?;
+        // SAFETY: on success the library wrote a NUL-terminated string into the buffer.
+        let text = unsafe { CStr::from_ptr(text.as_ptr()) };
+        Ok(text.to_string_lossy().into_owned())
     }
 
     /// Opens the card with this PCI bus identifier, as from

@@ -22,7 +22,7 @@ use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
 
 /// RAM to leave available.
-const KEEP_FREE: u64 = 1 << 30;
+pub(crate) const KEEP_FREE: u64 = 1 << 30;
 /// Threads that read the pack.
 const READERS: usize = 6;
 
@@ -59,6 +59,15 @@ pub struct CardRunner {
     experts: ExpertSnapshot,
     /// The n-gram counters published last.
     ngram: NgramSnapshot,
+}
+
+/// How the engine runs with these options.
+pub(crate) fn engine_config((format, context): (WeightFormat, usize)) -> EngineConfig {
+    EngineConfig {
+        format,
+        prompt: Some(PROMPT),
+        ..EngineConfig::new(context)
+    }
 }
 
 /// Converts a size or count for a gauge.
@@ -103,11 +112,7 @@ impl CardRunner {
             threads: READERS,
             layers: LAYERS,
         })?);
-        let config = EngineConfig {
-            format: options.format,
-            prompt: Some(PROMPT),
-            ..EngineConfig::new(options.context)
-        };
+        let config = engine_config((options.format, options.context));
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         Ok(Self {

@@ -28,6 +28,8 @@ use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
 pub use card::{CardOptions, CardRunner};
+pub(crate) use card::{KEEP_FREE, engine_config};
+pub use gravel_sys::nvml::Telemetry;
 pub use probe::GpuProbe;
 pub use worker::Runner;
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
-use super::plan::{MemoryPlan, PlanRequest};
+use super::plan::{MemoryPlan, PlanError, PlanRequest};
 use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
@@ -280,6 +280,36 @@ fn free_bytes(context: &Context) -> Result<usize> {
     let sample = nvml.gpu(&context.device().pci_bus_id()?)?.sample()?;
     let free = sample.memory_total.saturating_sub(sample.memory_used);
     Ok(usize::try_from(free).unwrap_or(usize::MAX))
+}
+
+/// Loads the kernels onto a card and returns the bytes that are then free, which is what [`plan_card`] starts from.
+///
+/// # Errors
+///
+/// Reports any failure of the driver.
+pub fn probe_card(context: &Context) -> Result<usize> {
+    let _families = Families::load(context)?;
+    free_bytes(context)
+}
+
+/// Plans a card's memory as [`Engine::load`] does, from the bytes that are free with the kernels loaded.
+///
+/// # Errors
+///
+/// Fails with the numbers if the configuration does not fit.
+pub fn plan_card(
+    (free, config): (usize, &EngineConfig),
+) -> std::result::Result<MemoryPlan, PlanError> {
+    MemoryPlan::new(&PlanRequest {
+        free,
+        format: config.format,
+        context: config.context,
+        reserve: config.reserve,
+        slots: config.slots,
+        spares: 2 * config.copies_per_window,
+        layers: config.layers,
+        prompt: config.prompt,
+    })
 }
 
 impl Engine {
