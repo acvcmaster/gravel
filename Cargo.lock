@@ -307,6 +307,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "gravel-core",
+ "gravel-kernels",
  "gravel-metrics",
  "gravel-model",
  "gravel-server",
@@ -336,6 +338,7 @@ dependencies = [
  "libc",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

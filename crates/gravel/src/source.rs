@@ -1,12 +1,20 @@
 //! Chooses where the model runs. This is the one place that knows there is more than one answer.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context as _;
+use gravel_core::backend::{CardOptions, EngineBackend};
+use gravel_kernels::dense::WeightFormat;
+use gravel_metrics::Registry;
 use gravel_server::Backend;
 
-use crate::cli::ServerArgs;
+use crate::cli::{CardArgs, Dense, ServerArgs};
 use crate::failure::Failure;
 use crate::remote::{Endpoint, Key, Link, RemoteBackend, RemoteError};
+
+/// Tokens of context, unless set.
+const DEFAULT_CONTEXT: u32 = 32_768;
 
 /// The environment variable with the server's API key.
 const KEY_VARIABLE: &str = "GRAVEL_API_KEY";
@@ -14,8 +22,10 @@ const KEY_VARIABLE: &str = "GRAVEL_API_KEY";
 /// A choice that was checked, but not acted on yet.
 #[derive(Debug)]
 pub enum Selection {
-    /// A running server. The in-process engine becomes another variant once it exists.
+    /// A running server.
     Remote(Endpoint, Option<Key>),
+    /// The engine in this process.
+    Local(CardOptions),
 }
 
 /// A backend that is ready.
@@ -27,31 +37,79 @@ pub struct Source {
     pub link: Link,
 }
 
+/// How to run the model, from the arguments.
+pub fn card_options((pack, card): (&Path, &CardArgs)) -> CardOptions {
+    CardOptions {
+        pack: pack.to_owned(),
+        card: card.gpu.unwrap_or(0),
+        context: usize::try_from(card.context.unwrap_or(DEFAULT_CONTEXT)).unwrap_or(usize::MAX),
+        format: match card.dense.unwrap_or(Dense::Bf16) {
+            Dense::Bf16 => WeightFormat::Bf16,
+            Dense::Int8 => WeightFormat::Int8Rows,
+        },
+    }
+}
+
+/// Loads the engine into this process.
+pub fn load_engine(
+    (options, metrics): (CardOptions, Arc<Registry>),
+) -> anyhow::Result<Arc<dyn Backend>> {
+    let engine = EngineBackend::load((options, metrics)).context("cannot load the model")?;
+    Ok(Arc::new(engine))
+}
+
+/// The API key in the environment, if one is set.
+pub fn api_key() -> Result<Option<String>, Failure> {
+    match std::env::var(KEY_VARIABLE) {
+        Ok(key) => Ok(Some(key).filter(|key| !key.is_empty())),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Failure::Usage(format!("{KEY_VARIABLE} is not valid text")))
+        }
+    }
+}
+
 impl Selection {
     /// Chooses from the arguments and the environment.
     pub fn from_args(args: &ServerArgs) -> Result<Self, Failure> {
+        if let Some(pack) = &args.pack {
+            return Ok(Self::Local(card_options((pack, &args.card))));
+        }
+
         let Some(url) = &args.url else {
             return Err(Failure::Usage(
-                "no server given, and running the model in this process is not available yet: \
-                 pass --url or set GRAVEL_URL to use a running server"
+                "no model given: pass --url or set GRAVEL_URL to use a running server, or pass --pack \
+                 to run the model in this process"
                     .to_owned(),
             ));
         };
+        // clap waives what an option requires when that conflicts with another one that is there.
+        if args.card.is_given() {
+            return Err(Failure::Usage(
+                "--gpu, --context and --dense need --pack: a running server has its own settings"
+                    .to_owned(),
+            ));
+        }
+
         let endpoint = Endpoint::parse(url).map_err(Failure::Usage)?;
-        let key = match std::env::var(KEY_VARIABLE) {
-            Ok(key) if key.is_empty() => None,
-            Ok(key) => Some(Key::new(key).map_err(Failure::Usage)?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(Failure::Usage(format!("{KEY_VARIABLE} is not valid text")));
-            }
-        };
+        let key = api_key()?
+            .map(Key::new)
+            .transpose()
+            .map_err(Failure::Usage)?;
         Ok(Self::Remote(endpoint, key))
     }
 
     /// Makes the backend ready.
-    pub fn open(self) -> Result<Source, Failure> {
-        let Self::Remote(endpoint, key) = self;
+    pub fn open(self) -> anyhow::Result<Source> {
+        let (endpoint, key) = match self {
+            Self::Remote(endpoint, key) => (endpoint, key),
+            Self::Local(options) => {
+                return Ok(Source {
+                    backend: load_engine((options, Arc::new(Registry::new())))?,
+                    link: Link::default(),
+                });
+            }
+        };
         if key.is_some() && !is_loopback(&endpoint.host) {
             tracing::warn!(
                 "sending the API key to {} over plain HTTP, which others on the network can read",
@@ -86,10 +144,30 @@ mod tests {
         use super::*;
 
         #[test]
-        fn refuses_to_run_without_a_server() {
-            let failure = Selection::from_args(&ServerArgs { url: None }).unwrap_err();
+        fn needs_a_server_or_a_pack() {
+            let mut args = ServerArgs {
+                url: None,
+                pack: None,
+                card: CardArgs {
+                    gpu: Some(1),
+                    context: Some(4096),
+                    dense: Some(Dense::Int8),
+                },
+            };
+            let failure = Selection::from_args(&args).unwrap_err();
             assert_eq!(failure.code(), 2);
-            assert!(failure.to_string().contains("not available yet"));
+            assert!(failure.to_string().contains("--pack"));
+
+            args.url = Some("http://127.0.0.1:1".to_owned());
+            let failure = Selection::from_args(&args).unwrap_err();
+            assert!(failure.to_string().contains("--gpu"), "{failure}");
+
+            args.pack = Some("p".into());
+            let Ok(Selection::Local(options)) = Selection::from_args(&args) else {
+                panic!("not the engine in this process");
+            };
+            assert_eq!((options.card, options.context), (1, 4096));
+            assert_eq!(options.format, WeightFormat::Int8Rows);
         }
     }
 

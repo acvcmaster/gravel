@@ -1,5 +1,6 @@
 //! The command line. The doc comments here are the `--help` text.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -61,6 +62,7 @@ pub enum Command {
     /// or file gets the text unchanged, with no newline added.
     ///
     /// Examples:
+    ///   gravel complete --pack models/qwen4-35b-a3b.gravel 'Why is the sky blue?'
     ///   gravel complete --url http://127.0.0.1:8080 'Why is the sky blue?'
     ///   git diff | gravel complete --system 'Write a commit title.'
     ///   gravel complete --json --effort low --image cat.png 'What is this?'
@@ -68,7 +70,7 @@ pub enum Command {
     /// Exit codes:
     ///   0    success, also when the reader of stdout closed the pipe early
     ///   1    a local failure, such as an unreadable file or a full disk
-    ///   2    wrong usage, including options that cannot be carried and a missing --url
+    ///   2    wrong usage, including options that cannot be carried and neither --url nor --pack
     ///   3    the server could not be reached, or the connection was lost
     ///   4    the server refused the request, for example a wrong API key or a prompt too long
     ///   5    the server failed, was overloaded, or ended the answer without a finish reason
@@ -80,11 +82,75 @@ pub enum Command {
     )]
     Complete(Box<CompleteArgs>),
 
+    /// Serve the model over HTTP, with the OpenAI and Anthropic APIs and Prometheus metrics.
+    ///
+    /// It runs on one card, with the experts that don't fit there in RAM, which takes 18 GB of it. One
+    /// request runs at a time and the others wait. To require an API key, set `GRAVEL_API_KEY`.
+    #[allow(
+        clippy::doc_markdown,
+        reason = "this is help text, where link markup would show"
+    )]
+    Serve(ServeArgs),
+
     /// Build a .gravel pack from the two checkpoints, or check them.
     ///
     /// Without --check this writes the pack, with progress on stderr. An interrupted conversion
     /// leaves OUTPUT.partial behind, which the next one overwrites.
     Convert(ConvertArgs),
+}
+
+/// How to run the model on a card. The options have no defaults here, so that one given together with a
+/// server can be told from none, and refused.
+#[derive(Clone, Debug, Default, Args)]
+pub struct CardArgs {
+    /// The card to use, as CUDA numbers them. 0 by default.
+    #[arg(long, value_name = "N", requires = "pack")]
+    pub gpu: Option<u32>,
+
+    /// The most tokens of a conversation, prompt and answer together. 32768 by default.
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        requires = "pack",
+        value_parser = clap::value_parser!(u32).range(1..=262_144)
+    )]
+    pub context: Option<u32>,
+
+    /// How to store the weights outside the experts. bf16 by default.
+    #[arg(long, value_name = "FORMAT", requires = "pack")]
+    pub dense: Option<Dense>,
+}
+
+impl CardArgs {
+    /// Whether any option was given.
+    pub fn is_given(&self) -> bool {
+        self.gpu.is_some() || self.context.is_some() || self.dense.is_some()
+    }
+}
+
+/// The formats of the weights outside the experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Dense {
+    /// The checkpoint's values.
+    Bf16,
+    /// Rounded to 8 bits, which is faster. Its effect on the answers has not been measured yet.
+    Int8,
+}
+
+/// The arguments of `gravel serve`.
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// The pack made by `gravel convert`. It must be on an SSD.
+    #[arg(long, value_name = "FILE")]
+    pub pack: PathBuf,
+
+    /// How to run the model.
+    #[command(flatten)]
+    pub card: CardArgs,
+
+    /// The address to listen on.
+    #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
+    pub listen: SocketAddr,
 }
 
 /// Where the model is.
@@ -96,6 +162,15 @@ pub struct ServerArgs {
     /// it, so that it cannot end up in the shell history.
     #[arg(long, env = "GRAVEL_URL", hide_env_values = true, value_name = "URL")]
     pub url: Option<String>,
+
+    /// Run the model in this process, from the pack made by `gravel convert`, instead of using a
+    /// server. Loading it takes 18 GB of RAM.
+    #[arg(long, value_name = "FILE", conflicts_with = "url")]
+    pub pack: Option<PathBuf>,
+
+    /// How to run it.
+    #[command(flatten)]
+    pub card: CardArgs,
 }
 
 /// How to generate. What is not set is the server's default.
@@ -336,7 +411,7 @@ mod tests {
         fn is_left_out_of_the_commands_help() {
             let first = GRAVEL_BLOCK.lines().next().unwrap();
             let mut command = Cli::command();
-            for name in ["chat", "complete", "convert"] {
+            for name in ["chat", "complete", "serve", "convert"] {
                 let sub = command.find_subcommand_mut(name).unwrap();
                 assert!(
                     !sub.render_long_help().to_string().contains(first),
@@ -445,6 +520,39 @@ mod tests {
                 let line = [&["gravel", "complete", "--raw", "p"], extra].concat();
                 assert_eq!(refusal(&line), ErrorKind::ArgumentConflict, "{extra:?}");
             }
+        }
+
+        #[test]
+        fn takes_the_model_from_one_place() {
+            let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
+            assert_eq!(
+                (local.server.card.gpu, local.server.card.dense),
+                (Some(1), Some(Dense::Int8))
+            );
+            assert_eq!(
+                refusal(&[
+                    "gravel", "complete", "--url", "http://x", "--pack", "p", "hi"
+                ]),
+                ErrorKind::ArgumentConflict
+            );
+            assert_eq!(
+                refusal(&["gravel", "complete", "--gpu", "1", "hi"]),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+
+        #[test]
+        fn serves_only_this_machine_unless_told_otherwise() {
+            let line = ["gravel", "serve", "--pack", "p"];
+            let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            assert!(args.listen.ip().is_loopback());
+            assert!(!args.card.is_given());
+            assert_eq!(
+                refusal(&["gravel", "serve"]),
+                ErrorKind::MissingRequiredArgument
+            );
         }
 
         #[test]

@@ -14,6 +14,7 @@ mod reader;
 mod remote;
 mod request;
 mod sanitize;
+mod serve;
 mod source;
 
 use std::process::ExitCode;
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Chat(args) => chat::run(&args),
         Command::Complete(args) => complete::run(&args),
+        Command::Serve(args) => serve::run(&args),
         Command::Convert(args) => convert::run(&args),
     };
     let Err(error) = result else {
