@@ -3,6 +3,20 @@
 How several sequences generate at the same time on one card. The state rules are those of `decode-contract.md`, the prompt path is in
 `prompt-path.md`. **Calculated** means worked out from known sizes or measured numbers. Nothing here is tuned.
 
+## State of the work (2026-12-11)
+
+**Built:** mixed windows and their graphs, the state and the memory plan of up to 8 slots, the scheduler, `gravel serve --slots N`, and the
+handling of failures below.
+
+**Not built yet:** the prompt path for several slots, because it has to follow the work on prefix reuse in `generation.rs` and `prompt.rs`.
+
+- With `--slots 2` or more, `CardRunner` loads no prompt path, so **every prompt goes through windows of 8 tokens**, which is several
+  times slower for long ones. `Engine::prompt` refuses any slot but the first, because its commit tables hold the first slot's state only.
+- The scheduler already shares the time with passes and lets prompts take turns. This is tested with a scripted engine. The shorter pass
+  while others decode is only a flag that the engine does not use yet.
+- Reuse of a prefix for each slot: a history and snapshots per slot, and an admission that prefers the free slot with the longest common
+  prefix.
+
 ## Words
 
 - **Slot:** the state of one sequence on the card. `gravel serve --slots N` sets how many there are, 1 to 8. The slots of experts are
