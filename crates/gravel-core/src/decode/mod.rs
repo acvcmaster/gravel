@@ -23,6 +23,7 @@ mod error;
 mod generation;
 mod plan;
 mod prompt;
+mod sequence;
 mod weights;
 mod window;
 

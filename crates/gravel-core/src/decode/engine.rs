@@ -16,6 +16,7 @@ use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
 use super::plan::{MemoryPlan, PlanRequest};
 use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
+use super::sequence::Sequence;
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
 use crate::experts::ExpertId;
@@ -24,7 +25,7 @@ use crate::experts::counters::ExpertSnapshot;
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest};
-use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
+use crate::ngram::{NgramConfig, NgramCounters, NgramStore, NgramWindow};
 
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
@@ -250,14 +251,10 @@ pub struct Engine {
     limit: Duration,
     /// What is left to do.
     health: Health,
-    /// The number of the sequence.
-    sequence: u64,
+    /// The sequence.
+    sequence: Sequence,
     /// The last window's number, never 0 once one ran.
     window: u32,
-    /// Committed tokens.
-    position: usize,
-    /// The last committed tokens, for the n-gram hash.
-    context: NgramContext,
     /// The tokens of a window that is not committed yet.
     open: Option<Vec<u32>>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
@@ -365,10 +362,8 @@ impl Engine {
             ngram: NgramStore::open((pack, config.ngram))?,
             limit: limit * 2,
             health: Health::Ready,
-            sequence: 0,
+            sequence: Sequence::start(0),
             window: 0,
-            position: 0,
-            context: NgramContext::START,
             open: None,
             host: Arc::clone(host),
         })
@@ -389,7 +384,7 @@ impl Engine {
     /// Committed tokens of the sequence.
     #[must_use]
     pub fn position(&self) -> usize {
-        self.position
+        self.sequence.position
     }
 
     /// What happened to the experts so far.
@@ -433,17 +428,15 @@ impl Engine {
         self.card.stream.sync()?;
         self.card.reset()?;
         self.health = Health::Ready;
-        self.sequence += 1;
-        self.position = 0;
-        self.context = NgramContext::START;
+        self.sequence = Sequence::start(self.sequence.number + 1);
         self.open = None;
-        Ok(self.sequence)
+        Ok(self.sequence.number)
     }
 
     /// The number of the current sequence.
     #[must_use]
     pub fn sequence(&self) -> u64 {
-        self.sequence
+        self.sequence.number
     }
 
     /// Starts reading the n-gram rows of tokens that may follow the committed ones, such as drafts. They
@@ -453,7 +446,7 @@ impl Engine {
     ///
     /// Fails if a token is outside the vocabulary or the reader fails.
     pub fn prefetch(&mut self, tokens: &[u32]) -> Result<()> {
-        let context = self.context;
+        let context = self.sequence.context;
         self.ngram.request(NgramWindow { context, tokens })?;
         Ok(())
     }
@@ -490,7 +483,7 @@ impl Engine {
 
         // The kernels do not check this, and would write cells out of bounds. It counts every row, drafts
         // included, because they write cells before they are accepted or not.
-        let needed = self.position + rows;
+        let needed = self.sequence.position + rows;
         if needed > self.plan.context {
             return Err(DecodeError::ContextFull {
                 needed,
@@ -551,9 +544,11 @@ impl Engine {
     fn control(&self, request: &WindowRequest<'_>) -> Result<ControlWords> {
         let mut words = ControlWords {
             window: self.window,
-            position: u32::try_from(self.position).map_err(|_| DecodeError::ContextFull {
-                needed: self.position,
-                context: self.plan.context,
+            position: u32::try_from(self.sequence.position).map_err(|_| {
+                DecodeError::ContextFull {
+                    needed: self.sequence.position,
+                    context: self.plan.context,
+                }
             })?,
             tokens: [0; WINDOW_ROWS],
             uniforms: [0.0; WINDOW_ROWS],
@@ -573,7 +568,7 @@ impl Engine {
     ) -> Result<WindowOutput> {
         let rows = request.tokens.len();
         let grams = NgramWindow {
-            context: self.context,
+            context: self.sequence.context,
             tokens: request.tokens,
         };
         let start = Instant::now();
@@ -660,11 +655,7 @@ impl Engine {
         }
 
         let token = result?;
-        for token in request.tokens {
-            self.context = self.context.then(*token);
-        }
-
-        self.position += request.tokens.len();
+        self.sequence.advance(request.tokens);
         Ok(token)
     }
 
@@ -682,9 +673,9 @@ impl Engine {
         })?)?;
         let pass = Pass {
             tokens: request.tokens,
-            position: self.position,
+            position: self.sequence.position,
             window,
-            context: self.context,
+            context: self.sequence.context,
         };
         let Some(prompt) = &mut self.prompt else {
             return Err(DecodeError::Misuse("the prompt path is not configured"));
@@ -785,7 +776,7 @@ impl Engine {
             None => Ok(tokens),
             Some(index) => Err(DecodeError::NotFinite {
                 row: first + index,
-                position: self.position + first + index,
+                position: self.sequence.position + first + index,
             }),
         }
     }
@@ -811,11 +802,10 @@ impl Engine {
         let committed = self.card.commit(rows);
         self.note_failure(committed.as_ref().err());
         committed?;
-        for token in self.open.take().iter().flatten().take(rows) {
-            self.context = self.context.then(*token);
+        if let Some(open) = self.open.take() {
+            self.sequence.advance(&open[..rows]);
         }
 
-        self.position += rows;
         Ok(())
     }
 
@@ -890,7 +880,7 @@ impl Engine {
             uniforms: &[],
         };
         let grams = NgramWindow {
-            context: self.context,
+            context: self.sequence.context,
             tokens,
         };
         self.card.rows.begin();

@@ -15,8 +15,7 @@
 
 use gravel_kernels::dense::DenseKernels;
 use gravel_kernels::gdn::{
-    GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow, HISTORY_BYTES,
-    STATE_BYTES,
+    GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow,
 };
 use gravel_kernels::head::{
     HeadKernels, Logits, Lookup, Sampling, Selection, VOCAB, logits_bytes,
@@ -26,7 +25,7 @@ use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper
 use gravel_kernels::moe::mailbox::MailboxLayout;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
 use gravel_kernels::params::moe::MoeParams;
-use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
+use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleWindow, RowMailbox};
 use gravel_kernels::qsa::{self, QsaKernels};
 use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
@@ -34,6 +33,8 @@ use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
+pub(super) use super::sequence::AttentionMemory;
+use super::sequence::SequenceState;
 use super::weights::{Attention, DenseWeights, Hyper};
 use crate::experts::card::{CardTier, RouteReport};
 
@@ -147,22 +148,6 @@ impl Buffers {
     }
 }
 
-/// One GDN layer's state and what its window leaves for the commit.
-pub(super) struct GdnMemory {
-    /// The committed state.
-    pub state: GdnState,
-    /// The window's.
-    window: GdnWindow,
-}
-
-/// A layer's attention state.
-pub(super) enum AttentionMemory {
-    /// Of a GDN layer.
-    Gdn(GdnMemory),
-    /// Of a QSA layer. Its cells after the committed position are whatever the last windows left there.
-    Qsa(qsa::State),
-}
-
 /// What the device side needs from the rest of the engine.
 pub(super) struct WindowSetup<'a> {
     /// The card.
@@ -208,8 +193,10 @@ pub(super) struct CardWindow {
     buffers: Buffers,
     /// The device's address of the chosen tokens.
     chosen_at: DevicePtr,
-    /// Each layer's attention state.
-    pub attention: Vec<AttentionMemory>,
+    /// The state of the sequence.
+    state: SequenceState,
+    /// What each GDN layer's window leaves for the commit, and nothing for a QSA layer.
+    gdn_windows: Vec<Option<GdnWindow>>,
     /// Scratch of the QSA layers.
     qsa_workspace: qsa::Workspace,
     /// Tokens of context, also the bound the QSA kernels are launched with, so that graphs fit every
@@ -219,8 +206,6 @@ pub(super) struct CardWindow {
     gdn_scratch: GdnScratch,
     /// Every GDN layer, for the commit.
     gdn_commit: GdnCommitTable,
-    /// The n-gram block's state.
-    pub ple_state: PleState,
     /// The n-gram block's window.
     ple_window: PleWindow,
     /// Where the host delivers n-gram rows.
@@ -244,6 +229,16 @@ const fn small(value: usize) -> u32 {
     value as u32
 }
 
+/// A card window reads as the state of its sequence, which is all that the prompt path needs of it beside the
+/// weights.
+impl std::ops::Deref for CardWindow {
+    type Target = SequenceState;
+
+    fn deref(&self) -> &SequenceState {
+        &self.state
+    }
+}
+
 impl CardWindow {
     /// Allocates the state and the buffers, and takes over the kernels and the weights.
     pub fn new(
@@ -251,25 +246,22 @@ impl CardWindow {
     ) -> Result<Self> {
         let context = setup.context;
         let buffers = Buffers::new((context, setup.layout, setup.report.bytes()))?;
-        let attention = weights
+        let state = SequenceState::new((context, &weights.layers, setup.capacity))?;
+        let gdn_windows = weights
             .layers
             .iter()
             .map(|layer| match layer.attention {
-                Attention::Gdn(_) => Ok(AttentionMemory::Gdn(GdnMemory {
-                    state: GdnState::new(context)?,
-                    window: GdnWindow::new((context, WINDOW_ROWS))?,
-                })),
-                Attention::Qsa(_) => Ok(AttentionMemory::Qsa(qsa::State::alloc((
-                    context,
-                    setup.capacity,
-                ))?)),
+                Attention::Gdn(_) => GdnWindow::new((context, WINDOW_ROWS)).map(Some),
+                Attention::Qsa(_) => Ok(None),
             })
-            .collect::<Result<Vec<_>>>()?;
-        let table: Vec<(&GdnState, &GdnWindow)> = attention
+            .collect::<gravel_kernels::Result<Vec<_>>>()?;
+        let table: Vec<(&GdnState, &GdnWindow)> = state
+            .attention
             .iter()
-            .filter_map(|memory| match memory {
-                AttentionMemory::Gdn(memory) => Some((&memory.state, &memory.window)),
-                AttentionMemory::Qsa(_) => None,
+            .zip(&gdn_windows)
+            .filter_map(|(memory, window)| match (memory, window) {
+                (AttentionMemory::Gdn(memory), Some(window)) => Some((&memory.state, window)),
+                _ => None,
             })
             .collect();
         let gdn_commit = GdnCommitTable::new((context, &table))?;
@@ -310,7 +302,8 @@ impl CardWindow {
             embedding: context.device_pointer(setup.embedding)?,
             chosen_at: context.device_pointer(buffers.chosen.view())?,
             buffers,
-            attention,
+            state,
+            gdn_windows,
             qsa_workspace: qsa::Workspace::alloc((
                 context,
                 qsa::Limits {
@@ -321,7 +314,6 @@ impl CardWindow {
             capacity: setup.capacity,
             gdn_scratch: GdnScratch::new((context, WINDOW_ROWS))?,
             gdn_commit,
-            ple_state: PleState::new(context)?,
             ple_window: PleWindow::new((context, WINDOW_ROWS))?,
             rows: RowMailbox::new((context, WINDOW_ROWS))?,
             _moe_scratch: moe_scratch,
@@ -372,16 +364,7 @@ impl CardWindow {
 
     /// Returns to the start of a sequence. The stream must be idle.
     pub fn reset(&self) -> Result<()> {
-        let zeros = vec![0u8; STATE_BYTES];
-        for memory in &self.attention {
-            let AttentionMemory::Gdn(memory) = memory else {
-                continue;
-            };
-            memory.state.recurrent.write((0, zeros.as_slice()))?;
-            memory.state.history.write((0, &zeros[..HISTORY_BYTES]))?;
-        }
-
-        Ok(self.ple_state.reset()?)
+        self.state.reset()
     }
 
     /// Queues the control words.
@@ -444,7 +427,7 @@ impl CardWindow {
 
     /// Queues the embedding, and the rotations that every QSA layer of the window uses.
     pub fn embed(&self, rows: usize) -> Result<()> {
-        let mut layers = self.weights.layers.iter().zip(&self.attention);
+        let mut layers = self.weights.layers.iter().zip(&self.state.attention);
         let first = layers.find_map(|(layer, memory)| match (&layer.attention, memory) {
             (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => Some((weights, state)),
             _ => None,
@@ -475,7 +458,7 @@ impl CardWindow {
 
             let forward = PleForward {
                 weights: &self.weights.ple,
-                state: &self.ple_state,
+                state: &self.state.ple_state,
                 window: &self.ple_window,
                 mailbox: &self.rows,
                 limit: self.limit,
@@ -487,12 +470,15 @@ impl CardWindow {
         }
 
         self.read((&layer.attention_mix, rows, pending))?;
-        match (&layer.attention, &self.attention[index]) {
+        match (&layer.attention, &self.state.attention[index]) {
             (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
+                let Some(window) = &self.gdn_windows[index] else {
+                    return Err(DecodeError::Misuse("a GDN layer has no window"));
+                };
                 let forward = GdnForward {
                     layer: weights,
                     state: &memory.state,
-                    window: &memory.window,
+                    window,
                     scratch: &self.gdn_scratch,
                     input: self.buffers.mixed.ptr(),
                     output: self.buffers.output.ptr(),
@@ -609,7 +595,7 @@ impl CardWindow {
             .gdn
             .commit((&self.stream, &self.gdn_commit, small(rows)))?;
         let commit = PleCommit {
-            state: &self.ple_state,
+            state: &self.state.ple_state,
             window: &self.ple_window,
             rows,
         };
