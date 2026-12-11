@@ -49,12 +49,12 @@ run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safe
 `vision/` comes from `vision.py`, which runs the official preprocessing and the official tower on the real weights.
 
 - The images: several shapes, transparency, grey, a palette, EXIF orientation, and each format that is accepted.
-- `expected.safetensors`: for each image `{name}.grid`, and `{name}.patches`, the FNV-1a hash of its 8-bit values in patch order. For the
+- `expected/model.safetensors`: for each image `{name}.grid`, and `{name}.patches`, the FNV-1a hash of its 8-bit values in patch order. For the
   four that run through the tower, `{name}.embeddings` has every 4th token of the FP32 run, and `{name}.bf16_error` the largest and the median
   relative error of the official BF16 run on those rows: that run is off by 2% for a typical token and by up to 13%, so it is a
   yardstick and not a target. `resize.*` are hashes of resized patterns, `positions.*` the output of `get_rope_index`, `rotations.*` the text
   model's cosines and sines.
-- `tiny-text.safetensors`: the logits of `tiny-f32` over a prompt with the rows and the positions of two images.
+- `tiny-text/model.safetensors`: the logits of `tiny-f32` over a prompt with the rows and the positions of two images.
 
 ## Choices that matter
 

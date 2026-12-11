@@ -8,3 +8,4 @@ pub mod nvfp4;
 pub mod pack;
 pub mod reference;
 pub mod safetensors;
+pub mod vision;

@@ -441,10 +441,18 @@ impl Rope {
     /// The rotation at a position. The angle is computed in fp32 and then rounded, as in the graph.
     #[must_use]
     pub fn at(&self, position: usize) -> Rotation {
+        self.at_place([position; 3])
+    }
+
+    /// The rotation at a position in time, rows and columns, which take the angles in turn. Only the tokens of an
+    /// image have three different ones.
+    #[must_use]
+    pub fn at_place(&self, place: [usize; 3]) -> Rotation {
         let angles: Vec<f32> = self
             .inverse_frequencies
             .iter()
-            .map(|frequency| float(position) * frequency)
+            .zip(place.iter().cycle())
+            .map(|(frequency, position)| float(*position) * frequency)
             .collect();
         Rotation {
             cosines: self.precision.map((&angles, f32::cos)),

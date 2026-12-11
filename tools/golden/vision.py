@@ -3,7 +3,7 @@
 
     tools/golden/.venv/bin/python -I tools/golden/vision.py
 
-Writes tests/golden/vision/: the test images, and `expected.safetensors`. Everything comes from formulas, so a run repeats it byte
+Writes tests/golden/vision/: the test images, `expected/` and `tiny-text/`. Everything comes from formulas, so a run repeats it byte
 for byte, apart from the JPEG and WebP files, which depend on Pillow's encoders. See tools/golden/README.md.
 """
 
@@ -59,7 +59,8 @@ def signed(value: int) -> int:
 
 def write_images() -> dict[str, Image.Image]:
     """Writes the test images and returns them as Pillow reads them back."""
-    OUT.mkdir(parents=True, exist_ok=True)
+    for directory in ("expected", "tiny-text"):
+        (OUT / directory).mkdir(parents=True, exist_ok=True)
     alpha = np.dstack([pattern(200, 210), (np.mgrid[0:200, 0:210][1] * 255 // 209).astype(np.uint8)])
     grey = pattern(260, 300)
     files = {
@@ -187,7 +188,7 @@ def text_with_images() -> None:
         "rows": rows,
         "logits": torch.stack(logits),
     }
-    save_file(stored, OUT / "tiny-text.safetensors")
+    save_file(stored, OUT / "tiny-text/model.safetensors")
 
 
 def main() -> None:
@@ -216,7 +217,7 @@ def main() -> None:
         expected[f"{name}.patches"] = torch.tensor([signed(fnv(once.numpy().tobytes()))])
         if name == "photo.jpg":
             # Decoders differ here, so values are stored and not only their hash.
-            expected[f"{name}.levels"] = once[::KEEP].contiguous()
+            expected[f"{name}.levels"] = once
 
         if name not in TOWER:
             continue
@@ -233,7 +234,7 @@ def main() -> None:
     positions(expected)
     rotations(expected)
     text_with_images()
-    save_file(expected, OUT / "expected.safetensors")
+    save_file(expected, OUT / "expected/model.safetensors")
     print(json.dumps(report, indent=1))
 
 
