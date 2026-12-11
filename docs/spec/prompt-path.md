@@ -82,7 +82,11 @@ for each layer:
 
 - The last row of the prompt chooses the first token, through the decode path's head.
 - The state after a prompt is what single steps would leave, up to rounding. Sums in the kernels depend on the number of rows, so the
-  bits depend on how a prompt is cut. **Cut the same way, the same prompt gives the same bits**, which the prefix cache relies on.
+  bits depend on how a prompt is cut. **Cut the same way, the same prompt gives the same bits**, if every expert of its windows is on the card.
+- **With prefix reuse on, a pass never ends a prompt.** The last 1 to 8 tokens go through a decode window, with a snapshot before it.
+- **Reuse gives the bits of a cold run only where the cold run has the same cuts:** the same prompt again, a start between two passes, and prompts
+  too short for a pass. It does not after an answer that ran token by token, nor in a longer prompt after a snapshot near the end of the last one, which
+  is what most chat turns are. There it gives the bits of a sequence that ran on without going back. `prefix-reuse.md` has the details.
 - Short prompts stay on the decode window. The length where a pass becomes faster is measured, not copied from Basalt.
 
 ## Order of work
@@ -91,5 +95,5 @@ for each layer:
 2. A timing of each part. The sizes are chosen from whole passes so far.
 3. The FP4 tensor core for the experts. It rounds activations to 4 bits (W4A4), and that rule is inferred, so its accuracy is checked before
    its speed counts.
-4. Checkpoints of the state that cannot be rolled back (`text-decoder.md`), and prefix reuse on top. The gate is that reuse gives the same
-   bits as a cold run.
+4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). The gate is that reuse gives the same
+   bits as a cold run. That holds only for the cases above, so the gate as written is not met for a typical second turn.
