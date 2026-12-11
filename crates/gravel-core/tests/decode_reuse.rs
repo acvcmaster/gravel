@@ -394,6 +394,17 @@ fn forgets_what_another_sequence_overwrote() {
     let again = run((&mut engine, &first));
     assert_eq!(again.reused, 256);
     again.check((&want, "after a prompt with the same start"));
+
+    // A longer one with the same start passes the positions of the first's snapshots, which must not come back.
+    let second = join((&first[..300], &other(400)));
+    run((&mut engine, &second));
+    let third = join((&second[..600], &first[..50]));
+    let warm = run((&mut engine, &third));
+    assert_eq!(warm.reused, 512);
+    warm.check((
+        &cold((&mut engine, &third)),
+        "where the first's snapshots were",
+    ));
 }
 
 #[test]
