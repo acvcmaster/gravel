@@ -47,6 +47,8 @@ const CELL_BYTES: usize = 2 * 256 * 2;
 const INDEX_KEY_BYTES: usize = 128 * 2;
 /// Positions whose raw indexer keys are kept, `QSA_RAW_RING` in the kernels.
 pub const RAW_RING: usize = 2048;
+/// Bytes of the raw indexer keys of the largest incomplete group, see [`State::tail`].
+pub const TAIL_BYTES: usize = (GROUP - 1) * INDEX_KEY_BYTES;
 /// Rows scored and selected in one launch, which bounds the score buffer.
 const SELECT_BATCH: usize = 64;
 /// Rows attended in one launch, which bounds the attention scratch.
@@ -238,6 +240,31 @@ impl State {
     pub fn can_truncate((count, written): (usize, usize)) -> bool {
         let group = count / GROUP * GROUP;
         count.is_multiple_of(GROUP) || written <= group + RAW_RING
+    }
+
+    /// The raw indexer keys that a count needs: the offset in [`Self::raw_keys`] and the bytes, at most
+    /// [`TAIL_BYTES`]. If they are put back first, the sequence can go back to any count, whatever
+    /// [`Self::can_truncate`] says.
+    #[must_use]
+    pub fn tail(count: usize) -> (usize, usize) {
+        let group = count / GROUP * GROUP;
+        (
+            group % RAW_RING * INDEX_KEY_BYTES,
+            (count - group) * INDEX_KEY_BYTES,
+        )
+    }
+
+    /// The bytes of keys, values and compressed keys, from the start of each, that windows after `count` tokens no
+    /// longer change. For comparing states: it leaves out the incomplete group and the last tile of keys.
+    #[must_use]
+    pub fn settled(&self, count: usize) -> [(&DeviceBuffer, usize); 3] {
+        let cells = count / GROUP * GROUP * CELL_BYTES;
+        let tiles = count / GROUP / GROUP_TILE;
+        [
+            (&self.keys, cells),
+            (&self.values, cells),
+            (&self.compressed, tiles * GROUP_TILE * INDEX_KEY_BYTES),
+        ]
     }
 }
 
@@ -647,6 +674,17 @@ mod tests {
             assert!(State::can_truncate((4, 1_000_000)));
             assert!(State::can_truncate((4097, 4096 + RAW_RING)));
             assert!(!State::can_truncate((4097, 4097 + RAW_RING)));
+        }
+    }
+
+    mod tail {
+        use super::{RAW_RING, State};
+
+        #[test]
+        fn is_the_incomplete_group_in_the_ring() {
+            assert_eq!(State::tail(8), (8 * 256, 0));
+            assert_eq!(State::tail(11), (8 * 256, 3 * 256));
+            assert_eq!(State::tail(3 * RAW_RING + 5), (4 * 256, 256));
         }
     }
 
