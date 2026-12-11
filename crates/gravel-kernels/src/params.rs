@@ -82,6 +82,8 @@ macro_rules! param_structs {
 // The build script includes this file by path, so each family names its file explicitly.
 #[path = "params/dense.rs"]
 pub mod dense;
+#[path = "params/dflash.rs"]
+pub mod dflash;
 #[path = "params/gdn.rs"]
 pub mod gdn;
 #[path = "params/head.rs"]
@@ -99,6 +101,7 @@ pub mod qsa;
 pub const FAMILIES: &[&[StructLayout]] = &[
     STRUCTS,
     dense::STRUCTS,
+    dflash::STRUCTS,
     gdn::STRUCTS,
     head::STRUCTS,
     hyper::STRUCTS,

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dense;
+pub mod dflash;
 pub mod expert;
 pub mod fixture;
 pub mod gdn;
