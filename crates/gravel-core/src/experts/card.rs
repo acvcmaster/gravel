@@ -59,6 +59,8 @@ pub struct CardSetup<'a> {
     pub store: &'a Arc<HostStore>,
     /// Slots in VRAM, spares included.
     pub slots: usize,
+    /// More slots after those, which the tier allocates and never uses itself. See [`super::ring`].
+    pub ring: usize,
     /// Copies started per window at most. Twice as many slots stay spare, because a swap keeps one busy
     /// for about two windows. More than the link moves in a window only takes slots away: by replay, 32 is right
     /// for the 5060 Ti, whose link lands 31 in 8 ms. The 5070 could land 114. There, 64 is within 7% of the best
@@ -172,7 +174,11 @@ impl CardTier {
     pub fn with_swap_cpu((setup, cpu): (&CardSetup<'_>, Option<usize>)) -> Result<Self, CardError> {
         let mut residency = Residency::new((setup.slots, 2 * setup.copies_per_window))?;
         let heat = Heat::new(setup.policy).with_order(setup.order);
-        let slots = Arc::new(setup.context.alloc(setup.slots * SLOT_STRIDE)?);
+        let slots = Arc::new(
+            setup
+                .context
+                .alloc((setup.slots + setup.ring) * SLOT_STRIDE)?,
+        );
         let table = setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?;
         let swaps = setup.context.stream()?;
         let capacity = residency.capacity();

@@ -30,12 +30,15 @@ use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow
 use gravel_kernels::qsa::{self, QsaKernels};
 use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
 use super::weights::{Attention, DenseWeights, Hyper};
 use crate::experts::card::{CardTier, RouteReport};
+
+/// How often [`CardWindow::wait_idle`] looks at the stream.
+const IDLE_POLL: Duration = Duration::from_micros(100);
 
 /// The kernels of every family.
 pub(super) struct Families {
@@ -145,15 +148,15 @@ impl Buffers {
 }
 
 /// One GDN layer's state and what its window leaves for the commit.
-struct GdnMemory {
+pub(super) struct GdnMemory {
     /// The committed state.
-    state: GdnState,
+    pub state: GdnState,
     /// The window's.
     window: GdnWindow,
 }
 
 /// A layer's attention state.
-enum AttentionMemory {
+pub(super) enum AttentionMemory {
     /// Of a GDN layer.
     Gdn(GdnMemory),
     /// Of a QSA layer. Its cells after the committed position are whatever the last windows left there.
@@ -193,29 +196,31 @@ pub(super) struct HeadRows {
 pub(super) struct CardWindow {
     /// The launches, in order.
     pub stream: Stream,
+    /// The card.
+    context: Context,
     /// The kernels.
-    kernels: Families,
+    pub kernels: Families,
     /// The weights.
-    weights: DenseWeights,
+    pub weights: DenseWeights,
     /// The embedding's device address.
-    embedding: DevicePtr,
+    pub embedding: DevicePtr,
     /// Shared buffers.
     buffers: Buffers,
     /// The device's address of the chosen tokens.
     chosen_at: DevicePtr,
     /// Each layer's attention state.
-    attention: Vec<AttentionMemory>,
+    pub attention: Vec<AttentionMemory>,
     /// Scratch of the QSA layers.
     qsa_workspace: qsa::Workspace,
     /// Tokens of context, also the bound the QSA kernels are launched with, so that graphs fit every
     /// position.
-    capacity: usize,
+    pub capacity: usize,
     /// Scratch of the GDN layers.
     gdn_scratch: GdnScratch,
     /// Every GDN layer, for the commit.
     gdn_commit: GdnCommitTable,
     /// The n-gram block's state.
-    ple_state: PleState,
+    pub ple_state: PleState,
     /// The n-gram block's window.
     ple_window: PleWindow,
     /// Where the host delivers n-gram rows.
@@ -225,7 +230,7 @@ pub(super) struct CardWindow {
     /// The expert blocks' parameters, `[rows - 1][layer]`.
     moe: Vec<Vec<MoeParams>>,
     /// How long a kernel waits for the host.
-    limit: Duration,
+    pub limit: Duration,
     /// The captured body for each number of rows, or empty before [`Self::capture`].
     graphs: Vec<GraphExec>,
 }
@@ -298,6 +303,7 @@ impl CardWindow {
             })
             .collect::<gravel_kernels::Result<Vec<_>>>()?;
         Ok(Self {
+            context: context.clone(),
             stream,
             kernels,
             weights,
@@ -325,9 +331,33 @@ impl CardWindow {
         })
     }
 
+    /// The card.
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Where the head reads its input, BF16 `[8, 2048]`.
+    pub fn mixed(&self) -> DevicePtr {
+        self.buffers.mixed.ptr()
+    }
+
     /// Layers loaded.
     pub fn layers(&self) -> usize {
         self.weights.layers.len()
+    }
+
+    /// Waits until the stream is idle, at most this long, without keeping a core busy. Returns whether it is.
+    pub fn wait_idle(&self, limit: Duration) -> Result<bool> {
+        let start = Instant::now();
+        while !self.stream.is_idle()? {
+            if start.elapsed() > limit {
+                return Ok(false);
+            }
+
+            std::thread::sleep(IDLE_POLL);
+        }
+
+        Ok(true)
     }
 
     /// The miss mailboxes, seen from the host.

@@ -3,6 +3,7 @@
 //! - [`HostWeights`]: what stays in RAM, for any number of cards.
 //! - [`Engine`]: one card running one sequence, window by window. [`Engine::window`] runs 1 to
 //!   [`WINDOW_ROWS`] tokens, and [`Engine::commit`] then keeps a prefix of them.
+//! - [`PromptSize`]: the sizes of the prompt path, which [`Engine::prompt`] runs long prompts through.
 //! - [`Generation`]: a prompt and the tokens after it, one at a time.
 //! - [`MemoryPlan`]: what goes where in the card's memory.
 //!
@@ -21,16 +22,18 @@ mod engine;
 mod error;
 mod generation;
 mod plan;
+mod prompt;
 mod weights;
 mod window;
 
 pub use engine::{
-    Choose, Engine, EngineConfig, HostRequest, HostWeights, WindowOutput, WindowRequest,
-    WindowTiming, open_card,
+    Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, WindowOutput,
+    WindowRequest, WindowTiming, open_card,
 };
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions};
 pub use plan::{MemoryPlan, PlanError, PlanRequest};
+pub use prompt::{MAX_CHUNK, PromptSize};
 
 /// The most tokens of a window.
 pub const WINDOW_ROWS: usize = 8;

@@ -2,6 +2,7 @@
 //!
 //! - [`store`]: all 10,240 experts in pinned RAM, laid out as VRAM slots.
 //! - [`residency`]: which expert sits in which slot of one card, and the table the device reads.
+//! - [`ring`]: slots that a prompt streams the missing experts through.
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
 //! - [`card`]: one card's slots, its swaps on their own thread and stream, and its table upload.
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
@@ -18,6 +19,7 @@ pub mod card;
 pub mod counters;
 pub mod policy;
 pub mod residency;
+pub mod ring;
 pub mod service;
 pub mod store;
 mod swapper;

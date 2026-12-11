@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
 use super::plan::{MemoryPlan, PlanRequest};
+use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
 use crate::experts::ExpertId;
@@ -28,6 +29,8 @@ use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWi
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
 const HOST_MARGIN: Duration = Duration::from_secs(5);
+/// The longest a pass of the prompt path may take. The slowest are seconds, over a slow link.
+const PASS_LIMIT: Duration = Duration::from_secs(120);
 /// Pinned memory is accounted in steps of this.
 const PIN_STEP: usize = 2 << 20;
 
@@ -113,6 +116,8 @@ pub struct EngineConfig {
     pub graphs: bool,
     /// Layers to run, from the first. All 40, except in tests.
     pub layers: usize,
+    /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
+    pub prompt: Option<PromptSize>,
 }
 
 impl EngineConfig {
@@ -130,6 +135,7 @@ impl EngineConfig {
             ngram: NgramConfig::default(),
             graphs: true,
             layers: LAYERS,
+            prompt: None,
         }
     }
 }
@@ -167,6 +173,16 @@ pub struct WindowRequest<'a> {
     pub sampling: Sampling,
     /// A random number in `[0, 1)` for each chosen row. Not read at temperature 0.
     pub uniforms: &'a [f32],
+}
+
+/// Tokens of a prompt for [`Engine::prompt`].
+#[derive(Clone, Copy, Debug)]
+pub struct PromptRequest<'a> {
+    /// The tokens, which follow the committed ones. At most [`PromptSize::pass`].
+    pub tokens: &'a [u32],
+    /// How to choose the token after the last one, with a random number in `[0, 1)`, or `None` if more of the
+    /// prompt follows.
+    pub choose: Option<(Sampling, f32)>,
 }
 
 /// Where a window's time went, as the host saw it. The parts follow each other and add up to the total.
@@ -222,6 +238,8 @@ pub struct Engine {
     card: CardWindow,
     /// The card's experts.
     experts: CardTier,
+    /// The prompt path, if it is configured.
+    prompt: Option<PromptPath>,
     /// Runs the experts the card lacks.
     service: MissService,
     /// Reads the routes.
@@ -279,6 +297,7 @@ impl Engine {
             return Err(DecodeError::Misuse("the model has 1 to 40 layers"));
         }
 
+        config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
         let families = Families::load(context)?;
         let spares = 2 * config.copies_per_window;
         let plan = MemoryPlan::new(&PlanRequest {
@@ -289,6 +308,7 @@ impl Engine {
             slots: config.slots,
             spares,
             layers: config.layers,
+            prompt: config.prompt,
         })?;
         let stream = context.stream()?;
         let weights = {
@@ -306,6 +326,7 @@ impl Engine {
             context,
             store: &host.store,
             slots: plan.slots,
+            ring: config.prompt.map_or(0, |size| size.ring),
             copies_per_window: config.copies_per_window,
             policy: config.policy,
             order: &ExpertId::interleaved(),
@@ -329,10 +350,16 @@ impl Engine {
             card.capture()?;
         }
 
+        let prompt = config
+            .prompt
+            .map(|size| PromptPath::new((context, &card, size, plan.slots)))
+            .transpose()?;
+
         Ok(Self {
             plan,
             card,
             experts,
+            prompt,
             service,
             report,
             ngram: NgramStore::open((pack, config.ngram))?,
@@ -433,6 +460,11 @@ impl Engine {
 
     /// Checks that a window may run now.
     fn check(&self, tokens: &[u32]) -> Result<()> {
+        self.check_tokens((tokens, WINDOW_ROWS))
+    }
+
+    /// Checks that at most `limit` tokens may run now.
+    fn check_tokens(&self, (tokens, limit): (&[u32], usize)) -> Result<()> {
         match self.health {
             Health::Ready => {}
             Health::SequenceLost => {
@@ -448,11 +480,8 @@ impl Engine {
         }
 
         let rows = tokens.len();
-        if rows == 0 || rows > WINDOW_ROWS {
-            return Err(DecodeError::WindowSize {
-                rows,
-                limit: WINDOW_ROWS,
-            });
+        if rows == 0 || rows > limit {
+            return Err(DecodeError::WindowSize { rows, limit });
         }
 
         if let Some(token) = tokens.iter().find(|token| **token as usize >= VOCAB) {
@@ -589,6 +618,123 @@ impl Engine {
             finish: served.elapsed(),
         };
         Ok(WindowOutput { tokens, timing })
+    }
+
+    /// The sizes of the prompt path, if there is one.
+    #[must_use]
+    pub fn prompt_size(&self) -> Option<PromptSize> {
+        self.prompt.as_ref().map(PromptPath::size)
+    }
+
+    /// Runs tokens of a prompt through the prompt path and commits them all. Returns the token after the last
+    /// one if the request asks for it.
+    ///
+    /// Only the last chunk's routes reach the expert tier, as if it had been a window.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a request that cannot run, which changes nothing. Any later failure loses the sequence, and
+    /// one of the driver breaks the engine.
+    pub fn prompt(&mut self, request: &PromptRequest<'_>) -> Result<Option<u32>> {
+        let Some(size) = self.prompt_size() else {
+            return Err(DecodeError::Misuse("the prompt path is not configured"));
+        };
+        self.check_tokens((request.tokens, size.pass))?;
+        if let Some((sampling, _)) = &request.choose {
+            sampling.check()?;
+        }
+
+        let result = self.run_prompt(request);
+        if result.is_err() {
+            // Layers may be at different positions, and copies may still be under way.
+            if let Some(prompt) = &self.prompt {
+                self.health = match prompt.drain(&self.card) {
+                    Ok(()) => Health::SequenceLost,
+                    Err(_) => Health::Broken,
+                };
+            }
+        }
+
+        if self.health == Health::SequenceLost {
+            self.note_failure(result.as_ref().err());
+        }
+
+        let token = result?;
+        for token in request.tokens {
+            self.context = self.context.then(*token);
+        }
+
+        self.position += request.tokens.len();
+        Ok(token)
+    }
+
+    /// Runs a checked pass.
+    fn run_prompt(&mut self, request: &PromptRequest<'_>) -> Result<Option<u32>> {
+        let rows = request.tokens.len();
+        self.experts.begin_window(&self.card.stream)?;
+        let window = self.next_window();
+        let uniform = request.choose.map_or(0.0, |(_, uniform)| uniform);
+        self.card.write_control(&self.control(&WindowRequest {
+            tokens: &request.tokens[..1],
+            choose: Choose::None,
+            sampling: Sampling::GREEDY,
+            uniforms: &[uniform],
+        })?)?;
+        let pass = Pass {
+            tokens: request.tokens,
+            position: self.position,
+            window,
+            context: self.context,
+        };
+        let Some(prompt) = &mut self.prompt else {
+            return Err(DecodeError::Misuse("the prompt path is not configured"));
+        };
+        let mut parts = PassParts {
+            card: &self.card,
+            experts: &self.experts,
+            store: &self.host.store,
+            ngram: &mut self.ngram,
+        };
+        prompt.launch((&mut parts, &pass))?;
+        if let Some((sampling, _)) = request.choose {
+            prompt.mix_last((&self.card, rows))?;
+            self.card.choose(HeadRows {
+                first: 0,
+                count: 1,
+                sampling,
+            })?;
+        }
+
+        if !self.card.wait_idle(PASS_LIMIT)? {
+            return Err(DecodeError::Stuck(PASS_LIMIT));
+        }
+
+        if prompt.is_missing_rows(rows) {
+            return Err(DecodeError::NgramFault);
+        }
+
+        if prompt.fault(window).is_some() {
+            return Err(DecodeError::Misuse("a prompt pass missed an expert"));
+        }
+
+        self.experts.end_window(prompt.routes(rows)?)?;
+        let Some(_) = request.choose else {
+            return Ok(None);
+        };
+        Ok(self.read_tokens((0, 1))?.first().copied())
+    }
+
+    /// The streams that the last pass left behind the last layer, as BF16 bits `[rows, 8192]`. For comparing
+    /// it with [`Self::traced_window`].
+    ///
+    /// # Errors
+    ///
+    /// Fails without a prompt path, or if the copy fails.
+    pub fn prompt_streams(&self, rows: usize) -> Result<Vec<u16>> {
+        self.prompt
+            .as_ref()
+            .ok_or(DecodeError::Misuse("the prompt path is not configured"))?
+            .read_streams(rows)
     }
 
     /// Answers the card's misses until its stream is idle. Returns the first that failed.

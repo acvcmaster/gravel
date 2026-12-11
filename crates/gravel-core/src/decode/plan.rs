@@ -12,6 +12,7 @@ use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, STREAM_WIDTH};
 use std::fmt;
 
 use super::WINDOW_ROWS;
+use super::prompt::PromptSize;
 use super::weights::{Hyper, is_qsa};
 
 /// Bytes of one QSA layer's cells and compressed keys, per token of context.
@@ -38,6 +39,8 @@ pub struct PlanRequest {
     pub spares: usize,
     /// Layers, from the first.
     pub layers: usize,
+    /// The prompt path, if there is one.
+    pub prompt: Option<PromptSize>,
 }
 
 /// The sizes, in bytes.
@@ -53,6 +56,8 @@ pub struct MemoryPlan {
     pub kv: usize,
     /// Window buffers.
     pub window: usize,
+    /// The prompt path's buffers and its ring of expert slots.
+    pub prompt: usize,
     /// Left free, for graphs, the rounding of allocations and other programs.
     pub reserve: usize,
     /// Expert slots, spares included.
@@ -65,7 +70,8 @@ pub struct MemoryPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
     "the card has {free} B free, but needs {needed} B: {dense} B of dense weights, {state} B of state, \
-     {kv} B of KV for {context} tokens, {window} B of window buffers, {reserve} B of reserve and \
+     {kv} B of KV for {context} tokens, {window} B of window buffers, {prompt} B for the prompt path, \
+     {reserve} B of reserve and \
      {slots} expert slots of {SLOT_STRIDE} B"
 )]
 pub struct PlanError {
@@ -83,6 +89,8 @@ pub struct PlanError {
     pub context: usize,
     /// Window buffers.
     pub window: usize,
+    /// The prompt path.
+    pub prompt: usize,
     /// Reserve.
     pub reserve: usize,
     /// The slots asked for, or the fewest that work.
@@ -104,27 +112,51 @@ fn dense_bytes((format, layers): (WeightFormat, usize)) -> usize {
     per_layer + ple + mixer + HEAD_SHAPE.device_bytes(format)
 }
 
+/// Bytes per row of what a GDN layer leaves for its commit.
+const GDN_ROW: usize = gdn::PROJECTED * 2 + gdn::GATED * 2 + gdn::GATED * 4 + gdn::HEADS * 4;
+/// Bytes per row of the n-gram block's window.
+const PLE_ROW: usize = (HIDDEN + 2 * STREAM_WIDTH) * 2 + (STREAM_WIDTH + HIDDEN) * 4;
+/// Bytes per row of the expert block's scratch.
+const MOE_ROW: usize =
+    8 * (2 + 4 + 16 + 16 + 512 * 2 + HIDDEN * 4) + 512 * 2 + HIDDEN * 4 + 512 + 4;
+/// Rows that QSA scores at once.
+const QSA_SCORED: usize = 64;
+
+/// Bytes of the QSA layers' workspace.
+fn qsa_bytes((rows, context): (usize, usize)) -> usize {
+    4_230_000 + rows * 39_300 + rows.min(QSA_SCORED) * context
+}
+
+/// Bytes of the prompt path: its buffers and its slots.
+fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
+    let rows = size.chunk;
+    let count = u32::try_from(rows).unwrap_or(u32::MAX);
+    size.pass * (STREAM_WIDTH * 2 + 4)
+        + rows * (2 * HIDDEN * 2 + 8 + gdn::GATED * 2 + GDN_ROW + PLE_ROW + MOE_ROW)
+        + hyper_scratch(count)
+        + qsa_bytes((rows, context))
+        + EXPERTS_TOTAL * 4
+        + size.ring * SLOT_STRIDE
+}
+
 /// Bytes of the buffers a window works in.
 fn window_bytes((context, layers): (usize, usize)) -> usize {
     let rows = WINDOW_ROWS;
     let count = u32::try_from(rows).unwrap_or(u32::MAX);
     let gdn_layers = (0..layers).filter(|layer| !is_qsa(*layer)).count();
     let qsa = if gdn_layers < layers {
-        4_230_000 + rows * 39_300 + rows * context
+        qsa_bytes((rows, context))
     } else {
         0
     };
     let blocks = rows * (STREAM_WIDTH * 2 + 2 * HIDDEN * 2 + 8);
-    let gdn_row = gdn::PROJECTED * 2 + gdn::GATED * 2 + gdn::GATED * 4 + gdn::HEADS * 4;
-    let ple_row = (HIDDEN + 2 * STREAM_WIDTH) * 2 + (STREAM_WIDTH + HIDDEN) * 4;
-    let moe_row = 8 * (2 + 4 + 16 + 16 + 512 * 2 + HIDDEN * 4) + 512 * 2 + HIDDEN * 4 + 512 + 4;
     blocks
         + logits_bytes(count)
         + head_scratch(count)
         + hyper_scratch(count)
         + rows * gdn::GATED * 2
-        + gdn_layers * rows * gdn_row
-        + rows * (ple_row + moe_row)
+        + gdn_layers * rows * GDN_ROW
+        + rows * (PLE_ROW + MOE_ROW)
         + EXPERTS_TOTAL * 4
         + qsa
 }
@@ -144,7 +176,10 @@ impl MemoryPlan {
             + ple::HISTORY_ROWS * STREAM_WIDTH * 2;
         let kv = qsa_layers * (cells * QSA_TOKEN_BYTES + QSA_RING_BYTES);
         let window = window_bytes((request.context, layers));
-        let fixed = dense + state + kv + window + request.reserve;
+        let prompt = request
+            .prompt
+            .map_or(0, |size| prompt_bytes((size, request.context)));
+        let fixed = dense + state + kv + window + prompt + request.reserve;
         let wanted = request.slots.unwrap_or(request.spares + 1);
         let needed = fixed + wanted * SLOT_STRIDE;
         if needed > request.free || wanted <= request.spares {
@@ -156,6 +191,7 @@ impl MemoryPlan {
                 kv,
                 context: request.context,
                 window,
+                prompt,
                 reserve: request.reserve,
                 slots: wanted.max(request.spares + 1),
             });
@@ -172,6 +208,7 @@ impl MemoryPlan {
             state,
             kv,
             window,
+            prompt,
             reserve: request.reserve,
             slots,
             context: request.context,
@@ -188,7 +225,13 @@ impl MemoryPlan {
     #[must_use]
     pub fn unused(&self) -> usize {
         self.free
-            - (self.dense + self.state + self.kv + self.window + self.reserve + self.slot_bytes())
+            - (self.dense
+                + self.state
+                + self.kv
+                + self.window
+                + self.prompt
+                + self.reserve
+                + self.slot_bytes())
     }
 }
 
@@ -227,6 +270,11 @@ impl fmt::Display for MemoryPlan {
         )?;
         writeln!(
             formatter,
+            "prompt path          {:>9.1} MiB",
+            mib(self.prompt)
+        )?;
+        writeln!(
+            formatter,
             "reserve              {:>9.1} MiB",
             mib(self.reserve)
         )?;
@@ -259,6 +307,7 @@ mod tests {
         slots: None,
         spares: 64,
         layers: 40,
+        prompt: None,
     };
 
     mod new {
