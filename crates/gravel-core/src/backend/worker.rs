@@ -8,7 +8,7 @@ use gravel_metrics::{Registry, WindowSize};
 use gravel_server::{BackendError, BackendEvent, CancelToken};
 
 use super::answer::{Answer, Next};
-use crate::decode::{DecodeError, Finish, GenerationOptions};
+use crate::decode::{DecodeError, Finish, GenerationOptions, WINDOW_ROWS};
 use crate::response::ResponseError;
 
 /// What generates tokens, one sequence at a time. The card does, and scripts do in tests.
@@ -20,7 +20,7 @@ pub trait Runner {
     /// Fails if the sequence cannot start.
     fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<(), DecodeError>;
 
-    /// Runs the next window of the prompt and returns its tokens, or `None` after the last.
+    /// Runs the next part of the prompt and returns its tokens, or `None` after the last.
     ///
     /// # Errors
     ///
@@ -136,7 +136,11 @@ impl<R: Runner> Run<'_, R> {
             let Some(rows) = self.runner.feed()? else {
                 break;
             };
-            self.count_window((rows, window));
+            // A pass of the prompt path is not a window.
+            if rows <= WINDOW_ROWS {
+                self.count_window((rows, window));
+            }
+
             pipeline.prefill_tokens.add(rows as u64);
         }
 

@@ -14,7 +14,7 @@ use gravel_model::pack::Pack;
 use super::worker::Runner;
 use crate::decode::{
     DecodeError, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest,
-    HostWeights, open_card,
+    HostWeights, PromptSize, open_card,
 };
 use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::NgramSnapshot;
@@ -23,6 +23,14 @@ use crate::ngram::NgramSnapshot;
 const KEEP_FREE: u64 = 1 << 30;
 /// Threads that read the pack.
 const READERS: usize = 6;
+
+/// How long prompts run. Measured on the 5070 with int8 weights (`docs/spec/prompt-path.md`).
+const PROMPT: PromptSize = PromptSize {
+    chunk: 512,
+    pass: 4096,
+    ring: 288,
+    shortest: 320,
+};
 
 /// How to run the model in this process.
 #[derive(Clone, Debug)]
@@ -79,6 +87,7 @@ impl CardRunner {
         })?);
         let config = EngineConfig {
             format: options.format,
+            prompt: Some(PROMPT),
             ..EngineConfig::new(options.context)
         };
         let engine = Engine::load((&context, pack, &host, &config))?;
@@ -124,8 +133,8 @@ impl CardRunner {
         for (purpose, bytes) in [
             (VramPurpose::Dense, plan.dense),
             (VramPurpose::Experts, plan.slots * SLOT_STRIDE),
+            (VramPurpose::Scratch, plan.state + plan.window + plan.prompt),
             (VramPurpose::Kv, plan.kv),
-            (VramPurpose::Scratch, plan.state + plan.window),
         ] {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
