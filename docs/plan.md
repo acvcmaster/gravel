@@ -321,4 +321,8 @@ Benchmarks record the commit, power limit, clocks, context size and prompts, and
 - **Effort:** leave it unset for the encoder's `high`. API `medium` maps to `high`.
 - **Late values:** tools with no schema, and non-string values, send nothing until the parameter closes. Clients see a pause; keep-alive frames hold the stream open.
 - **Running token counts:** streams report usage only at the end, so `gravel chat` estimates live tok/s from text length (marked `~`) and a stopped answer never gets a real count. Add the standard `continuous_usage_stats` stream option; the client already reads usage from any chunk.
-- **`/v1/completions` must refuse `reasoning_effort`.** It ignores it today, which breaks the rule against silently changing what was asked.
+- **`/v1/completions` refuses `reasoning_effort`,** because raw completions have no reasoning.
+- **The engine is wired in `gravel_core::backend`.** One thread loads and owns the engine and runs one request at a time; up to 32 more wait, and further ones get an overload error. Tests put scripted tokens behind its `Runner` trait, so they need no card.
+- **Refused for now, by name:** `tool_choice` of `required` or a named tool, response formats other than text, images, and continuing a last assistant message. So is a token limit that doesn't fit the context together with the prompt.
+- **A reasoning budget is enforced** by making `</think>` the next token once it is spent.
+- **Still missing in `/metrics`:** n-gram read latency (the engine's histogram has other buckets) and the per-stage times. Expert and n-gram counters are published when a request ends, not during it.
