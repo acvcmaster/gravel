@@ -10,15 +10,16 @@ publish.workspace = true
 [dependencies]
 gravel-cpu.workspace = true
 gravel-kernels.workspace = true
+gravel-metrics.workspace = true
 gravel-model.workspace = true
 gravel-server.workspace = true
 gravel-sys.workspace = true
 gravel-tokenizer.workspace = true
 libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-gravel-metrics.workspace = true
 serde_json.workspace = true
 
 [lints]

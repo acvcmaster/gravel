@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use gravel_server::{BackendEvent, ToolCallAbortReason};
 use gravel_tokenizer::{
-    ParseEvent, ParseIssue, ParsedResponse, ParserConfig, ResponseParser, Tokenizer, TokenizerError,
+    ParseEvent, ParseIssue, ParsedResponse, ParserConfig, ResponseParser, StreamDecoder, Tokenizer,
+    TokenizerError, ids,
 };
 
 /// What goes wrong turning tokens into events.
@@ -33,6 +34,13 @@ enum Form {
         config: ParserConfig,
         /// The tokens so far.
         tokens: Vec<u32>,
+    },
+    /// Every token is text, sent as it arrives.
+    Plain {
+        /// The tokenizer that decodes.
+        tokenizer: Arc<Tokenizer>,
+        /// Holds incomplete characters.
+        decoder: StreamDecoder,
     },
 }
 
@@ -63,6 +71,19 @@ impl ResponseEvents {
         }
     }
 
+    /// Starts a raw completion, whose tokens are all text: no reasoning and no tool calls. Both forms of
+    /// response can take its events as they come, because text is never revised.
+    #[must_use]
+    pub fn plain(tokenizer: Arc<Tokenizer>) -> Self {
+        Self {
+            form: Form::Plain {
+                tokenizer,
+                decoder: StreamDecoder::new(),
+            },
+            has_tool_calls: false,
+        }
+    }
+
     /// Takes one generated token, returning the events it makes available.
     ///
     /// # Errors
@@ -77,6 +98,10 @@ impl ResponseEvents {
             Form::Complete { tokens, .. } => {
                 tokens.push(id);
                 Ok(Vec::new())
+            }
+            Form::Plain { .. } if ids::STOP_TOKENS.contains(&id) => Ok(Vec::new()),
+            Form::Plain { tokenizer, decoder } => {
+                Ok(text_event(decoder.push_token((tokenizer, id))?))
             }
         }
     }
@@ -102,6 +127,7 @@ impl ResponseEvents {
                 self.has_tool_calls = !parsed.tool_calls.is_empty();
                 Ok(complete_events(parsed))
             }
+            Form::Plain { decoder, .. } => Ok(text_event(decoder.finish())),
         }
     }
 
@@ -121,6 +147,15 @@ impl ResponseEvents {
             })
             .collect()
     }
+}
+
+/// Wraps text in an event, if there is any.
+fn text_event(text: &str) -> Vec<BackendEvent> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    vec![BackendEvent::TextDelta(text.to_owned())]
 }
 
 /// Converts an index, which is far below the limit of `u32` for any real response.

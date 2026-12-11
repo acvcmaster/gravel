@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod decode;
 pub mod experts;
 pub mod ngram;

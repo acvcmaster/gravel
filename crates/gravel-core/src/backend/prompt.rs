@@ -1,0 +1,338 @@
+//! Translates the server's requests into prompts and engine options.
+//!
+//! What the engine cannot honour is refused by name. Nothing is dropped or adjusted on the way.
+
+use std::hash::{BuildHasher as _, Hasher as _};
+use std::sync::Arc;
+
+use gravel_kernels::head::{MAX_TOP_K, Sampling as Choice};
+use gravel_server::{
+    BackendError, ChatRequest, ContentPart, Message as ApiMessage, ReasoningEffort as ApiEffort,
+    ResponseFormat, Role as ApiRole, Sampling, ToolChoice,
+};
+use gravel_tokenizer::{
+    Content, ContentPart as Part, Conversation, JsonValue, Message, ParserConfig, ReasoningEffort,
+    Role, SamplingDefaults, Tokenizer, ToolCall, ids,
+};
+
+use crate::decode::GenerationOptions;
+
+/// A chat prompt and how to read its answer.
+#[derive(Clone, Debug)]
+pub struct ChatPrompt {
+    /// The prompt.
+    pub tokens: Vec<u32>,
+    /// How to parse the answer.
+    pub parser: ParserConfig,
+}
+
+/// Refuses a field of the request.
+fn refuse((param, message): (&str, impl Into<String>)) -> BackendError {
+    BackendError::InvalidRequest {
+        message: message.into(),
+        param: Some(param.to_owned()),
+    }
+}
+
+/// Refuses what the engine cannot do.
+fn check(request: &ChatRequest) -> Result<(), BackendError> {
+    match &request.tool_choice {
+        ToolChoice::Auto | ToolChoice::None => {}
+        ToolChoice::Required | ToolChoice::Named(_) => {
+            return Err(refuse((
+                "tool_choice",
+                "forcing a tool call is not supported: only automatic tool choice and none are",
+            )));
+        }
+    }
+
+    if request.response_format != ResponseFormat::Text {
+        return Err(refuse((
+            "response_format",
+            "only the text format is supported",
+        )));
+    }
+
+    let continues = request
+        .messages
+        .last()
+        .is_some_and(|message| message.role == ApiRole::Assistant);
+    if continues {
+        return Err(refuse((
+            "messages",
+            "the last message is the assistant's, and continuing one is not supported",
+        )));
+    }
+
+    Ok(())
+}
+
+/// Translates a message's content. Parts stay apart, because each is tokenized on its own.
+fn content(parts: &[ContentPart]) -> Result<Content, BackendError> {
+    let mut texts = parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text(text) => Ok(text.clone()),
+            ContentPart::Image(_) => Err(refuse(("messages", "images are not supported yet"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match texts.len() {
+        0 => Content::None,
+        1 => Content::Text(texts.swap_remove(0)),
+        _ => Content::Parts(texts.into_iter().map(Part::Text).collect()),
+    })
+}
+
+/// Translates a message. The model's format has no mark for a failed tool result, so that only its
+/// content tells.
+fn message(message: &ApiMessage) -> Result<Message, BackendError> {
+    let calls = message.tool_calls.iter().map(|call| ToolCall {
+        id: Some(call.id.clone()),
+        name: call.name.clone(),
+        arguments: JsonValue::String(call.arguments.clone()),
+    });
+    Ok(Message {
+        role: match message.role {
+            ApiRole::System => Role::System,
+            ApiRole::User => Role::User,
+            ApiRole::Assistant => Role::Assistant,
+            ApiRole::Tool => Role::Tool,
+        },
+        content: content(&message.content)?,
+        reasoning: message.reasoning.clone(),
+        tool_calls: calls.collect(),
+        tool_call_id: message.tool_call_id.clone(),
+    })
+}
+
+/// Translates the effort. The model has no medium level, and uses high for it.
+fn effort(effort: ApiEffort) -> ReasoningEffort {
+    match effort {
+        ApiEffort::Off => ReasoningEffort::Off,
+        ApiEffort::Low => ReasoningEffort::Low,
+        ApiEffort::Medium | ApiEffort::High => ReasoningEffort::High,
+        ApiEffort::XHigh => ReasoningEffort::XHigh,
+    }
+}
+
+/// Renders a chat request.
+///
+/// # Errors
+///
+/// Refuses what the engine cannot honour and what the model's format cannot express.
+pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, BackendError> {
+    check(request)?;
+    // A model that does not see the tools does not call them.
+    let offered = match request.tool_choice {
+        ToolChoice::None => &[][..],
+        _ => &request.tools,
+    };
+    let tools = offered
+        .iter()
+        .map(|tool| JsonValue::parse(&tool.raw.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| refuse(("tools", error.to_string())))?;
+    let conversation = Conversation {
+        messages: request
+            .messages
+            .iter()
+            .map(message)
+            .collect::<Result<_, _>>()?,
+        tools,
+        reasoning_effort: request.reasoning.map(effort),
+        ..Conversation::default()
+    };
+    let rendered = tokenizer
+        .render_prompt(&conversation)
+        .map_err(|error| refuse(("messages", error.to_string())))?;
+    Ok(ChatPrompt {
+        tokens: rendered.ids,
+        parser: ParserConfig {
+            start: rendered.start,
+            tools: Arc::from(conversation.tools),
+        },
+    })
+}
+
+/// A seed for a request that brings none.
+fn fresh_seed() -> u64 {
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
+/// Translates the sampling parameters, with the checkpoint's defaults for those not set.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the kernel samples with FP32 parameters"
+)]
+fn choice(sampling: &Sampling) -> Result<Choice, BackendError> {
+    let defaults = SamplingDefaults::OFFICIAL;
+    let top_k = sampling.top_k.unwrap_or(defaults.top_k);
+    if !(1..=MAX_TOP_K).contains(&top_k) {
+        return Err(refuse((
+            "top_k",
+            format!("top_k must be from 1 to {MAX_TOP_K}, not {top_k}"),
+        )));
+    }
+
+    let temperature = sampling
+        .temperature
+        .map_or(defaults.temperature, |value| value as f32);
+    let top_p = sampling.top_p.map_or(defaults.top_p, |value| value as f32);
+    // Keeping no probability leaves the best token, as at temperature 0.
+    if temperature == 0.0 || top_p == 0.0 {
+        return Ok(Choice::GREEDY);
+    }
+
+    let choice = Choice {
+        temperature,
+        top_k,
+        top_p,
+    };
+    choice
+        .check()
+        .map_err(|error| refuse(("temperature", error.to_string())))?;
+    Ok(choice)
+}
+
+/// The room of a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The prompt's tokens.
+    pub prompt: usize,
+    /// The most tokens to generate, if the client set it.
+    pub max_tokens: Option<u32>,
+    /// The engine's context.
+    pub context: usize,
+}
+
+impl Room {
+    /// The most tokens to generate. Without a limit it is what fits, which is one more than the free
+    /// cells, because the last token is never run.
+    fn limit(self) -> Result<usize, BackendError> {
+        let Self {
+            prompt, context, ..
+        } = self;
+        if prompt == 0 {
+            return Err(BackendError::InvalidRequest {
+                message: "the prompt is empty".to_owned(),
+                param: None,
+            });
+        }
+
+        if prompt > context {
+            return Err(BackendError::ContextLengthExceeded(format!(
+                "the prompt has {prompt} tokens, but the context is {context}"
+            )));
+        }
+
+        let fits = context - prompt + 1;
+        let Some(wanted) = self.max_tokens else {
+            return Ok(fits);
+        };
+        let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+        if wanted > fits {
+            return Err(BackendError::ContextLengthExceeded(format!(
+                "{prompt} prompt tokens and up to {wanted} generated ones do not fit the context of \
+                 {context}: lower the token limit to {fits} or less"
+            )));
+        }
+
+        Ok(wanted)
+    }
+}
+
+/// Translates how to generate.
+///
+/// # Errors
+///
+/// Refuses sampling parameters the kernels cannot apply, and requests that do not fit the context.
+pub fn options(sampling: &Sampling, room: Room) -> Result<GenerationOptions, BackendError> {
+    Ok(GenerationOptions {
+        sampling: choice(sampling)?,
+        seed: sampling.seed.unwrap_or_else(fresh_seed),
+        max_tokens: room.limit()?,
+        stop: ids::STOP_TOKENS.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod choice {
+        use super::*;
+
+        #[test]
+        fn uses_the_checkpoints_defaults() {
+            let found = choice(&Sampling::default()).unwrap();
+            let want = SamplingDefaults::OFFICIAL;
+            assert_eq!((found.top_k, found.top_p), (want.top_k, want.top_p));
+            assert_eq!(found.temperature, want.temperature);
+        }
+
+        #[test]
+        fn is_greedy_at_temperature_or_probability_zero() {
+            for sampling in [
+                Sampling {
+                    temperature: Some(0.0),
+                    ..Sampling::default()
+                },
+                Sampling {
+                    top_p: Some(0.0),
+                    ..Sampling::default()
+                },
+            ] {
+                assert_eq!(choice(&sampling).unwrap(), Choice::GREEDY);
+            }
+        }
+
+        #[test]
+        fn refuses_a_top_k_the_kernel_does_not_have() {
+            for top_k in [0, MAX_TOP_K + 1] {
+                let sampling = Sampling {
+                    top_k: Some(top_k),
+                    ..Sampling::default()
+                };
+                let error = choice(&sampling).unwrap_err();
+                assert!(matches!(
+                    error,
+                    BackendError::InvalidRequest { param: Some(param), .. } if param == "top_k"
+                ));
+            }
+        }
+    }
+
+    mod limit {
+        use super::*;
+
+        /// The limit of a request in a context of 100.
+        fn limit(prompt: usize, max_tokens: Option<u32>) -> Result<usize, BackendError> {
+            Room {
+                prompt,
+                max_tokens,
+                context: 100,
+            }
+            .limit()
+        }
+
+        #[test]
+        fn fills_the_context_when_none_is_set() {
+            assert_eq!(limit(40, None), Ok(61));
+            assert_eq!(limit(100, None), Ok(1));
+            assert_eq!(limit(40, Some(61)), Ok(61));
+        }
+
+        #[test]
+        fn refuses_what_does_not_fit_instead_of_shortening_it() {
+            for (prompt, max_tokens) in [(101, None), (40, Some(62)), (101, Some(1))] {
+                let error = limit(prompt, max_tokens).unwrap_err();
+                assert!(matches!(error, BackendError::ContextLengthExceeded(_)));
+            }
+
+            assert!(matches!(
+                limit(0, None),
+                Err(BackendError::InvalidRequest { .. })
+            ));
+        }
+    }
+}
