@@ -205,7 +205,8 @@ def main() -> None:
         data = resized.permute(1, 2, 0).contiguous().numpy().tobytes()
         expected[f"resize.{height}x{width}.{to[0]}x{to[1]}"] = torch.tensor([signed(fnv(data))])
 
-    exact, rounded = load_tower(torch.float32), load_tower(torch.bfloat16)
+    exact, rounded, eager = load_tower(torch.float32), load_tower(torch.bfloat16), load_tower(torch.bfloat16)
+    eager.set_attn_implementation("eager")
     for name, image in images.items():
         features = processor(images=[image], return_tensors="pt")
         patches, grid = features["pixel_values"], features["image_grid_thw"]
@@ -224,12 +225,24 @@ def main() -> None:
 
         with torch.no_grad():
             want = exact(patches, grid_thw=grid).pooler_output
-            bf16 = rounded(patches.to(torch.bfloat16), grid_thw=grid).pooler_output
-        tokens, want, bf16 = len(want), want[::KEEP], bf16[::KEEP]
-        worst, typical = worst_and_typical(bf16, want)
-        report[name] = {"tokens": tokens, "official_bf16_worst": worst, "official_bf16_median": typical}
-        expected[f"{name}.bf16_error"] = torch.tensor([worst, typical])
-        expected[f"{name}.embeddings"] = want.contiguous()
+            errors = [
+                worst_and_typical(tower(patches.to(torch.bfloat16), grid_thw=grid).pooler_output, want)
+                for tower in (rounded, eager)
+            ]
+        report[name] = {"tokens": len(want), "bf16_sdpa": errors[0], "bf16_eager": errors[1]}
+        expected[f"{name}.bf16_error"] = torch.tensor(errors)
+        expected[f"{name}.embeddings"] = want[::KEEP].contiguous()
+        if name == "photo.jpg":
+            pixels = np.array(image.convert("RGB")).astype(np.int64)
+            draws = []
+            for seed in range(8):
+                noise = np.random.default_rng(seed).choice([-1, 0, 1], p=[0.2, 0.6, 0.2], size=pixels.shape)
+                noisy = Image.fromarray(np.clip(pixels + noise, 0, 255).astype(np.uint8))
+                values = processor(images=[noisy], return_tensors="pt")["pixel_values"]
+                with torch.no_grad():
+                    draws.append(worst_and_typical(exact(values, grid_thw=grid).pooler_output, want))
+            report["noise"] = draws
+            expected[f"{name}.noise_error"] = torch.tensor(draws).max(dim=0).values
 
     positions(expected)
     rotations(expected)

@@ -51,8 +51,10 @@ run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safe
 - The images: several shapes, transparency, grey, a palette, EXIF orientation, and each format that is accepted.
 - `expected/model.safetensors`: for each image `{name}.grid`, and `{name}.patches`, the FNV-1a hash of its 8-bit values in patch order. For the
   four that run through the tower, `{name}.embeddings` has every 4th token of the FP32 run, and `{name}.bf16_error` the largest and the median
-  relative error of the official BF16 run on those rows: that run is off by 2% for a typical token and by up to 13%, so it is a
-  yardstick and not a target. `resize.*` are hashes of resized patterns, `positions.*` the output of `get_rope_index`, `rotations.*` the text
+  relative error of a token, over all tokens, of two official BF16 runs: with `sdpa` attention, which is the default, and with
+  `eager`. They are off by 2 to 3% for a typical token. Their worst tokens are off by 11 to 38% and differ by up to 2 times between
+  the two runs, so a single worst token says little. `photo.jpg.noise_error` has the same two numbers for the FP32 run on
+  the same pixels with one level of noise on 40% of the values, which is what a decoder may differ by: the largest of 8 draws. `resize.*` are hashes of resized patterns, `positions.*` the output of `get_rope_index`, `rotations.*` the text
   model's cosines and sines.
 - `tiny-text/model.safetensors`: the logits of `tiny-f32` over a prompt with the rows and the positions of two images.
 

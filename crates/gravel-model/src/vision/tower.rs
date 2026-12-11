@@ -12,6 +12,7 @@ use super::{
 };
 use crate::geometry::HIDDEN;
 use crate::pack::{Pack, SectionKind};
+use crate::reference::bf16_round;
 use crate::safetensors::{self, Dtype};
 
 /// Threads of a product.
@@ -311,15 +312,36 @@ impl Block {
     /// Runs it over an image's patches, `[patches, 1152]`.
     #[must_use]
     pub fn forward(&self, (input, grid): (&[f32], Grid)) -> Vec<f32> {
-        let parts = self.attention.project((&self.norm1.apply(input), grid));
-        let read = self.attention.proj.apply(&Attention::attend(&parts));
-        let middle = add((input, &read));
-        let mut hidden = self.fc1.apply(&self.norm2.apply(&middle));
+        self.forward_with((input, grid, |_: &mut [f32]| {}))
+    }
+
+    /// As [`Self::forward`], with every operand of a product rounded to BF16, as the kernels and the official BF16 run have them.
+    /// The difference is what those roundings cost, whoever makes them.
+    #[must_use]
+    pub fn forward_with_bf16_operands(&self, (input, grid): (&[f32], Grid)) -> Vec<f32> {
+        self.forward_with((input, grid, |operand: &mut [f32]| {
+            for value in operand {
+                *value = bf16_round(*value);
+            }
+        }))
+    }
+
+    /// Runs it, with `round` applied to every operand of a product.
+    fn forward_with<F: Fn(&mut [f32])>(&self, (input, grid, round): (&[f32], Grid, F)) -> Vec<f32> {
+        let rounded = |mut operand: Vec<f32>| {
+            round(&mut operand);
+            operand
+        };
+        let normed = rounded(self.norm1.apply(input));
+        let parts = self.attention.project((&normed, grid)).map(rounded);
+        let read = rounded(Attention::attend(&parts));
+        let middle = add((input, &self.attention.proj.apply(&read)));
+        let mut hidden = self.fc1.apply(&rounded(self.norm2.apply(&middle)));
         for value in &mut hidden {
             *value = gelu_tanh(*value);
         }
 
-        add((&middle, &self.fc2.apply(&hidden)))
+        add((&middle, &self.fc2.apply(&rounded(hidden))))
     }
 }
 

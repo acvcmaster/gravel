@@ -94,6 +94,8 @@ pub mod moe;
 pub mod ple;
 #[path = "params/qsa.rs"]
 pub mod qsa;
+#[path = "params/vision.rs"]
+pub mod vision;
 
 /// The layouts of every kernel family, in header order.
 pub const FAMILIES: &[&[StructLayout]] = &[
@@ -105,6 +107,7 @@ pub const FAMILIES: &[&[StructLayout]] = &[
     moe::STRUCTS,
     ple::STRUCTS,
     qsa::STRUCTS,
+    vision::STRUCTS,
 ];
 
 param_structs! {

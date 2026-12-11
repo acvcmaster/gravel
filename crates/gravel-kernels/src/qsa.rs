@@ -17,7 +17,7 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
-use crate::params::qsa::QsaParams;
+use crate::params::qsa::{QsaParams, QsaPlaceParams};
 use crate::{KernelError, Result};
 
 /// The kernels that append to the state.
@@ -261,7 +261,7 @@ pub struct Workspace {
     /// The stacked projection's output.
     pub projected: DeviceBuffer,
     /// Cosines and sines.
-    rotations: DeviceBuffer,
+    pub rotations: DeviceBuffer,
     /// Queries.
     pub queries: DeviceBuffer,
     /// Indexer queries.
@@ -287,6 +287,9 @@ fn score_stride(context: usize) -> usize {
 fn lanes(rows: usize) -> usize {
     (LANE_BUDGET / rows).clamp(1, MAX_LANES)
 }
+
+/// The place of a row before the first token, for [`QsaKernels::rotations_at`].
+pub const NO_PLACE: u32 = u32::MAX;
 
 /// The inverse frequencies `1 / theta^(2i / 64)`, computed exactly as the reference does.
 #[expect(clippy::cast_precision_loss, reason = "indices are below 64")]
@@ -386,6 +389,8 @@ pub struct QsaKernels {
     linear: DenseKernels,
     /// `qsa_rotations`.
     rotations: Function,
+    /// `qsa_rotations_at`.
+    rotations_at: Function,
     /// `qsa_prepare`.
     prepare: Function,
     /// `qsa_score`.
@@ -492,6 +497,7 @@ impl QsaKernels {
         Ok(Self {
             linear: DenseKernels::load(context)?,
             rotations: state.function("qsa_rotations")?,
+            rotations_at: state.function("qsa_rotations_at")?,
             prepare: state.function("qsa_prepare")?,
             score: select.function("qsa_score")?,
             select: select.function("qsa_select")?,
@@ -513,6 +519,10 @@ impl QsaKernels {
         ]
         .into_iter()
         .map(|function| (function, size_of::<QsaParams>()))
+        .chain(std::iter::once((
+            &self.rotations_at,
+            size_of::<QsaPlaceParams>(),
+        )))
         .collect()
     }
 
@@ -526,6 +536,26 @@ impl QsaKernels {
         window.check()?;
         let params = window.params((0, window.rows, 1))?;
         Ok(stream.launch((&self.rotations, warps(window.rows + 3)?, &params))?)
+    }
+
+    /// Queues the rotations of a window whose rotary positions are given, instead of [`Self::rotations`]. `places` is
+    /// `u32 [rows + 3][3]`: time, row and column of the 3 rows before the window and of its own, with [`NO_PLACE`]
+    /// before the first token. Where all three are the token's index, the result is the same to the bit.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit the buffers or the driver refuses.
+    pub fn rotations_at(
+        &self,
+        (stream, window, places): (&Stream, &Window<'_>, DevicePtr),
+    ) -> Result<()> {
+        window.check()?;
+        let params = QsaPlaceParams {
+            places: places.0,
+            frequencies: window.workspace.frequencies.ptr().0,
+            rotations: window.workspace.rotations.ptr().0,
+        };
+        Ok(stream.launch((&self.rotations_at, warps(window.rows + 3)?, &params))?)
     }
 
     /// Queues the whole block. [`Self::rotations`] must have run for this position and window size.

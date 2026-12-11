@@ -4,9 +4,21 @@
 /// Warps of one row in `qsa_prepare`: 16 queries, 2 keys, 2 values, 4 indexer queries, 1 indexer key.
 #define PREPARE_UNITS 25u
 
-/// Cosines and sines of the window's positions, and of the 3 before it. The angle is FP32, as in the
-/// reference; its cosine is taken in FP64 so that the BF16 rounding sees what a correct FP32 cosine
-/// would give.
+/// The position of a row before the first token.
+#define QSA_NO_PLACE 0xffffffffu
+
+/// Stores this thread's cosine and sine of a position. The angle is FP32, as in the reference; its cosine is
+/// taken in FP64 so that the BF16 rounding sees what a correct FP32 cosine would give.
+__device__ __forceinline__ void store_rotation(unsigned short *row, unsigned position, float frequency) {
+  const float angle = static_cast<float>(position) * frequency;
+  double sine;
+  double cosine;
+  sincos(static_cast<double>(angle), &sine, &cosine);
+  row[threadIdx.x] = f32_to_bf16(static_cast<float>(cosine));
+  row[32 + threadIdx.x] = f32_to_bf16(static_cast<float>(sine));
+}
+
+/// Cosines and sines of the window's positions, and of the 3 before it.
 extern "C" __global__ void qsa_rotations(QsaParams p) {
   const unsigned i = threadIdx.x;
   const unsigned shifted = *p.position + blockIdx.x;
@@ -14,13 +26,19 @@ extern "C" __global__ void qsa_rotations(QsaParams p) {
     return;
   }
 
-  const float angle = static_cast<float>(shifted - 3) * p.frequencies[i];
-  double sine;
-  double cosine;
-  sincos(static_cast<double>(angle), &sine, &cosine);
-  unsigned short *row = p.rotations + blockIdx.x * 64;
-  row[i] = f32_to_bf16(static_cast<float>(cosine));
-  row[32 + i] = f32_to_bf16(static_cast<float>(sine));
+  store_rotation(p.rotations + blockIdx.x * 64, shifted - 3, p.frequencies[i]);
+}
+
+/// As `qsa_rotations`, from the positions of each row in time, rows and columns, which take the angles in turn. They are
+/// equal for text. A prompt with images needs this, because its positions do not follow from the token count.
+extern "C" __global__ void qsa_rotations_at(QsaPlaceParams p) {
+  const unsigned i = threadIdx.x;
+  const unsigned place = p.places[blockIdx.x * 3 + i % 3];
+  if (place == QSA_NO_PLACE) {
+    return;
+  }
+
+  store_rotation(p.rotations + blockIdx.x * 64, place, p.frequencies[i]);
 }
 
 /// RMS-normalizes one head of 32 * N dims, N per thread, and rounds each value to BF16. The sum is
