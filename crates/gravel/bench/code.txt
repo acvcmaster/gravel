@@ -1,0 +1,10 @@
+Write a complete Rust module that implements an LRU cache with a fixed capacity and generic keys and values, without any dependency outside the standard library.
+
+Requirements:
+- A struct `LruCache<K, V>` backed by a `HashMap` and a doubly linked list that is stored in a `Vec` of nodes with indices, so that no unsafe code is needed.
+- The methods `new`, `get`, `get_mut`, `put`, `remove`, `contains_key`, `peek`, `len`, `is_empty`, `capacity`, `clear` and `resize`.
+- An iterator from the most to the least recently used entry.
+- A doc comment on every public item, with an example for the struct.
+- A test module with at least ten unit tests, which cover eviction order, updates of existing keys, removal from both ends and from the middle, and a capacity of one.
+
+Give only the code, in one block.

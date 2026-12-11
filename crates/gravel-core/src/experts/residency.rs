@@ -126,6 +126,12 @@ impl Residency {
         self.capacity
     }
 
+    /// Slots that a copy could start into now.
+    #[must_use]
+    pub fn free_slots(&self) -> usize {
+        self.free.len()
+    }
+
     /// Whether the table names an expert.
     #[must_use]
     pub fn is_resident(&self, id: ExpertId) -> bool {

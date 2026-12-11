@@ -256,11 +256,12 @@ impl Drafter {
 }
 
 impl DraftSequence {
-    /// Forgets everything, for a new text. No cell is read before it was written again.
-    pub fn reset(&mut self) {
+    /// Makes the state that of a text whose first `position` tokens are the same as before, and forgets what came after. If
+    /// the state does not reach that far, or no longer holds all of it, the drafter starts from what there is.
+    pub fn rewind(&mut self, position: usize) {
         match self {
-            Self::Dflash(sequence) => sequence.reset(),
-            Self::Mtp(sequence) => sequence.reset(),
+            Self::Dflash(sequence) => sequence.rewind(position),
+            Self::Mtp(sequence) => sequence.rewind(position),
         }
     }
 }

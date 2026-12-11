@@ -9,9 +9,6 @@
 // place, and the combine adds them in ascending expert order.
 #include "moe.cuh"
 
-/// Waits for every thread of the block.
-#define BARRIER() asm volatile("bar.sync 0;" ::: "memory")
-
 /// Maps a BF16 logit and an expert to a key that orders by logit, then by lowest expert. Both zeros
 /// compare equal, as they do in the reference.
 __device__ __forceinline__ unsigned routing_key(unsigned short logit, unsigned expert) {
@@ -159,22 +156,62 @@ extern "C" __global__ void moe_route(MoeParams p) {
   }
 }
 
-/// Counters of the plan packed for one prefix sum, 20 bits each: evaluations on this card, jobs, and
-/// misses.
-__device__ __forceinline__ unsigned long long pack_counts(unsigned runs, unsigned jobs,
-                                                          unsigned misses) {
-  return runs | (static_cast<unsigned long long>(jobs) << 20) |
-         (static_cast<unsigned long long>(misses) << 40);
+/// Counters of the plan, packed for one prefix sum. A window has at most 8,192 evaluations, and at most 1,280
+/// jobs, as an expert's last job may have fewer than 8 rows.
+struct PlanCounts {
+  /// Evaluations on this card.
+  unsigned runs;
+  /// Their jobs.
+  unsigned jobs;
+  /// Evaluations for the host.
+  unsigned misses;
+  /// Evaluations for the peer.
+  unsigned peer_runs;
+  /// Their jobs.
+  unsigned peer_jobs;
+
+  /// Packs them into 14, 11, 14, 14 and 11 bits.
+  __device__ __forceinline__ unsigned long long pack() const {
+    return runs | (static_cast<unsigned long long>(jobs) << 14) |
+           (static_cast<unsigned long long>(misses) << 25) |
+           (static_cast<unsigned long long>(peer_runs) << 39) |
+           (static_cast<unsigned long long>(peer_jobs) << 53);
+  }
+
+  /// Unpacks them.
+  static __device__ __forceinline__ PlanCounts unpack(unsigned long long packed) {
+    return PlanCounts{static_cast<unsigned>(packed) & 0x3fffu,
+                      static_cast<unsigned>(packed >> 14) & 0x7ffu,
+                      static_cast<unsigned>(packed >> 25) & 0x3fffu,
+                      static_cast<unsigned>(packed >> 39) & 0x3fffu,
+                      static_cast<unsigned>(packed >> 53)};
+  }
+};
+
+/// Writes a row's input to mapped memory for another tier, 16 bytes from each thread.
+__device__ __forceinline__ void post_input(const MoeParams &p, unsigned short *inputs, unsigned row,
+                                           unsigned thread) {
+  const unsigned at = row * GRAVEL_EXPERT_INPUT + thread * 8;
+  unsigned word[4];
+  load_words(word, p.x + at);
+  store_words(inputs + at, word);
 }
 
-/// Groups the window's selections by expert and posts the misses. One block with one thread per
-/// expert: prefix sums over experts give every thread the places it writes to.
-extern "C" __global__ void moe_plan(MoeParams p) {
+/// Groups the window's selections by expert and posts what this card does not hold: to the peer, if there is
+/// one that holds the expert, or else to the host. One block with one thread per expert: prefix sums over
+/// experts give every thread the places it writes to.
+///
+/// Bit `r` of a row's word in `resident` says that its expert of rank `r` runs on this card, and bit
+/// `r + 8` that it runs on the peer.
+template <bool Peer>
+__device__ __forceinline__ void plan_window(const MoeParams &p) {
   __shared__ unsigned long long sums[2][MOE_EXPERTS + 1];
   __shared__ unsigned resident[MOE_MAX_ROWS];
   const unsigned expert = threadIdx.x;
   const unsigned slot = p.residency[expert];
   const bool here = slot < p.slot_count;
+  const unsigned peer_slot = Peer && !here ? p.peer.residency[expert] : 0xffffffffu;
+  const bool there = peer_slot != 0xffffffffu;
   for (unsigned row = expert; row < p.rows; row += MOE_EXPERTS) {
     resident[row] = 0;
   }
@@ -187,18 +224,19 @@ extern "C" __global__ void moe_plan(MoeParams p) {
     for (unsigned rank = 0; rank < MOE_PER_ROW; ++rank) {
       if (((word[rank / 2] >> (rank % 2 * 16)) & 0xffffu) == expert) {
         count += 1;
-        if (here) {
-          atomicOr(&resident[row], 1u << rank);
+        if (here || there) {
+          atomicOr(&resident[row], (here ? 0x1u : 0x100u) << rank);
         }
       }
     }
   }
 
   const unsigned jobs = (count + MOE_JOB_ROWS - 1) / MOE_JOB_ROWS;
-  const unsigned long long own =
-      here ? pack_counts(count, jobs, 0) : pack_counts(0, 0, count);
+  const PlanCounts own = here    ? PlanCounts{count, jobs, 0, 0, 0}
+                         : there ? PlanCounts{0, 0, 0, count, jobs}
+                                 : PlanCounts{0, 0, count, 0, 0};
   // Exclusive prefix sum: shift by one expert, then double the distance 8 times.
-  sums[0][expert + 1] = own;
+  sums[0][expert + 1] = own.pack();
   if (expert == 0) {
     sums[0][0] = 0;
   }
@@ -213,10 +251,7 @@ extern "C" __global__ void moe_plan(MoeParams p) {
     BARRIER();
   }
 
-  const unsigned long long total = expert == MOE_EXPERTS - 1 ? before + last : 0;
-  const unsigned first_run = before & 0xfffffu;
-  const unsigned first_job = (before >> 20) & 0xfffffu;
-  const unsigned first_miss = (before >> 40) & 0xfffffu;
+  const PlanCounts first = PlanCounts::unpack(before);
   unsigned index = 0;
   for (unsigned row = 0; row < p.rows && index < count; ++row) {
     for (unsigned rank = 0; rank < MOE_PER_ROW; ++rank) {
@@ -226,40 +261,48 @@ extern "C" __global__ void moe_plan(MoeParams p) {
 
       const float weight = p.weights[row * MOE_PER_ROW + rank];
       if (here) {
-        p.runs[first_run + index] = MoeRun{row, rank, weight, 0};
+        p.runs[first.runs + index] = MoeRun{row, rank, weight, 0};
       } else {
-        *reinterpret_cast<unsigned long long *>(p.mailbox.entries + (first_miss + index) * 2) =
+        // The host can run the peer's share too, so that share has entries in the fallback mailbox.
+        unsigned *entries = there ? p.peer.fallback.entries + (first.peer_runs + index) * 2
+                                  : p.mailbox.entries + (first.misses + index) * 2;
+        *reinterpret_cast<unsigned long long *>(entries) =
             row | (expert << 16) |
             (static_cast<unsigned long long>(__float_as_uint(weight)) << 32);
+        if (there) {
+          const unsigned run[4] = {row, rank, __float_as_uint(weight), 0};
+          store_words(p.peer.runs + first.peer_runs + index, run);
+        }
       }
 
       index += 1;
     }
   }
 
-  for (unsigned job = 0; here && job < jobs; ++job) {
+  for (unsigned job = 0; (here || there) && job < jobs; ++job) {
     const unsigned done = job * MOE_JOB_ROWS;
     const unsigned rows = count - done < MOE_JOB_ROWS ? count - done : MOE_JOB_ROWS;
-    p.jobs[first_job + job] = MoeJob{slot, first_run + done, rows, expert};
+    if (here) {
+      p.jobs[first.jobs + job] = MoeJob{slot, first.runs + done, rows, expert};
+    } else {
+      const unsigned words[4] = {peer_slot, first.peer_runs + done, rows, expert};
+      store_words(p.peer.jobs + first.peer_jobs + job, words);
+    }
   }
 
   for (unsigned row = expert; row < p.rows; row += MOE_EXPERTS) {
     p.resident[row] = resident[row];
   }
 
-  // The inputs of rows with a miss, 16 bytes from each thread.
   for (unsigned row = 0; row < p.rows; ++row) {
-    if (resident[row] == 0xffu) {
-      continue;
+    const unsigned held = resident[row];
+    if (((held | held >> 8) & 0xffu) != 0xffu) {
+      post_input(p, p.mailbox.inputs, row, expert);
     }
 
-    unsigned word[4];
-    load_words(word, p.x + row * GRAVEL_EXPERT_INPUT + expert * 8);
-    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(p.mailbox.inputs + row * GRAVEL_EXPERT_INPUT + expert * 8), "r"(word[0]),
-                   "r"(word[1]), "r"(word[2]), "r"(word[3])
-                 : "memory");
+    if (Peer && held >> 8 != 0) {
+      post_input(p, p.peer.fallback.inputs, row, expert);
+    }
   }
 
   __threadfence_system();
@@ -268,21 +311,42 @@ extern "C" __global__ void moe_plan(MoeParams p) {
     return;
   }
 
-  const unsigned misses = static_cast<unsigned>(total >> 40);
-  p.plan->jobs = static_cast<unsigned>(total >> 20) & 0xfffffu;
-  p.plan->misses = misses;
-  if (misses == 0) {
+  const PlanCounts total = PlanCounts::unpack(before + last);
+  p.plan->jobs = total.jobs;
+  p.plan->misses = total.misses;
+  const unsigned window = *p.window;
+  if (Peer) {
+    // All that a fallback needs, except for the word that asks for it.
+    p.peer.fallback.request[1] = p.rows;
+    p.peer.fallback.request[2] = total.peer_runs;
+    p.peer.fallback.request[3] = p.layer;
+    p.peer.times[0] = now_ns();
+    const unsigned long long bell =
+        window | (static_cast<unsigned long long>(total.peer_runs | total.peer_jobs << 16) << 32);
+    asm volatile("st.global.release.sys.b64 [%0], %1;"
+                 :
+                 : "l"(p.peer.doorbell), "l"(bell)
+                 : "memory");
+  }
+
+  if (total.misses == 0) {
     return;
   }
 
   p.mailbox.request[1] = p.rows;
-  p.mailbox.request[2] = misses;
+  p.mailbox.request[2] = total.misses;
   p.mailbox.request[3] = p.layer;
   asm volatile("st.global.release.sys.b32 [%0], %1;"
                :
-               : "l"(p.mailbox.request), "r"(*p.window)
+               : "l"(p.mailbox.request), "r"(window)
                : "memory");
 }
+
+/// The plan of a card without a peer.
+extern "C" __global__ void moe_plan(MoeParams p) { plan_window<false>(p); }
+
+/// The plan of a card with a peer.
+extern "C" __global__ void moe_plan_peer(MoeParams p) { plan_window<true>(p); }
 
 /// What one block of an expert kernel computes.
 struct Work {
@@ -298,15 +362,19 @@ struct Work {
   unsigned part;
 };
 
+/// Jobs of the shared expert, which a peer does not run.
+__device__ __forceinline__ unsigned shared_job_count(const MoeParams &p) {
+  return p.shared_gate_weights == nullptr ? 0 : (p.rows + MOE_JOB_ROWS - 1) / MOE_JOB_ROWS;
+}
+
 /// Units of work in the window: the shared expert's jobs come first.
 __device__ __forceinline__ unsigned unit_count(const MoeParams &p) {
-  const unsigned shared_jobs = (p.rows + MOE_JOB_ROWS - 1) / MOE_JOB_ROWS;
-  return (shared_jobs + p.plan->jobs) * MOE_JOB_UNITS;
+  return (shared_job_count(p) + p.plan->jobs) * MOE_JOB_UNITS;
 }
 
 /// Looks up a unit.
 __device__ __forceinline__ Work work_of(const MoeParams &p, unsigned unit) {
-  const unsigned shared_jobs = (p.rows + MOE_JOB_ROWS - 1) / MOE_JOB_ROWS;
+  const unsigned shared_jobs = shared_job_count(p);
   const unsigned index = unit / MOE_JOB_UNITS;
   Work work;
   work.part = unit % MOE_JOB_UNITS;
@@ -579,50 +647,101 @@ extern "C" __global__ void moe_down(MoeParams p) {
   }
 }
 
-/// Reads the global nanosecond timer.
-__device__ __forceinline__ unsigned long long now_ns() {
-  unsigned long long value;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
-  return value;
+/// Waits until a word of mapped memory holds the window, for at most `limit` nanoseconds. Returns whether it
+/// did.
+__device__ __forceinline__ bool wait_for_window(const unsigned *word, unsigned window,
+                                                unsigned long long limit) {
+  const unsigned long long start = now_ns();
+  do {
+    unsigned seen;
+    asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(seen) : "l"(word) : "memory");
+    if (seen == window) {
+      return true;
+    }
+  } while (now_ns() - start < limit);
+
+  return false;
+}
+
+/// Writes the window to a word of mapped memory, after everything written before it.
+__device__ __forceinline__ void post_window(unsigned *word, unsigned window) {
+  asm volatile("st.global.release.sys.b32 [%0], %1;" : : "l"(word), "r"(window) : "memory");
 }
 
 /// Waits for the host's reply. Returns whether its partial sums can be used, and records a fault if
 /// not: a timeout as code 0, a host failure as its status.
-__device__ __forceinline__ bool wait_for_host(const MoeParams &p) {
+__device__ __forceinline__ bool wait_for_host(const MoeParams &p, const MailboxAddresses &mailbox) {
   const unsigned window = *p.window;
-  const unsigned long long start = now_ns();
-  unsigned seen = 0;
-  bool arrived = false;
-  do {
-    asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(seen) : "l"(p.mailbox.reply) : "memory");
-    arrived = seen == window;
-  } while (!arrived && now_ns() - start < p.timeout_ns);
-
-  const unsigned status =
-      arrived ? *const_cast<const volatile unsigned *>(p.mailbox.reply + 1) : 0;
+  const bool arrived = wait_for_window(mailbox.reply, window, p.timeout_ns);
+  const unsigned status = arrived ? *const_cast<const volatile unsigned *>(mailbox.reply + 1) : 0;
   if (arrived && status == 0) {
     return true;
   }
 
-  p.mailbox.fault[1] = status;
-  asm volatile("st.global.release.sys.b32 [%0], %1;" : : "l"(p.mailbox.fault), "r"(window) : "memory");
+  mailbox.fault[1] = status;
+  post_window(mailbox.fault, window);
   return false;
 }
 
+/// Who delivered the peer's share of a row.
+enum PeerSource : unsigned {
+  /// Nobody, or the row has none.
+  PEER_NONE,
+  /// The peer.
+  PEER_REPLY,
+  /// The host, because the peer was late.
+  PEER_FALLBACK,
+};
+
+/// Waits for the peer, and for the host if the peer is late. Rows wait on their own and may end with
+/// different sources, which is fine: each source is complete once its reply is there.
+__device__ __forceinline__ PeerSource wait_for_peer(const MoeParams &p, unsigned row) {
+  const unsigned window = *p.window;
+  // The first row with a share measures the wait.
+  bool measures = true;
+  for (unsigned other = 0; other < row; ++other) {
+    measures = measures && p.resident[other] >> 8 == 0;
+  }
+
+  if (measures) {
+    p.peer.times[1] = now_ns();
+  }
+
+  // A peer that was late once in this window is unlikely to be in time for its other layers.
+  const bool was_late = *const_cast<const volatile unsigned *>(p.peer.late) == window;
+  const unsigned long long limit = was_late ? p.peer.deadline_ns / 16 : p.peer.deadline_ns;
+  const bool arrived = wait_for_window(p.peer.reply, window, limit);
+  if (measures) {
+    p.peer.times[2] = now_ns();
+  }
+
+  if (arrived) {
+    return PEER_REPLY;
+  }
+
+  *const_cast<volatile unsigned *>(p.peer.late) = window;
+  post_window(p.peer.fallback.request, window);
+  return wait_for_host(p, p.peer.fallback) ? PEER_FALLBACK : PEER_NONE;
+}
+
 /// Adds everything up for one row per block and rounds once. Rows without misses never touch the
-/// mailbox.
-extern "C" __global__ void moe_combine(MoeParams p) {
+/// mailbox, and rows without experts on the peer do not wait for it.
+template <bool Peer>
+__device__ __forceinline__ void combine_row(const MoeParams &p) {
   __shared__ float products[256];
   __shared__ float sums[16];
   __shared__ float gate;
   __shared__ unsigned use_host;
+  __shared__ unsigned source;
   const unsigned row = blockIdx.x;
   if (row >= p.rows) {
     return;
   }
 
   const unsigned t = threadIdx.x;
-  const unsigned resident = p.resident[row];
+  const unsigned held = p.resident[row];
+  const unsigned here = held & 0xffu;
+  const unsigned there = Peer ? held >> 8 : 0;
   const unsigned short *input = p.x + row * GRAVEL_EXPERT_INPUT + t * 8;
   const unsigned short *switch_weights = p.shared_switch + t * 8;
   float product = 0.0f;
@@ -632,7 +751,8 @@ extern "C" __global__ void moe_combine(MoeParams p) {
 
   products[t] = product;
   if (t == 0) {
-    use_host = resident != 0xffu && wait_for_host(p) ? 1 : 0;
+    source = there != 0 ? wait_for_peer(p, row) : PEER_NONE;
+    use_host = (here | there) != 0xffu && wait_for_host(p, p.mailbox) ? 1 : 0;
   }
 
   BARRIER();
@@ -656,34 +776,62 @@ extern "C" __global__ void moe_combine(MoeParams p) {
   }
 
   BARRIER();
-  // Each thread takes 8 outputs in two runs of 4, so the host's sums cross the bus 16 bytes at a time.
+  // The peer sent one sum for the row, or with `outputs` each output, which is then added in its place as if it
+  // had been computed here. The host always sends one sum.
+  const bool replied = Peer && source == PEER_REPLY;
+  const unsigned each = replied && p.peer.outputs != 0 ? there : 0;
+  const bool fallback = Peer && source == PEER_FALLBACK;
+  const bool peer_sum = fallback || (replied && p.peer.outputs == 0);
+  // Each thread takes 8 outputs in two runs of 4, so sums cross the bus 16 bytes at a time.
   for (unsigned first = t * 4; first < GRAVEL_EXPERT_INPUT; first += blockDim.x * 4) {
+    const unsigned start = row * GRAVEL_EXPERT_INPUT + first;
     unsigned host[4] = {0, 0, 0, 0};
     if (use_host != 0) {
-      asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                   : "=r"(host[0]), "=r"(host[1]), "=r"(host[2]), "=r"(host[3])
-                   : "l"(p.mailbox.partial + row * GRAVEL_EXPERT_INPUT + first)
-                   : "memory");
+      load_mapped(host, p.mailbox.partial + start);
+    }
+
+    unsigned peer[4] = {0, 0, 0, 0};
+    if (peer_sum) {
+      load_mapped(peer, (fallback ? p.peer.fallback.partial : p.peer.partial) + start);
+    }
+
+    float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned rank = 0; rank < MOE_PER_ROW; ++rank) {
+      const unsigned at = (row * MOE_PER_ROW + rank) * GRAVEL_EXPERT_INPUT + first;
+      if ((here >> rank & 1u) != 0) {
+        for (unsigned i = 0; i < 4; ++i) {
+          total[i] += p.outputs[at + i];
+        }
+      } else if ((each >> rank & 1u) != 0) {
+        unsigned output[4];
+        load_mapped(output, p.peer.partial + at);
+        for (unsigned i = 0; i < 4; ++i) {
+          total[i] += acc_to_f32(output[i]);
+        }
+      }
     }
 
     for (unsigned i = 0; i < 4; ++i) {
-      const unsigned at = row * GRAVEL_EXPERT_INPUT + first + i;
-      float total = 0.0f;
-      for (unsigned rank = 0; rank < MOE_PER_ROW; ++rank) {
-        if ((resident >> rank & 1u) != 0) {
-          total += p.outputs[(row * MOE_PER_ROW + rank) * GRAVEL_EXPERT_INPUT + first + i];
-        }
+      if (p.partial != nullptr) {
+        p.partial[start + i] = total[i];
       }
 
-      if (p.partial != nullptr) {
-        p.partial[at] = total;
+      float sum = total[i];
+      if (peer_sum) {
+        sum += acc_to_f32(peer[i]);
       }
 
       if (use_host != 0) {
-        total += acc_to_f32(host[i]);
+        sum += acc_to_f32(host[i]);
       }
 
-      p.y[at] = f32_to_bf16(total + gate * p.shared_output[at]);
+      p.y[start + i] = f32_to_bf16(sum + gate * p.shared_output[start + i]);
     }
   }
 }
+
+/// The combine of a card without a peer.
+extern "C" __global__ void moe_combine(MoeParams p) { combine_row<false>(p); }
+
+/// The combine of a card with a peer.
+extern "C" __global__ void moe_combine_peer(MoeParams p) { combine_row<true>(p); }

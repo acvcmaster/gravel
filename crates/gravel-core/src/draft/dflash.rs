@@ -185,10 +185,39 @@ pub(crate) struct DflashSequence {
     graph: GraphExec,
     /// The cells.
     state: DflashState,
-    /// One past the last position with cells.
-    end: usize,
-    /// The first position with cells.
+    /// The positions that have cells.
+    known: Known,
+}
+
+/// The positions whose cells are in the ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Known {
+    /// The first.
     floor: usize,
+    /// One past the last.
+    end: usize,
+}
+
+impl Known {
+    /// Takes in the positions from `first` to `end`. A gap before them starts anew.
+    fn extend(&mut self, (first, end): (usize, usize)) {
+        if first != self.end {
+            self.floor = first;
+        }
+
+        self.end = end;
+    }
+
+    /// Keeps the positions before `position`. Those that left the ring stay lost, even if the text goes back to them.
+    fn rewind(&mut self, position: usize) {
+        let held = self.floor.max(self.end.saturating_sub(CELLS));
+        self.floor = if position > self.end {
+            position
+        } else {
+            held.min(position)
+        };
+        self.end = position;
+    }
 }
 
 impl DflashDrafter {
@@ -257,8 +286,7 @@ impl DflashDrafter {
         Ok(DflashSequence {
             graph: capture.end()?.instantiate()?,
             state,
-            end: 0,
-            floor: 0,
+            known: Known::default(),
         })
     }
 
@@ -271,10 +299,6 @@ impl DflashDrafter {
         let count = rows.next.len();
         let known = rows.tapped.min(count).min(CELLS);
         let first = rows.position + count - known;
-        if first != sequence.end {
-            sequence.floor = first;
-        }
-
         // The features are those of the last rows of a pass, but of the first rows of a window.
         for start in (0..known).step_by(APPEND_ROWS) {
             let append = Append {
@@ -288,7 +312,7 @@ impl DflashDrafter {
             self.kernels.append((target.stream, &append))?;
         }
 
-        sequence.end = rows.position + count;
+        sequence.known.extend((first, rows.position + count));
         Ok(())
     }
 
@@ -297,14 +321,14 @@ impl DflashDrafter {
         &self,
         (target, sequence, (ask, random)): (&Target<'_>, &DflashSequence, (&Ask, &mut Random)),
     ) -> Result<Vec<Draft>> {
-        if ask.position != sequence.end {
+        if ask.position != sequence.known.end {
             return Err(DecodeError::Misuse(
                 "the drafter has not followed the target",
             ));
         }
 
         let position = word(ask.position)?;
-        let floor = word(sequence.floor)?;
+        let floor = word(sequence.known.floor)?;
         self.workspace
             .begin((target.stream, position, floor, ask.anchor))?;
         target.stream.launch_graph(&sequence.graph)?;
@@ -323,10 +347,9 @@ impl DflashDrafter {
 }
 
 impl DflashSequence {
-    /// Forgets all cells.
-    pub fn reset(&mut self) {
-        self.end = 0;
-        self.floor = 0;
+    /// Goes back to a position, or starts anew there.
+    pub fn rewind(&mut self, position: usize) {
+        self.known.rewind(position);
     }
 }
 
@@ -395,6 +418,40 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
+    mod known {
+        use super::super::{CELLS, Known};
+
+        #[test]
+        fn grows_without_gaps_and_starts_anew_after_one() {
+            let mut known = Known::default();
+            known.extend((0, 10));
+            known.extend((10, 18));
+            assert_eq!(known, Known { floor: 0, end: 18 });
+            known.extend((20, 25));
+            assert_eq!(known, Known { floor: 20, end: 25 });
+        }
+
+        #[test]
+        fn goes_back_only_to_what_the_ring_still_holds() {
+            let long = Known {
+                floor: 0,
+                end: 3 * CELLS,
+            };
+            let back = |mut known: Known, position: usize| {
+                known.rewind(position);
+                (known.floor, known.end)
+            };
+            assert_eq!(back(long, 3 * CELLS), (2 * CELLS, 3 * CELLS));
+            assert_eq!(back(long, 3 * CELLS - 5), (2 * CELLS, 3 * CELLS - 5));
+            assert_eq!(back(long, CELLS), (CELLS, CELLS), "nothing is left");
+            let short = Known { floor: 7, end: 30 };
+            assert_eq!(back(short, 20), (7, 20));
+            assert_eq!(back(short, 3), (3, 3));
+            assert_eq!(back(short, 40), (40, 40), "a gap");
+            assert_eq!(back(short, 0), (0, 0));
+        }
+    }
+
     mod walk {
         use super::super::{CANDIDATES, PROPOSALS, walk};
         use crate::draft::verify::Random;

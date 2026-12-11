@@ -47,10 +47,7 @@ pub(crate) fn chat(exchange: &Exchange<'_>, body: &[u8]) -> Finished {
         model: info.id,
     };
     let mode = if parsed.request.stream {
-        Mode::Stream(Box::new(encode::ChatEncoder::new(
-            identity,
-            parsed.include_usage,
-        )))
+        Mode::Stream(Box::new(encode::ChatEncoder::new(identity, parsed.usage)))
     } else {
         Mode::Collect(Box::new(move |collected| {
             Ok(encode::chat_body(&identity, collected))
@@ -83,7 +80,7 @@ pub(crate) fn completions(exchange: &Exchange<'_>, body: &[u8]) -> Finished {
     let mode = if parsed.request.stream {
         Mode::Stream(Box::new(encode::CompletionEncoder::new(
             identity,
-            parsed.include_usage,
+            parsed.usage,
         )))
     } else {
         Mode::Collect(Box::new(move |collected| {

@@ -22,16 +22,6 @@ pub(crate) struct Limits<'a> {
     pub remaining: usize,
 }
 
-/// Rows that the engine committed and the drafter has not followed yet, because the token after the last one can still
-/// change.
-#[derive(Clone, Debug)]
-struct Unfollowed {
-    /// Where the rows are.
-    fed: Fed,
-    /// The token after each of them but the last.
-    next: Vec<u32>,
-}
-
 /// A window that is not committed yet.
 #[derive(Clone, Debug)]
 struct OpenWindow {
@@ -48,8 +38,6 @@ pub(crate) struct Rounds {
     config: DraftConfig,
     /// For drafts and their verification.
     random: Random,
-    /// What the drafter still has to follow.
-    unfollowed: Option<Unfollowed>,
     /// The window whose tokens are being taken.
     open: Option<OpenWindow>,
     /// Rows of the window that the last call ran, or 0 if its token was there already.
@@ -68,31 +56,15 @@ fn useful((tokens, limits): (&[u32], &Limits<'_>)) -> usize {
 }
 
 impl Rounds {
-    /// Starts the drafting of a sequence, if the engine has a drafter.
-    pub fn begin((engine, seed): (&mut Engine, u64)) -> Option<Self> {
-        let config = engine.begin_drafting()?;
-        Some(Self {
+    /// Starts the drafting of a generation, if the engine has a drafter. `next` is the first token that has to run.
+    pub fn begin((engine, seed, next): (&mut Engine, u64, u32)) -> Result<Option<Self>> {
+        Ok(engine.resume_drafting(next)?.map(|config| Self {
             config,
             random: Random::new(seed ^ SEED),
-            unfollowed: None,
             open: None,
             rows: 0,
             timing: WindowTiming::default(),
-        })
-    }
-
-    /// Takes note of a part of the prompt that just ran. `next` has the prompt's tokens after each row, so one less than rows
-    /// if this was the last part.
-    pub fn fed(&mut self, (engine, fed, next): (&mut Engine, Fed, &[u32])) -> Result<()> {
-        if next.len() == fed.rows() {
-            return engine.follow((fed, next));
-        }
-
-        self.unfollowed = Some(Unfollowed {
-            fed,
-            next: next.to_vec(),
-        });
-        Ok(())
+        }))
     }
 
     /// The token after `last`, which the caller took. Runs a window unless the last one already gave it.
@@ -132,11 +104,7 @@ impl Rounds {
         };
         // The anchor's row, and one for each token taken but the last.
         engine.commit(open.taken)?;
-        self.unfollowed = Some(Unfollowed {
-            fed: Fed::Window(open.taken),
-            next: open.tokens[..open.taken - 1].to_vec(),
-        });
-        Ok(())
+        engine.follow((Fed::Window(open.taken), &open.tokens[..open.taken - 1]))
     }
 
     /// Rows of the window that the last call ran, or 0 if its token was there already.
@@ -182,11 +150,7 @@ impl Rounds {
         (engine, anchor, limits): (&mut Engine, u32, &Limits<'_>),
     ) -> Result<OpenWindow> {
         let start = Instant::now();
-        if let Some(mut unfollowed) = self.unfollowed.take() {
-            unfollowed.next.push(anchor);
-            engine.follow((unfollowed.fed, &unfollowed.next))?;
-        }
-
+        engine.complete_follow(anchor)?;
         let drafts = self.draft((engine, anchor, limits))?;
         let tokens: Vec<u32> = std::iter::once(anchor)
             .chain(drafts.iter().map(|draft| draft.token))

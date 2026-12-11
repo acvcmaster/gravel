@@ -5,6 +5,7 @@ use gravel_kernels::head::{HeadKernels, Selection, SupportLayout, scratch_bytes}
 use gravel_kernels::mtp::{
     EXPERTS, Follow, MtpKernels, MtpState, MtpUpload, MtpWeights, MtpWorkspace, STREAM_BYTES, Step,
 };
+use gravel_kernels::qsa::State;
 use gravel_model::drafting::quantize;
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::{DeviceBuffer, DevicePtr, GraphExec, MappedHost};
@@ -134,6 +135,8 @@ pub(crate) struct MtpSequence {
     end: usize,
     /// The position of cell 0. Only differences of positions matter to the layer, so a sequence can start anywhere.
     floor: usize,
+    /// One past the last cell that was ever written, chains included. Going back depends on it.
+    written: usize,
 }
 
 impl MtpDrafter {
@@ -199,6 +202,7 @@ impl MtpDrafter {
             state,
             end: 0,
             floor: 0,
+            written: 0,
         })
     }
 
@@ -209,6 +213,7 @@ impl MtpDrafter {
     ) -> Result<()> {
         if rows.position != sequence.end {
             sequence.floor = rows.position;
+            sequence.written = 0;
         }
 
         for (index, next) in rows.next.chunks(FOLLOW_ROWS).enumerate() {
@@ -226,6 +231,7 @@ impl MtpDrafter {
         }
 
         sequence.end = rows.position + rows.next.len();
+        sequence.written = sequence.written.max(sequence.end - sequence.floor + STEPS);
         Ok(())
     }
 
@@ -304,9 +310,18 @@ impl MtpDrafter {
 }
 
 impl MtpSequence {
-    /// Forgets all cells.
-    pub fn reset(&mut self) {
-        self.end = 0;
-        self.floor = 0;
+    /// Goes back to a position, or starts anew there if the state does not reach it or cannot go back that far.
+    ///
+    /// The last cell before the position was made with the token that followed it then. If another follows now, that one
+    /// cell stays wrong, because the target's streams it was made from are gone.
+    pub fn rewind(&mut self, position: usize) {
+        let is_held = (self.floor..=self.end).contains(&position)
+            && State::can_truncate((position - self.floor, self.written));
+        if !is_held {
+            self.floor = position;
+            self.written = 0;
+        }
+
+        self.end = position;
     }
 }

@@ -24,6 +24,10 @@ pub struct ChatPrompt {
     pub tokens: Vec<u32>,
     /// How to parse the answer.
     pub parser: ParserConfig,
+    /// See [`super::AnswerOptions::required_call`].
+    pub required_call: Vec<Vec<u32>>,
+    /// Whether the answer ends after its first tool call.
+    pub single_call: bool,
 }
 
 /// Refuses a field of the request.
@@ -36,16 +40,6 @@ fn refuse((param, message): (&str, impl Into<String>)) -> BackendError {
 
 /// Refuses what the engine cannot do.
 fn check(request: &ChatRequest) -> Result<(), BackendError> {
-    match &request.tool_choice {
-        ToolChoice::Auto | ToolChoice::None => {}
-        ToolChoice::Required | ToolChoice::Named(_) => {
-            return Err(refuse((
-                "tool_choice",
-                "forcing a tool call is not supported: only automatic tool choice and none are",
-            )));
-        }
-    }
-
     if request.response_format != ResponseFormat::Text {
         return Err(refuse((
             "response_format",
@@ -53,18 +47,55 @@ fn check(request: &ChatRequest) -> Result<(), BackendError> {
         )));
     }
 
-    let continues = request
+    Ok(())
+}
+
+/// Whether the request asks to go on writing the last message.
+fn continues(request: &ChatRequest) -> Result<bool, BackendError> {
+    let Some(last) = request
         .messages
         .last()
-        .is_some_and(|message| message.role == ApiRole::Assistant);
-    if continues {
+        .filter(|message| message.role == ApiRole::Assistant)
+    else {
+        return Ok(false);
+    };
+    let thinks = !matches!(request.reasoning, None | Some(ApiEffort::Off));
+    let has_reasoning = last.reasoning.as_ref().is_some_and(|text| !text.is_empty());
+    if thinks && !has_reasoning {
         return Err(refuse((
             "messages",
-            "the last message is the assistant's, and continuing one is not supported",
+            "the last message is an answer to go on with, but reasoning comes before the answer: send the \
+             reasoning that led to it, or ask for none",
         )));
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// How the tool call may open that the request requires. Empty if it requires none.
+fn required_call(
+    tokenizer: &Tokenizer,
+    request: &ChatRequest,
+) -> Result<Vec<Vec<u32>>, BackendError> {
+    let opening = |name: &String| {
+        tokenizer.call_opening(name).ok_or_else(|| {
+            let message = format!("the model cannot be made to call a tool named {name:?}");
+            refuse(("tool_choice", message))
+        })
+    };
+    match &request.tool_choice {
+        ToolChoice::Auto | ToolChoice::None => Ok(Vec::new()),
+        ToolChoice::Named(name) => Ok(vec![opening(name)?]),
+        ToolChoice::Required if request.tools.is_empty() => Err(refuse((
+            "tool_choice",
+            "a tool is required but the request has no tools",
+        ))),
+        ToolChoice::Required => request
+            .tools
+            .iter()
+            .map(|tool| opening(&tool.name))
+            .collect(),
+    }
 }
 
 /// Translates a message's content. Parts stay apart, because each is tokenized on its own.
@@ -140,6 +171,7 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
             .collect::<Result<_, _>>()?,
         tools,
         reasoning_effort: request.reasoning.map(effort),
+        continue_final: continues(request)?,
         ..Conversation::default()
     };
     let rendered = tokenizer
@@ -151,6 +183,10 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
             start: rendered.start,
             tools: Arc::from(conversation.tools),
         },
+        required_call: required_call(tokenizer, request)?,
+        // A named tool is asked for once. What the model would call after it is not in the choice.
+        single_call: !request.parallel_tool_calls
+            || matches!(request.tool_choice, ToolChoice::Named(_)),
     })
 }
 

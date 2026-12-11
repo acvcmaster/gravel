@@ -59,6 +59,7 @@ fn setup() -> &'static Setup {
             keep_free: 1 << 30,
             threads: 6,
             layers: LAYERS,
+            snapshots: SNAPSHOTS,
         })
         .unwrap();
         Setup {
@@ -69,6 +70,8 @@ fn setup() -> &'static Setup {
     })
 }
 
+/// Snapshots for the test of prefix reuse. The others turn it off.
+const SNAPSHOTS: usize = 4;
 /// Slots that fit beside every drafter.
 const SLOTS: usize = 3000;
 /// The official sampling.
@@ -78,8 +81,13 @@ const OFFICIAL: Sampling = Sampling {
     top_p: 0.95,
 };
 
-/// Loads an engine. A frozen one never moves an expert.
+/// Loads an engine without prefix reuse. A frozen one never moves an expert.
 fn engine((drafter, is_frozen): (Option<DraftConfig>, bool)) -> Engine {
+    engine_with((drafter, is_frozen, 0))
+}
+
+/// Loads an engine with snapshots for prefix reuse.
+fn engine_with((drafter, is_frozen, snapshots): (Option<DraftConfig>, bool, usize)) -> Engine {
     let setup = setup();
     let config = EngineConfig {
         format: WeightFormat::Int8Rows,
@@ -92,6 +100,7 @@ fn engine((drafter, is_frozen): (Option<DraftConfig>, bool)) -> Engine {
         slots: is_frozen.then_some(SLOTS),
         copies_per_window: if is_frozen { 0 } else { 32 },
         drafter,
+        snapshots,
         ..EngineConfig::new(4096)
     };
     let start = Instant::now();
@@ -286,6 +295,75 @@ fn dflash_changes_no_greedy_token() {
 #[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
 fn mtp_changes_no_greedy_token() {
     compare(("MTP", DrafterKind::Mtp));
+}
+
+/// Runs turns that go on from each other, go back, and share only a start. Returns the answers, how much of each prompt was
+/// reused, and how many tokens a window gave.
+fn converse(engine: &mut Engine) -> (Vec<Answer>, Vec<usize>, Vec<f64>) {
+    let (mut answers, mut reused, mut lengths) = (Vec::new(), Vec::new(), Vec::new());
+    let mut turn = |(engine, prompt): (&mut Engine, &[u32])| {
+        let before = engine.draft_counters();
+        let options = options((Sampling::GREEDY, 120, &[]));
+        let mut generation = Generation::start((engine, prompt, options)).unwrap();
+        let mut tokens = Vec::new();
+        while let Some(token) = generation.next_token(engine).unwrap() {
+            tokens.push(token);
+        }
+
+        reused.push(generation.reused());
+        lengths.push(since((engine.draft_counters(), before)).acceptance_length());
+        answers.push(Answer {
+            tokens: tokens.clone(),
+            finish: generation.finish(),
+            position: engine.position(),
+        });
+        tokens
+    };
+    let text = |text: &str| tokenizer().encode_text(text);
+    let first = chat((QUESTIONS[1].1, ReasoningEffort::Off));
+    let answer = turn((engine, &first));
+    // The next turn continues the live state.
+    let second = [
+        &first[..],
+        &answer,
+        &text("\n\nThe same function in Python:\n"),
+    ]
+    .concat();
+    turn((engine, &second));
+    // The same turn again goes back to the snapshot before its last window.
+    turn((engine, &second));
+    // Another follow-up, for which the first answer is not committed any more or has to be shared.
+    let other = [
+        &first[..],
+        &answer[..60],
+        &text("\n\nWait. In C instead:\n"),
+    ]
+    .concat();
+    turn((engine, &other));
+    // Cold, with everything the second turn had, for comparing the acceptance.
+    engine.begin_sequence().unwrap();
+    turn((engine, &second));
+    (answers, reused, lengths)
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn reused_prefixes_change_no_greedy_token() {
+    let expected = converse(&mut engine_with((None, true, SNAPSHOTS)));
+    println!("reused {:?}", expected.1);
+    assert!(expected.1[1] > 0 && expected.1[2] > 0 && expected.1[3] > 0 && expected.1[4] == 0);
+    for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+        for drafts in [Some(7), None] {
+            let config = DraftConfig { kind, drafts };
+            let found = converse(&mut engine_with((Some(config), true, SNAPSHOTS)));
+            println!(
+                "{kind:?}, {drafts:?} drafts: {:.2?} tokens per window",
+                found.2
+            );
+            assert_eq!(found.0, expected.0);
+            assert_eq!(found.1, expected.1);
+        }
+    }
 }
 
 /// The distribution of the token after a row, in `f64` from its logits, as the sampling defines it.

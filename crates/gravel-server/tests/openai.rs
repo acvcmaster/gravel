@@ -9,9 +9,12 @@ use std::sync::atomic::Ordering;
 use common::{TestServer, parse_sse};
 use gravel_metrics::{Api, Outcome};
 use gravel_server::mock::{
-    FRAGMENTS_A as MOCK_ARGUMENTS_A, FRAGMENTS_B as MOCK_ARGUMENTS_B, MOCK_MODEL,
+    FRAGMENTS_A as MOCK_ARGUMENTS_A, FRAGMENTS_B as MOCK_ARGUMENTS_B, MOCK_MODEL, MockStep,
 };
-use gravel_server::{ContentPart, ImageSource, ReasoningEffort, ResponseFormat, Role, ToolChoice};
+use gravel_server::{
+    BackendEvent, ContentPart, FinishReason, ImageSource, ReasoningEffort, ResponseFormat, Role,
+    ToolChoice, Usage,
+};
 use serde_json::{Value, json};
 
 /// The path of chat completions.
@@ -46,9 +49,22 @@ fn post(server: &TestServer, (path, body): (&str, &Value)) -> common::Response {
     server.client().exchange((path, body, ""))
 }
 
-/// Posts a streaming body and returns its frames, checking the `[DONE]` at the end.
+/// The counts after this many generated tokens.
+fn counted(completion_tokens: u64) -> BackendEvent {
+    BackendEvent::Usage(Usage {
+        completion_tokens,
+        ..Usage::default()
+    })
+}
+
+/// Posts a streaming chat body and returns its frames.
 fn stream(server: &TestServer, body: &Value) -> Vec<Value> {
-    let response = post(server, (CHAT, body));
+    stream_of(server, (CHAT, body))
+}
+
+/// Posts a streaming body and returns its frames, checking the `[DONE]` at the end.
+fn stream_of(server: &TestServer, request: (&str, &Value)) -> Vec<Value> {
+    let response = post(server, request);
     assert_eq!(response.head.status, 200, "{}", response.text());
     assert_eq!(
         response.head.header("content-type"),
@@ -117,6 +133,31 @@ fn chat_reports_usage_last_when_asked() {
     assert_eq!(usage["choices"], json!([]));
     assert_eq!(usage["usage"]["total_tokens"], 7);
     assert!(rest.iter().all(|frame| frame["usage"].is_null()));
+}
+
+#[test]
+fn streams_report_running_counts_when_asked() {
+    let server = TestServer::start();
+    let options = json!({"include_usage": true, "continuous_usage_stats": true});
+    for (path, mut body) in [
+        (CHAT, chat(&json!({}))),
+        (COMPLETIONS, json!({"model": "m", "prompt": "once"})),
+    ] {
+        server.mock.push_script(vec![
+            MockStep::Emit(counted(1)),
+            MockStep::Emit(BackendEvent::TextDelta("a".to_owned())),
+            MockStep::Emit(counted(2)),
+            MockStep::Emit(BackendEvent::TextDelta("b".to_owned())),
+            MockStep::Emit(BackendEvent::Finish(FinishReason::Stop)),
+        ]);
+        body["stream"] = json!(true);
+        body["stream_options"] = options.clone();
+        let counts: Vec<u64> = stream_of(&server, (path, &body))
+            .iter()
+            .filter_map(|frame| frame["usage"]["completion_tokens"].as_u64())
+            .collect();
+        assert_eq!(counts, [1, 2, 2, 2], "{path}");
+    }
 }
 
 #[test]

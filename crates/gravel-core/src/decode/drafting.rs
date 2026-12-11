@@ -46,6 +46,23 @@ pub(super) struct Drafting {
     policy: WindowPolicy,
     /// Counts.
     counters: DraftCounters,
+    /// Rows that the drafter has not followed yet.
+    waiting: Option<Waiting>,
+}
+
+/// Committed rows whose hidden states are still where the last window or pass left them, and which the drafter follows once
+/// the token after the last one is certain. They stay here from one generation to the next, because that token can be the
+/// first of the next turn.
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// Where the rows are.
+    fed: Fed,
+    /// The token after each of them but the last.
+    next: Vec<u32>,
+    /// Committed tokens after them.
+    end: usize,
+    /// The number of the engine's last window then. A later one has overwritten the hidden states.
+    window: u32,
 }
 
 /// What a drafter sees of the card.
@@ -108,7 +125,14 @@ impl Drafting {
             sequence,
             policy: WindowPolicy::default(),
             counters: DraftCounters::default(),
+            waiting: None,
         }))
+    }
+
+    /// Forgets the sequence.
+    pub fn forget(&mut self) {
+        self.waiting = None;
+        self.sequence.rewind(0);
     }
 }
 
@@ -129,18 +153,68 @@ impl Engine {
             .map_or_else(DraftCounters::default, |drafting| drafting.counters)
     }
 
-    /// Forgets the last sequence's drafting state. Returns how to draft, or `None` without a drafter.
-    pub(crate) fn begin_drafting(&mut self) -> Option<DraftConfig> {
-        let drafting = self.drafting.as_mut()?;
-        drafting.sequence.reset();
-        Some(drafting.config)
+    /// Brings the drafter to the position that the engine starts a generation from, where `next` is the first token to run.
+    /// Returns how to draft, or `None` without a drafter.
+    ///
+    /// After an answer that goes on, the drafter knows everything. After a snapshot it knows what its state still holds of
+    /// the tokens before, and otherwise nothing. What it lacks costs acceptance and never correctness.
+    pub(crate) fn resume_drafting(&mut self, next: u32) -> Result<Option<DraftConfig>> {
+        let position = self.position;
+        let window = self.window;
+        let Some(drafting) = &mut self.drafting else {
+            return Ok(None);
+        };
+        let config = drafting.config;
+        let is_current = |waiting: &Waiting| waiting.end == position && waiting.window == window;
+        if position > 0 && drafting.waiting.as_ref().is_some_and(is_current) {
+            self.complete_follow(next)?;
+            return Ok(Some(config));
+        }
+
+        drafting.waiting = None;
+        drafting.sequence.rewind(position);
+        Ok(Some(config))
     }
 
-    /// Lets the drafter take in rows that were just committed, with the token after each of them. Does not wait for the card.
+    /// Lets the drafter take in rows that were just committed, with the token after each of them. The token after the last one
+    /// may be missing because it can still change: [`Self::complete_follow`] then has to come before anything else runs. Does
+    /// not wait for the card.
     pub(crate) fn follow(&mut self, (fed, next): (Fed, &[u32])) -> Result<()> {
+        if next.len() + 1 == fed.rows() {
+            let waiting = Waiting {
+                fed,
+                next: next.to_vec(),
+                end: self.position,
+                window: self.window,
+            };
+            if let Some(drafting) = &mut self.drafting {
+                drafting.waiting = Some(waiting);
+            }
+
+            return Ok(());
+        }
+
         let result = self.follow_rows((fed, next));
         self.note_failure(result.as_ref().err());
         result
+    }
+
+    /// Lets the drafter take in the rows that still waited for the token after the last one, if there are any.
+    pub(crate) fn complete_follow(&mut self, next: u32) -> Result<()> {
+        let waiting = self
+            .drafting
+            .as_mut()
+            .and_then(|drafting| drafting.waiting.take());
+        let Some(Waiting {
+            fed,
+            next: mut known,
+            ..
+        }) = waiting
+        else {
+            return Ok(());
+        };
+        known.push(next);
+        self.follow((fed, &known))
     }
 
     /// [`Self::follow`] without its bookkeeping.

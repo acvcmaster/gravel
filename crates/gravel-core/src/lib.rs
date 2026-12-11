@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod decode;
+pub mod doctor;
 pub mod draft;
 pub mod experts;
 pub mod ngram;

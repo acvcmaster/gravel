@@ -12,6 +12,7 @@
 mod bpe;
 mod call_stream;
 mod chat;
+mod forced_call;
 mod json;
 mod parser;
 mod pattern;

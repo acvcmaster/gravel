@@ -9,9 +9,9 @@ use super::counters::CardCounters;
 use super::policy::{Heat, Policy};
 use super::residency::{Residency, SlotCountError};
 use super::store::HostStore;
-use super::swapper::{SwapSetup, Swapper};
+use super::swapper::{Finished, SwapSetup, Swapper};
 use gravel_cpu::{Topology, TopologyError};
-use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::{NOT_RESIDENT, SLOT_STRIDE};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, Stream};
 use std::sync::Arc;
@@ -137,6 +137,11 @@ impl RouteReport {
     }
 }
 
+/// Which experts a table names, by index.
+fn named(table: &[u32]) -> Vec<bool> {
+    table.iter().map(|slot| *slot != NOT_RESIDENT).collect()
+}
+
 /// One card's expert slots.
 pub struct CardTier {
     /// The thread that plans and copies. Dropped first: it ends the copies into the slots.
@@ -147,6 +152,10 @@ pub struct CardTier {
     table: DeviceBuffer,
     /// The table as the next window will see it.
     published: Vec<u32>,
+    /// How often the table has changed.
+    version: u64,
+    /// What to tell the swap thread about the card above, with the next finished window.
+    above: Option<Vec<bool>>,
     /// Windows launched.
     launched: u64,
     /// What happened so far, without the swap thread's share.
@@ -173,8 +182,31 @@ impl CardTier {
     ///
     /// As [`Self::new`].
     pub fn with_swap_cpu((setup, cpu): (&CardSetup<'_>, Option<usize>)) -> Result<Self, CardError> {
+        Self::build((setup, cpu, None))
+    }
+
+    /// As [`Self::new`], for a card below another one, whose table is given. It starts with the most wanted experts
+    /// that the card above does not hold. [`Self::set_above`] keeps it informed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn below((setup, above): (&CardSetup<'_>, &[u32])) -> Result<Self, CardError> {
+        let ordinal = setup.context.device().ordinal() as usize;
+        let cpu = Topology::detect()?.engine().swap_cpu(ordinal);
+        Self::build((setup, cpu, Some(above)))
+    }
+
+    /// Makes a card's tier, below another one if its table is given.
+    fn build(
+        (setup, cpu, above): (&CardSetup<'_>, Option<usize>, Option<&[u32]>),
+    ) -> Result<Self, CardError> {
         let mut residency = Residency::new((setup.slots, 2 * setup.copies_per_window))?;
-        let heat = Heat::new(setup.policy).with_order(setup.order);
+        let mut heat = Heat::new(setup.policy).with_order(setup.order);
+        if let Some(table) = above {
+            heat.set_above(named(table));
+        }
+
         let slots = Arc::new(
             setup
                 .context
@@ -186,7 +218,7 @@ impl CardTier {
         for expert in setup
             .order
             .iter()
-            .filter(|id| setup.store.holds(**id))
+            .filter(|id| setup.store.holds(**id) && !heat.is_above(**id))
             .take(capacity)
         {
             let Some(load) = residency.start_load(*expert) else {
@@ -225,6 +257,8 @@ impl CardTier {
             slots,
             table,
             published,
+            version: 1,
+            above: None,
             launched: 1,
             counters,
         })
@@ -247,6 +281,18 @@ impl CardTier {
     #[must_use]
     pub fn published(&self) -> &[u32] {
         &self.published
+    }
+
+    /// A number that changes whenever [`Self::published`] does.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Tells a tier made with [`Self::below`] the table of the card above. Its swap thread learns it with the next
+    /// finished window.
+    pub fn set_above(&mut self, table: &[u32]) {
+        self.above = Some(named(table));
     }
 
     /// What happened so far.
@@ -273,6 +319,7 @@ impl CardTier {
         if let Some(proposal) = self.swapper.adopt(self.launched) {
             window_stream.write((&self.table, 0, proposal.table.as_slice()))?;
             self.published = proposal.table;
+            self.version += 1;
             self.counters.resident = proposal.resident as u64;
         }
 
@@ -310,7 +357,11 @@ impl CardTier {
         self.counters.windows += 1;
         self.counters.rows += rows as u64;
         self.counters.evaluations += routes.len() as u64;
-        self.swapper.finish((routes, rows))
+        self.swapper.finish(Finished {
+            routes: routes.to_vec(),
+            rows,
+            above: self.above.take(),
+        })
     }
 
     /// Reads the table as the card has it now, to check it. Not for the decode path.

@@ -33,12 +33,14 @@ use std::time::Duration;
 /// A window takes milliseconds, so this delays no table by a window except at its very end.
 const POLL: Duration = Duration::from_micros(200);
 
-/// The routes of a finished window, `[40][rows][8]`, all below 256.
-struct Finished {
-    /// The experts.
-    routes: Vec<u16>,
+/// A finished window.
+pub struct Finished {
+    /// The experts of its routes, `[40][rows][8]`, all below 256.
+    pub routes: Vec<u16>,
     /// The window's rows.
-    rows: usize,
+    pub rows: usize,
+    /// Which experts the card above holds, by index, if there is one and that changed.
+    pub above: Option<Vec<bool>>,
 }
 
 /// A table ready for the next boundary.
@@ -120,6 +122,7 @@ impl Swapper {
             in_flight: VecDeque::new(),
             idle_events: Vec::new(),
             missed: Vec::new(),
+            displaced: Vec::new(),
             is_proposed: false,
             has_landed: false,
         };
@@ -177,16 +180,12 @@ impl Swapper {
         proposal
     }
 
-    /// Hands over the routes of the oldest running window, which has finished.
+    /// Hands over the oldest running window, which has finished.
     ///
     /// # Errors
     ///
     /// Fails if the thread is gone.
-    pub fn finish(&self, (routes, rows): (&[u16], usize)) -> Result<(), CardError> {
-        let finished = Finished {
-            routes: routes.to_vec(),
-            rows,
-        };
+    pub fn finish(&self, finished: Finished) -> Result<(), CardError> {
         self.windows
             .as_ref()
             .and_then(|windows| windows.send(finished).ok())
@@ -224,6 +223,8 @@ struct Worker {
     idle_events: Vec<Event>,
     /// The missed experts of a window, reused.
     missed: Vec<ExpertId>,
+    /// Experts that left the card above and have not had their chance to be copied here.
+    displaced: Vec<ExpertId>,
     /// Whether a proposal was made whose adoption has not been noted yet.
     is_proposed: bool,
     /// Whether copies have landed that no proposal holds yet.
@@ -253,7 +254,7 @@ impl Worker {
             };
             self.note_adoption();
             match received {
-                Ok(window) => self.learn(&window)?,
+                Ok(window) => self.learn(window)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -273,7 +274,7 @@ impl Worker {
     }
 
     /// Takes in a finished window and starts the copies it makes worthwhile.
-    fn learn(&mut self, window: &Finished) -> Result<(), CardError> {
+    fn learn(&mut self, window: Finished) -> Result<(), CardError> {
         let SwapSetup {
             store,
             residency,
@@ -283,6 +284,10 @@ impl Worker {
         } = &mut self.setup;
         residency.finish_window();
         heat.advance(window.rows);
+        if let Some(above) = window.above {
+            self.displaced.extend(heat.set_above(above));
+        }
+
         self.missed.clear();
         let per_layer = window.rows * EXPERTS_PER_TOKEN;
         for (layer, picks) in (0..LAYERS).zip(window.routes.chunks_exact(per_layer)) {
@@ -291,13 +296,21 @@ impl Worker {
                 .filter_map(|expert| ExpertId::new((layer, usize::from(*expert))))
             {
                 heat.touch(id);
-                if !residency.is_resident(id) && store.holds(id) {
+                if !residency.is_resident(id) && !heat.is_above(id) && store.holds(id) {
                     self.missed.push(id);
                 }
             }
         }
 
+        self.displaced
+            .retain(|id| !residency.is_resident(*id) && !heat.is_above(*id) && store.holds(*id));
+        self.missed.extend(&self.displaced);
         let loads = residency.plan((heat, &self.missed, *copies_per_window));
+        // Those that were not worth a copy now are judged again when a window uses them.
+        if loads.len() < *copies_per_window && residency.free_slots() > 0 {
+            self.displaced.clear();
+        }
+
         self.start(loads)
     }
 

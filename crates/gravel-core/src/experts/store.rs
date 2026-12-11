@@ -110,7 +110,7 @@ pub struct HostStore {
 }
 
 /// Reads `MemAvailable` in bytes.
-fn available_bytes() -> Option<u64> {
+pub(crate) fn available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text
         .lines()

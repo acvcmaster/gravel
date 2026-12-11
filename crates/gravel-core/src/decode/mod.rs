@@ -5,6 +5,8 @@
 //!   [`WINDOW_ROWS`] tokens, and [`Engine::commit`] then keeps a prefix of them.
 //! - [`PromptSize`]: the sizes of the prompt path, which [`Engine::prompt`] runs long prompts through.
 //! - [`Generation`]: a prompt and the tokens after it, one at a time.
+//! - [`EngineConfig::snapshots`]: turns on prefix reuse, so that a [`Generation`] runs only the tokens that differ from
+//!   the sequence before it. See `docs/spec/prefix-reuse.md`.
 //! - [`MemoryPlan`]: what goes where in the card's memory.
 //!
 //! # Threads
@@ -23,14 +25,16 @@ mod engine;
 mod error;
 mod generation;
 mod plan;
+mod prefix;
 mod prompt;
+mod snapshots;
 mod weights;
 mod window;
 
 pub(crate) use drafting::Fed;
 pub use engine::{
     Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, WindowOutput,
-    WindowRequest, WindowTiming, open_card,
+    WindowRequest, WindowTiming, open_card, plan_card, probe_card,
 };
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions};

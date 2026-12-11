@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use common::{array, conversation, field, fixture, fixture_path, id_list, mini_tokenizer, text};
 use gravel_tokenizer::{
-    Conversation, EndReason, JsonValue, MediaGrids, Message, ParseEvent, ParseIssue,
+    ChatError, Conversation, EndReason, JsonValue, MediaGrids, Message, ParseEvent, ParseIssue,
     ParsedResponse, ParserConfig, ReasoningEffort, ResponseParser, ResponseStart, Role,
-    SamplingDefaults, StreamDecoder, VideoGrid, ids, render_segments,
+    SamplingDefaults, StreamDecoder, ToolCall, VideoGrid, ids, render_segments,
 };
 
 /// Reads a `[t, h, w]` grid.
@@ -316,6 +316,185 @@ mod chat {
             videos: &[],
         };
         assert!(tokenizer.expand_media((&[], media)).is_err());
+    }
+}
+
+mod continue_final {
+    use super::*;
+
+    #[test]
+    fn gives_the_official_tokens_up_to_the_end_of_the_last_message() {
+        let tokenizer = mini_tokenizer();
+        let mut continued = 0;
+        for case in array(field(&fixture("chat.json"), "cases")) {
+            if case.get("error").is_some() {
+                continue;
+            }
+
+            let mut open = conversation(case);
+            open.add_generation_prompt = false;
+            let closed = tokenizer.render_prompt(&open).unwrap().ids;
+            open.continue_final = true;
+            let Ok(prompt) = tokenizer.render_prompt(&open) else {
+                continue;
+            };
+            let (head, tail) = closed.split_at(prompt.ids.len());
+            assert_eq!(head, prompt.ids, "{}", text(case, "name"));
+            assert_eq!(tail[0], ids::IM_END, "{}", text(case, "name"));
+            assert_eq!(tokenizer.decode(&tail[1..]).unwrap(), "\n");
+            assert_eq!(prompt.start, ResponseStart::AfterThinking);
+            continued += 1;
+        }
+
+        assert!(continued > 0);
+    }
+
+    #[test]
+    fn refuses_what_the_model_could_not_have_written() {
+        let call = ToolCall {
+            id: None,
+            name: "f".to_owned(),
+            arguments: JsonValue::Null,
+        };
+        let answer = |text: &str| Message::text(Role::Assistant, text);
+        let refused = [
+            Message::text(Role::User, "hello"),
+            answer(""),
+            answer("ends with a space "),
+            answer("ends with a line\n"),
+            Message {
+                tool_calls: vec![call],
+                ..answer("let me see")
+            },
+        ];
+        for last in refused {
+            let conversation = Conversation {
+                messages: vec![Message::text(Role::User, "hello"), last.clone()],
+                continue_final: true,
+                ..Conversation::default()
+            };
+            assert!(
+                matches!(
+                    mini_tokenizer().render_prompt(&conversation),
+                    Err(ChatError::CannotContinue(_))
+                ),
+                "{last:?}"
+            );
+        }
+    }
+}
+
+mod forced_call {
+    use super::*;
+
+    #[test]
+    fn opens_as_every_official_call_does() {
+        let tokenizer = mini_tokenizer();
+        let mut calls = 0;
+        for case in array(field(&fixture("chat.json"), "cases")) {
+            if case.get("error").is_some() {
+                continue;
+            }
+
+            let rendered = id_list(field(case, "ids"));
+            for call in conversation(case)
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .flat_map(|message| &message.tool_calls)
+            {
+                let opening = tokenizer.call_opening(&call.name).unwrap();
+                assert!(
+                    rendered
+                        .windows(opening.len())
+                        .any(|found| found == opening),
+                    "{}: {}",
+                    text(case, "name"),
+                    call.name
+                );
+                calls += 1;
+            }
+        }
+
+        assert!(calls > 3, "only {calls} calls");
+    }
+
+    #[test]
+    fn refuses_names_that_would_be_read_as_others() {
+        let tokenizer = mini_tokenizer();
+        for name in ["", " f", "f ", "f>\ng", "f>\r\ng", "f\n"] {
+            assert_eq!(tokenizer.call_opening(name), None, "{name:?}");
+        }
+
+        assert!(tokenizer.call_opening("a>b").is_some());
+    }
+
+    #[test]
+    fn ends_an_official_call_cut_after_any_token() {
+        let tokenizer = mini_tokenizer();
+        let mut cuts = 0;
+        for case in array(field(&fixture("parse.json"), "cases")) {
+            let tokens = id_list(field(case, "ids"));
+            let config = ParserConfig {
+                start: ResponseStart::AfterThinking,
+                ..parser_config(case)
+            };
+            let parse = |tokens: &[u32]| {
+                ParsedResponse::parse(Arc::clone(&tokenizer), (tokens, config.clone())).unwrap()
+            };
+            let Some(open) = tokens.iter().position(|id| *id == ids::TOOL_CALL_OPEN) else {
+                continue;
+            };
+            let Some(length) = tokens[open..]
+                .iter()
+                .position(|id| *id == ids::TOOL_CALL_CLOSE)
+            else {
+                continue;
+            };
+            let call = &tokens[open..=open + length];
+            let Some(whole) = parse(call).tool_calls.pop() else {
+                continue;
+            };
+            let Some(opening) = tokenizer
+                .call_opening(&whole.name)
+                .filter(|opening| call.starts_with(opening))
+            else {
+                continue;
+            };
+            let is_voided = |tokens: &[u32]| {
+                let mut stream = ResponseParser::new(Arc::clone(&tokenizer), config.clone());
+                tokens
+                    .iter()
+                    .flat_map(|id| stream.feed(*id).unwrap())
+                    .any(|event| matches!(event, ParseEvent::ToolCallAborted { .. }))
+            };
+            for cut in opening.len()..call.len() {
+                let ending = tokenizer.call_ending(&call[1..cut]).unwrap();
+                let ended = [&call[..cut], &ending].concat();
+                let found = parse(&ended);
+                assert_eq!(found.tool_calls.len(), 1, "{} {cut}", text(case, "name"));
+                assert_eq!(found.tool_calls[0].name, whole.name);
+                // A stream cannot take back what it sent, so a parameter given again with another value voids
+                // it however the call ends.
+                let repeats = text(case, "name").contains("dup_");
+                assert!(
+                    !is_voided(&ended) || repeats,
+                    "{} {cut}",
+                    text(case, "name")
+                );
+                cuts += 1;
+            }
+
+            // A call that closes its parameters needs nothing more.
+            let body = &call[1..call.len() - 1];
+            let written = tokenizer.decode(body).unwrap().replace('\r', "");
+            if written.ends_with("\n</parameter>\n</function>\n") {
+                let ending = tokenizer.call_ending(body).unwrap();
+                assert_eq!(ending, [ids::TOOL_CALL_CLOSE], "{}", text(case, "name"));
+            }
+        }
+
+        assert!(cuts > 100, "only {cuts} cuts");
     }
 }
 
