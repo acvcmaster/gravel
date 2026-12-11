@@ -124,12 +124,19 @@ pub struct CardArgs {
     /// How to store the weights outside the experts. bf16 by default.
     #[arg(long, value_name = "FORMAT", requires = "pack")]
     pub dense: Option<Dense>,
+
+    /// How to draft tokens, so that one step of the model can check several. off by default.
+    #[arg(long, value_name = "DRAFTER", requires = "pack")]
+    pub drafter: Option<DrafterChoice>,
 }
 
 impl CardArgs {
     /// Whether any option was given.
     pub fn is_given(&self) -> bool {
-        self.gpu.is_some() || self.context.is_some() || self.dense.is_some()
+        self.gpu.is_some()
+            || self.context.is_some()
+            || self.dense.is_some()
+            || self.drafter.is_some()
     }
 }
 
@@ -140,6 +147,17 @@ pub enum Dense {
     Bf16,
     /// Rounded to 8 bits, which is faster. Its effect on the answers has not been measured yet.
     Int8,
+}
+
+/// The drafters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DrafterChoice {
+    /// None: every step gives one token.
+    Off,
+    /// `DFlash` 2, up to 7 tokens at a time.
+    Dflash2,
+    /// The model's own MTP layer, up to 3 tokens at a time.
+    Mtp,
 }
 
 /// The arguments of `gravel serve`.
@@ -537,6 +555,10 @@ mod tests {
         #[test]
         fn takes_the_model_from_one_place() {
             let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
+            assert_eq!(local.server.card.drafter, None);
+            let drafting = complete(&["--pack", "p", "--drafter", "dflash2", "hi"]);
+            let found = drafting.server.card.drafter;
+            assert_eq!(found, Some(super::DrafterChoice::Dflash2));
             assert_eq!(
                 (local.server.card.gpu, local.server.card.dense),
                 (Some(1), Some(Dense::Int8))

@@ -7,7 +7,8 @@ use gravel_cpu::{ExpertError, KernelVariant, Topology};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_metrics::{
-    CacheResult, GpuId, Registry, Tier, TierPlacement, VramPurpose, format_placement,
+    CacheResult, DraftPosition, Drafter, GpuId, Registry, Tier, TierPlacement, VramPurpose,
+    format_placement,
 };
 use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
 use gravel_model::pack::Pack;
@@ -17,6 +18,7 @@ use crate::decode::{
     DecodeError, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest,
     HostWeights, PromptSize, open_card,
 };
+use crate::draft::{DraftConfig, DraftCounters, DrafterKind};
 use crate::experts::counters::ExpertSnapshot;
 use crate::ngram::NgramSnapshot;
 
@@ -44,6 +46,8 @@ pub struct CardOptions {
     pub context: usize,
     /// How dense weights are stored.
     pub format: WeightFormat,
+    /// The drafter, or none.
+    pub drafter: Option<DrafterKind>,
 }
 
 /// The engine and its current sequence.
@@ -58,6 +62,10 @@ pub struct CardRunner {
     experts: ExpertSnapshot,
     /// The n-gram counters published last.
     ngram: NgramSnapshot,
+    /// The draft counters published last.
+    drafts: DraftCounters,
+    /// RAM that the drafter pinned.
+    drafter_host: usize,
 }
 
 /// Converts a size or count for a gauge.
@@ -85,24 +93,28 @@ impl CardRunner {
             options.card,
             context.device().name()?
         );
-        let host = Arc::new(HostWeights::load(&HostRequest {
-            pack,
-            context: &context,
-            keep_free: KEEP_FREE,
-            threads: READERS,
-            layers: LAYERS,
-        })?);
         let config = EngineConfig {
             format: options.format,
             prompt: Some(PROMPT),
+            drafter: options.drafter.map(DraftConfig::new),
             ..EngineConfig::new(options.context)
         };
+        let drafter_host = config.drafter_bytes().host;
+        let host = Arc::new(HostWeights::load(&HostRequest {
+            pack,
+            context: &context,
+            keep_free: KEEP_FREE + drafter_host as u64,
+            threads: READERS,
+            layers: LAYERS,
+        })?);
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         Ok(Self {
             generation: None,
             experts: engine.expert_counters(),
             ngram: engine.ngram_counters().snapshot(),
+            drafts: engine.draft_counters(),
+            drafter_host,
             engine,
             card: options.card,
         })
@@ -142,14 +154,39 @@ impl CardRunner {
             (VramPurpose::Experts, plan.slots * SLOT_STRIDE),
             (VramPurpose::Scratch, plan.state + plan.window + plan.prompt),
             (VramPurpose::Kv, plan.kv),
+            (VramPurpose::Drafter, plan.drafter),
         ] {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
 
-        let pinned = HostWeights::bytes(LAYERS);
+        let pinned = HostWeights::bytes(LAYERS) + self.drafter_host;
         metrics.memory.pinned_ram.set(gauge(pinned));
         metrics.memory.kv_cells_total.set(gauge(plan.context));
         metrics.pipeline.slots_total.set(1);
+    }
+
+    /// Publishes what drafts did since the last time.
+    fn publish_drafts(&mut self, metrics: &Registry) {
+        let label = match self.engine.drafter() {
+            None => return,
+            Some(DrafterKind::Dflash2) => Drafter::Dflash2,
+            Some(DrafterKind::Mtp) => Drafter::Mtp,
+        };
+        let now = self.engine.draft_counters();
+        let before = std::mem::replace(&mut self.drafts, now);
+        let drafting = &metrics.drafting;
+        for position in 0..now.proposed.len() {
+            let at = (label, DraftPosition::new(position));
+            let proposed = now.proposed[position] - before.proposed[position];
+            drafting.proposed.get(at).add(proposed);
+            let kept = now.kept[position] - before.kept[position];
+            drafting.accepted.get(at).add(kept);
+        }
+
+        drafting
+            .windows
+            .get(label)
+            .add(now.windows - before.windows);
     }
 
     /// The current sequence and the engine.
@@ -183,6 +220,10 @@ impl Runner for CardRunner {
         if let Some(generation) = &mut self.generation {
             generation.force(token);
         }
+    }
+
+    fn window_rows(&self) -> usize {
+        self.generation.as_ref().map_or(1, Generation::last_rows)
     }
 
     fn finish(&self) -> Option<Finish> {
@@ -221,6 +262,7 @@ impl Runner for CardRunner {
             .cache_lookups
             .get(CacheResult::Miss)
             .add(now.row_misses - before.row_misses);
+        self.publish_drafts(metrics);
         metrics
             .memory
             .kv_cells_used

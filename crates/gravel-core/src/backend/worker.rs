@@ -37,6 +37,12 @@ pub trait Runner {
     /// Makes the next token this one.
     fn force(&mut self, token: u32);
 
+    /// Rows of the window that the last token came from, or 0 if it came from the same window as the token before it, as
+    /// drafted tokens do.
+    fn window_rows(&self) -> usize {
+        1
+    }
+
     /// Why the sequence ended, once it has.
     fn finish(&self) -> Option<Finish>;
 
@@ -159,8 +165,9 @@ impl<R: Runner> Run<'_, R> {
                 break;
             };
             // The first token comes from the prompt's last window.
-            if generated > 0 {
-                self.count_window((1, window));
+            let rows = self.runner.window_rows();
+            if generated > 0 && rows > 0 {
+                self.count_window((rows, window));
             }
 
             generated += 1;

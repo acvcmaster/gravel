@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::error::{DecodeError, Result};
 use super::weights::{Attention, Hyper};
 use super::window::{AttentionMemory, CardWindow};
+use crate::draft::PassRows;
 use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
 use crate::experts::store::HostStore;
@@ -95,6 +96,8 @@ struct Chunk {
     rows: usize,
     /// Committed tokens after it.
     end: usize,
+    /// Rows of the whole pass.
+    all: usize,
 }
 
 /// What a pass needs from the rest of the engine.
@@ -263,12 +266,13 @@ impl PromptPath {
                     first,
                     rows,
                     end: position + first + rows,
+                    all: tokens,
                 }
             })
     }
 
     /// The streams of a row and those after it.
-    fn streams_at(&self, row: usize) -> DevicePtr {
+    pub fn streams_at(&self, row: usize) -> DevicePtr {
         self.streams.ptr().offset(row * STREAM_WIDTH * 2)
     }
 
@@ -437,6 +441,15 @@ impl PromptPath {
         }
 
         self.read((card, &layer.attention_mix, chunk, None))?;
+        if let Some(taps) = &card.taps {
+            let part = PassRows {
+                first: chunk.first,
+                rows: chunk.rows,
+                all: chunk.all,
+            };
+            taps.pass((stream, index, (self.mixed.ptr(), part)))?;
+        }
+
         match (&layer.attention, &card.attention[index]) {
             (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
                 let forward = GdnForward {

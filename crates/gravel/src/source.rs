@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use gravel_core::backend::{CardOptions, EngineBackend};
+use gravel_core::draft::DrafterKind;
 use gravel_kernels::dense::WeightFormat;
 use gravel_metrics::Registry;
 use gravel_server::Backend;
 
-use crate::cli::{CardArgs, Dense, ServerArgs};
+use crate::cli::{CardArgs, Dense, DrafterChoice, ServerArgs};
 use crate::failure::Failure;
 use crate::remote::{Endpoint, Key, Link, RemoteBackend, RemoteError};
 
@@ -46,6 +47,11 @@ pub fn card_options((pack, card): (&Path, &CardArgs)) -> CardOptions {
         format: match card.dense.unwrap_or(Dense::Bf16) {
             Dense::Bf16 => WeightFormat::Bf16,
             Dense::Int8 => WeightFormat::Int8Rows,
+        },
+        drafter: match card.drafter.unwrap_or(DrafterChoice::Off) {
+            DrafterChoice::Off => None,
+            DrafterChoice::Dflash2 => Some(DrafterKind::Dflash2),
+            DrafterChoice::Mtp => Some(DrafterKind::Mtp),
         },
     }
 }
@@ -86,7 +92,7 @@ impl Selection {
         // clap waives what an option requires when that conflicts with another one that is there.
         if args.card.is_given() {
             return Err(Failure::Usage(
-                "--gpu, --context and --dense need --pack: a running server has its own settings"
+                "--gpu, --context, --dense and --drafter need --pack: a running server has its own settings"
                     .to_owned(),
             ));
         }
@@ -155,6 +161,7 @@ mod tests {
                     gpu: Some(1),
                     context: Some(4096),
                     dense: Some(Dense::Int8),
+                    drafter: Some(DrafterChoice::Mtp),
                 },
             };
             let failure = Selection::from_args(&args).unwrap_err();
@@ -171,6 +178,12 @@ mod tests {
             };
             assert_eq!((options.card, options.context), (1, 4096));
             assert_eq!(options.format, WeightFormat::Int8Rows);
+            assert_eq!(options.drafter, Some(DrafterKind::Mtp));
+            args.card.drafter = Some(DrafterChoice::Off);
+            let Ok(Selection::Local(options)) = Selection::from_args(&args) else {
+                panic!("not the engine in this process");
+            };
+            assert_eq!(options.drafter, None);
         }
     }
 

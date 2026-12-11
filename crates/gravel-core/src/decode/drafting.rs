@@ -1,0 +1,237 @@
+//! The engine's side of drafting: what `crate::draft` needs of its card and its windows.
+
+use std::time::Duration;
+
+use gravel_kernels::head::SupportLayout;
+use gravel_model::geometry::LAYERS;
+use gravel_model::pack::Pack;
+use gravel_sys::cuda::DevicePtr;
+
+use super::engine::{Engine, EngineConfig};
+use super::error::{DecodeError, Result};
+use super::window::CardWindow;
+use crate::draft::verify::{Distribution, Draft, Random};
+use crate::draft::{
+    Ask, CommittedRows, DraftBytes, DraftConfig, DraftCounters, DraftSequence, DraftSizes, Drafter,
+    DrafterKind, Taps, Target, WindowPolicy,
+};
+
+/// Rows that the engine just committed, and where their hidden states are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fed {
+    /// The first rows of the last window.
+    Window(usize),
+    /// A pass of the prompt path, with all its rows.
+    Pass(usize),
+}
+
+impl Fed {
+    /// The rows.
+    pub const fn rows(self) -> usize {
+        match self {
+            Self::Window(rows) | Self::Pass(rows) => rows,
+        }
+    }
+}
+
+/// A drafter and what it learned.
+pub(super) struct Drafting {
+    /// How to draft.
+    config: DraftConfig,
+    /// The drafter.
+    drafter: Drafter,
+    /// The current sequence's part.
+    sequence: DraftSequence,
+    /// Sizes the windows.
+    policy: WindowPolicy,
+    /// Counts.
+    counters: DraftCounters,
+}
+
+/// What a drafter sees of the card.
+fn target(card: &CardWindow) -> Target<'_> {
+    Target {
+        context: card.context(),
+        stream: &card.stream,
+        embedding: card.embedding,
+        head: card.weights.head,
+    }
+}
+
+/// The sizes that a configuration gives a drafter.
+fn sizes(config: &EngineConfig) -> DraftSizes {
+    DraftSizes {
+        format: config.format,
+        pass: config.prompt.map_or(0, |size| size.pass),
+        context: config.context,
+    }
+}
+
+/// What the configured drafter takes, or nothing.
+pub(super) fn bytes(config: &EngineConfig) -> DraftBytes {
+    config
+        .drafter
+        .map_or_else(DraftBytes::default, |draft| draft.kind.bytes(sizes(config)))
+}
+
+impl EngineConfig {
+    /// What the configured drafter takes on the card and in pinned RAM, or nothing without one.
+    #[must_use]
+    pub fn drafter_bytes(&self) -> DraftBytes {
+        bytes(self)
+    }
+}
+
+impl Drafting {
+    /// Loads the configured drafter, if there is one, and connects the card's windows to it. Must come before the windows are
+    /// captured.
+    pub fn load(
+        (pack, card, config): (&Pack, &mut CardWindow, &EngineConfig),
+    ) -> Result<Option<Self>> {
+        let Some(draft) = config.drafter else {
+            return Ok(None);
+        };
+        if config.layers != LAYERS {
+            return Err(DecodeError::Misuse(
+                "a drafter needs all 40 layers of the target",
+            ));
+        }
+
+        let sizes = sizes(config);
+        let drafter = Drafter::load((draft.kind, pack, &target(card), sizes))?;
+        let taps = drafter.taps((card.context(), sizes))?;
+        card.observe(taps)?;
+        let sequence = drafter.sequence((&target(card), sizes))?;
+        Ok(Some(Self {
+            config: draft,
+            drafter,
+            sequence,
+            policy: WindowPolicy::default(),
+            counters: DraftCounters::default(),
+        }))
+    }
+}
+
+impl Engine {
+    /// The drafter, if one is configured.
+    #[must_use]
+    pub fn drafter(&self) -> Option<DrafterKind> {
+        self.drafting
+            .as_ref()
+            .map(|drafting| drafting.drafter.kind())
+    }
+
+    /// What drafts and their verification did so far. All zero without a drafter.
+    #[must_use]
+    pub fn draft_counters(&self) -> DraftCounters {
+        self.drafting
+            .as_ref()
+            .map_or_else(DraftCounters::default, |drafting| drafting.counters)
+    }
+
+    /// Forgets the last sequence's drafting state. Returns how to draft, or `None` without a drafter.
+    pub(crate) fn begin_drafting(&mut self) -> Option<DraftConfig> {
+        let drafting = self.drafting.as_mut()?;
+        drafting.sequence.reset();
+        Some(drafting.config)
+    }
+
+    /// Lets the drafter take in rows that were just committed, with the token after each of them. Does not wait for the card.
+    pub(crate) fn follow(&mut self, (fed, next): (Fed, &[u32])) -> Result<()> {
+        let result = self.follow_rows((fed, next));
+        self.note_failure(result.as_ref().err());
+        result
+    }
+
+    /// [`Self::follow`] without its bookkeeping.
+    fn follow_rows(&mut self, (fed, next): (Fed, &[u32])) -> Result<()> {
+        let Some(drafting) = &mut self.drafting else {
+            return Ok(());
+        };
+        if next.len() != fed.rows() || fed.rows() > self.position {
+            return Err(DecodeError::Misuse(
+                "the drafter follows committed rows, each with the token after it",
+            ));
+        }
+
+        let taps = self.card.taps.as_ref();
+        let untapped = (DevicePtr::NULL, 0);
+        let ((features, tapped), streams) = match fed {
+            Fed::Window(_) => (
+                taps.map_or(untapped, Taps::window_features),
+                self.card.streams_at(),
+            ),
+            Fed::Pass(rows) => (
+                taps.map_or(untapped, |taps| taps.pass_features(rows)),
+                self.prompt
+                    .as_ref()
+                    .map_or(DevicePtr::NULL, |prompt| prompt.streams_at(0)),
+            ),
+        };
+        let rows = CommittedRows {
+            position: self.position - fed.rows(),
+            features,
+            tapped,
+            streams,
+            next,
+        };
+        drafting
+            .drafter
+            .follow((&target(&self.card), &mut drafting.sequence, &rows))
+    }
+
+    /// Drafts tokens after the last one. Waits for the card.
+    pub(crate) fn propose(&mut self, (ask, random): (&Ask, &mut Random)) -> Result<Vec<Draft>> {
+        let Some(drafting) = &mut self.drafting else {
+            return Ok(Vec::new());
+        };
+        let result =
+            drafting
+                .drafter
+                .propose((&target(&self.card), &mut drafting.sequence, (ask, random)));
+        self.note_failure(result.as_ref().err());
+        result
+    }
+
+    /// How many of these drafts to verify.
+    pub(crate) fn pick_drafts(&mut self, (drafts, limit): (&[Draft], usize)) -> usize {
+        self.drafting.as_mut().map_or(0, |drafting| {
+            drafting
+                .policy
+                .drafts((drafts.iter().map(|draft| draft.margin), limit))
+        })
+    }
+
+    /// Takes note of a round: the drafts it verified, how many were kept, how many tokens came out and how long it took.
+    pub(crate) fn learn(
+        &mut self,
+        (drafts, (kept, tokens), time): (&[Draft], (usize, usize), Duration),
+    ) {
+        let Some(drafting) = &mut self.drafting else {
+            return;
+        };
+        let margins = drafts.iter().map(|draft| draft.margin);
+        drafting.policy.learn((margins, kept, time.as_secs_f64()));
+        let counters = &mut drafting.counters;
+        for proposed in &mut counters.proposed[..drafts.len()] {
+            *proposed += 1;
+        }
+
+        for count in &mut counters.kept[..kept] {
+            *count += 1;
+        }
+
+        counters.windows += 1;
+        counters.tokens += tokens as u64;
+    }
+
+    /// What a row of the last window would be sampled from, after temperature, top-k and top-p.
+    pub(crate) fn distribution(&self, row: usize) -> Result<Distribution> {
+        let mut words = [0u32; SupportLayout::WORDS];
+        self.card.support((row, &mut words))?;
+        Distribution::from_support(&words).ok_or(DecodeError::NotFinite {
+            row,
+            position: self.position + row,
+        })
+    }
+}

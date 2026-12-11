@@ -1,0 +1,502 @@
+//! Drafting on the whole model, on the 5070.
+//!
+//! ```text
+//! cargo test --release -p gravel-core --test draft_model -- --ignored --test-threads 1 --nocapture
+//! ```
+//!
+//! It pins about 19 GB of RAM and fills the card, so it needs both to itself.
+//!
+//! # What "the same output" can mean
+//!
+//! An expert's output depends on whether the card or the CPU runs it, and which of them does depends on what the last
+//! windows needed. So two runs of the same text can differ without drafting too, once experts move. The comparisons here
+//! freeze the placement: no expert is ever copied, and both engines have the same slots. What is left is whether windows
+//! of other sizes, with rejected rows among them, give the same tokens.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_possible_truncation,
+    clippy::print_stdout,
+    clippy::cast_precision_loss,
+    missing_docs,
+    clippy::missing_docs_in_private_items,
+    reason = "integration test"
+)]
+
+mod decode_support;
+
+use decode_support::{models, tokenizer};
+use gravel_core::decode::{
+    Choose, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest, HostWeights,
+    PromptSize, WindowRequest, open_card,
+};
+use gravel_core::draft::{DraftConfig, DraftCounters, DrafterKind};
+use gravel_kernels::dense::WeightFormat;
+use gravel_kernels::fixture::bf16_bits_to_f32;
+use gravel_kernels::head::Sampling;
+use gravel_model::geometry::LAYERS;
+use gravel_model::pack::Pack;
+use gravel_sys::cuda::Context;
+use gravel_tokenizer::{Conversation, Message, ReasoningEffort, Role, ids};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+struct Setup {
+    pack: Pack,
+    context: Context,
+    host: Arc<HostWeights>,
+}
+
+fn setup() -> &'static Setup {
+    static SETUP: OnceLock<Setup> = OnceLock::new();
+    SETUP.get_or_init(|| {
+        let context = open_card(0).unwrap();
+        let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+        let host = HostWeights::load(&HostRequest {
+            pack: &pack,
+            context: &context,
+            keep_free: 1 << 30,
+            threads: 6,
+            layers: LAYERS,
+        })
+        .unwrap();
+        Setup {
+            pack,
+            context,
+            host: Arc::new(host),
+        }
+    })
+}
+
+/// Slots that fit beside every drafter.
+const SLOTS: usize = 3000;
+/// The official sampling.
+const OFFICIAL: Sampling = Sampling {
+    temperature: 1.0,
+    top_k: 20,
+    top_p: 0.95,
+};
+
+/// Loads an engine. A frozen one never moves an expert.
+fn engine((drafter, is_frozen): (Option<DraftConfig>, bool)) -> Engine {
+    let setup = setup();
+    let config = EngineConfig {
+        format: WeightFormat::Int8Rows,
+        prompt: Some(PromptSize {
+            chunk: 512,
+            pass: 4096,
+            ring: 288,
+            shortest: 320,
+        }),
+        slots: is_frozen.then_some(SLOTS),
+        copies_per_window: if is_frozen { 0 } else { 32 },
+        drafter,
+        ..EngineConfig::new(4096)
+    };
+    let start = Instant::now();
+    let engine = Engine::load((&setup.context, &setup.pack, &setup.host, &config)).unwrap();
+    println!(
+        "{drafter:?} loaded in {:.1} s\n{}",
+        start.elapsed().as_secs_f64(),
+        engine.plan()
+    );
+    engine
+}
+
+/// The questions, by what their answers are made of.
+const QUESTIONS: [(&str, &str); 3] = [
+    (
+        "prose",
+        "Write a short story about a lighthouse keeper who finds a letter in a bottle.",
+    ),
+    (
+        "code",
+        "Write a Rust function that merges two sorted slices into a new vector, with unit tests.",
+    ),
+    (
+        "structured",
+        "Give me a JSON array of 12 European capitals, each with the fields name, country, population and river.",
+    ),
+];
+
+fn chat((question, effort): (&str, ReasoningEffort)) -> Vec<u32> {
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, question)],
+        reasoning_effort: Some(effort),
+        ..Conversation::default()
+    };
+    tokenizer().render_prompt(&conversation).unwrap().ids
+}
+
+/// A prompt that is long enough for a pass.
+fn long_prompt() -> Vec<u32> {
+    let text = include_str!("../../../docs/spec/text-decoder.md");
+    // Longer than what DFlash 2 sees, and shorter than the context.
+    let text: Vec<&str> = text.lines().take(130).collect();
+    let text = text.join("\n");
+    let question = format!("{text}\n\nSummarize this document in five sentences.");
+    chat((&question, ReasoningEffort::Off))
+}
+
+/// What a generation gave, and where it left the engine.
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    tokens: Vec<u32>,
+    finish: Option<Finish>,
+    position: usize,
+}
+
+/// Generates, and puts `forced` tokens in the place of those with these numbers.
+fn answer(
+    (engine, prompt, options, forced): (&mut Engine, &[u32], &GenerationOptions, &[(usize, u32)]),
+) -> Answer {
+    let mut generation = Generation::start((engine, prompt, options.clone())).unwrap();
+    let mut tokens = Vec::new();
+    loop {
+        if let Some((_, token)) = forced.iter().find(|(at, _)| *at == tokens.len()) {
+            generation.force(*token);
+        }
+
+        let Some(token) = generation.next_token(engine).unwrap() else {
+            break;
+        };
+        tokens.push(token);
+    }
+
+    Answer {
+        tokens,
+        finish: generation.finish(),
+        position: engine.position(),
+    }
+}
+
+fn options((sampling, max_tokens, stop): (Sampling, usize, &[u32])) -> GenerationOptions {
+    GenerationOptions {
+        sampling,
+        seed: 5,
+        max_tokens,
+        stop: stop.to_vec(),
+    }
+}
+
+/// What both kinds of engine are asked: a name, a prompt, the options and the forced tokens.
+type Case = (String, Vec<u32>, GenerationOptions, Vec<(usize, u32)>);
+
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = QUESTIONS
+        .iter()
+        .map(|(name, question)| {
+            let prompt = chat((question, ReasoningEffort::Off));
+            let options = options((Sampling::GREEDY, 200, &ids::STOP_TOKENS));
+            ((*name).to_owned(), prompt, options, Vec::new())
+        })
+        .collect();
+    cases.push((
+        "long prompt".to_owned(),
+        long_prompt(),
+        options((Sampling::GREEDY, 120, &ids::STOP_TOKENS)),
+        Vec::new(),
+    ));
+    let code = chat((QUESTIONS[1].1, ReasoningEffort::Off));
+    // Every limit and every forced token falls at another place of a window.
+    for limit in [1, 2, 3, 5, 8, 9, 21] {
+        let options = options((Sampling::GREEDY, limit, &[]));
+        cases.push((format!("limit {limit}"), code.clone(), options, Vec::new()));
+    }
+
+    let colon = tokenizer().encode_text(":")[0];
+    cases.push((
+        "forced".to_owned(),
+        code,
+        options((Sampling::GREEDY, 80, &[])),
+        vec![(0, colon), (7, colon), (8, colon), (20, colon), (43, colon)],
+    ));
+    cases
+}
+
+fn compare((name, kind): (&str, DrafterKind)) {
+    let mut cases = cases();
+    let expected: Vec<Answer> = {
+        let mut plain = engine((None, true));
+        let mut expected: Vec<Answer> = cases
+            .iter()
+            .map(|(_, prompt, options, forced)| {
+                answer((&mut plain, prompt, options, forced.as_slice()))
+            })
+            .collect();
+        // A stop token that is sure to come, so that it falls inside windows.
+        let common = expected[1].tokens[60];
+        let (_, prompt, _, _) = cases[1].clone();
+        let stopping = options((Sampling::GREEDY, 200, &[common]));
+        expected.push(answer((&mut plain, &prompt, &stopping, &[])));
+        cases.push(("stop token".to_owned(), prompt, stopping, Vec::new()));
+        let again = answer((&mut plain, &cases[0].1, &cases[0].2, &[]));
+        assert_eq!(again, expected[0], "the engine differs from itself");
+        let host = plain.expert_counters().host.evaluations;
+        println!("without drafts, the CPU ran {host} experts");
+        expected
+    };
+    for drafts in [Some(7), Some(3), Some(1), Some(0), None] {
+        let config = DraftConfig { kind, drafts };
+        let mut drafting = engine((Some(config), true));
+        for (case, expected) in cases.iter().zip(&expected) {
+            let before = drafting.draft_counters();
+            let (case_name, prompt, options, forced) = case;
+            let found = answer((&mut drafting, prompt, options, forced.as_slice()));
+            let same = found
+                .tokens
+                .iter()
+                .zip(&expected.tokens)
+                .take_while(|(a, b)| a == b)
+                .count();
+            println!(
+                "{name}, {drafts:?} drafts, {case_name}: {} tokens, {:.2} per window, the first {same} agree",
+                found.tokens.len(),
+                since((drafting.draft_counters(), before)).acceptance_length()
+            );
+            assert_eq!(&found, expected, "{name} {drafts:?} {case_name}");
+        }
+    }
+}
+
+/// How often each token came.
+type Counts = Vec<(u32, u32)>;
+/// How often each should.
+type Chances = [(u32, f64)];
+
+/// What was counted after `before`.
+fn since((now, before): (DraftCounters, DraftCounters)) -> DraftCounters {
+    let less = |now: [u64; 7], before: [u64; 7]| std::array::from_fn(|at| now[at] - before[at]);
+    DraftCounters {
+        proposed: less(now.proposed, before.proposed),
+        kept: less(now.kept, before.kept),
+        windows: now.windows - before.windows,
+        tokens: now.tokens - before.tokens,
+    }
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn dflash_changes_no_greedy_token() {
+    compare(("DFlash 2", DrafterKind::Dflash2));
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn mtp_changes_no_greedy_token() {
+    compare(("MTP", DrafterKind::Mtp));
+}
+
+/// The distribution of the token after a row, in `f64` from its logits, as the sampling defines it.
+fn distribution((logits, sampling): (&[u16], Sampling)) -> Vec<(u32, f64)> {
+    let mut ranked: Vec<(u32, f64)> = (0..)
+        .zip(logits.iter().map(|bits| f64::from(bf16_bits_to_f32(*bits))))
+        .collect();
+    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    ranked.truncate(sampling.top_k as usize);
+    let best = ranked[0].1;
+    let mut weights: Vec<(u32, f64)> = ranked
+        .iter()
+        .map(|(id, logit)| {
+            (
+                *id,
+                ((logit - best) / f64::from(sampling.temperature)).exp(),
+            )
+        })
+        .collect();
+    let limit = f64::from(sampling.top_p) * weights.iter().map(|(_, weight)| weight).sum::<f64>();
+    let mut reached = 0.0;
+    let kept = weights
+        .iter()
+        .take_while(|(_, weight)| {
+            let keeps = reached == 0.0 || reached < limit;
+            reached += weight;
+            keeps
+        })
+        .count();
+    weights.truncate(kept);
+    let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
+    weights
+        .into_iter()
+        .map(|(id, weight)| (id, weight / total))
+        .collect()
+}
+
+/// The distribution after `tokens` that the engine gives in windows of its own.
+fn exact((engine, tokens): (&mut Engine, &[u32])) -> Vec<(u32, f64)> {
+    engine.begin_sequence().unwrap();
+    for window in tokens.chunks(8) {
+        engine
+            .window(&WindowRequest {
+                tokens: window,
+                choose: Choose::Last,
+                sampling: Sampling::GREEDY,
+                uniforms: &[],
+            })
+            .unwrap();
+        engine.commit(window.len()).unwrap();
+    }
+
+    distribution((&engine.logits(0).unwrap(), OFFICIAL))
+}
+
+/// Chi-squared of counts against a distribution, with everything expected less than 5 times put together. Returns it with
+/// its degrees of freedom. A token that cannot occur makes it infinite.
+fn chi_squared((counts, expected): (&Counts, &Chances)) -> (f64, usize) {
+    let runs: u32 = counts.iter().map(|(_, count)| count).sum();
+    if counts
+        .iter()
+        .any(|(id, _)| expected.iter().all(|(other, _)| other != id))
+    {
+        return (f64::INFINITY, 1);
+    }
+
+    let (mut rare, mut sum, mut bins) = ((0.0, 0.0), 0.0, 0);
+    let mut add = |found: f64, expected: f64| {
+        sum += (found - expected).powi(2) / expected;
+        bins += 1;
+    };
+    for (id, probability) in expected {
+        let found = counts
+            .iter()
+            .find(|(other, _)| other == id)
+            .map_or(0.0, |(_, count)| f64::from(*count));
+        let wanted = probability * f64::from(runs);
+        if wanted < 5.0 {
+            rare = (rare.0 + found, rare.1 + wanted);
+        } else {
+            add(found, wanted);
+        }
+    }
+
+    if rare.1 > 0.0 {
+        add(rare.0, rare.1);
+    }
+
+    (sum, bins - 1)
+}
+
+/// The 99.99% point of chi-squared, by Wilson and Hilferty.
+fn limit(freedom: usize) -> f64 {
+    let part = 2.0 / (9.0 * freedom as f64);
+    freedom as f64 * (1.0 - part + 3.719 * part.sqrt()).powi(3)
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn sampled_dflash_drafts_keep_the_models_distribution() {
+    sampled(DrafterKind::Dflash2);
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn sampled_mtp_drafts_keep_the_models_distribution() {
+    sampled(DrafterKind::Mtp);
+}
+
+/// Samples the same two positions many times and compares them with the model's own probabilities.
+fn sampled(kind: DrafterKind) {
+    const RUNS: u32 = 4000;
+    let text = "The old man opened the door and saw";
+    let prompt = tokenizer().encode_text(text);
+    let anchor = tokenizer().encode_text(" a")[0];
+    let after_anchor = [prompt.as_slice(), &[anchor]].concat();
+    for drafts in [Some(7), None] {
+        let config = DraftConfig { kind, drafts };
+        let mut engine = engine((Some(config), true));
+        let first = exact((&mut engine, &after_anchor));
+        let common = first[0].0;
+        let second = exact((&mut engine, &[after_anchor.as_slice(), &[common]].concat()));
+        println!("{} and {} possible tokens", first.len(), second.len());
+        let before = engine.draft_counters();
+        let (mut firsts, mut seconds) = (Counts::new(), Counts::new());
+        let count = |(counts, id): (&mut Counts, u32)| match counts
+            .iter_mut()
+            .find(|(other, _)| *other == id)
+        {
+            Some((_, count)) => *count += 1,
+            None => counts.push((id, 1)),
+        };
+        for seed in 0..RUNS {
+            let options = GenerationOptions {
+                seed: u64::from(seed),
+                ..options((OFFICIAL, 9, &[]))
+            };
+            let mut generation = Generation::start((&mut engine, &prompt, options)).unwrap();
+            generation.force(anchor);
+            let tokens: Vec<u32> = (0..3)
+                .map(|_| generation.next_token(&mut engine).unwrap().unwrap())
+                .collect();
+            count((&mut firsts, tokens[1]));
+            if tokens[1] == common {
+                count((&mut seconds, tokens[2]));
+            }
+        }
+
+        let counters = since((engine.draft_counters(), before));
+        println!(
+            "{drafts:?} drafts: {:?} of {:?} kept",
+            counters.kept, counters.proposed
+        );
+        assert!(counters.kept[0] > 0 && counters.kept[0] < counters.proposed[0]);
+        for (name, counts, expected) in [("first", &firsts, &first), ("second", &seconds, &second)]
+        {
+            let (found, freedom) = chi_squared((counts, expected));
+            let runs: u32 = counts.iter().map(|(_, count)| count).sum();
+            println!(
+                "{drafts:?} drafts, {name} token: {found:.1} with {freedom} degrees of freedom, limit {:.1}, {runs} runs",
+                limit(freedom)
+            );
+            assert!(found < limit(freedom));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn dflash_acceptance_on_prose_code_and_structured_text() {
+    acceptance((DrafterKind::Dflash2, 2.0));
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn mtp_acceptance_on_prose_code_and_structured_text() {
+    acceptance((DrafterKind::Mtp, 1.5));
+}
+
+/// Prints how many tokens a window gives. At least `least` in windows of a fixed size, far below what others report, but more
+/// than wrong hidden states would give.
+fn acceptance((kind, least): (DrafterKind, f64)) {
+    let efforts = [ReasoningEffort::Off, ReasoningEffort::High];
+    for drafts in [Some(7), None] {
+        let config = DraftConfig { kind, drafts };
+        let mut engine = engine((Some(config), false));
+        for (sampling, how) in [(Sampling::GREEDY, "greedy"), (OFFICIAL, "T=1")] {
+            let start = engine.draft_counters();
+            for (name, question) in QUESTIONS {
+                for effort in efforts {
+                    let prompt = chat((question, effort));
+                    let before = engine.draft_counters();
+                    let time = Instant::now();
+                    let options = options((sampling, 400, &ids::STOP_TOKENS));
+                    let found = answer((&mut engine, &prompt, &options, &[]));
+                    let counters = since((engine.draft_counters(), before));
+                    println!(
+                        "{drafts:?} drafts, {how}, {name}, {effort:?}: {} tokens, {:.2} per window, {:?} of {:?} kept, \
+                         {:.0} tok/s in this one run, prompt included",
+                        found.tokens.len(),
+                        counters.acceptance_length(),
+                        counters.kept,
+                        counters.proposed,
+                        found.tokens.len() as f64 / time.elapsed().as_secs_f64()
+                    );
+                }
+            }
+
+            let pooled = since((engine.draft_counters(), start)).acceptance_length();
+            println!("{drafts:?} drafts, {how}, all: {pooled:.2} tokens per window");
+            assert!(drafts.is_none() || pooled > least, "{pooled}");
+        }
+    }
+}

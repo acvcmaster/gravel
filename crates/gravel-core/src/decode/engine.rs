@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
+use super::drafting::{self, Drafting};
 use super::error::{DecodeError, Result};
 use super::plan::{MemoryPlan, PlanRequest};
 use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
+use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
@@ -118,6 +120,8 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// How to draft, which takes memory from the expert slots. Without it, every window decodes one token.
+    pub drafter: Option<DraftConfig>,
 }
 
 impl EngineConfig {
@@ -136,6 +140,7 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            drafter: None,
         }
     }
 }
@@ -235,11 +240,13 @@ pub struct Engine {
     /// The memory plan it was loaded with.
     plan: MemoryPlan,
     /// The card's side of a window.
-    card: CardWindow,
+    pub(super) card: CardWindow,
     /// The card's experts.
     experts: CardTier,
+    /// The drafter, if one is configured.
+    pub(super) drafting: Option<Drafting>,
     /// The prompt path, if it is configured.
-    prompt: Option<PromptPath>,
+    pub(super) prompt: Option<PromptPath>,
     /// Runs the experts the card lacks.
     service: MissService,
     /// Reads the routes.
@@ -255,7 +262,7 @@ pub struct Engine {
     /// The last window's number, never 0 once one ran.
     window: u32,
     /// Committed tokens.
-    position: usize,
+    pub(super) position: usize,
     /// The last committed tokens, for the n-gram hash.
     context: NgramContext,
     /// The tokens of a window that is not committed yet.
@@ -309,6 +316,7 @@ impl Engine {
             spares,
             layers: config.layers,
             prompt: config.prompt,
+            drafter: drafting::bytes(config).card,
         })?;
         let stream = context.stream()?;
         let weights = {
@@ -346,6 +354,7 @@ impl Engine {
             capacity: config.context,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        let drafting = Drafting::load((pack, &mut card, config))?;
         if config.graphs {
             card.capture()?;
         }
@@ -358,6 +367,7 @@ impl Engine {
         Ok(Self {
             plan,
             card,
+            drafting,
             experts,
             prompt,
             service,
@@ -527,7 +537,7 @@ impl Engine {
     }
 
     /// Records what a failure leaves usable.
-    fn note_failure(&mut self, error: Option<&DecodeError>) {
+    pub(super) fn note_failure(&mut self, error: Option<&DecodeError>) {
         self.health = match error {
             None => return,
             Some(

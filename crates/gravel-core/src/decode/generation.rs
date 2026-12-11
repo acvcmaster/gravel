@@ -3,8 +3,10 @@
 use gravel_kernels::head::Sampling;
 
 use super::WINDOW_ROWS;
+use super::drafting::Fed;
 use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
+use crate::draft::{Limits, Rounds};
 
 /// How to generate.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,8 @@ pub struct Generation {
     finish: Option<Finish>,
     /// Timing of the last window.
     timing: WindowTiming,
+    /// Drafts the tokens after the prompt, if the engine has a drafter.
+    rounds: Option<Rounds>,
 }
 
 /// One `SplitMix64` step.
@@ -123,8 +127,9 @@ impl Generation {
 
         Ok(Self {
             random: options.seed,
-            options,
             sequence: engine.begin_sequence()?,
+            rounds: Rounds::begin((engine, options.seed)),
+            options,
             prompt: prompt.to_vec(),
             fed: 0,
             last: None,
@@ -169,6 +174,7 @@ impl Generation {
         let tokens = self.prompt[self.fed..end].to_vec();
         self.last = self.run((engine, &tokens, choose))?;
         self.fed = end;
+        self.note_fed((engine, Fed::Window(tokens.len())))?;
         Ok(Some(tokens.len()))
     }
 
@@ -182,7 +188,17 @@ impl Generation {
             choose,
         })?;
         self.fed = end;
-        Ok(())
+        self.note_fed((engine, Fed::Pass(rows)))
+    }
+
+    /// Tells the drafter about the part of the prompt that just ran, with the prompt's tokens after its rows.
+    fn note_fed(&mut self, (engine, fed): (&mut Engine, Fed)) -> Result<()> {
+        let Some(rounds) = &mut self.rounds else {
+            return Ok(());
+        };
+        let first = self.fed - fed.rows() + 1;
+        let end = (self.fed + 1).min(self.prompt.len());
+        rounds.fed((engine, fed, &self.prompt[first..end]))
     }
 
     /// Makes the next token this one, whatever the model chooses. The model still runs as usual.
@@ -243,7 +259,18 @@ impl Generation {
                 return Err(DecodeError::Misuse("the generation failed earlier"));
             };
             self.last = None;
-            self.last = self.run((engine, &[last], Choose::Last))?;
+            self.last = match &mut self.rounds {
+                Some(rounds) => Some(rounds.next((
+                    engine,
+                    last,
+                    &Limits {
+                        sampling: self.options.sampling,
+                        stop: &self.options.stop,
+                        remaining: self.options.max_tokens - self.generated,
+                    },
+                ))?),
+                None => self.run((engine, &[last], Choose::Last))?,
+            };
         }
 
         let Some(chosen) = self.last else {
@@ -257,6 +284,10 @@ impl Generation {
             () if self.generated == self.options.max_tokens => Some(Finish::Length),
             () => None,
         };
+        if let Some(rounds) = self.rounds.as_mut().filter(|_| self.finish.is_some()) {
+            rounds.settle(engine)?;
+        }
+
         Ok(Some(token))
     }
 
@@ -275,7 +306,16 @@ impl Generation {
     /// Where the time of the last window went.
     #[must_use]
     pub fn last_timing(&self) -> WindowTiming {
-        self.timing
+        self.rounds
+            .as_ref()
+            .filter(|_| self.generated > 1)
+            .map_or(self.timing, Rounds::timing)
+    }
+
+    /// Rows of the window that the last token came from, or 0 if it came from the same window as the token before it.
+    #[must_use]
+    pub fn last_rows(&self) -> usize {
+        self.rounds.as_ref().map_or(1, Rounds::rows)
     }
 }
 
