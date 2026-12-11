@@ -30,10 +30,13 @@ use crate::pack::{
     NGRAM_ROW_BYTES, PackWriter, Projection, STREAM_BYTES, Section, SectionKind, TensorSpec,
     ValidationRecord, ValueScan, ValueScanner, Xxh64,
 };
+use crate::partial::PartialFile;
 use crate::safetensors::{Dtype, Error, SafetensorsIndex, io_error};
 
 /// The largest opaque file accepted. The largest real one is about 13 MiB.
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+/// The size of the n-gram scale, an F32.
+const NGRAM_SCALE_BYTES: usize = 4;
 /// The prefix of the n-gram tensors.
 const NGRAM_PREFIX: &str = "ple.ple_embedding";
 /// The pack-name prefix of opaque files from the `DFlash` 2 checkpoint.
@@ -270,6 +273,15 @@ impl Expected {
         self.shape
             .iter()
             .fold(self.dtype.size() as u64, |size, &dim| size * dim as u64)
+    }
+
+    /// How a pack describes it.
+    fn spec(&self) -> TensorSpec<'_> {
+        TensorSpec {
+            name: &self.name,
+            dtype: self.dtype,
+            shape: &self.shape,
+        }
     }
 }
 
@@ -1034,15 +1046,26 @@ fn read_expert_values(
 /// Converts the checkpoints into a pack.
 ///
 /// Nothing is created until validation passes. Every expert scale and n-gram value is scanned while
-/// copying, and any bad one refuses the conversion once those sections are done. The pack is written to `<output>.partial`, flushed,
-/// and renamed to `output` only on success; on failure the partial file is removed.
+/// copying, and any bad one refuses the conversion once those sections are done. The pack is written
+/// to `<output>.partial`, flushed, and renamed to `output` only on success; on failure the partial file
+/// is removed. One left by an interrupted conversion is overwritten.
 ///
 /// # Errors
 ///
-/// Fails if `output` exists, on anything [`validate`] refuses, on a bad expert scale or n-gram value,
-/// or on an I/O error.
+/// Fails if `output` exists at the start or at the end, on anything [`validate`] refuses, if another
+/// conversion to `output` is running, on a bad expert scale
+/// or n-gram value, or on an I/O error.
 pub fn convert(params: ConvertParams<'_>) -> Result<ConvertReport, Error> {
     run(params, &Plan::qwen4())
+}
+
+/// Refuses an output path that is taken, even by a dangling symbolic link.
+fn ensure_absent(output: &Path) -> Result<(), Error> {
+    match output.symlink_metadata() {
+        Ok(_) => Err(Error::OutputExists(output.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(output)(error)),
+    }
 }
 
 /// Converts with a given plan.
@@ -1053,10 +1076,7 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
         output,
         progress,
     } = params;
-    if output.exists() {
-        return Err(Error::OutputExists(output.to_path_buf()));
-    }
-
+    ensure_absent(output)?;
     progress(&Progress {
         stage: Stage::Validating,
         bytes_done: 0,
@@ -1064,26 +1084,28 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
     });
     let sources = Sources::open(dirs)?;
     let validated = validate_sources(&sources, plan)?;
-    let mut partial = output.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    let file = File::create(&partial).map_err(io_error(&partial))?;
+    // From here on, every return removes the partial file by dropping it, and only then unlocks it.
+    let partial = PartialFile::claim(output)?;
+    // Another conversion may have finished between the check above and the lock.
+    ensure_absent(output)?;
+    // The clone shares the lock, which lasts until both are closed.
+    let file = partial
+        .file()
+        .try_clone()
+        .map_err(io_error(partial.path()))?;
     let bytes_total = sources.source_bytes(plan);
     let copier = Copier {
         sources: &sources,
-        writer: PackWriter::new(&partial, file)?,
+        writer: PackWriter::new(partial.path(), file)?,
         buffer: vec![0; STREAM_BYTES],
         scanner: ValueScanner::new(),
         progress,
         bytes_done: 0,
         bytes_total,
     };
-    let result = copier.copy_all((plan, validated)).and_then(|finished| {
-        std::fs::rename(&partial, output).map_err(io_error(output))?;
-        sync_parent(output)?;
-        Ok(finished)
-    });
-    let (finished, scan) = result.inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
+    let (finished, scan) = copier.copy_all((plan, validated))?;
+    partial.publish(output)?;
+    sync_parent(output)?;
     Ok(ConvertReport {
         scan,
         file_bytes: finished.file_bytes,
@@ -1202,7 +1224,7 @@ impl Copier<'_, '_> {
         self.writer.end_section()?;
         let kind = SectionKind::NgramScale;
         self.writer.begin_section(kind)?;
-        self.stream((qwen, kind, &ngram_scale_name(), 4))?;
+        self.stream((qwen, kind, &ngram_scale_name(), NGRAM_SCALE_BYTES))?;
         self.writer.end_section()
     }
 
@@ -1213,11 +1235,7 @@ impl Copier<'_, '_> {
     ) -> Result<(), Error> {
         self.writer.begin_section(kind)?;
         for tensor in tensors {
-            self.writer.begin_tensor(TensorSpec {
-                name: &tensor.name,
-                dtype: tensor.dtype,
-                shape: &tensor.shape,
-            })?;
+            self.writer.begin_tensor(tensor.spec())?;
             let bytes = usize::try_from(tensor.byte_len()).unwrap_or(usize::MAX);
             self.stream((source, kind, &tensor.name, bytes))?;
         }

@@ -85,6 +85,9 @@ pub enum Error {
     /// The converter refuses to replace an existing pack.
     #[error("output already exists: {}", .0.display())]
     OutputExists(PathBuf),
+    /// Another conversion is writing the same output.
+    #[error("another conversion to the same output is running: it is writing {}", .0.display())]
+    ConversionRunning(PathBuf),
 }
 
 /// A tensor element type, as named in safetensors headers.
