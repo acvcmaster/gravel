@@ -8,6 +8,9 @@ use crate::decode::plan_card;
 
 /// Contexts that differ from what was asked are multiples of this.
 const CONTEXT_STEP: usize = 1024;
+/// What the driver takes of the card while the experts are pinned in RAM, which the engine does before it plans. On the
+/// 5070 the engine found room for 21 experts less than without it, or 36 MiB.
+const PINNING: usize = 64 << 20;
 /// Memory that a configuration at the limit leaves free, because other programs may take some until it is used.
 const SLACK: usize = 256 << 20;
 
@@ -123,7 +126,7 @@ pub fn experts(
     (free, context, format): (usize, usize, WeightFormat),
 ) -> Result<usize, crate::decode::PlanError> {
     let config = engine_config((format, context));
-    let plan = plan_card((free, &config))?;
+    let plan = plan_card((free.saturating_sub(PINNING), &config))?;
     let spares = 2 * config.copies_per_window;
     Ok(plan.slots.saturating_sub(spares).min(EXPERTS_TOTAL))
 }
@@ -204,7 +207,7 @@ fn reasons((choice, ranked, wish): (&Choice, &[&CardFacts], &Wish)) -> Vec<Strin
     let context = if choice.context == wish.context.value {
         wish.context.source()
     } else {
-        "the most that fits, up to what was wanted"
+        "the most that fits with 256 MiB to spare"
     };
     let format = if choice.format == wish.format.value {
         wish.format.source()
@@ -297,6 +300,17 @@ pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish, Vec<String>)) -> Su
             .collect();
         return Suggestion::Nothing { fix };
     };
+    let mut reasons = reasons((&choice, &ranked, wish));
+    let int8 = WeightFormat::Int8Rows;
+    let rounded = !wish.format.fixed
+        && choice.format != int8
+        && ranked
+            .iter()
+            .any(|card| choose((card, asked.0, int8)).is_some());
+    if rounded {
+        reasons.push(format!("context {} would fit with --dense int8", asked.0));
+    }
+
     let change = format!(
         "context {} ({}) with {} weights ({}) does not fit {}. This has context {} and {} weights instead",
         asked.0,
@@ -311,9 +325,9 @@ pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish, Vec<String>)) -> Su
         format_name(choice.format),
     );
     Suggestion::Different {
-        reasons: reasons((&choice, &ranked, wish)),
         choice,
         change,
+        reasons,
     }
 }
 
@@ -445,6 +459,15 @@ mod tests {
                 context: Asked::or_default((Some(262_144), 32_768)),
                 ..wish()
             };
+            let found = suggest((&cards[1..], &large, Vec::new()));
+            let Suggestion::Different { reasons, .. } = found else {
+                panic!("{found:?}");
+            };
+            assert!(
+                reasons
+                    .join("\n")
+                    .contains("262144 would fit with --dense int8")
+            );
             let (choice, change) = different((&cards[1..], &large));
             assert_eq!((choice.card, choice.format), (1, WeightFormat::Bf16));
             assert!(choice.context < 262_144 && choice.context.is_multiple_of(CONTEXT_STEP));

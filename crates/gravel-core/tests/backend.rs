@@ -166,14 +166,15 @@ const THOUGHT: Piece<'_> = Piece::Control(ids::THINK_CLOSE);
 
 /// A backend and what its engine sees.
 struct Bench {
+    /// Lets one prompt window run, if the bench is gated. First, because it is dropped first: the backend waits for its
+    /// engine, which a failed test may have left at the gate.
+    gate: Sender<()>,
     /// The backend.
     backend: EngineBackend,
     /// What the engine was asked.
     seen: Arc<Mutex<Seen>>,
     /// The metrics.
     metrics: Arc<Registry>,
-    /// Lets one prompt window run, if the bench is gated.
-    gate: Sender<()>,
 }
 
 impl Bench {
