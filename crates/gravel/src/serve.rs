@@ -41,6 +41,7 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         config: ServerConfig {
             addr: args.listen,
             api_key: key,
+            web_ui: !args.no_web_ui,
             ..ServerConfig::default()
         },
         backend,
@@ -48,6 +49,9 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     })?;
     let mut server = server.spawn()?;
     tracing::info!("listening on http://{}", server.addr());
+    if !args.no_web_ui {
+        tracing::info!("the web page is at http://{}/", server.addr());
+    }
 
     let mut tracker = SummaryTracker::new();
     let mut last = Instant::now();

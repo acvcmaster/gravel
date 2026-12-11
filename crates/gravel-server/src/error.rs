@@ -21,6 +21,8 @@ pub(crate) enum ErrorKind {
     Invalid,
     /// A missing or wrong API key.
     Authentication,
+    /// A request that a website made.
+    Forbidden,
     /// An unknown path.
     NotFound,
     /// A known path with the wrong method.
@@ -92,6 +94,7 @@ impl ApiError {
         match (self.kind, dialect) {
             (ErrorKind::Invalid, _) => 400,
             (ErrorKind::Authentication, _) => 401,
+            (ErrorKind::Forbidden, _) => 403,
             (ErrorKind::NotFound, _) => 404,
             (ErrorKind::MethodNotAllowed, _) => 405,
             (ErrorKind::Timeout, _) => 408,
@@ -112,7 +115,7 @@ impl ApiError {
             | ErrorKind::MethodNotAllowed
             | ErrorKind::Timeout
             | ErrorKind::NotImplemented => Outcome::Invalid,
-            ErrorKind::Authentication => Outcome::Unauthorized,
+            ErrorKind::Authentication | ErrorKind::Forbidden => Outcome::Unauthorized,
             ErrorKind::TooLarge | ErrorKind::HeadTooLarge => Outcome::TooLarge,
             ErrorKind::Overloaded => Outcome::Overloaded,
             ErrorKind::Internal => Outcome::Error,
@@ -123,6 +126,7 @@ impl ApiError {
     fn type_name(&self, dialect: Dialect) -> &'static str {
         match (self.kind, dialect) {
             (ErrorKind::Authentication, _) => "authentication_error",
+            (ErrorKind::Forbidden, Dialect::Anthropic) => "permission_error",
             (ErrorKind::NotFound, Dialect::Anthropic) => "not_found_error",
             (ErrorKind::TooLarge | ErrorKind::HeadTooLarge, Dialect::Anthropic) => {
                 "request_too_large"

@@ -3,9 +3,9 @@
 //! Without a script it answers from the last user message. These words in it pick a behaviour:
 //! `__wait_cancel__` (stream until cancelled), `__stream_error__` (fail in mid-stream),
 //! `__reject__` (a 400 from `chat`), `__overload__` (a 503 or 529 from `chat`), `__parallel__`
-//! (call every tool), `__interleaved__` (text around two calls with fragmented, multi-byte
-//! arguments), `__abort_mixed__` (text, a good call, then a voided one) and `__abort_only__` (just a
-//! voided call).
+//! (call every tool), `__echo__` (answer with what follows it), `__interleaved__` (text around two
+//! calls with fragmented, multi-byte arguments), `__abort_mixed__` (text, a good call, then a voided
+//! one) and `__abort_only__` (just a voided call).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -338,6 +338,11 @@ fn tools_to_call<'a>(request: &'a ChatRequest, last_user: &str) -> Vec<&'a str> 
 
 /// The answer text for a request without tool calls.
 fn answer(request: &ChatRequest, last_user_message: Option<&Message>) -> String {
+    let question = last_user_message.map_or_default(message_text);
+    if let Some((_, echo)) = question.split_once("__echo__") {
+        return echo.trim_start().to_owned();
+    }
+
     let mut text = "Hello from the mock backend.".to_owned();
     if let Some(result) = request
         .messages

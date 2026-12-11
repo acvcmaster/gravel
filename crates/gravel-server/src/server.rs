@@ -58,8 +58,10 @@ pub struct ServerConfig {
     /// The address to bind. Defaults to loopback only.
     pub addr: SocketAddr,
     /// If set, every `/v1/*` request needs this key, as a bearer token or in `x-api-key`.
-    /// `/healthz` and `/metrics` stay public.
+    /// `/healthz`, `/metrics` and the web page stay public.
     pub api_key: Option<ApiKey>,
+    /// Whether to serve the web page at `/`.
+    pub web_ui: bool,
     /// The most connections at once. Further ones get a 503.
     pub max_connections: usize,
     /// The most bytes in a request head.
@@ -87,6 +89,7 @@ impl Default for ServerConfig {
         Self {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
             api_key: None,
+            web_ui: true,
             max_connections: 256,
             max_head_bytes: 64 * 1024,
             max_body_bytes: 64 * 1024 * 1024,
@@ -378,6 +381,7 @@ fn refuse(stream: TcpStream, shared: &Arc<Shared>) {
                 request_id: &id,
                 allow: None,
                 stream_id: None,
+                extra: "",
             };
             let _ = head.write_full((&stream, body.as_bytes(), false));
             linger_close(&stream);

@@ -1,4 +1,4 @@
-//! The HTTP server: `OpenAI` and Anthropic compatible endpoints and metrics.
+//! The HTTP server: `OpenAI` and Anthropic compatible endpoints, metrics and a web page.
 //!
 //! The server is synchronous: one thread per connection over `httparse`, and while a request
 //! generates, one more thread that watches for the client going away. It speaks only normalized
@@ -15,8 +15,10 @@ mod http;
 mod json;
 pub mod mock;
 mod openai;
+mod origin;
 mod replay;
 mod server;
+mod web;
 
 pub use backend::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
