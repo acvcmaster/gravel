@@ -129,7 +129,9 @@ impl Runner for Script {
         self.finish
     }
 
-    fn publish(&mut self, _metrics: &Registry) {}
+    fn publish(&mut self, metrics: &Registry) {
+        metrics.ngram.reads.inc();
+    }
 }
 
 /// Loads the tokenizer on the fixtures' vocabulary.
@@ -861,6 +863,33 @@ mod cancel {
         assert_eq!(events.next(), None);
         first.cancel();
         let _ = bench.gate.send(());
+    }
+}
+
+mod publish {
+    use super::*;
+
+    #[test]
+    fn happens_during_a_long_request_and_at_its_end() {
+        let bench = Bench::build((&[&[THOUGHT, END]], true));
+        let reads = || bench.metrics.ngram.reads.get();
+        let mut long = request(true);
+        long.messages[0].content = vec![ContentPart::Text("word ".repeat(100))];
+        let events = bench.backend.chat(long).unwrap();
+        bench.gate.send(()).unwrap();
+        wait_for(|| bench.seen.lock().unwrap().windows == 1);
+        assert_eq!(reads(), 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        bench.gate.send(()).unwrap();
+        wait_for(|| reads() == 1);
+        assert_eq!(bench.metrics.pipeline.slots_active.get(), 1);
+
+        while bench.gate.send(()).is_ok() && bench.metrics.pipeline.slots_active.get() == 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        events.for_each(drop);
+        wait_for(|| reads() >= 2);
     }
 }
 

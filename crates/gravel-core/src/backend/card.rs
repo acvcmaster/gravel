@@ -7,7 +7,8 @@ use gravel_cpu::{ExpertError, KernelVariant, Topology};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_metrics::{
-    CacheResult, GpuId, Registry, Tier, TierPlacement, VramPurpose, format_placement,
+    CacheResult, GpuId, HistogramSnapshot, Registry, Tier, TierPlacement, VramPurpose,
+    format_placement,
 };
 use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
 use gravel_model::pack::Pack;
@@ -18,7 +19,7 @@ use crate::decode::{
     HostWeights, PromptSize, open_card,
 };
 use crate::experts::counters::ExpertSnapshot;
-use crate::ngram::NgramSnapshot;
+use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
 
 /// RAM to leave available.
 const KEEP_FREE: u64 = 1 << 30;
@@ -63,6 +64,16 @@ pub struct CardRunner {
 /// Converts a size or count for a gauge.
 fn gauge(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// The reads between two moments, for the exported histogram, whose buckets are the same.
+fn reads_since((now, before): (&LatencySnapshot, &LatencySnapshot)) -> HistogramSnapshot {
+    let snapshot = |latency: &LatencySnapshot| HistogramSnapshot {
+        bounds: &LATENCY_BOUNDS,
+        counts: latency.counts.to_vec(),
+        sum: latency.sum_nanos,
+    };
+    snapshot(now).since(&snapshot(before))
 }
 
 impl CardRunner {
@@ -220,6 +231,12 @@ impl Runner for CardRunner {
         let ngram = &metrics.ngram;
         ngram.reads.add(now.reads - before.reads);
         ngram
+            .queue_depth
+            .set(i64::try_from(now.in_flight).unwrap_or(i64::MAX));
+        let latency = reads_since((&now.read_latency, &before.read_latency));
+        // The test below keeps the bounds the same.
+        let _ = ngram.read_latency.absorb(&latency);
+        ngram
             .cache_lookups
             .get(CacheResult::Hit)
             .add(now.row_hits - before.row_hits);
@@ -231,5 +248,35 @@ impl Runner for CardRunner {
             .memory
             .kv_cells_used
             .set(gauge(self.engine.position()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod reads_since {
+        use std::time::Duration;
+
+        use gravel_metrics::Registry;
+
+        use super::super::{LATENCY_BOUNDS, reads_since};
+        use crate::ngram::LatencySnapshot;
+
+        #[test]
+        fn reaches_the_exported_histogram_bucket_for_bucket() {
+            let mut before = LatencySnapshot::default();
+            before.counts[3] = 2;
+            before.sum_nanos = 130_000;
+            let mut now = before;
+            now.counts[3] += 1;
+            now.counts[LATENCY_BOUNDS.len()] += 1;
+            now.sum_nanos += 70_000 + 200_000_000;
+
+            let exported = Registry::new().ngram.read_latency;
+            assert!(exported.absorb(&reads_since((&now, &before))));
+            let observed = Registry::new().ngram.read_latency;
+            observed.observe_duration(Duration::from_micros(70));
+            observed.observe_duration(Duration::from_millis(200));
+            assert_eq!(exported.snapshot(), observed.snapshot());
+        }
     }
 }
