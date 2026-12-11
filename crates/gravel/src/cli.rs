@@ -97,6 +97,32 @@ pub enum Command {
     )]
     Serve(ServeArgs),
 
+    /// Time fixed prompts on the engine in this process, next to the project's targets.
+    ///
+    /// Every engine runs each workload once without measuring it. The report has the medians, the spread and all the
+    /// conditions: the commit, the clocks and the power under load, the context and the prompts. With --against, two
+    /// settings run in the order A, B, B, A, with a new engine each time, which takes 18 GB of RAM and some minutes.
+    ///
+    /// Examples:
+    ///   gravel bench --pack models/qwen4-35b-a3b.gravel --dense int8
+    ///   gravel bench --pack models/qwen4-35b-a3b.gravel --against dense=int8 --workloads prose,code
+    #[command(verbatim_doc_comment)]
+    Bench(BenchArgs),
+
+    /// Check that this machine can run the model, without changing anything.
+    ///
+    /// It looks at the CPU, the RAM, the limit on locked memory, the driver, the cards and, with --pack, the pack and
+    /// its drive. A running engine holds its card and 18 GB of RAM, so stop it first.
+    ///
+    /// It ends with commands that run the model on this machine, to copy as they are. Options given here are kept in
+    /// them.
+    ///
+    /// Exit codes:
+    ///   0    the engine can run
+    ///   1    something is in its way: see the lines marked BAD
+    #[command(verbatim_doc_comment)]
+    Doctor(DoctorArgs),
+
     /// Build a .gravel pack from the two checkpoints, or check them.
     ///
     /// Without --check this writes the pack, about 47.7 GB, with progress on stderr. It refuses to start
@@ -157,6 +183,76 @@ pub struct ServeArgs {
     /// The address to listen on.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
+}
+
+/// The arguments of `gravel bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// The pack made by `gravel convert`. It must be on an SSD.
+    #[arg(long, value_name = "FILE")]
+    pub pack: PathBuf,
+
+    /// How to run the model. The default context is 69632 here, which the long prompt needs.
+    #[command(flatten)]
+    pub card: CardArgs,
+
+    /// Compare with a second setting, which differs in this option: gpu, context or dense. Can be repeated.
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub against: Vec<String>,
+
+    /// What to time.
+    #[arg(
+        long,
+        value_name = "NAMES",
+        value_delimiter = ',',
+        default_value = "prose,code,structured,prefill"
+    )]
+    pub workloads: Vec<Workload>,
+
+    /// Measured requests of each workload per engine.
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub runs: u32,
+
+    /// The most tokens of an answer.
+    #[arg(long, value_name = "N", default_value_t = 512, value_parser = clap::value_parser!(u32).range(2..))]
+    pub tokens: u32,
+}
+
+/// What `gravel bench` can time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Workload {
+    /// Decoding a story.
+    Prose,
+    /// Decoding a Rust module.
+    Code,
+    /// Decoding a JSON array.
+    Structured,
+    /// Reading a prompt of about 64K tokens.
+    Prefill,
+}
+
+/// The arguments of `gravel doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// The pack made by `gravel convert`.
+    #[arg(long, value_name = "FILE")]
+    pub pack: Option<PathBuf>,
+
+    /// Read the whole pack and compare every checksum, which is 48 GB.
+    #[arg(long, requires = "pack")]
+    pub checksums: bool,
+
+    /// The card to use, as CUDA numbers them. Without it, every card is looked at and one has to work.
+    #[arg(long, value_name = "N")]
+    pub gpu: Option<u32>,
+
+    /// The most tokens of a conversation that should fit. 32768 by default.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..=262_144))]
+    pub context: Option<u32>,
+
+    /// How the weights outside the experts would be stored. bf16 by default.
+    #[arg(long, value_name = "FORMAT")]
+    pub dense: Option<Dense>,
 }
 
 /// Where the model is.
@@ -424,7 +520,7 @@ mod tests {
         fn is_left_out_of_the_commands_help() {
             let first = GRAVEL_BLOCK.lines().next().unwrap();
             let mut command = Cli::command();
-            for name in ["chat", "complete", "serve", "convert"] {
+            for name in ["chat", "complete", "serve", "bench", "doctor", "convert"] {
                 let sub = command.find_subcommand_mut(name).unwrap();
                 assert!(
                     !sub.render_long_help().to_string().contains(first),

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
-use super::plan::{MemoryPlan, PlanRequest};
+use super::plan::{MemoryPlan, PlanError, PlanRequest};
 use super::prefix::{History, Start};
 use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::snapshots::{Snapshots, read_state};
@@ -332,6 +332,36 @@ fn free_bytes(context: &Context) -> Result<usize> {
     Ok(usize::try_from(free).unwrap_or(usize::MAX))
 }
 
+/// Loads the kernels onto a card and returns the bytes that are then free, which is what [`plan_card`] starts from.
+///
+/// # Errors
+///
+/// Reports any failure of the driver.
+pub fn probe_card(context: &Context) -> Result<usize> {
+    let _families = Families::load(context)?;
+    free_bytes(context)
+}
+
+/// Plans a card's memory, as [`Engine::load`] does with this function, from the bytes that are free with the kernels loaded.
+///
+/// # Errors
+///
+/// Fails with the numbers if the configuration does not fit.
+pub fn plan_card(
+    (free, config): (usize, &EngineConfig),
+) -> std::result::Result<MemoryPlan, PlanError> {
+    MemoryPlan::new(&PlanRequest {
+        free,
+        format: config.format,
+        context: config.context,
+        reserve: config.reserve,
+        slots: config.slots,
+        spares: 2 * config.copies_per_window,
+        layers: config.layers,
+        prompt: config.prompt,
+    })
+}
+
 impl Engine {
     /// Loads the dense weights onto a card, fills the rest of it with experts and captures the graphs.
     /// This pins the calling thread to a core: see the module's documentation.
@@ -349,17 +379,7 @@ impl Engine {
 
         config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
         let families = Families::load(context)?;
-        let spares = 2 * config.copies_per_window;
-        let plan = MemoryPlan::new(&PlanRequest {
-            free: free_bytes(context)?,
-            format: config.format,
-            context: config.context,
-            reserve: config.reserve,
-            slots: config.slots,
-            spares,
-            layers: config.layers,
-            prompt: config.prompt,
-        })?;
+        let plan = plan_card((free_bytes(context)?, config))?;
         let stream = context.stream()?;
         let weights = {
             let uploader = Uploader::new((context, &families.dense, STAGING_BYTES))?;

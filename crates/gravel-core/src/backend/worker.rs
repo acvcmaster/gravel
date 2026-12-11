@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gravel_metrics::{CacheResult, Registry, WindowSize};
 use gravel_server::{BackendError, BackendEvent, CancelToken};
@@ -10,6 +10,9 @@ use gravel_server::{BackendError, BackendEvent, CancelToken};
 use super::answer::{Answer, Next};
 use crate::decode::{DecodeError, Finish, GenerationOptions, WINDOW_ROWS};
 use crate::response::ResponseError;
+
+/// How often a long request publishes the engine's counters.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 
 /// What generates tokens, one sequence at a time. The card does, and scripts do in tests.
 pub trait Runner {
@@ -37,6 +40,10 @@ pub trait Runner {
 
     /// Makes the next token this one.
     fn force(&mut self, token: u32);
+
+    /// Puts this token in the place of the last one, which was not run yet. It does not end the sequence, even if
+    /// the last one did, unless that was the last one allowed.
+    fn replace(&mut self, token: u32);
 
     /// Why the sequence ended, once it has.
     fn finish(&self) -> Option<Finish>;
@@ -94,6 +101,8 @@ struct Run<'a, R> {
     metrics: &'a Registry,
     /// The job.
     job: Job,
+    /// When the engine's counters were published last.
+    published: Instant,
 }
 
 impl<R: Runner> Run<'_, R> {
@@ -116,6 +125,14 @@ impl<R: Runner> Run<'_, R> {
         }
 
         Ok(())
+    }
+
+    /// Publishes the engine's counters if it is time to.
+    fn publish_if_due(&mut self) {
+        if self.published.elapsed() >= PUBLISH_EVERY {
+            self.runner.publish(self.metrics);
+            self.published = Instant::now();
+        }
     }
 
     /// Records a window.
@@ -159,6 +176,7 @@ impl<R: Runner> Run<'_, R> {
             }
 
             pipeline.prefill_tokens.add(rows as u64);
+            self.publish_if_due();
         }
 
         Ok(())
@@ -169,6 +187,10 @@ impl<R: Runner> Run<'_, R> {
         let pipeline = &self.metrics.pipeline;
         let mut ended = false;
         let mut generated = 0;
+        if let Some(token) = self.job.answer.first() {
+            self.runner.force(token);
+        }
+
         while !ended {
             self.check_cancel()?;
             let window = Instant::now();
@@ -182,11 +204,18 @@ impl<R: Runner> Run<'_, R> {
 
             generated += 1;
             pipeline.decode_tokens.inc();
+            self.publish_if_due();
             let (events, next) = self.job.answer.push(token)?;
             self.send(events)?;
             match next {
                 Next::Continue => {}
                 Next::Force(token) => self.runner.force(token),
+                Next::Replace(token, next) => {
+                    self.runner.replace(token);
+                    if let Some(next) = next {
+                        self.runner.force(next);
+                    }
+                }
                 Next::End => ended = true,
             }
         }
@@ -232,6 +261,7 @@ pub fn work(runner: &mut impl Runner, (jobs, metrics): (&Receiver<Job>, &Arc<Reg
             runner: &mut *runner,
             metrics,
             job,
+            published: Instant::now(),
         }
         .run();
         slots.set(0);

@@ -5,6 +5,7 @@
 
 mod answer;
 mod card;
+mod forced_call;
 mod probe;
 mod prompt;
 mod stop;
@@ -27,6 +28,8 @@ use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
 pub use card::{CardOptions, CardRunner};
+pub(crate) use card::{KEEP_FREE, SNAPSHOTS, engine_config};
+pub use gravel_sys::nvml::Telemetry;
 pub use probe::GpuProbe;
 pub use worker::Runner;
 
@@ -213,7 +216,8 @@ impl Backend for EngineBackend {
             parser: Some(rendered.parser),
             stream: request.stream,
             stop: request.stop,
-            single_call: !request.parallel_tool_calls,
+            single_call: rendered.single_call,
+            required_call: rendered.required_call,
             reasoning_budget: request.reasoning_budget_tokens,
             prompt_tokens: rendered.tokens.len() as u64,
         };
@@ -232,6 +236,7 @@ impl Backend for EngineBackend {
             stream: request.stream,
             stop: request.stop,
             single_call: false,
+            required_call: Vec::new(),
             reasoning_budget: None,
             prompt_tokens: tokens.len() as u64,
         };

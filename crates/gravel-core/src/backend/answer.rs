@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gravel_server::{BackendEvent, FinishReason, Usage};
 use gravel_tokenizer::{ParserConfig, ResponseStart, Tokenizer, ids};
 
+use super::forced_call::ForcedCall;
 use super::stop::StopFilter;
 use crate::decode::Finish;
 use crate::response::{ResponseError, ResponseEvents};
@@ -23,6 +24,9 @@ pub struct AnswerOptions {
     pub single_call: bool,
     /// The most reasoning tokens, without the one that ends the reasoning.
     pub reasoning_budget: Option<u32>,
+    /// How the tool call may open that the answer has to make, one sequence of tokens for each function it may
+    /// call. Empty if the model decides. See [`Tokenizer::call_opening`].
+    pub required_call: Vec<Vec<u32>>,
     /// The prompt's tokens.
     pub prompt_tokens: u64,
 }
@@ -34,6 +38,9 @@ pub enum Next {
     Continue,
     /// Generate on, with this as the next token.
     Force(u32),
+    /// Put this token in the place of the one just taken, as if the model had chosen it. Then generate on, with the
+    /// second as the next token if there is one.
+    Replace(u32, Option<u32>),
     /// The answer is complete.
     End,
 }
@@ -60,6 +67,10 @@ pub struct Answer {
     single_call: bool,
     /// See [`AnswerOptions::reasoning_budget`].
     reasoning_budget: Option<u64>,
+    /// The call that the answer has to make, once the reasoning is over.
+    call: Option<ForcedCall>,
+    /// Whether events carry the counts that belong to them.
+    stream: bool,
     /// The counts so far.
     usage: Usage,
 }
@@ -87,6 +98,8 @@ impl Answer {
                 .is_some_and(|parser| parser.start == ResponseStart::InThinking),
             single_call: options.single_call,
             reasoning_budget: options.reasoning_budget.map(u64::from),
+            call: ForcedCall::new(tokenizer, options.required_call),
+            stream: options.stream,
             usage: Usage {
                 prompt_tokens: options.prompt_tokens,
                 ..Usage::default()
@@ -105,12 +118,48 @@ impl Answer {
         self.usage.cached_prompt_tokens = tokens;
     }
 
+    /// What the first token has to be, if it is not the model's to choose.
+    #[must_use]
+    pub fn first(&self) -> Option<u32> {
+        self.forced()
+    }
+
+    /// What the next token has to be, if it is not the model's to choose.
+    fn forced(&self) -> Option<u32> {
+        if self.thinking {
+            let spent = self
+                .reasoning_budget
+                .is_some_and(|budget| self.usage.reasoning_tokens >= budget);
+            return spent.then_some(ids::THINK_CLOSE);
+        }
+
+        self.call.as_ref().and_then(ForcedCall::next)
+    }
+
+    /// The token that the answer gets for the one that the model chose.
+    fn admit(&mut self, chosen: u32) -> Result<u32, ResponseError> {
+        let Some(call) = &mut self.call else {
+            return Ok(chosen);
+        };
+        if !self.thinking {
+            return Ok(call.admit(chosen)?);
+        }
+
+        // The turn may not end before the call, so this only ends the reasoning.
+        if ids::STOP_TOKENS.contains(&chosen) {
+            return Ok(ids::THINK_CLOSE);
+        }
+
+        Ok(chosen)
+    }
+
     /// Takes a generated token. Returns the events it makes available and what to do next.
     ///
     /// # Errors
     ///
     /// Fails if the tokenizer does not know the token.
-    pub fn push(&mut self, token: u32) -> Result<(Vec<BackendEvent>, Next), ResponseError> {
+    pub fn push(&mut self, chosen: u32) -> Result<(Vec<BackendEvent>, Next), ResponseError> {
+        let token = self.admit(chosen)?;
         self.usage.completion_tokens += 1;
         let closes_call = !self.thinking && token == ids::TOOL_CALL_CLOSE;
         if self.thinking {
@@ -119,7 +168,11 @@ impl Answer {
         }
 
         let events = self.response.push(token)?;
-        let events = self.stops.apply(events);
+        let mut events = self.stops.apply(events);
+        if self.stream && !events.is_empty() {
+            events.insert(0, BackendEvent::Usage(self.usage));
+        }
+
         let mut stopped = self.stops.matched().is_some();
         if let Some(watch) = &mut self.watch {
             let events = watch.response.push(token)?;
@@ -127,13 +180,11 @@ impl Answer {
             stopped |= watch.stops.matched().is_some();
         }
 
-        let spent = self
-            .reasoning_budget
-            .is_some_and(|budget| self.usage.reasoning_tokens >= budget);
-        let next = match () {
-            () if stopped || (self.single_call && closes_call) => Next::End,
-            () if self.thinking && spent => Next::Force(ids::THINK_CLOSE),
-            () => Next::Continue,
+        let next = match self.forced() {
+            _ if stopped || (self.single_call && closes_call) => Next::End,
+            forced if token != chosen => Next::Replace(token, forced),
+            Some(forced) => Next::Force(forced),
+            None => Next::Continue,
         };
         Ok((events, next))
     }

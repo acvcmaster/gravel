@@ -32,7 +32,7 @@ mod window;
 
 pub use engine::{
     Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, WindowOutput,
-    WindowRequest, WindowTiming, open_card,
+    WindowRequest, WindowTiming, open_card, plan_card, probe_card,
 };
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions};

@@ -242,6 +242,13 @@ impl Generation {
         self.forced = Some(token);
     }
 
+    /// Puts this token in the place of the last one, which [`Self::next_token`] returned and which was not run yet.
+    /// The generation goes on even if the last one was a stop token, unless it was also the last one allowed.
+    pub fn replace(&mut self, token: u32) {
+        self.last = self.last.map(|_| token);
+        self.finish = (self.generated >= self.options.max_tokens).then_some(Finish::Length);
+    }
+
     /// Checks that the engine still runs this sequence.
     fn check_sequence(&self, engine: &Engine) -> Result<()> {
         if engine.sequence() == self.sequence {

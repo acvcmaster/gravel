@@ -583,6 +583,26 @@ mod tests {
         }
 
         #[test]
+        fn reads_every_kind_of_tool_choice() {
+            for (choice, wanted) in [
+                (json!({"type": "auto"}), ToolChoice::Auto),
+                (json!({"type": "none"}), ToolChoice::None),
+                (json!({"type": "any"}), ToolChoice::Required),
+                (
+                    json!({"type": "tool", "name": "f"}),
+                    ToolChoice::Named("f".to_owned()),
+                ),
+            ] {
+                let request = parse(&json!({
+                    "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                    "tool_choice": choice,
+                }))
+                .unwrap();
+                assert_eq!(request.tool_choice, wanted);
+            }
+        }
+
+        #[test]
         fn names_the_field_at_fault() {
             let cases = [
                 (json!({"max_tokens": null}), "max_tokens"),
