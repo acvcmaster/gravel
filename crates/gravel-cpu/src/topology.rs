@@ -1,8 +1,16 @@
-//! The hybrid CPU layout, read from sysfs, and which threads run where.
+//! The CPU layout, read from sysfs, and which threads run where.
 //!
 //! The owner's rule, applied here and nowhere else: a thread that matters for speed runs on a P-core, and never
 //! on the core that holds cpu0, because the system puts its own work there. [`Topology`] therefore lists that
 //! core apart, so no caller can pin to it by accident, and [`Topology::engine`] hands out the rest.
+//!
+//! On a hybrid Intel CPU the kernel lists the P-cores. On any other CPU every core counts as a performance core,
+//! the fastest first by the maximum that the frequency driver reports. Only an i9-12900KS was measured. Unmeasured:
+//!
+//! - **Several L3 domains** (a Ryzen with two CCDs): the pool spreads over all of them, as if they were one.
+//! - **Compact cores of the same kind** (Zen 5c): they count as performance cores, after the faster ones.
+//! - **A hybrid CPU whose kernel does not list the kinds**, as in a virtual machine without performance counters:
+//!   it looks like any other CPU, so its E-cores count as performance cores.
 
 use std::path::Path;
 
@@ -39,7 +47,7 @@ pub struct Topology {
     pub performance: Vec<usize>,
     /// The second hardware thread of each of those cores, in the same order.
     pub siblings: Vec<usize>,
-    /// The other E-cores.
+    /// The other E-cores, the low-power ones included. Empty on a CPU that is not hybrid.
     pub efficiency: Vec<usize>,
 }
 
@@ -59,7 +67,7 @@ impl Topology {
     /// Reads the layout of this machine.
     ///
     /// # Errors
-    /// [`TopologyError`] if sysfs does not describe a hybrid CPU as expected.
+    /// [`TopologyError`] if sysfs does not describe the CPU as expected.
     pub fn detect() -> Result<Self, TopologyError> {
         Self::from_sysfs(Path::new("/sys/devices"))
     }
@@ -67,14 +75,17 @@ impl Topology {
     /// Reads the layout under a sysfs `devices` directory.
     ///
     /// # Errors
-    /// [`TopologyError`] if a file is missing or malformed.
+    /// [`TopologyError`] if a file is missing or malformed. The lists of P-cores and E-cores may both be missing,
+    /// because only hybrid CPUs have them.
     pub fn from_sysfs(root: &Path) -> Result<Self, TopologyError> {
         let cpu_dir = |cpu: usize| root.join(format!("system/cpu/cpu{cpu}"));
         let threads_of =
             |cpu: usize| read_list(&cpu_dir(cpu).join("topology/thread_siblings_list"));
+        let online = read_list(&root.join("system/cpu/online"))?;
+        let fast = performance_cpus(root, &online)?;
         let reserved = threads_of(0)?;
         let mut cores: Vec<(u64, Vec<usize>)> = Vec::new();
-        for cpu in read_list(&root.join("cpu_core/cpus"))? {
+        for cpu in fast.iter().copied() {
             let threads = threads_of(cpu)?;
             if threads.iter().min() == Some(&cpu) && !reserved.contains(&cpu) {
                 // Without a frequency driver all cores count as equally fast.
@@ -87,9 +98,9 @@ impl Topology {
         }
 
         cores.sort_by_key(|(speed, threads)| (std::cmp::Reverse(*speed), threads[0]));
-        let efficiency = read_list(&root.join("cpu_atom/cpus"))?
+        let efficiency = online
             .into_iter()
-            .filter(|cpu| !reserved.contains(cpu))
+            .filter(|cpu| !fast.contains(cpu) && !reserved.contains(cpu))
             .collect();
         Ok(Self {
             reserved,
@@ -126,6 +137,34 @@ impl Topology {
         ]
         .concat()
     }
+}
+
+/// The online CPUs on performance cores: the kernel's list on a hybrid CPU, and all of them on any other.
+fn performance_cpus(root: &Path, online: &[usize]) -> Result<Vec<usize>, TopologyError> {
+    let core = read_kind(&root.join("cpu_core"))?;
+    let atom = read_kind(&root.join("cpu_atom"))?;
+    Ok(match (core, atom) {
+        (Some(core), _) => core
+            .into_iter()
+            .filter(|cpu| online.contains(cpu))
+            .collect(),
+        (None, Some(_)) => Vec::new(),
+        (None, None) => online.to_vec(),
+    })
+}
+
+/// Reads the CPUs of one kind of core, or `None` if the kernel does not know the kind. A directory without a
+/// readable list is an error.
+fn read_kind(directory: &Path) -> Result<Option<Vec<usize>>, TopologyError> {
+    let exists = directory
+        .try_exists()
+        .map_err(|source| TopologyError::Read {
+            path: directory.display().to_string(),
+            source,
+        })?;
+    exists
+        .then(|| read_list(&directory.join("cpus")))
+        .transpose()
 }
 
 /// Reads and parses a CPU list file.
@@ -232,6 +271,8 @@ mod tests {
         all.sort_unstable();
         write(root.join("cpu_core/cpus"), join(&all));
         write(root.join("cpu_atom/cpus"), join(e_cores));
+        all.extend(e_cores);
+        write(root.join("system/cpu/online"), join(&all));
         let single: Vec<[usize; 1]> = e_cores.iter().map(|cpu| [*cpu]).collect();
         let cores = p_cores
             .iter()
@@ -246,6 +287,61 @@ mod tests {
         }
 
         root
+    }
+
+    /// Writes a fake `/sys/devices` of a CPU that is not hybrid.
+    fn fake_uniform((name, cores): (&str, &[Core<'_>])) -> PathBuf {
+        let root = fake_sysfs((name, cores, &[]));
+        std::fs::remove_dir_all(root.join("cpu_core")).unwrap();
+        std::fs::remove_dir_all(root.join("cpu_atom")).unwrap();
+        root
+    }
+
+    mod performance_cpus_kinds {
+        use super::super::{TopologyError, performance_cpus};
+        use super::{fake_sysfs, fake_uniform};
+
+        #[test]
+        fn are_all_online_cpus_without_the_hybrid_lists() {
+            let root = fake_uniform(("kinds-uniform", &[(&[0], 1), (&[1], 1)]));
+            assert_eq!(performance_cpus(&root, &[0, 1]).unwrap(), [0, 1]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn leave_out_the_e_cores_if_only_those_are_listed() {
+            let root = fake_sysfs(("kinds-atom", &[], &[0, 1]));
+            std::fs::remove_dir_all(root.join("cpu_core")).unwrap();
+            assert_eq!(performance_cpus(&root, &[0, 1]).unwrap(), [0; 0]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn work_without_a_list_of_e_cores() {
+            let root = fake_sysfs(("kinds-core", &[(&[0, 1], 1), (&[2, 3], 1)], &[]));
+            std::fs::remove_dir_all(root.join("cpu_atom")).unwrap();
+            let cpus = performance_cpus(&root, &[0, 1, 2, 3]).unwrap();
+            assert_eq!(cpus, [0, 1, 2, 3]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn are_an_error_if_a_list_exists_but_is_unusable() {
+            let root = fake_sysfs(("kinds-bad", &[(&[0, 1], 1)], &[2]));
+            for kind in ["cpu_core", "cpu_atom"] {
+                let file = root.join(kind).join("cpus");
+                let good = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, "nonsense").unwrap();
+                let error = performance_cpus(&root, &[0, 1, 2]).unwrap_err();
+                assert!(matches!(error, TopologyError::BadList(_)), "{error}");
+                std::fs::remove_file(&file).unwrap();
+                let error = performance_cpus(&root, &[0, 1, 2]).unwrap_err();
+                assert!(matches!(error, TopologyError::Read { .. }), "{error}");
+                std::fs::write(&file, good).unwrap();
+            }
+
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     mod from_sysfs_layouts {
