@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::error::{DecodeError, Result};
 use super::weights::{Attention, Hyper};
-use super::window::{AttentionMemory, CardWindow, PLACES_BEFORE};
+use super::window::{AttentionMemory, CardWindow, ImageRun, PLACES_BEFORE, place_images};
 use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
 use crate::experts::store::HostStore;
@@ -87,18 +87,6 @@ pub(super) struct Pass<'a> {
     /// The rows that images have in place of embeddings.
     pub images: &'a [ImageRun<'a>],
 }
-
-/// Consecutive rows of an image in a pass.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ImageRun<'a> {
-    /// The first row of the pass.
-    pub first: usize,
-    /// The rows, BF16 `[rows, 2048]`.
-    pub rows: &'a [u16],
-}
-
-/// Rows of an image that are copied to the streams at a time.
-const IMAGE_STEP: usize = 256;
 
 /// Rows of a pass that run together.
 #[derive(Clone, Copy, Debug)]
@@ -332,9 +320,7 @@ impl PromptPath {
             parts.card.kernels.head.embed((stream, &lookup))?;
         }
 
-        for run in pass.images {
-            self.place_image((stream, run))?;
-        }
+        place_images((stream, &self.streams, pass.images))?;
 
         for layer in 0..layers {
             self.copy_experts((parts, &plan, layer))?;
@@ -353,21 +339,6 @@ impl PromptPath {
             }
 
             self.events[layer].done.record(stream)?;
-        }
-
-        Ok(())
-    }
-
-    /// Queues the rows of an image, to all four streams of each token like an embedding.
-    fn place_image(&self, (stream, run): (&Stream, &ImageRun<'_>)) -> Result<()> {
-        for (index, rows) in run.rows.chunks(IMAGE_STEP * HIDDEN).enumerate() {
-            let streams: Vec<u16> = rows
-                .chunks(HIDDEN)
-                .flat_map(|row| row.iter().cycle().take(STREAM_WIDTH))
-                .copied()
-                .collect();
-            let first = run.first + index * IMAGE_STEP;
-            stream.write((&self.streams, first * STREAM_WIDTH * 2, streams.as_slice()))?;
         }
 
         Ok(())

@@ -24,6 +24,7 @@ use gravel_kernels::head::{
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::MailboxLayout;
+use gravel_kernels::moe::peer::PeerLink;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
 use gravel_kernels::params::moe::MoeParams;
 use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
@@ -88,6 +89,37 @@ pub(super) struct ControlWords {
     pub uniforms: [f32; WINDOW_ROWS],
     /// The rotary positions of the rows, after those of the [`PLACES_BEFORE`] tokens before them.
     pub places: [[u32; 3]; PLACES_BEFORE + WINDOW_ROWS],
+}
+
+/// Consecutive rows of an image in a window or a pass.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageRun<'a> {
+    /// The first row of the window or the pass.
+    pub first: usize,
+    /// The rows, BF16 `[rows, 2048]`.
+    pub rows: &'a [u16],
+}
+
+/// Rows of an image that are copied to the streams at a time.
+const IMAGE_STEP: usize = 256;
+
+/// Queues the rows of images over the embeddings of their tokens, to all four streams of each like an embedding.
+pub(super) fn place_images(
+    (stream, streams, images): (&Stream, &DeviceBuffer, &[ImageRun<'_>]),
+) -> Result<()> {
+    for run in images {
+        for (index, rows) in run.rows.chunks(IMAGE_STEP * HIDDEN).enumerate() {
+            let values: Vec<u16> = rows
+                .chunks(HIDDEN)
+                .flat_map(|row| row.iter().cycle().take(STREAM_WIDTH))
+                .copied()
+                .collect();
+            let first = run.first + index * IMAGE_STEP;
+            stream.write((streams, first * STREAM_WIDTH * 2, values.as_slice()))?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Tokens before a window whose rotary positions it needs: an indexer group that it completes is rotated by the position of
@@ -177,6 +209,8 @@ pub(super) struct WindowSetup<'a> {
     pub context: &'a Context,
     /// Its experts.
     pub card: &'a CardTier,
+    /// The second card, if there is one.
+    pub peer: Option<PeerLink>,
     /// The layout of the miss mailboxes.
     pub layout: MailboxLayout,
     /// Where routes are reported.
@@ -305,7 +339,13 @@ impl CardWindow {
                             partial: DevicePtr::NULL,
                             rows: small(rows),
                         };
-                        MoeKernels::params((&layer.experts, &moe_scratch, &tier, &window))
+                        let mut params =
+                            MoeKernels::params((&layer.experts, &moe_scratch, &tier, &window))?;
+                        if let Some(peer) = &setup.peer {
+                            peer.attach(&mut params)?;
+                        }
+
+                        Ok(params)
                     })
                     .collect::<gravel_kernels::Result<Vec<_>>>()
             })
@@ -530,9 +570,15 @@ impl CardWindow {
         self.read((&self.weights.mixer, rows, pending))
     }
 
+    /// Queues the rows of images over the embeddings of a window.
+    pub fn place_images(&self, images: &[ImageRun<'_>]) -> Result<()> {
+        place_images((&self.stream, &self.buffers.streams, images))
+    }
+
     /// Queues everything from the embedding to the mixer, launch by launch.
-    fn body(&self, rows: usize) -> Result<()> {
+    fn body(&self, (rows, images): (usize, &[ImageRun<'_>])) -> Result<()> {
         self.embed(rows)?;
+        self.place_images(images)?;
         (0..self.layers()).try_for_each(|index| self.layer((index, rows, index > 0)))?;
         self.mix((rows, true))
     }
@@ -542,7 +588,7 @@ impl CardWindow {
         self.graphs = (1..=WINDOW_ROWS)
             .map(|rows| {
                 let capture = self.stream.begin_capture()?;
-                self.body(rows)?;
+                self.body((rows, &[]))?;
                 Ok(capture.end()?.instantiate()?)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -554,11 +600,12 @@ impl CardWindow {
         self.graphs.clear();
     }
 
-    /// Queues the body, as a graph if there is one.
-    pub fn launch(&self, rows: usize) -> Result<()> {
-        match self.graphs.get(rows - 1) {
+    /// Queues the body, as a graph if there is one. A window with rows of an image runs launch by launch, because they
+    /// have to come between the embedding and the first layer.
+    pub fn launch(&self, (rows, images): (usize, &[ImageRun<'_>])) -> Result<()> {
+        match self.graphs.get(rows - 1).filter(|_| images.is_empty()) {
             Some(graph) => Ok(self.stream.launch_graph(graph)?),
-            None => self.body(rows),
+            None => self.body((rows, images)),
         }
     }
 

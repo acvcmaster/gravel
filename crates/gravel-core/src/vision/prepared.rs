@@ -189,6 +189,16 @@ pub struct PromptImages {
     positions: ImagePositions,
 }
 
+impl PartialEq for PromptImages {
+    /// Whether both have the same images in the same places.
+    fn eq(&self, other: &Self) -> bool {
+        let same = |(left, right): (&PlacedImage, &PlacedImage)| {
+            left.span == right.span && left.image.id() == right.image.id()
+        };
+        self.images.len() == other.images.len() && self.images.iter().zip(&other.images).all(same)
+    }
+}
+
 impl PromptImages {
     /// Finds the tokens of images in an expanded prompt. The images are in the order of their tokens.
     ///
@@ -253,7 +263,7 @@ impl PromptImages {
 
     /// How many of the first `tokens` tokens, which are equal in both prompts, really are the same content. This is what a
     /// reused prefix has to be cut to. An image that differs, or that only one of them has there, ends it at the image's first
-    /// token, and an image that the prefix ends in does too, because its rows come from the whole image.
+    /// token. It may end inside an image that both have, since an [`ImageId`] is that of the whole image.
     #[must_use]
     pub fn shared_prefix((left, right, tokens): (&Self, &Self, usize)) -> usize {
         let within = |images: &Self, index: usize| {
@@ -266,7 +276,7 @@ impl PromptImages {
         (0..=left.images.len().max(right.images.len()))
             .find_map(|index| match (within(left, index), within(right, index)) {
                 (None, None) => Some(tokens),
-                (Some(a), Some(b)) if a == b && a.0.end() <= tokens => None,
+                (Some(a), Some(b)) if a == b => None,
                 (a, b) => [a, b]
                     .into_iter()
                     .flatten()
@@ -274,6 +284,30 @@ impl PromptImages {
                     .min(),
             })
             .unwrap_or(tokens)
+    }
+}
+
+#[cfg(test)]
+impl PreparedImage {
+    /// An image of 2x2 tokens with one colour.
+    fn flat(level: u8) -> Arc<Self> {
+        let grid = Grid::new((2, 2)).unwrap();
+        let pixels = vec![level; 64 * 64 * 3];
+        Arc::new(Self {
+            id: ImageId::new((grid, &pixels)),
+            grid,
+            pixels,
+            _held: Held::take(0).unwrap(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl PromptImages {
+    /// The images of a prompt for tests without files: each has 2x2 tokens of one colour.
+    pub(crate) fn flat((tokens, levels): (&[u32], &[u8])) -> Self {
+        let images = levels.iter().map(|level| PreparedImage::flat(*level));
+        Self::new((tokens, images.collect())).unwrap()
     }
 }
 
@@ -384,23 +418,11 @@ mod tests {
     mod prompt_images {
         use super::*;
 
-        /// An image of 2x2 tokens with one colour.
-        fn flat(level: u8) -> Arc<PreparedImage> {
-            let grid = Grid::new((2, 2)).unwrap();
-            let pixels = vec![level; 64 * 64 * 3];
-            Arc::new(PreparedImage {
-                id: ImageId::new((grid, &pixels)),
-                grid,
-                pixels,
-                _held: Held::take(0).unwrap(),
-            })
-        }
-
         /// Two images: tokens 2 to 5 and 8 to 11.
         fn prompt((first, second): (u8, u8)) -> PromptImages {
             let pad = ids::IMAGE_PAD;
             let tokens = [1, 2, pad, pad, pad, pad, 3, 4, pad, pad, pad, pad, 5];
-            PromptImages::new((&tokens, vec![flat(first), flat(second)])).unwrap()
+            PromptImages::flat((&tokens, &[first, second]))
         }
 
         #[test]
@@ -420,7 +442,7 @@ mod tests {
                 (vec![pad; 5], 1),
                 (vec![1, 2, 3], 1),
             ] {
-                let images = vec![flat(1); count];
+                let images = vec![PreparedImage::flat(1); count];
                 assert!(PromptImages::new((&tokens, images)).is_err(), "{tokens:?}");
             }
         }
@@ -435,8 +457,9 @@ mod tests {
             assert_eq!(shared(&one, &prompt((9, 2)), 13), 2);
             assert_eq!(shared(&one, &prompt((1, 9)), 13), 8);
             assert_eq!(shared(&one, &prompt((1, 9)), 7), 7);
-            // It would end inside an image.
-            assert_eq!(shared(&one, &prompt((1, 2)), 10), 8);
+            // It may end inside an image that is the same, but not inside another one.
+            assert_eq!(shared(&one, &prompt((1, 2)), 10), 10);
+            assert_eq!(shared(&one, &prompt((1, 9)), 10), 8);
             assert_eq!(shared(&one, &PromptImages::default(), 13), 2);
             assert_eq!(shared(&one, &PromptImages::default(), 2), 2);
             let none = PromptImages::default();

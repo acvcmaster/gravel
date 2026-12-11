@@ -27,6 +27,12 @@ pub(crate) mod ffi {
 
     /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
     pub const ATTRIBUTE_SM_COUNT: c_int = 16;
+    /// `CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH`.
+    pub const ATTRIBUTE_BUS_WIDTH: c_int = 37;
+    /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
+    pub const ATTRIBUTE_CAPABILITY_MAJOR: c_int = 75;
+    /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
+    pub const ATTRIBUTE_CAPABILITY_MINOR: c_int = 76;
     /// `CU_MEMHOSTALLOC_PORTABLE` and `CU_MEMHOSTREGISTER_PORTABLE`.
     pub const HOST_PORTABLE: c_uint = 0x01;
     /// `CU_MEMHOSTALLOC_DEVICEMAP` and `CU_MEMHOSTREGISTER_DEVICEMAP`.
@@ -42,6 +48,8 @@ pub(crate) mod ffi {
     unsafe extern "C" {
         /// `cuInit`.
         pub fn cuInit(flags: c_uint) -> CuResult;
+        /// `cuDriverGetVersion`.
+        pub fn cuDriverGetVersion(version: *mut c_int) -> CuResult;
         /// `cuGetErrorString`.
         pub fn cuGetErrorString(error: CuResult, text: *mut *const c_char) -> CuResult;
         /// `cuDeviceGetCount`.
@@ -261,6 +269,20 @@ pub fn init() -> Result<()> {
     check(("cuInit", code))
 }
 
+/// Returns the newest CUDA version the driver supports, as `1000 * major + 10 * minor`.
+///
+/// # Errors
+///
+/// Fails if the driver cannot be initialized or queried.
+pub fn driver_version() -> Result<u32> {
+    init()?;
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid out-pointer for the duration of the call.
+    let code = unsafe { ffi::cuDriverGetVersion(&raw mut version) };
+    check(("cuDriverGetVersion", code))?;
+    Ok(u32::try_from(version).unwrap_or(0))
+}
+
 /// Returns the number of CUDA devices.
 ///
 /// # Errors
@@ -341,13 +363,37 @@ impl Device {
     ///
     /// Fails if the driver query fails.
     pub fn sm_count(&self) -> Result<u32> {
-        let mut count: c_int = 0;
-        // SAFETY: `count` is a valid out-pointer for the duration of the call.
-        let code = unsafe {
-            ffi::cuDeviceGetAttribute(&raw mut count, ffi::ATTRIBUTE_SM_COUNT, self.handle)
-        };
+        self.attribute(ffi::ATTRIBUTE_SM_COUNT)
+    }
+
+    /// Returns the compute capability, such as `(12, 0)` for Blackwell.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver query fails.
+    pub fn compute_capability(&self) -> Result<(u32, u32)> {
+        Ok((
+            self.attribute(ffi::ATTRIBUTE_CAPABILITY_MAJOR)?,
+            self.attribute(ffi::ATTRIBUTE_CAPABILITY_MINOR)?,
+        ))
+    }
+
+    /// Returns the width of the memory bus, in bits.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver query fails.
+    pub fn bus_width(&self) -> Result<u32> {
+        self.attribute(ffi::ATTRIBUTE_BUS_WIDTH)
+    }
+
+    /// Reads an attribute that is a count.
+    fn attribute(&self, attribute: c_int) -> Result<u32> {
+        let mut value: c_int = 0;
+        // SAFETY: `value` is a valid out-pointer for the duration of the call.
+        let code = unsafe { ffi::cuDeviceGetAttribute(&raw mut value, attribute, self.handle) };
         check(("cuDeviceGetAttribute", code))?;
-        Ok(u32::try_from(count).unwrap_or(0))
+        Ok(u32::try_from(value).unwrap_or(0))
     }
 
     /// Returns the PCI bus identifier, which also addresses this card in NVML.

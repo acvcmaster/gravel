@@ -389,9 +389,40 @@ mod drawing {
         assert_eq!(screen[14], "thanks");
         assert_eq!(
             screen[15],
-            "mock · ready · 40.0 tok/s · TTFT 300 ms · output 41"
+            "mock · ready · 40.0 tok/s · TTFT 300 ms · cache 0%"
         );
         bench.terminal.backend_mut().assert_cursor_position((6, 14));
+    }
+
+    #[test]
+    fn shows_the_cache_ratio_once_it_is_known() {
+        let mut bench = Bench::new(&[]);
+        let usage = |cached_prompt_tokens, completion_tokens| {
+            BackendEvent::Usage(Usage {
+                prompt_tokens: 1000,
+                cached_prompt_tokens,
+                completion_tokens,
+                ..Usage::default()
+            })
+        };
+        bench.send("q");
+        bench.event(usage(0, 0));
+        assert!(!bench.screen().contains("cache"));
+        bench.event(usage(973, 0));
+        let screen = bench.screen();
+        assert!(screen.ends_with("cache 97% · output 0"), "{screen}");
+        bench.say("a");
+        bench.event(usage(973, 2));
+        bench.finish();
+        // It goes before what is longer, on any width that has room for it.
+        for (width, shown) in [(36, true), (35, false)] {
+            bench.terminal.backend_mut().resize(width, 16);
+            assert_eq!(bench.screen().contains("cache 97%"), shown, "{width}");
+        }
+
+        bench.terminal.backend_mut().resize(60, 16);
+        bench.send("again");
+        assert!(!bench.screen().contains("cache"), "the last answer's");
     }
 
     #[test]

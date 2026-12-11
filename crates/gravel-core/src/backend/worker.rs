@@ -2,35 +2,29 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gravel_metrics::{Registry, WindowSize};
+use gravel_metrics::{CacheResult, Registry, WindowSize};
 use gravel_server::{BackendError, BackendEvent, CancelToken};
 
 use super::answer::{Answer, Next};
 use crate::decode::{DecodeError, Finish, GenerationOptions, WINDOW_ROWS};
 use crate::response::ResponseError;
-use crate::vision::PromptImages;
+
+/// How often a long request publishes the engine's counters.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 
 /// What generates tokens, one sequence at a time. The card does, and scripts do in tests.
 pub trait Runner {
-    /// Drops the last sequence and starts one, without running anything.
+    /// Starts a sequence in place of the last one, without running anything. Returns how many tokens of the prompt it
+    /// reuses from that one, which [`Self::feed`] then does not run.
     ///
     /// # Errors
     ///
     /// Fails if the sequence cannot start.
-    fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<(), DecodeError>;
+    fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<usize, DecodeError>;
 
-    /// Gives the sequence that has just begun the images of its prompt. Only called if there are any.
-    ///
-    /// # Errors
-    ///
-    /// Fails if it does not take images.
-    fn set_images(&mut self, _images: &Arc<PromptImages>) -> Result<(), DecodeError> {
-        Err(DecodeError::Misuse("images are not configured"))
-    }
-
-    /// Runs the next part of the prompt and returns its tokens, or `None` after the last.
+    /// Runs the next part of what is left of the prompt and returns its tokens, or `None` after the last.
     ///
     /// # Errors
     ///
@@ -47,6 +41,10 @@ pub trait Runner {
     /// Makes the next token this one.
     fn force(&mut self, token: u32);
 
+    /// Puts this token in the place of the last one, which was not run yet. It does not end the sequence, even if
+    /// the last one did, unless that was the last one allowed.
+    fn replace(&mut self, token: u32);
+
     /// Why the sequence ended, once it has.
     fn finish(&self) -> Option<Finish>;
 
@@ -58,8 +56,6 @@ pub trait Runner {
 pub struct Job {
     /// The prompt.
     pub prompt: Vec<u32>,
-    /// Its images, which its tokens do not tell apart.
-    pub images: Arc<PromptImages>,
     /// How to generate.
     pub options: GenerationOptions,
     /// Puts the answer together.
@@ -105,6 +101,8 @@ struct Run<'a, R> {
     metrics: &'a Registry,
     /// The job.
     job: Job,
+    /// When the engine's counters were published last.
+    published: Instant,
 }
 
 impl<R: Runner> Run<'_, R> {
@@ -129,6 +127,14 @@ impl<R: Runner> Run<'_, R> {
         Ok(())
     }
 
+    /// Publishes the engine's counters if it is time to.
+    fn publish_if_due(&mut self) {
+        if self.published.elapsed() >= PUBLISH_EVERY {
+            self.runner.publish(self.metrics);
+            self.published = Instant::now();
+        }
+    }
+
     /// Records a window.
     fn count_window(&self, (rows, start): (usize, Instant)) {
         let windows = &self.metrics.pipeline.window_duration;
@@ -137,15 +143,27 @@ impl<R: Runner> Run<'_, R> {
             .observe_duration(start.elapsed());
     }
 
+    /// Counts the reused tokens and tells the client. The usage it has so far was sent before the engine had looked.
+    fn note_reused(&mut self, reused: usize) -> Result<(), JobError> {
+        let memory = &self.metrics.memory;
+        let result = if reused > 0 {
+            CacheResult::Hit
+        } else {
+            CacheResult::Miss
+        };
+        memory.prefix_cache_lookups.get(result).inc();
+        memory.prefix_cache_tokens.add(reused as u64);
+        self.job.answer.set_cached(reused as u64);
+        self.send(vec![BackendEvent::Usage(self.job.answer.usage())])
+    }
+
     /// Feeds the prompt.
     fn prefill(&mut self) -> Result<(), JobError> {
-        let pipeline = &self.metrics.pipeline;
-        self.runner
+        let reused = self
+            .runner
             .begin((&self.job.prompt, self.job.options.clone()))?;
-        if !self.job.images.is_empty() {
-            self.runner.set_images(&self.job.images)?;
-        }
-
+        self.note_reused(reused)?;
+        let pipeline = &self.metrics.pipeline;
         loop {
             self.check_cancel()?;
             let window = Instant::now();
@@ -158,6 +176,7 @@ impl<R: Runner> Run<'_, R> {
             }
 
             pipeline.prefill_tokens.add(rows as u64);
+            self.publish_if_due();
         }
 
         Ok(())
@@ -168,6 +187,10 @@ impl<R: Runner> Run<'_, R> {
         let pipeline = &self.metrics.pipeline;
         let mut ended = false;
         let mut generated = 0;
+        if let Some(token) = self.job.answer.first() {
+            self.runner.force(token);
+        }
+
         while !ended {
             self.check_cancel()?;
             let window = Instant::now();
@@ -181,11 +204,18 @@ impl<R: Runner> Run<'_, R> {
 
             generated += 1;
             pipeline.decode_tokens.inc();
+            self.publish_if_due();
             let (events, next) = self.job.answer.push(token)?;
             self.send(events)?;
             match next {
                 Next::Continue => {}
                 Next::Force(token) => self.runner.force(token),
+                Next::Replace(token, next) => {
+                    self.runner.replace(token);
+                    if let Some(next) = next {
+                        self.runner.force(next);
+                    }
+                }
                 Next::End => ended = true,
             }
         }
@@ -231,6 +261,7 @@ pub fn work(runner: &mut impl Runner, (jobs, metrics): (&Receiver<Job>, &Arc<Reg
             runner: &mut *runner,
             metrics,
             job,
+            published: Instant::now(),
         }
         .run();
         slots.set(0);

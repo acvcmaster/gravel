@@ -180,6 +180,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         keep_free: 1 << 30,
         threads: 6,
         layers: LAYERS,
+        snapshots: 0,
     })?);
     let hosted = start.elapsed();
     let config = EngineConfig {
@@ -214,6 +215,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             seed: options.seed,
             max_tokens: options.max,
             stop: ids::STOP_TOKENS.to_vec(),
+            images: std::sync::Arc::default(),
         },
     ))?;
     let prompted = start.elapsed();

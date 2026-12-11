@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::backend::{BackendEvent, FinishReason, Usage};
 use crate::error::{ApiError, Dialect};
 use crate::generation::{Collected, Encoder, push_data};
+use crate::openai::parse::UsageReport;
 
 /// A comment line, which SSE clients ignore.
 const KEEPALIVE: &[u8] = b": keep-alive\n\n";
@@ -119,9 +120,43 @@ fn push_failure(error: &ApiError, (id, out): (&str, &mut Vec<u8>)) {
     push_data(out, &error.body((Dialect::OpenAi, id)));
 }
 
-/// A stream chunk of an object type, with `usage: null` whenever a usage chunk will follow.
+/// The token counts of a stream, and which chunks report them.
+#[derive(Debug)]
+struct Counts {
+    /// What to report.
+    report: UsageReport,
+    /// The latest counts, once the backend gave some.
+    latest: Option<Usage>,
+}
+
+impl Counts {
+    /// Starts at zero.
+    fn new(report: UsageReport) -> Self {
+        Self {
+            report,
+            latest: None,
+        }
+    }
+
+    /// The `usage` of a chunk with output, if it has that member: null while the counts are not known, and when
+    /// only the last chunk has them.
+    fn running(&self) -> Option<Value> {
+        match self.report {
+            UsageReport::Never => None,
+            UsageReport::AtEnd => Some(Value::Null),
+            UsageReport::Always => Some(self.latest.as_ref().map_or(Value::Null, usage_json)),
+        }
+    }
+
+    /// The `usage` of the chunk after the last output, if there is such a chunk.
+    fn last(&self) -> Option<Value> {
+        (self.report != UsageReport::Never).then(|| usage_json(&self.latest.unwrap_or_default()))
+    }
+}
+
+/// A stream chunk of an object type.
 fn chunk_of(
-    (identity, object, include_usage): (&Identity, &str, bool),
+    (identity, object): (&Identity, &str),
     (choices, usage): (Value, Option<Value>),
 ) -> Value {
     let mut chunk = json!({
@@ -131,8 +166,8 @@ fn chunk_of(
         "model": identity.model,
         "choices": choices,
     });
-    if include_usage {
-        chunk["usage"] = usage.unwrap_or(Value::Null);
+    if let Some(usage) = usage {
+        chunk["usage"] = usage;
     }
     chunk
 }
@@ -142,26 +177,22 @@ fn chunk_of(
 pub(crate) struct ChatEncoder {
     /// The response's identity.
     identity: Identity,
-    /// Whether a last chunk reports usage.
-    include_usage: bool,
-    /// The latest usage.
-    usage: Usage,
+    /// The token counts.
+    counts: Counts,
 }
 
 impl ChatEncoder {
     /// Creates an encoder.
-    pub fn new(identity: Identity, include_usage: bool) -> Self {
+    pub fn new(identity: Identity, report: UsageReport) -> Self {
         Self {
             identity,
-            include_usage,
-            usage: Usage::default(),
+            counts: Counts::new(report),
         }
     }
 
-    /// A chunk with these `choices`.
+    /// A chunk with these `choices` and `usage`.
     fn chunk(&self, parts: (Value, Option<Value>)) -> Value {
-        let context = (&self.identity, "chat.completion.chunk", self.include_usage);
-        chunk_of(context, parts)
+        chunk_of((&self.identity, "chat.completion.chunk"), parts)
     }
 
     /// Appends a chunk with one delta.
@@ -172,7 +203,7 @@ impl ChatEncoder {
             "logprobs": null,
             "finish_reason": null,
         }]);
-        push_data(out, &self.chunk((choices, None)));
+        push_data(out, &self.chunk((choices, self.counts.running())));
     }
 }
 
@@ -207,7 +238,7 @@ impl Encoder for ChatEncoder {
                 json!({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}),
                 out,
             )),
-            BackendEvent::Usage(usage) => self.usage = *usage,
+            BackendEvent::Usage(usage) => self.counts.latest = Some(*usage),
             BackendEvent::Finish(reason) => {
                 let choices = json!([{
                     "index": 0,
@@ -215,7 +246,7 @@ impl Encoder for ChatEncoder {
                     "logprobs": null,
                     "finish_reason": finish_name(reason),
                 }]);
-                push_data(out, &self.chunk((choices, None)));
+                push_data(out, &self.chunk((choices, self.counts.running())));
             }
             BackendEvent::ToolCallEnd { .. }
             | BackendEvent::ToolCallAbort { .. }
@@ -225,8 +256,7 @@ impl Encoder for ChatEncoder {
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) {
-        if self.include_usage {
-            let usage = usage_json(&self.usage);
+        if let Some(usage) = self.counts.last() {
             push_data(out, &self.chunk((json!([]), Some(usage))));
         }
         out.extend_from_slice(DONE);
@@ -242,28 +272,22 @@ impl Encoder for ChatEncoder {
 pub(crate) struct CompletionEncoder {
     /// The response's identity.
     identity: Identity,
-    /// Whether a last chunk reports usage.
-    include_usage: bool,
-    /// The latest usage.
-    usage: Usage,
+    /// The token counts.
+    counts: Counts,
 }
 
 impl CompletionEncoder {
     /// Creates an encoder.
-    pub fn new(identity: Identity, include_usage: bool) -> Self {
+    pub fn new(identity: Identity, report: UsageReport) -> Self {
         Self {
             identity,
-            include_usage,
-            usage: Usage::default(),
+            counts: Counts::new(report),
         }
     }
 
-    /// A chunk with these `choices`.
+    /// A chunk with these `choices` and `usage`.
     fn chunk(&self, parts: (Value, Option<Value>)) -> Value {
-        chunk_of(
-            (&self.identity, "text_completion", self.include_usage),
-            parts,
-        )
+        chunk_of((&self.identity, "text_completion"), parts)
     }
 }
 
@@ -278,12 +302,15 @@ impl Encoder for CompletionEncoder {
         let choice = |text: &str, finish: Value| json!([{"index": 0, "text": text, "logprobs": null, "finish_reason": finish}]);
         match event {
             BackendEvent::TextDelta(text) => {
-                push_data(out, &self.chunk((choice(text, Value::Null), None)));
+                push_data(
+                    out,
+                    &self.chunk((choice(text, Value::Null), self.counts.running())),
+                );
             }
-            BackendEvent::Usage(usage) => self.usage = *usage,
+            BackendEvent::Usage(usage) => self.counts.latest = Some(*usage),
             BackendEvent::Finish(reason) => {
                 let choices = choice("", json!(finish_name(reason)));
-                push_data(out, &self.chunk((choices, None)));
+                push_data(out, &self.chunk((choices, self.counts.running())));
             }
             _ => {}
         }
@@ -291,8 +318,7 @@ impl Encoder for CompletionEncoder {
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) {
-        if self.include_usage {
-            let usage = usage_json(&self.usage);
+        if let Some(usage) = self.counts.last() {
             push_data(out, &self.chunk((json!([]), Some(usage))));
         }
         out.extend_from_slice(DONE);
@@ -379,8 +405,8 @@ mod tests {
         use super::*;
 
         /// Encodes events with an encoder.
-        fn encode(include_usage: bool, events: &[BackendEvent]) -> Vec<String> {
-            let mut encoder = ChatEncoder::new(identity(), include_usage);
+        fn encode(report: UsageReport, events: &[BackendEvent]) -> Vec<String> {
+            let mut encoder = ChatEncoder::new(identity(), report);
             let mut out = Vec::new();
             encoder.start(&mut out);
             for event in events {
@@ -392,7 +418,10 @@ mod tests {
 
         #[test]
         fn opens_with_the_role_and_ends_with_done() {
-            let frames = encode(false, &[BackendEvent::Finish(FinishReason::Stop)]);
+            let frames = encode(
+                UsageReport::Never,
+                &[BackendEvent::Finish(FinishReason::Stop)],
+            );
             assert!(frames[0].contains(r#""role":"assistant""#));
             assert!(frames[1].contains(r#""finish_reason":"stop""#));
             assert_eq!(frames[2], "[DONE]");
@@ -402,7 +431,7 @@ mod tests {
         #[test]
         fn sends_the_usage_chunk_last_with_empty_choices() {
             let frames = encode(
-                true,
+                UsageReport::AtEnd,
                 &[
                     BackendEvent::Usage(Usage {
                         prompt_tokens: 3,
@@ -419,9 +448,47 @@ mod tests {
         }
 
         #[test]
+        fn reports_the_counts_so_far_in_every_chunk_when_asked() {
+            let count = |completion_tokens| {
+                BackendEvent::Usage(Usage {
+                    prompt_tokens: 3,
+                    completion_tokens,
+                    ..Usage::default()
+                })
+            };
+            let text = BackendEvent::TextDelta("a".into());
+            let frames = encode(
+                UsageReport::Always,
+                &[
+                    count(0),
+                    count(1),
+                    text.clone(),
+                    count(2),
+                    text,
+                    count(3),
+                    BackendEvent::Finish(FinishReason::Stop),
+                ],
+            );
+            let (done, chunks) = frames.split_last().unwrap();
+            assert_eq!(done, "[DONE]");
+            let usages: Vec<Value> = chunks
+                .iter()
+                .map(|chunk| serde_json::from_str::<Value>(chunk).unwrap()["usage"].clone())
+                .collect();
+            // The role goes out before the backend has counted the prompt.
+            assert_eq!(usages[0], Value::Null);
+            let counts: Vec<_> = usages[1..]
+                .iter()
+                .map(|usage| usage["completion_tokens"].as_u64().unwrap())
+                .collect();
+            assert_eq!(counts, [1, 2, 3, 3]);
+            assert!(usages[1..].iter().all(|usage| usage["prompt_tokens"] == 3));
+        }
+
+        #[test]
         fn streams_tool_calls_by_index() {
             let frames = encode(
-                false,
+                UsageReport::Never,
                 &[
                     BackendEvent::ToolCallStart {
                         index: 1,
@@ -452,7 +519,7 @@ mod tests {
 
         #[test]
         fn streams_text_chunks() {
-            let mut encoder = CompletionEncoder::new(identity(), false);
+            let mut encoder = CompletionEncoder::new(identity(), UsageReport::Never);
             let mut out = Vec::new();
             encoder.start(&mut out);
             assert_eq!(out, b"");

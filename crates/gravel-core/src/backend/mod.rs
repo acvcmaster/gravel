@@ -5,6 +5,7 @@
 
 mod answer;
 mod card;
+mod forced_call;
 mod images;
 mod probe;
 mod prompt;
@@ -27,7 +28,9 @@ use gravel_server::{
 use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
-pub use card::{CardOptions, CardRunner};
+pub use card::{CardOptions, CardRunner, PeerOptions};
+pub(crate) use card::{KEEP_FREE, SNAPSHOTS, engine_config};
+pub use gravel_sys::nvml::Telemetry;
 pub use probe::GpuProbe;
 pub use worker::Runner;
 
@@ -166,14 +169,13 @@ impl EngineBackend {
             max_tokens: request.max_tokens,
             context: self.context,
         };
-        let generation = prompt::options(request.sampling, room)?;
-        let images = images::prepare((&prompt, files))?;
+        let mut generation = prompt::options(request.sampling, room)?;
+        generation.images = images::prepare((&prompt, files))?;
         let answer = Answer::new(&self.tokenizer, options);
         let first = BackendEvent::Usage(answer.usage());
         let (events, received) = channel();
         let job = Job {
             prompt,
-            images,
             options: generation,
             answer,
             cancel: request.cancel.clone(),
@@ -218,7 +220,8 @@ impl Backend for EngineBackend {
             parser: Some(rendered.parser),
             stream: request.stream,
             stop: request.stop,
-            single_call: !request.parallel_tool_calls,
+            single_call: rendered.single_call,
+            required_call: rendered.required_call,
             reasoning_budget: request.reasoning_budget_tokens,
             prompt_tokens: rendered.tokens.len() as u64,
         };
@@ -237,6 +240,7 @@ impl Backend for EngineBackend {
             stream: request.stream,
             stop: request.stop,
             single_call: false,
+            required_call: Vec::new(),
             reasoning_budget: None,
             prompt_tokens: tokens.len() as u64,
         };

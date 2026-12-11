@@ -15,9 +15,10 @@ use gravel_metrics::Registry;
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
     FinishReason, ImageSource, Message, ReasoningEffort, ResponseFormat, Role, Sampling,
-    ToolChoice, Usage,
+    ToolChoice, ToolDefinition, Usage,
 };
 use gravel_tokenizer::{Tokenizer, TokenizerAssets, ids};
+use serde_json::json;
 
 /// The context of the scripted engine.
 const CONTEXT: usize = 4096;
@@ -39,6 +40,10 @@ struct Seen {
     windows: usize,
     /// Tokens generated.
     generated: Vec<u32>,
+    /// Tokens that each prompt to come reuses, as far as it has them. None after that.
+    reuse: VecDeque<usize>,
+    /// How many of them were put in the place of others.
+    replaced: usize,
 }
 
 /// An engine that says what it is told to.
@@ -64,22 +69,26 @@ struct Script {
 }
 
 impl Runner for Script {
-    fn begin(&mut self, (prompt, options): (&[u32], GenerationOptions)) -> Result<(), DecodeError> {
+    fn begin(
+        &mut self,
+        (prompt, options): (&[u32], GenerationOptions),
+    ) -> Result<usize, DecodeError> {
         let mut seen = self.seen.lock().unwrap();
         seen.prompts.push(prompt.to_vec());
         seen.options.push(options.clone());
-        self.left = prompt.len();
+        seen.images.extend(
+            Some(&options.images)
+                .filter(|images| !images.is_empty())
+                .cloned(),
+        );
+        let reused = seen.reuse.pop_front().unwrap_or(0).min(prompt.len() - 1);
+        self.left = prompt.len() - reused;
         self.options = Some(options);
         self.current = self.answers.pop_front().unwrap_or_default().into();
         self.forced = None;
         self.count = 0;
         self.finish = None;
-        Ok(())
-    }
-
-    fn set_images(&mut self, images: &Arc<PromptImages>) -> Result<(), DecodeError> {
-        self.seen.lock().unwrap().images.push(Arc::clone(images));
-        Ok(())
+        Ok(reused)
     }
 
     fn feed(&mut self) -> Result<Option<usize>, DecodeError> {
@@ -123,11 +132,20 @@ impl Runner for Script {
         self.forced = Some(token);
     }
 
+    fn replace(&mut self, token: u32) {
+        *self.seen.lock().unwrap().generated.last_mut().unwrap() = token;
+        self.seen.lock().unwrap().replaced += 1;
+        let options = self.options.as_ref().unwrap();
+        self.finish = (self.count == options.max_tokens).then_some(Finish::Length);
+    }
+
     fn finish(&self) -> Option<Finish> {
         self.finish
     }
 
-    fn publish(&mut self, _metrics: &Registry) {}
+    fn publish(&mut self, metrics: &Registry) {
+        metrics.ngram.reads.inc();
+    }
 }
 
 /// Loads the tokenizer on the fixtures' vocabulary.
@@ -162,14 +180,15 @@ const THOUGHT: Piece<'_> = Piece::Control(ids::THINK_CLOSE);
 
 /// A backend and what its engine sees.
 struct Bench {
+    /// Lets one prompt window run, if the bench is gated. First, because it is dropped first: the backend waits for its
+    /// engine, which a failed test may have left at the gate.
+    gate: Sender<()>,
     /// The backend.
     backend: EngineBackend,
     /// What the engine was asked.
     seen: Arc<Mutex<Seen>>,
     /// The metrics.
     metrics: Arc<Registry>,
-    /// Lets one prompt window run, if the bench is gated.
-    gate: Sender<()>,
 }
 
 impl Bench {
@@ -211,10 +230,10 @@ impl Bench {
             EngineBackend::with_runner((tokenizer, Arc::clone(&metrics)), || Ok((script, CONTEXT)))
                 .unwrap();
         Self {
+            gate,
             backend,
             seen,
             metrics,
-            gate,
         }
     }
 
@@ -286,6 +305,18 @@ fn told(events: &[BackendEvent]) -> Told {
     }
 
     told
+}
+
+/// A tool with one parameter that is a text.
+fn tool(name: &str) -> ToolDefinition {
+    let parameters = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+    ToolDefinition {
+        name: name.to_owned(),
+        description: None,
+        parameters: parameters.clone(),
+        strict: false,
+        raw: json!({"type": "function", "function": {"name": name, "parameters": parameters}}),
+    }
 }
 
 /// Waits until something holds.
@@ -434,7 +465,8 @@ mod chat {
     fn refuses_what_it_cannot_honour() {
         let bench = Bench::new(&[]);
         let image = ContentPart::Image(ImageSource::Url("http://h/i".to_owned()));
-        let assistant = Message::new(Role::Assistant, vec![ContentPart::Text("x".to_owned())]);
+        let assistant =
+            |text: &str| Message::new(Role::Assistant, vec![ContentPart::Text(text.to_owned())]);
         let with = |message: Message| [request(true).messages, vec![message]].concat();
         let cases = [
             (
@@ -444,16 +476,33 @@ mod chat {
                     ..request(true)
                 },
             ),
+            // Reasoning would have to come before the answer.
             (
                 "messages",
                 ChatRequest {
-                    messages: with(assistant),
+                    messages: with(assistant("x")),
+                    reasoning: Some(ReasoningEffort::High),
+                    ..request(true)
+                },
+            ),
+            (
+                "messages",
+                ChatRequest {
+                    messages: with(assistant("x ")),
                     ..request(true)
                 },
             ),
             (
                 "tool_choice",
                 ChatRequest {
+                    tool_choice: ToolChoice::Required,
+                    ..request(true)
+                },
+            ),
+            (
+                "tool_choice",
+                ChatRequest {
+                    tools: vec![tool("a>\nb")],
                     tool_choice: ToolChoice::Required,
                     ..request(true)
                 },
@@ -489,6 +538,423 @@ mod chat {
         );
         let next = told(&bench.chat(request(true)));
         assert_eq!(next.finish, Some(FinishReason::Stop));
+    }
+}
+
+mod reuse {
+    use super::*;
+    use gravel_metrics::CacheResult;
+
+    /// The usages of an answer, in order.
+    fn usages(events: &[BackendEvent]) -> Vec<Usage> {
+        let usages = events.iter().filter_map(|event| match event {
+            BackendEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        });
+        usages.collect()
+    }
+
+    #[test]
+    fn is_reported_before_the_answer_and_after_it() {
+        for stream in [true, false] {
+            let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END]]);
+            bench.seen.lock().unwrap().reuse = [0, 5].into();
+            let cold = usages(&bench.chat(request(stream)));
+            assert!(cold.iter().all(|usage| usage.cached_prompt_tokens == 0));
+
+            let warm = bench.chat(request(stream));
+            let seen = usages(&warm);
+            let cached: Vec<u64> = seen
+                .iter()
+                .map(|usage| usage.cached_prompt_tokens)
+                .collect();
+            assert_eq!(cached, [0, 5, 5], "{stream}");
+            assert!(matches!(
+                warm[..2],
+                [BackendEvent::Usage(_), BackendEvent::Usage(_)]
+            ));
+            let last = told(&warm).usage;
+            assert_eq!(last.prompt_tokens, cold[0].prompt_tokens);
+            assert_eq!(last.completion_tokens, 2);
+        }
+    }
+
+    #[test]
+    fn counts_in_the_metrics_and_leaves_fewer_tokens_to_run() {
+        let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END], &[THOUGHT, END]]);
+        bench.seen.lock().unwrap().reuse = [0, 5, 7].into();
+        let prompt = told(&bench.chat(request(true))).usage.prompt_tokens;
+        bench.chat(request(true));
+        bench.chat(request(true));
+        let memory = &bench.metrics.memory;
+        assert_eq!(memory.prefix_cache_lookups.get(CacheResult::Hit).get(), 2);
+        assert_eq!(memory.prefix_cache_lookups.get(CacheResult::Miss).get(), 1);
+        assert_eq!(memory.prefix_cache_tokens.get(), 12);
+        let run = bench.metrics.pipeline.prefill_tokens.get();
+        assert_eq!(run, 3 * prompt - 12);
+    }
+
+    #[test]
+    fn does_not_raise_the_token_cap() {
+        let bench = Bench::new(&[&[THOUGHT, END], &[THOUGHT, END], &[THOUGHT, END]]);
+        let completion = |words: usize| CompletionRequest {
+            prompt: " a".repeat(words),
+            sampling: Sampling::default(),
+            stop: Vec::new(),
+            max_tokens: None,
+            stream: true,
+            cancel: CancelToken::new(),
+        };
+        // The tokens of the longest prompt that fits.
+        let count = |words: usize| tokenizer().encode_text(&" a".repeat(words)).len();
+        let per_word = count(100) / 100;
+        assert_eq!(count(CONTEXT / per_word), CONTEXT);
+        let full = CONTEXT / per_word;
+        bench.seen.lock().unwrap().reuse = [0, CONTEXT, CONTEXT].into();
+        for _ in 0..2 {
+            let events = bench.backend.complete(completion(full)).unwrap();
+            let usage = told(&events.collect::<Vec<_>>()).usage;
+            assert_eq!(usage.prompt_tokens, CONTEXT as u64);
+            // Only the token that the last row chooses fits, and it is never run.
+            assert_eq!(usage.completion_tokens, 1);
+        }
+
+        let limits: Vec<usize> = {
+            let seen = bench.seen.lock().unwrap();
+            seen.options
+                .iter()
+                .map(|options| options.max_tokens)
+                .collect()
+        };
+        assert_eq!(limits, [1, 1]);
+        // One token more is refused with the numbers, however much could be reused.
+        let error = bench.backend.complete(completion(full + 1)).err().unwrap();
+        let BackendError::ContextLengthExceeded(why) = &error else {
+            panic!("{error:?}");
+        };
+        let numbers = [(CONTEXT + per_word).to_string(), CONTEXT.to_string()];
+        assert!(numbers.iter().all(|number| why.contains(number)), "{why}");
+        let mut limited = completion(full);
+        limited.max_tokens = Some(2);
+        assert!(matches!(
+            bench.backend.complete(limited).err(),
+            Some(BackendError::ContextLengthExceeded(_))
+        ));
+        assert_eq!(bench.seen.lock().unwrap().prompts.len(), 2);
+    }
+
+    #[test]
+    fn is_known_even_if_the_request_is_cancelled() {
+        let bench = Bench::build((&[&[THOUGHT, END]], true));
+        bench.seen.lock().unwrap().reuse = [5].into();
+        let running = request(true);
+        let cancel = running.cancel.clone();
+        let mut events = bench.backend.chat(running).unwrap();
+        let first = [events.next().unwrap(), events.next().unwrap()];
+        assert_eq!(usages(&first)[1].cached_prompt_tokens, 5);
+        cancel.cancel();
+        assert_eq!(events.next(), None);
+        let _ = bench.gate.send(());
+    }
+}
+
+mod continued {
+    use super::*;
+
+    #[test]
+    fn goes_on_after_the_last_message() {
+        let mut open = request(true);
+        open.messages.push(Message::new(
+            Role::Assistant,
+            vec![ContentPart::Text("once upon".to_owned())],
+        ));
+        for stream in [true, false] {
+            let bench = Bench::new(&[&[Piece::Text(" a time"), END]]);
+            let told = told(&bench.chat(ChatRequest {
+                stream,
+                ..open.clone()
+            }));
+            assert_eq!(
+                (told.reasoning.as_str(), told.text.as_str()),
+                ("", " a time")
+            );
+            assert_eq!(told.usage.reasoning_tokens, 0);
+            let seen = bench.seen.lock().unwrap();
+            let written = tokenizer().encode_text("once upon");
+            assert!(seen.prompts[0].ends_with(&written), "{stream}");
+        }
+    }
+}
+
+mod forced_call {
+    use super::*;
+
+    /// The end of a call.
+    const CLOSE: Piece<'_> = Piece::Control(ids::TOOL_CALL_CLOSE);
+    /// The arguments of a call.
+    const CITY: &str = "<parameter=city>\nParis\n</parameter>\n</function>\n";
+
+    /// The tokens of a call up to the line break after its name.
+    fn opening(name: &str) -> Vec<u32> {
+        tokenizer().call_opening(name).unwrap()
+    }
+
+    /// How many tokens the openings of two calls share.
+    fn shared((left, right): (&str, &str)) -> usize {
+        let (left, right) = (opening(left), opening(right));
+        left.iter().zip(&right).take_while(|(l, r)| l == r).count()
+    }
+
+    /// What a model says that wants to end its turn, for this many tokens. The engine runs it for a forced
+    /// token too, and ignores its choice.
+    fn unwilling(tokens: usize) -> Vec<Piece<'static>> {
+        vec![END; tokens]
+    }
+
+    /// A request that has to call one of two tools.
+    fn forced((choice, stream): (ToolChoice, bool)) -> ChatRequest {
+        ChatRequest {
+            tools: vec![tool("look"), tool("wait")],
+            tool_choice: choice,
+            ..request(stream)
+        }
+    }
+
+    /// The choice of one tool.
+    fn named(name: &str) -> ToolChoice {
+        ToolChoice::Named(name.to_owned())
+    }
+
+    /// The arguments of every call, put together.
+    fn arguments(events: &[BackendEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::ToolCallDelta { arguments, .. } => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Checks that an answer is one call, and returns its arguments.
+    fn only_call((bench, events, name): (&Bench, &[BackendEvent], &str)) -> String {
+        let told = told(events);
+        assert_eq!(told.calls, [name], "{events:?}");
+        assert_eq!(told.text, "");
+        assert_eq!(told.finish, Some(FinishReason::ToolCalls));
+        assert_eq!(told.usage.completion_tokens, bench.generated() as u64);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, BackendEvent::ToolCallAbort { .. }))
+        );
+        arguments(events)
+    }
+
+    #[test]
+    fn opens_the_named_call_after_the_reasoning() {
+        for stream in [true, false] {
+            let answer = [
+                vec![Piece::Text("let me see"), THOUGHT],
+                unwilling(opening("wait").len()),
+                vec![Piece::Text(CITY), CLOSE, Piece::Text("never said")],
+            ]
+            .concat();
+            let bench = Bench::new(&[&answer]);
+            let events = bench.chat(forced((named("wait"), stream)));
+            let arguments = only_call((&bench, &events, "wait"));
+            assert_eq!(arguments, r#"{"city": "Paris"}"#);
+            assert_eq!(told(&events).reasoning, "let me see");
+            let seen = bench.seen.lock().unwrap();
+            let thought = seen.generated.iter().position(|id| *id == ids::THINK_CLOSE);
+            assert!(seen.generated[thought.unwrap() + 1..].starts_with(&opening("wait")));
+            assert_eq!(seen.replaced, 0, "{stream}");
+        }
+    }
+
+    #[test]
+    fn opens_the_call_with_the_first_token_without_reasoning() {
+        let answer = [
+            unwilling(opening("look").len()),
+            vec![Piece::Text(CITY), CLOSE],
+        ]
+        .concat();
+        let bench = Bench::new(&[&answer]);
+        let events = bench.chat(ChatRequest {
+            reasoning: Some(ReasoningEffort::Off),
+            ..forced((named("look"), true))
+        });
+        only_call((&bench, &events, "look"));
+        assert!(
+            bench
+                .seen
+                .lock()
+                .unwrap()
+                .generated
+                .starts_with(&opening("look"))
+        );
+    }
+
+    #[test]
+    fn lets_the_model_choose_among_the_tools_only() {
+        let same = shared(("look", "wait"));
+        for (choice, called, replaced) in [
+            (Piece::Control(opening("wait")[same]), "wait", 0),
+            (Piece::Control(opening("look")[same]), "look", 0),
+            // Not a tool of the request.
+            (Piece::Text("z"), "look", 1),
+            (END, "look", 1),
+        ] {
+            let rest = opening(called).len() - same - 1;
+            let answer = [
+                vec![THOUGHT],
+                unwilling(same),
+                vec![choice],
+                unwilling(rest),
+                vec![Piece::Text(CITY), CLOSE, END],
+            ]
+            .concat();
+            let bench = Bench::new(&[&answer]);
+            let events = bench.chat(forced((ToolChoice::Required, true)));
+            only_call((&bench, &events, called));
+            assert_eq!(bench.seen.lock().unwrap().replaced, replaced, "{called}");
+        }
+    }
+
+    #[test]
+    fn ends_only_the_reasoning_when_the_model_ends_its_turn_in_it() {
+        let answer = [
+            vec![Piece::Text("no need"), END],
+            unwilling(opening("look").len()),
+            vec![Piece::Text(CITY), CLOSE],
+        ]
+        .concat();
+        let bench = Bench::new(&[&answer]);
+        let events = bench.chat(forced((named("look"), true)));
+        only_call((&bench, &events, "look"));
+        assert_eq!(told(&events).reasoning, "no need");
+        assert!(!bench.seen.lock().unwrap().generated.contains(&ids::IM_END));
+    }
+
+    #[test]
+    fn completes_the_call_wherever_the_model_ends_it() {
+        let city = tokenizer().encode_text(CITY);
+        for end in [END, CLOSE] {
+            for (cut, stream) in (0..=city.len()).flat_map(|cut| [(cut, true), (cut, false)]) {
+                let written = city[..cut].iter().copied().map(Piece::Control);
+                let answer = [
+                    vec![THOUGHT],
+                    unwilling(opening("look").len()),
+                    written.collect(),
+                    vec![end],
+                    unwilling(city.len()),
+                ]
+                .concat();
+                let bench = Bench::new(&[&answer]);
+                let events = bench.chat(forced((named("look"), stream)));
+                let arguments = only_call((&bench, &events, "look"));
+                let whole: serde_json::Value = serde_json::from_str(&arguments).unwrap();
+                assert!(whole.is_object(), "{cut}: {arguments}");
+                if cut == city.len() {
+                    assert_eq!(arguments, r#"{"city": "Paris"}"#);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gets_a_call_from_a_model_that_always_ends_its_turn() {
+        for choice in [named("wait"), ToolChoice::Required] {
+            for reasoning in [ReasoningEffort::Off, ReasoningEffort::High] {
+                let bench = Bench::new(&[&unwilling(100)]);
+                let events = bench.chat(ChatRequest {
+                    reasoning: Some(reasoning),
+                    parallel_tool_calls: false,
+                    ..forced((choice.clone(), true))
+                });
+                let name = told(&events).calls[0].clone();
+                assert_eq!(only_call((&bench, &events, &name)), "{}");
+            }
+        }
+    }
+
+    #[test]
+    fn frees_the_model_after_the_first_required_call() {
+        let same = shared(("look", "wait"));
+        let first = [
+            vec![THOUGHT],
+            unwilling(same),
+            vec![Piece::Control(opening("wait")[same])],
+            unwilling(opening("wait").len() - same - 1),
+            vec![Piece::Text(CITY), CLOSE],
+        ]
+        .concat();
+        let second = [
+            Piece::Control(ids::TOOL_CALL_OPEN),
+            Piece::Text("\n<function=look>\n</function>\n"),
+            CLOSE,
+            END,
+        ];
+        let bench = Bench::new(&[&[first, second.to_vec()].concat()]);
+        let told = told(&bench.chat(forced((ToolChoice::Required, true))));
+        assert_eq!(told.calls, ["wait", "look"]);
+        assert_eq!(bench.seen.lock().unwrap().replaced, 0);
+    }
+
+    #[test]
+    fn stops_at_the_token_limit_even_without_the_call() {
+        let opening = opening("look").len();
+        for limit in [1, 2, 4, opening + 1] {
+            let answer = [
+                vec![END],
+                unwilling(opening),
+                vec![Piece::Text(CITY), CLOSE],
+            ]
+            .concat();
+            let bench = Bench::new(&[&answer]);
+            let told = told(&bench.chat(ChatRequest {
+                max_tokens: Some(u32::try_from(limit).unwrap()),
+                ..forced((named("look"), false))
+            }));
+            assert_eq!(told.finish, Some(FinishReason::Length), "{limit}");
+            assert_eq!(told.usage.completion_tokens, limit as u64);
+            assert_eq!(bench.generated(), limit);
+        }
+    }
+}
+
+mod running_counts {
+    use super::*;
+
+    #[test]
+    fn come_ahead_of_the_text_they_count() {
+        let bench = Bench::new(&[&[Piece::Text("a b c"), THOUGHT, Piece::Text("d e f"), END]]);
+        let events = bench.chat(request(true));
+        let mut before = 0;
+        for pair in events.windows(2) {
+            let (BackendEvent::Usage(usage), BackendEvent::TextDelta(_)) = (&pair[0], &pair[1])
+            else {
+                continue;
+            };
+            assert!(usage.completion_tokens > before);
+            before = usage.completion_tokens;
+        }
+
+        assert_eq!(before + 1, told(&events).usage.completion_tokens);
+        let texts = |events: &[BackendEvent]| {
+            let outputs = events.iter().filter(|event| {
+                matches!(
+                    event,
+                    BackendEvent::TextDelta(_) | BackendEvent::ReasoningDelta(_)
+                )
+            });
+            outputs.count()
+        };
+        let counts = events
+            .iter()
+            .filter(|event| matches!(event, BackendEvent::Usage(_)));
+        // The prompt's counts come first, again once the engine knows what it reuses, and the final ones last.
+        assert_eq!(counts.count(), texts(&events) + 3);
     }
 }
 
@@ -529,6 +995,33 @@ mod cancel {
         assert_eq!(events.next(), None);
         first.cancel();
         let _ = bench.gate.send(());
+    }
+}
+
+mod publish {
+    use super::*;
+
+    #[test]
+    fn happens_during_a_long_request_and_at_its_end() {
+        let bench = Bench::build((&[&[THOUGHT, END]], true));
+        let reads = || bench.metrics.ngram.reads.get();
+        let mut long = request(true);
+        long.messages[0].content = vec![ContentPart::Text("word ".repeat(100))];
+        let events = bench.backend.chat(long).unwrap();
+        bench.gate.send(()).unwrap();
+        wait_for(|| bench.seen.lock().unwrap().windows == 1);
+        assert_eq!(reads(), 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        bench.gate.send(()).unwrap();
+        wait_for(|| reads() == 1);
+        assert_eq!(bench.metrics.pipeline.slots_active.get(), 1);
+
+        while bench.gate.send(()).is_ok() && bench.metrics.pipeline.slots_active.get() == 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        events.for_each(drop);
+        wait_for(|| reads() >= 2);
     }
 }
 

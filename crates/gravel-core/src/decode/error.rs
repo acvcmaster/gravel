@@ -1,6 +1,8 @@
 //! What ends a generation.
 
 use crate::experts::card::CardError;
+use crate::experts::peer::PeerError;
+use crate::experts::placement::PlacementError;
 use crate::experts::service::FailureStatus;
 use crate::experts::store::StoreError;
 use crate::ngram::NgramError;
@@ -35,12 +37,33 @@ pub enum DecodeError {
     /// The experts could not be loaded into RAM.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The machine has too little free RAM. Nothing was pinned.
+    #[error(
+        "too little RAM: {weights} B for the experts and the embedding, {snapshots} B for the snapshots of prefix \
+         reuse and {keep_free} B that must stay free, but only {available} B are available"
+    )]
+    NotEnoughRam {
+        /// Bytes of the experts and the embedding.
+        weights: usize,
+        /// Bytes of the snapshots.
+        snapshots: usize,
+        /// Bytes that must stay available to everything else.
+        keep_free: u64,
+        /// What the kernel says is available.
+        available: u64,
+    },
     /// RAM could not be pinned.
     #[error(transparent)]
     Pin(#[from] PinError),
     /// The card's experts or their swaps failed.
     #[error(transparent)]
     Card(#[from] CardError),
+    /// The experts cannot be split over the cards as configured.
+    #[error(transparent)]
+    Placement(#[from] PlacementError),
+    /// The second card could not be set up.
+    #[error("the second card: {0}")]
+    Peer(#[from] PeerError),
     /// The n-gram rows of a window did not arrive.
     #[error(transparent)]
     Ngram(#[from] NgramError),

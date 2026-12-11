@@ -193,5 +193,6 @@ pub fn conversation(case: &JsonValue) -> Conversation {
         reasoning_effort: effort,
         preserve_thinking: flag("preserve_thinking").unwrap_or(true),
         add_generation_prompt: flag("add_generation_prompt").unwrap_or(true),
+        continue_final: false,
     }
 }

@@ -217,7 +217,7 @@ def check_anthropic(base):
 
 def complete(binary, source, picture):
     """Runs `gravel complete --image`."""
-    command = [binary, "complete", *source, "--temperature", "0", "--effort", "off", "--max-tokens", "40"]
+    command = [binary, "complete", *source, "--temperature", "0", "--effort", "none", "--max-tokens", "40"]
     prompt = "What is written in the picture? Answer with the text only."
     done = subprocess.run([*command, "--image", str(picture), prompt], capture_output=True, text=True, timeout=600)
     return done.stdout if done.returncode == 0 else f"exit {done.returncode}: {done.stderr[-400:]}"

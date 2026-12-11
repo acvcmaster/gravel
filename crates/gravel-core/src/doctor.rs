@@ -1,0 +1,411 @@
+//! Checks what the engine needs before it loads: the cards, the kernels, the pack, its drive, the RAM and the CPU.
+//!
+//! Every check uses the engine's own code and numbers where it has some, so that a machine that passes also loads.
+//! Nothing is changed: a card gets a context and the kernels for a moment, and the rest is only read.
+
+mod suggest;
+
+use std::path::Path;
+
+use gravel_cpu::{KernelVariant, Topology};
+use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
+use gravel_model::pack::{Pack, SectionKind};
+use gravel_sys::cuda::{Device, device_count, driver_version};
+use gravel_sys::direct_io::{PAGE_SIZE, ensure_not_rotational};
+use gravel_sys::nvml::Nvml;
+use gravel_sys::pinned::{available_kib, locked_limit};
+
+use crate::backend::{KEEP_FREE, SNAPSHOTS};
+use crate::decode::{DecodeError, HostWeights, open_card, probe_card};
+use crate::ngram::NgramConfig;
+
+pub use suggest::{Asked, CardFacts, Choice, Suggestion, Wish, format_name};
+
+/// The compute capability of Blackwell, the only one the kernels are built for.
+const BLACKWELL: (u32, u32) = (12, 0);
+
+/// What a check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The engine can use it.
+    Good,
+    /// Worth knowing, but not in the engine's way.
+    Note,
+    /// The engine cannot run like this.
+    Bad,
+}
+
+/// One line of the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// What was checked, in a word or two.
+    pub subject: String,
+    /// The outcome.
+    pub verdict: Verdict,
+    /// The numbers, or what is wrong.
+    pub detail: String,
+}
+
+/// What to check.
+#[derive(Clone, Copy, Debug)]
+pub struct DoctorRequest<'a> {
+    /// The pack, if there is one yet.
+    pub pack: Option<&'a Path>,
+    /// Whether to read the whole pack, about 48 GB, and compare every checksum.
+    pub checksums: bool,
+    /// The configuration that should work. Without a card in it, all of them are looked at and one has to.
+    pub wish: Wish,
+}
+
+/// Where findings go, as soon as they are known.
+pub type Report<'a> = &'a mut dyn FnMut(Finding);
+
+/// Makes a finding from a check that gives its numbers or fails.
+fn judge<E: std::fmt::Display>((subject, result): (&str, Result<String, E>)) -> Finding {
+    let (verdict, detail) = match result {
+        Ok(detail) => (Verdict::Good, detail),
+        Err(error) => (Verdict::Bad, error.to_string()),
+    };
+    Finding {
+        subject: subject.to_owned(),
+        verdict,
+        detail,
+    }
+}
+
+/// Bytes as GiB, for display.
+#[expect(clippy::cast_precision_loss, reason = "a display value")]
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30))
+}
+
+/// Looks at everything, and picks a configuration that loads. A failed check does not keep the others from running.
+pub fn examine(request: &DoctorRequest<'_>, report: Report<'_>) -> Suggestion {
+    let mut fix = Vec::new();
+    let mut needed = |finding: Finding| {
+        if finding.verdict == Verdict::Bad {
+            fix.push(format!("{}: {}", finding.subject, finding.detail));
+        }
+
+        report(finding);
+    };
+    needed(judge(("cpu layout", cpu_layout())));
+    needed(judge(("cpu kernels", cpu_kernels())));
+    needed(judge((
+        "ram",
+        ram((
+            (HostWeights::bytes(LAYERS) + HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS))) as u64,
+            KEEP_FREE,
+            available_kib() * 1024,
+        )),
+    )));
+    needed(judge((
+        "memlock limit",
+        memlock((
+            NgramConfig::default().queue_depth * PAGE_SIZE,
+            locked_limit(),
+        )),
+    )));
+    match request.pack {
+        Some(path) => pack((path, request.checksums), &mut needed),
+        None => needed(Finding {
+            subject: "pack".to_owned(),
+            verdict: Verdict::Note,
+            detail: "not checked: give one with --pack".to_owned(),
+        }),
+    }
+
+    let driver = driver();
+    let works = driver.is_ok();
+    needed(judge(("driver", driver)));
+    let cards = if works {
+        cards(&request.wish, report)
+    } else {
+        Vec::new()
+    };
+    suggest::suggest((&cards, &request.wish, fix))
+}
+
+/// Where the engine's threads would run.
+fn cpu_layout() -> Result<String, gravel_cpu::TopologyError> {
+    let layout = Topology::detect()?;
+    let engine = layout.engine();
+    Ok(format!(
+        "windows and missed experts on CPUs {:?}, swaps on {:?}, CPUs {:?} are left to the system",
+        engine.pool, engine.swap, layout.reserved
+    ))
+}
+
+/// Whether the CPU can run experts.
+fn cpu_kernels() -> Result<String, &'static str> {
+    if !KernelVariant::Avx2.is_supported() {
+        return Err("this CPU lacks AVX2, FMA or F16C, which missed experts need");
+    }
+
+    if KernelVariant::AvxVnni.is_supported() {
+        return Ok("AVX2 with AVX-VNNI".to_owned());
+    }
+
+    Ok("AVX2".to_owned())
+}
+
+/// Whether the RAM holds what the engine pins, and leaves something.
+fn ram((needed, keep_free, available): (u64, u64, u64)) -> Result<String, String> {
+    let numbers = format!(
+        "{} are available, the engine pins {} and leaves {} free",
+        gib(available),
+        gib(needed),
+        gib(keep_free)
+    );
+    if needed + keep_free > available {
+        return Err(format!("not enough RAM: {numbers}"));
+    }
+
+    Ok(numbers)
+}
+
+/// Whether the n-gram reads may register their buffers. The driver pins the experts itself, and they do not count
+/// against the limit.
+fn memlock((needed, limit): (usize, u64)) -> Result<String, String> {
+    let needed = needed as u64;
+    let limit_text = match limit {
+        u64::MAX => "unlimited".to_owned(),
+        _ => format!("{} KiB", limit / 1024),
+    };
+    let numbers = format!(
+        "{limit_text}, the buffers of the n-gram reads take {} KiB",
+        needed / 1024
+    );
+    if needed > limit {
+        return Err(format!(
+            "too low: {numbers}. Raise it with `ulimit -l` or in limits.conf"
+        ));
+    }
+
+    Ok(numbers)
+}
+
+/// Looks at the cards, and returns those that the kernels load on.
+fn cards(wish: &Wish, report: Report<'_>) -> Vec<CardFacts> {
+    let mut found = Vec::new();
+    let mut look = |ordinal| {
+        let facts = card(ordinal);
+        let result = facts.as_ref().map_err(Clone::clone);
+        let finding = judge((
+            &format!("card {ordinal}"),
+            result.and_then(|facts| fits((facts, wish))),
+        ));
+        found.extend(facts);
+        finding
+    };
+    if let Some(ordinal) = wish.card {
+        report(look(ordinal));
+        return found;
+    }
+
+    let count = match device_count() {
+        Ok(count) => count,
+        Err(error) => {
+            report(judge(("cards", Err(error))));
+            return found;
+        }
+    };
+    let mut usable = Vec::new();
+    for ordinal in 0..count {
+        let mut finding = look(ordinal);
+        // Another card may do.
+        match finding.verdict {
+            Verdict::Bad => finding.verdict = Verdict::Note,
+            _ => usable.push(ordinal),
+        }
+
+        report(finding);
+    }
+
+    let verdict = if usable.is_empty() {
+        Err("none of them can run the model like this".to_owned())
+    } else {
+        Ok(format!(
+            "{} of {count} can run the model like this",
+            usable.len()
+        ))
+    };
+    report(judge(("cards", verdict)));
+    found
+}
+
+/// The versions of the driver.
+fn driver() -> Result<String, DecodeError> {
+    let cuda = driver_version()?;
+    let driver = Nvml::init()?.driver_version()?;
+    Ok(format!(
+        "{driver}, with CUDA {}.{}",
+        cuda / 1000,
+        cuda % 1000 / 10
+    ))
+}
+
+/// The driver and the cards, in one line.
+///
+/// # Errors
+///
+/// Fails if the driver does.
+pub fn describe_machine() -> Result<String, DecodeError> {
+    let cards = (0..device_count()?)
+        .map(|ordinal| Ok(format!("{ordinal}: {}", Device::get(ordinal)?.name()?)))
+        .collect::<Result<Vec<_>, DecodeError>>()?;
+    Ok(format!("driver {}, {}", driver()?, cards.join(", ")))
+}
+
+/// What a card is like, if it has the right architecture and loads the kernels.
+fn card(ordinal: u32) -> Result<CardFacts, String> {
+    let text = |error: DecodeError| error.to_string();
+    let read = |ordinal| -> Result<_, DecodeError> {
+        let device = Device::get(ordinal)?;
+        Ok((device, device.name()?, device.compute_capability()?))
+    };
+    let (device, name, found) = read(ordinal).map_err(text)?;
+    if found != BLACKWELL {
+        return Err(format!(
+            "{name} is sm_{}{}, and the kernels are only built for Blackwell, sm_{}{}",
+            found.0, found.1, BLACKWELL.0, BLACKWELL.1
+        ));
+    }
+
+    let rest = || -> Result<_, DecodeError> {
+        Ok((
+            device.bus_width()?,
+            device.sm_count()?,
+            probe_card(&open_card(ordinal)?)?,
+        ))
+    };
+    let (bus_width, sms, free) = rest().map_err(|error| format!("{name}: {error}"))?;
+    Ok(CardFacts {
+        ordinal,
+        name,
+        bus_width,
+        sms,
+        free,
+    })
+}
+
+/// Whether a card holds the wanted configuration.
+fn fits((facts, wish): (&CardFacts, &Wish)) -> Result<String, String> {
+    let (context, format) = (wish.context.value, wish.format.value);
+    let experts = suggest::experts((facts.free, context, format))
+        .map_err(|error| format!("{}: {error}", facts.name))?;
+    Ok(format!(
+        "{}, the kernels load, {} are free, which holds {experts} of {EXPERTS_TOTAL} experts with {} weights and a \
+         context of {context} tokens",
+        facts.name,
+        gib(facts.free as u64),
+        format_name(format)
+    ))
+}
+
+/// Looks at the pack and at the drive it is on.
+fn pack((path, checksums): (&Path, bool), report: Report<'_>) {
+    let drive = ensure_not_rotational(path).map(|()| "not rotational".to_owned());
+    report(judge(("drive of the pack", drive)));
+    let pack = match Pack::open(path) {
+        Ok(pack) => pack,
+        Err(error) => {
+            report(judge(("pack", Err(error))));
+            return;
+        }
+    };
+    let bytes = pack.sections().iter().map(|section| section.length).sum();
+    report(judge::<&str>((
+        "pack",
+        Ok(format!(
+            "the header and the directory are valid, {}",
+            gib(bytes)
+        )),
+    )));
+    if !checksums {
+        report(Finding {
+            subject: "pack contents".to_owned(),
+            verdict: Verdict::Note,
+            detail: "not read: compare every checksum with --checksums".to_owned(),
+        });
+        return;
+    }
+
+    for section in pack.sections() {
+        let result = pack
+            .verify_section(section)
+            .map(|()| format!("{} match their checksum", gib(section.length)));
+        report(judge((section_name(section.kind), result)));
+    }
+}
+
+/// What a section holds, for display.
+fn section_name(kind: SectionKind) -> &'static str {
+    match kind {
+        SectionKind::Experts => "experts",
+        SectionKind::NgramTable => "n-gram table",
+        SectionKind::NgramScale => "n-gram scale",
+        SectionKind::Dense => "dense weights",
+        SectionKind::Mtp => "mtp",
+        SectionKind::Vision => "vision",
+        SectionKind::Dflash => "dflash",
+        SectionKind::Blobs => "tokenizer files",
+        SectionKind::Directory => "directory",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod ram {
+        use super::*;
+
+        #[test]
+        fn counts_what_has_to_stay_free() {
+            assert!(ram((18, 1, 19)).is_ok());
+            let error = ram((18 << 30, 1 << 30, 18 << 30)).unwrap_err();
+            assert!(
+                error.contains("18.0 GiB are available") && error.contains("leaves 1.0 GiB"),
+                "{error}"
+            );
+        }
+    }
+
+    mod memlock {
+        use super::*;
+
+        #[test]
+        fn compares_the_limit_with_the_buffers() {
+            assert!(memlock((1 << 20, 1 << 20)).is_ok());
+            assert!(
+                memlock((1 << 20, u64::MAX))
+                    .unwrap()
+                    .starts_with("unlimited")
+            );
+            let error = memlock((1 << 20, 64 << 10)).unwrap_err();
+            assert!(
+                error.contains("64 KiB") && error.contains("1024 KiB"),
+                "{error}"
+            );
+        }
+    }
+
+    mod pack {
+        use super::*;
+
+        #[test]
+        fn reports_a_file_that_is_not_a_pack() {
+            // In the build directory, because a temporary directory in RAM has no disk to check.
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let mut findings = Vec::new();
+            pack((&path, true), &mut |finding| findings.push(finding));
+            let last = findings.last().unwrap();
+            assert_eq!(
+                (last.subject.as_str(), last.verdict),
+                ("pack", Verdict::Bad)
+            );
+            assert_eq!(findings.len(), 2, "{findings:?}");
+        }
+    }
+}

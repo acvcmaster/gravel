@@ -1,0 +1,11 @@
+Give a JSON array with one object for each of the 50 states of the United States, in alphabetical order. Each object has exactly these members, in this order:
+
+- "name": the name of the state
+- "abbreviation": its two letters
+- "capital": its capital
+- "largest_city": its largest city
+- "admitted": the year it joined the union, as a number
+- "region": one of "Northeast", "Midwest", "South" and "West"
+- "coastal": whether it borders an ocean or the Gulf of Mexico
+
+Indent with two spaces, and put every member on its own line. Give only the JSON, without any other text.

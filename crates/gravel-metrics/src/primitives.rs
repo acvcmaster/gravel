@@ -228,6 +228,25 @@ impl Histogram {
         self.observe(u64::try_from(value.as_nanos()).unwrap_or(u64::MAX));
     }
 
+    /// Adds observations that were counted elsewhere, in a histogram with the same bounds. Returns whether it has:
+    /// with other bounds nothing is added, because nobody can tell which bucket an observation belongs in.
+    #[must_use]
+    pub fn absorb(&self, counted: &HistogramSnapshot) -> bool {
+        if counted.bounds != self.spec.bounds || counted.counts.len() != self.counts.len() {
+            return false;
+        }
+
+        self.counts
+            .iter()
+            .zip(&counted.counts)
+            .filter(|(_, more)| **more > 0)
+            .for_each(|(count, more)| {
+                count.fetch_add(*more, Ordering::Relaxed);
+            });
+        self.sum.fetch_add(counted.sum, Ordering::Relaxed);
+        true
+    }
+
     /// The bucket layout.
     #[must_use]
     pub fn spec(&self) -> &'static Buckets {
@@ -369,6 +388,38 @@ mod tests {
             assert_eq!(histogram.snapshot().counts, vec![1, 0]);
             histogram.observe_duration(Duration::MAX);
             assert_eq!(histogram.snapshot().counts, vec![1, 1]);
+        }
+    }
+
+    mod absorb {
+        use super::*;
+
+        #[test]
+        fn gives_what_observing_would_have_given() {
+            let (counted, observed) = (Histogram::new(&SMALL), Histogram::new(&SMALL));
+            for value in [0, 10, 11, 40, 99] {
+                counted.observe(value);
+                observed.observe(value);
+            }
+
+            let target = Histogram::new(&SMALL);
+            target.observe(20);
+            observed.observe(20);
+            assert!(target.absorb(&counted.snapshot()));
+            assert_eq!(target.snapshot(), observed.snapshot());
+        }
+
+        #[test]
+        fn refuses_other_bounds_and_adds_nothing() {
+            static OTHER: Buckets = Buckets {
+                bounds: &[10, 20, 41],
+                decimals: 0,
+            };
+            let counted = Histogram::new(&OTHER);
+            counted.observe(41);
+            let target = Histogram::new(&SMALL);
+            assert!(!target.absorb(&counted.snapshot()));
+            assert_eq!(target.snapshot().count(), 0);
         }
     }
 

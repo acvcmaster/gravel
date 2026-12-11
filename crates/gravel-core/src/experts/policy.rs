@@ -104,6 +104,8 @@ pub struct Heat {
     state: State,
     /// Rows seen, starting at 1 so that a used expert always beats an unused one.
     clock: f64,
+    /// The experts that the card above holds, by index, or empty if there is no such card.
+    above: Vec<bool>,
 }
 
 impl Heat {
@@ -119,7 +121,26 @@ impl Heat {
                 slow_weight,
             } => State::Mixed([Decay::new(fast), Decay::new(slow)], slow_weight),
         };
-        Self { state, clock: 1.0 }
+        Self {
+            state,
+            clock: 1.0,
+            above: Vec::new(),
+        }
+    }
+
+    /// Tells which experts the card above holds. They are worth less here than any other, because they run there.
+    /// Returns those that it held before and does not any more.
+    pub fn set_above(&mut self, above: Vec<bool>) -> Vec<ExpertId> {
+        let before = std::mem::replace(&mut self.above, above);
+        ExpertId::all()
+            .filter(|id| before.get(id.index()) == Some(&true) && !self.is_above(*id))
+            .collect()
+    }
+
+    /// Whether the card above holds an expert.
+    #[must_use]
+    pub fn is_above(&self, id: ExpertId) -> bool {
+        self.above.get(id.index()) == Some(&true)
     }
 
     /// Gives every expert of an initial placement a score far below one use, higher for the more wanted. Until
@@ -170,6 +191,10 @@ impl Heat {
     /// The expert's score now. Higher deserves a slot more.
     #[must_use]
     pub fn score(&self, id: ExpertId) -> f64 {
+        if self.is_above(id) {
+            return -1.0;
+        }
+
         match &self.state {
             State::Lru(last) => last[id.index()],
             State::Decayed(decay) => decay.now(id),
@@ -228,6 +253,21 @@ mod tests {
                 assert!(heat.score(id(5)) > heat.score(id(3)));
                 assert!(heat.score(id(3)) > heat.score(id(4)));
             }
+        }
+
+        #[test]
+        fn an_expert_of_the_card_above_is_worth_less_than_an_unused_one() {
+            let mut heat = Heat::new(Policy::DEFAULT);
+            let holds = |index: usize| {
+                let mut above = vec![false; 10_240];
+                above[index] = true;
+                above
+            };
+            heat.touch(id(1));
+            assert_eq!(heat.set_above(holds(1)), []);
+            assert!(heat.score(id(1)) < heat.score(id(2)));
+            assert_eq!(heat.set_above(holds(2)), [id(1)]);
+            assert!(heat.score(id(1)) > heat.score(id(3)));
         }
 
         #[test]

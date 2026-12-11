@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod bench;
 mod chat;
 mod cli;
 mod complete;
 mod convert;
+mod doctor;
 mod failure;
 mod image;
 mod interrupt;
@@ -32,6 +34,8 @@ fn main() -> ExitCode {
         Command::Chat(args) => chat::run(&args),
         Command::Complete(args) => complete::run(&args),
         Command::Serve(args) => serve::run(&args),
+        Command::Bench(args) => bench::run(&args),
+        Command::Doctor(args) => doctor::run(&args),
         Command::Convert(args) => convert::run(&args),
     };
     let Err(error) = result else {

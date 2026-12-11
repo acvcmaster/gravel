@@ -419,7 +419,7 @@ pub(crate) fn strip_leading_newline(text: &str) -> Option<&str> {
 /// Splits the text between the tool call tokens into name and body.
 ///
 /// Equivalent to a full match of `\r?\n<function=(.*?)>\r?\n(.*?)</function>\r?\n` with `DOTALL`.
-fn split_call(block: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_call(block: &str) -> Option<(&str, &str)> {
     let rest = strip_leading_newline(block)?.strip_prefix("<function=")?;
     let rest = rest.strip_suffix('\n')?;
     let rest = rest.strip_suffix('\r').unwrap_or(rest);
@@ -439,7 +439,7 @@ fn split_call(block: &str) -> Option<(&str, &str)> {
 
 /// Finds the first `\r?\n</parameter>` at or after `from`. Returns where the value ends and where
 /// the match ends.
-fn find_parameter_close(body: &str, from: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_parameter_close(body: &str, from: usize) -> Option<(usize, usize)> {
     /// The closing marker after its line break.
     const CLOSE: &str = "\n</parameter>";
     let newline = from + body[from..].find(CLOSE)?;
@@ -453,7 +453,7 @@ fn find_parameter_close(body: &str, from: usize) -> Option<(usize, usize)> {
 
 /// Finds the end of the first key: the first `>\r?\n` at or after `from`. Returns where the key
 /// ends and where the value starts.
-fn find_key_end(body: &str, from: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_key_end(body: &str, from: usize) -> Option<(usize, usize)> {
     let mut search = from;
     while let Some(found) = body[search..].find('>') {
         let at = search + found;
@@ -468,7 +468,7 @@ fn find_key_end(body: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 /// Finds the next `(?:^|\r?\n)<parameter=` at or after `from`, and returns where its key starts.
-fn find_parameter_open(body: &str, from: usize) -> Option<usize> {
+pub(crate) fn find_parameter_open(body: &str, from: usize) -> Option<usize> {
     /// The opening marker after its line break.
     const OPEN: &str = "<parameter=";
     if from == 0 && body.starts_with(OPEN) {

@@ -163,6 +163,11 @@ pub struct Conversation {
     pub preserve_thinking: bool,
     /// `add_generation_prompt`. Default true, as in `apply_chat_template`.
     pub add_generation_prompt: bool,
+    /// Leaves the last message open, so that the model goes on writing it, instead of adding a generation
+    /// prompt. The official encoder has no such option. This gives its tokens for the same conversation up to
+    /// the `<|im_end|>` of the last message, which is what the model had read when it wrote such an answer
+    /// itself. Default false. See [`ChatError::CannotContinue`] for what cannot be continued.
+    pub continue_final: bool,
 }
 
 impl Default for Conversation {
@@ -174,6 +179,7 @@ impl Default for Conversation {
             reasoning_effort: None,
             preserve_thinking: true,
             add_generation_prompt: true,
+            continue_final: false,
         }
     }
 }
@@ -234,6 +240,9 @@ pub enum ChatError {
     /// A media grid is too large to expand.
     #[error("media grid {0:?} is too large")]
     GridTooLarge([u32; 3]),
+    /// The last message cannot be continued.
+    #[error("the last message cannot be continued: {0}")]
+    CannotContinue(&'static str),
     /// A token could not be decoded.
     #[error(transparent)]
     Tokenizer(#[from] TokenizerError),
@@ -476,6 +485,37 @@ fn trim_end<'a>(text: &Cow<'a, str>) -> Cow<'a, str> {
     }
 }
 
+/// Checks that the model can go on writing the last message.
+///
+/// White space at the end is refused and not kept, because the encoder strips it: the model has only seen answers
+/// go on after a word, with the space as a part of the next token.
+fn check_continues(messages: &[Message]) -> Result<(), ChatError> {
+    let refuse = |why| Err(ChatError::CannotContinue(why));
+    let Some(last) = messages
+        .last()
+        .filter(|message| message.role == Role::Assistant)
+    else {
+        return refuse("it is not the assistant's");
+    };
+    if !last.tool_calls.is_empty() {
+        return refuse("it has tool calls, which need their results");
+    }
+
+    let text = match &last.content {
+        Content::Text(text) => Some(text.as_str()),
+        Content::Parts(parts) => match parts.last() {
+            Some(ContentPart::Text(text)) => Some(text.as_str()),
+            _ => None,
+        },
+        Content::None | Content::Json(_) => None,
+    };
+    match text.and_then(|text| text.chars().next_back()) {
+        None => refuse("it does not end with text"),
+        Some(last) if is_python_space(last) => refuse("it ends with white space"),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Builds the segment list.
 struct Renderer<'a> {
     /// The segments so far.
@@ -666,10 +706,14 @@ fn trim_outer_data(block: &mut [Segment<'_>]) {
 /// # Errors
 ///
 /// Returns [`ChatError`] where the official encoder raises: conflicting thinking settings, invalid
-/// tool arguments, or an unsupported tool schema.
+/// tool arguments, or an unsupported tool schema. Also if the last message should and cannot be continued.
 pub fn render_segments(conversation: &Conversation) -> Result<Vec<Segment<'_>>, ChatError> {
     let effort = conversation.effective_effort()?;
     let messages = &conversation.messages;
+    if conversation.continue_final {
+        check_continues(messages)?;
+    }
+
     let last_user = messages
         .iter()
         .rposition(|message| message.role == Role::User);
@@ -682,6 +726,12 @@ pub fn render_segments(conversation: &Conversation) -> Result<Vec<Segment<'_>>, 
     renderer.first_system_turn((effort, &conversation.tools))?;
     for index in message_order(messages) {
         renderer.message((&messages[index], index >= drop_before))?;
+    }
+
+    if conversation.continue_final {
+        // An assistant turn ends with two segments: `<|im_end|>` and a line break.
+        renderer.segments.truncate(renderer.segments.len() - 2);
+        return Ok(renderer.segments);
     }
 
     if conversation.add_generation_prompt {
@@ -718,6 +768,7 @@ impl Tokenizer {
         let effort = conversation.effective_effort()?;
         let segments = render_segments(conversation)?;
         let start = match (conversation.add_generation_prompt, effort) {
+            _ if conversation.continue_final => ResponseStart::AfterThinking,
             (false, _) => ResponseStart::BodyStart,
             (true, ReasoningEffort::Off) => ResponseStart::AfterThinking,
             (true, _) => ResponseStart::InThinking,

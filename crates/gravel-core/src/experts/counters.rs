@@ -41,6 +41,32 @@ pub struct HostCounters {
     pub slowest: Duration,
 }
 
+/// The second card's share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerCounters {
+    /// Its slots and swaps.
+    pub card: CardCounters,
+    /// Evaluations that it ran in time.
+    pub evaluations: u64,
+    /// Evaluations that it was given and that the CPU ran, because it was late. The CPU counts them too.
+    pub late_evaluations: u64,
+    /// Layers of windows that had work for it.
+    pub exchanges: u64,
+    /// Those of them in which it missed the deadline.
+    pub deadline_misses: u64,
+    /// From the main card's doorbell until it saw the reply, summed over the exchanges in time. It includes the main
+    /// card's own experts, which run meanwhile.
+    pub round_trips: Duration,
+    /// The longest of them.
+    pub slowest: Duration,
+    /// The part of them that the main card spent waiting.
+    pub waited: Duration,
+    /// On the peer, from seeing a doorbell to the reply.
+    pub busy: Duration,
+    /// Whether it failed and is not used any more.
+    pub is_lost: bool,
+}
+
 /// Everything about the experts at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertSnapshot {
@@ -48,12 +74,22 @@ pub struct ExpertSnapshot {
     pub card: CardCounters,
     /// The CPU.
     pub host: HostCounters,
+    /// The second card, if there is one.
+    pub peer: Option<PeerCounters>,
 }
 
 impl ExpertSnapshot {
-    /// Evaluations that the main card ran: all that were routed, minus the CPU's.
+    /// Evaluations that the main card ran: all that were routed, minus those of the CPU and the peer.
     #[must_use]
     pub fn card_evaluations(&self) -> u64 {
-        self.card.evaluations.saturating_sub(self.host.evaluations)
+        self.card
+            .evaluations
+            .saturating_sub(self.host.evaluations + self.peer_evaluations())
+    }
+
+    /// Evaluations that the peer ran in time.
+    #[must_use]
+    pub fn peer_evaluations(&self) -> u64 {
+        self.peer.map_or(0, |peer| peer.evaluations)
     }
 }

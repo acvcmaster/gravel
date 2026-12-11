@@ -73,6 +73,7 @@ fn time((engine, prompt, decode): (&mut Engine, &[u32], usize)) -> (f64, u32, f6
         seed: 0,
         max_tokens: 1 + decode,
         stop: Vec::new(),
+        images: std::sync::Arc::default(),
     };
     let start = Instant::now();
     let mut generation = Generation::start((engine, prompt, options)).unwrap();
@@ -110,6 +111,7 @@ fn main() {
             keep_free: 1 << 30,
             threads: 6,
             layers: LAYERS,
+            snapshots: 0,
         })
         .unwrap(),
     );
