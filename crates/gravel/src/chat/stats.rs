@@ -113,6 +113,19 @@ impl Timing {
         (span >= MIN_SPAN).then(|| after_first as f64 / span.as_secs_f64())
     }
 
+    /// The share of the prompt that did not have to run, in percent. It is rounded down, so that 100% would mean
+    /// all of it.
+    ///
+    /// The usage ahead of the output is sent before the engine has looked, and then has no cached tokens whether or
+    /// not there are any. So none of them counts only once the usage covers output as well.
+    fn cache_percent(&self) -> Option<u64> {
+        let usage = self.usage.filter(|usage| {
+            usage.prompt_tokens > 0
+                && (usage.cached_prompt_tokens > 0 || usage.completion_tokens > 0)
+        })?;
+        Some(usage.cached_prompt_tokens.saturating_mul(100) / usage.prompt_tokens)
+    }
+
     /// The parts of the status line, the most important first.
     pub fn segments(&self, context_length: u64) -> Vec<String> {
         let tokens = self.tokens();
@@ -122,6 +135,9 @@ impl Timing {
             let ttft = first.duration_since(self.started);
             format!("TTFT {}", seconds(ttft))
         });
+        let cache = self
+            .cache_percent()
+            .map(|percent| format!("cache {percent}%"));
         let reasoning = self
             .usage
             .filter(|usage| usage.reasoning_tokens > 0)
@@ -135,7 +151,7 @@ impl Timing {
             let used = usage.prompt_tokens + tokens.count();
             format!("context {mark}{used}/{context_length}")
         });
-        [rate, ttft, Some(output), prompt, context]
+        [rate, ttft, cache, Some(output), prompt, context]
             .into_iter()
             .flatten()
             .collect()
@@ -207,6 +223,39 @@ mod tests {
         }
     }
 
+    mod cache_percent {
+        use super::*;
+
+        /// The share after a usage with these prompt, cached and generated tokens.
+        fn percent((prompt, cached, output): (u64, u64, u64)) -> Option<u64> {
+            let start = Instant::now();
+            let mut timing = Timing::start(start);
+            let usage = Usage {
+                prompt_tokens: prompt,
+                cached_prompt_tokens: cached,
+                completion_tokens: output,
+                ..Usage::default()
+            };
+            timing.observe((&BackendEvent::Usage(usage), start));
+            timing.cache_percent()
+        }
+
+        #[test]
+        fn is_unknown_until_the_engine_has_looked() {
+            assert_eq!(Timing::start(Instant::now()).cache_percent(), None);
+            assert_eq!(percent((100, 0, 0)), None);
+            assert_eq!(percent((100, 97, 0)), Some(97));
+            assert_eq!(percent((100, 0, 1)), Some(0));
+        }
+
+        #[test]
+        fn rounds_down_and_never_divides_by_zero() {
+            assert_eq!(percent((1000, 999, 1)), Some(99));
+            assert_eq!(percent((1000, 1, 1)), Some(0));
+            assert_eq!(percent((0, 0, 1)), None);
+        }
+    }
+
     mod segments {
         use super::*;
 
@@ -238,6 +287,7 @@ mod tests {
                 [
                     "50.0 tok/s",
                     "TTFT 250 ms",
+                    "cache 80%",
                     "output 51 (5 reasoning)",
                     "prompt 10 (8 cached)",
                     "context 61/100"
