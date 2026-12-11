@@ -24,6 +24,7 @@ use gravel_core::decode::{
     Choose, DecodeError, Engine, EngineConfig, Generation, GenerationOptions, HostRequest,
     HostWeights, PromptRequest, PromptSize, Segment, WindowRequest, open_card,
 };
+use gravel_core::experts::peer::PeerConfig;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::pack::Pack;
@@ -274,6 +275,71 @@ fn answer_alone(
 /// Tokens of an answer.
 const ANSWER: usize = 40;
 
+/// What each slot is told, and what it has to answer: the tokens, with the logits of each.
+type Answers = Vec<Vec<(u32, Vec<u16>)>>;
+
+/// The answers of each slot alone, from an engine with one sequence.
+fn answers_alone((engine, prompts): (&mut Engine, &[&[u32]])) -> Answers {
+    (0..SLOTS)
+        .map(|slot| {
+            let options = (settings()[slot], 99 + slot as u64);
+            answer_alone((engine, prompts[slot], options))
+        })
+        .collect()
+}
+
+/// Runs all slots together and compares every token and its logits with those of each slot alone.
+fn check_together((engine, prompts, want, setting): (&mut Engine, &[&[u32]], &Answers, &str)) {
+    let mut dice: Vec<Dice> = (0..SLOTS).map(|slot| Dice(99 + slot as u64)).collect();
+    let mut next: Vec<Vec<u32>> = prompts.iter().map(|prompt| prompt.to_vec()).collect();
+    for slot in 0..SLOTS {
+        engine.select(slot).unwrap();
+        engine.begin_sequence().unwrap();
+    }
+
+    let mut got = [0; SLOTS];
+    let mut step = 0;
+    while got.iter().any(|count| *count < ANSWER) {
+        // Slots join one after the other and leave when they are done, so that windows have 1 to 4 segments.
+        let active: Vec<usize> = (0..SLOTS)
+            .filter(|slot| step >= slot * 5 && got[*slot] < ANSWER)
+            .collect();
+        let uniforms: Vec<[f32; 1]> = active.iter().map(|slot| [dice[*slot].uniform()]).collect();
+        let segments: Vec<Segment<'_>> = active
+            .iter()
+            .zip(&uniforms)
+            .map(|(slot, uniforms)| Segment {
+                slot: *slot,
+                tokens: &next[*slot],
+                choose: Choose::Last,
+                sampling: settings()[*slot],
+                uniforms,
+            })
+            .collect();
+        let output = engine.window_batch(&segments).unwrap();
+        let rows: Vec<usize> = segments
+            .iter()
+            .map(|segment| segment.tokens.len())
+            .collect();
+        engine.commit_batch(&rows).unwrap();
+        for (index, (slot, tokens)) in active.iter().zip(output.segments).enumerate() {
+            let tokens = tokens.unwrap();
+            let (token, logits) = &want[*slot][got[*slot]];
+            let place = format!("{setting}, slot {slot}");
+            assert!(
+                engine.logits(index).unwrap() == *logits,
+                "{place}: logits of token {}",
+                got[*slot]
+            );
+            assert_eq!(tokens, [*token], "{place}");
+            next[*slot] = tokens;
+            got[*slot] += 1;
+        }
+
+        step += 1;
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU and the pack"]
 fn sampled_answers_are_those_of_each_slot_alone_with_graphs_and_without() {
@@ -281,14 +347,9 @@ fn sampled_answers_are_those_of_each_slot_alone_with_graphs_and_without() {
     let texts = texts(8);
     let prompts: Vec<&[u32]> = (0..SLOTS).map(|slot| &texts[slot][..3 + slot]).collect();
     for slots in [ALL, FEW] {
-        let want: Vec<Vec<(u32, Vec<u16>)>> = {
+        let want = {
             let mut engine = setup.engine(&Setup::config((1, slots)));
-            (0..SLOTS)
-                .map(|slot| {
-                    let options = (settings()[slot], 99 + slot as u64);
-                    answer_alone((&mut engine, prompts[slot], options))
-                })
-                .collect()
+            answers_alone((&mut engine, &prompts))
         };
         let mut engine = setup.engine(&Setup::config((SLOTS, slots)));
         for with_graphs in [true, false] {
@@ -296,57 +357,42 @@ fn sampled_answers_are_those_of_each_slot_alone_with_graphs_and_without() {
                 engine.discard_graphs();
             }
 
-            let mut dice: Vec<Dice> = (0..SLOTS).map(|slot| Dice(99 + slot as u64)).collect();
-            let mut next: Vec<Vec<u32>> = prompts.iter().map(|prompt| prompt.to_vec()).collect();
-            for slot in 0..SLOTS {
-                engine.select(slot).unwrap();
-                engine.begin_sequence().unwrap();
-            }
-
-            let mut got = [0; SLOTS];
-            let mut step = 0;
-            while got.iter().any(|count| *count < ANSWER) {
-                // Slots join one after the other and leave when they are done, so that windows have 1 to 4 segments.
-                let active: Vec<usize> = (0..SLOTS)
-                    .filter(|slot| step >= slot * 5 && got[*slot] < ANSWER)
-                    .collect();
-                let uniforms: Vec<[f32; 1]> =
-                    active.iter().map(|slot| [dice[*slot].uniform()]).collect();
-                let segments: Vec<Segment<'_>> = active
-                    .iter()
-                    .zip(&uniforms)
-                    .map(|(slot, uniforms)| Segment {
-                        slot: *slot,
-                        tokens: &next[*slot],
-                        choose: Choose::Last,
-                        sampling: settings()[*slot],
-                        uniforms,
-                    })
-                    .collect();
-                let output = engine.window_batch(&segments).unwrap();
-                let rows: Vec<usize> = segments
-                    .iter()
-                    .map(|segment| segment.tokens.len())
-                    .collect();
-                engine.commit_batch(&rows).unwrap();
-                for (index, (slot, tokens)) in active.iter().zip(output.segments).enumerate() {
-                    let tokens = tokens.unwrap();
-                    let (token, logits) = &want[*slot][got[*slot]];
-                    let place = format!("{slots} expert slots, graphs {with_graphs}, slot {slot}");
-                    assert!(
-                        engine.logits(index).unwrap() == *logits,
-                        "{place}: logits of token {}",
-                        got[*slot]
-                    );
-                    assert_eq!(tokens, [*token], "{place}");
-                    next[*slot] = tokens;
-                    got[*slot] += 1;
-                }
-
-                step += 1;
-            }
+            let setting = format!("{slots} expert slots, graphs {with_graphs}");
+            check_together((&mut engine, &prompts, &want, &setting));
         }
     }
+}
+
+/// The experts of a window of several slots are split over two cards and the CPU. This needs both cards.
+#[test]
+#[ignore = "needs both GPUs and the pack"]
+fn a_second_card_gives_a_batch_the_bits_that_it_gives_each_slot() {
+    let setup = setup();
+    let texts = texts(8);
+    let prompts: Vec<&[u32]> = (0..SLOTS).map(|slot| &texts[slot][..3 + slot]).collect();
+    let config = |sequences| EngineConfig {
+        slots: None,
+        peer: Some(PeerConfig {
+            // The rest is in RAM.
+            shares: Some("20,40".parse().unwrap()),
+            // So that a busy machine does not move experts to the CPU.
+            deadline: Duration::from_secs(1),
+            ..PeerConfig::new(open_card(1).unwrap())
+        }),
+        ..Setup::config((sequences, ALL))
+    };
+    let want = {
+        let mut engine = setup.engine(&config(1));
+        answers_alone((&mut engine, &prompts))
+    };
+    let mut engine = setup.engine(&config(SLOTS));
+    check_together((&mut engine, &prompts, &want, "two cards"));
+    let counters = engine.expert_counters();
+    let peer = counters.peer.unwrap();
+    println!("{counters:?}");
+    assert!(peer.evaluations > 1000, "the second card did little");
+    assert!(counters.host.evaluations > 1000, "the CPU did little");
+    assert_eq!((peer.deadline_misses, peer.is_lost), (0, false));
 }
 
 /// A prompt and the greedy tokens after it. Its passes go through the prompt path, its tail through a window.

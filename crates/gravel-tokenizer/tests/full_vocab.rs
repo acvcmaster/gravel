@@ -61,6 +61,39 @@ fn fixtures_hold_on_the_full_vocabulary() {
 }
 
 #[test]
+#[ignore = "needs the real tiktoken.model from the checkpoint"]
+fn the_opening_of_a_call_does_not_depend_on_what_follows() {
+    let tokenizer = full_tokenizer();
+    for name in [
+        "bash",
+        "get_weather",
+        "look",
+        "f",
+        "a.b-c",
+        "mcp__server__tool",
+        "ends_",
+        "x1",
+        "東京",
+        "getWeather2",
+        "read_file",
+        "web-search",
+        "A",
+    ] {
+        let opening = tokenizer.call_opening(name).unwrap();
+        let header = tokenizer.encode_control("<tool_call>\n");
+        let body = opening.strip_prefix(header.as_slice()).unwrap();
+        for rest in [
+            "</function>\n",
+            "<parameter=city>\nParis\n</parameter>\n</function>\n",
+        ] {
+            let whole = tokenizer.encode_text(&format!("<function={name}>\n{rest}"));
+            assert!(whole.starts_with(body), "{name}");
+            assert_eq!(whole[body.len()..], tokenizer.encode_text(rest), "{name}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs the real tiktoken.model and target/tokenizer-golden/diff.jsonl"]
 fn differential_set_equals_official_tiktoken() {
     let tokenizer = full_tokenizer();

@@ -32,9 +32,13 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     let metrics = Arc::new(Registry::new());
     let options = CardOptions {
         slots: usize::from(args.slots),
-        ..card_options((&args.pack, &args.card))
+        ..card_options((&args.pack, &args.card))?
     };
-    let probe = GpuProbe::open(options.card).context("cannot read the card's sensors")?;
+    let probes = std::iter::once(options.card)
+        .chain(options.peer.map(|peer| peer.card))
+        .map(GpuProbe::open)
+        .collect::<Result<Vec<_>, _>>()
+        .context("cannot read the card's sensors")?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
     let server = Server::bind(ServerParts {
         config: ServerConfig {
@@ -63,8 +67,10 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
             }
         }
 
-        if let Err(error) = probe.record(&metrics) {
-            tracing::debug!("cannot read the card's sensors: {error}");
+        for probe in &probes {
+            if let Err(error) = probe.record(&metrics) {
+                tracing::debug!("cannot read the card's sensors: {error}");
+            }
         }
 
         let summary = tracker.tick((&metrics, last.elapsed()));

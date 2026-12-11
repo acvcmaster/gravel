@@ -200,6 +200,8 @@ impl Runner for Echo {
 
     fn force(&mut self, _forced: (usize, u32)) {}
 
+    fn replace(&mut self, _replaced: (usize, u32)) {}
+
     fn finish(&self, slot: usize) -> Option<Finish> {
         self.lines[slot].as_ref().and_then(|line| line.finish)
     }

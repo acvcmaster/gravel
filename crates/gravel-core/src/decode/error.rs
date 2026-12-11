@@ -1,6 +1,8 @@
 //! What ends a generation.
 
 use crate::experts::card::CardError;
+use crate::experts::peer::PeerError;
+use crate::experts::placement::PlacementError;
 use crate::experts::service::FailureStatus;
 use crate::experts::store::StoreError;
 use crate::ngram::NgramError;
@@ -56,6 +58,12 @@ pub enum DecodeError {
     /// The card's experts or their swaps failed.
     #[error(transparent)]
     Card(#[from] CardError),
+    /// The experts cannot be split over the cards as configured.
+    #[error(transparent)]
+    Placement(#[from] PlacementError),
+    /// The second card could not be set up.
+    #[error("the second card: {0}")]
+    Peer(#[from] PeerError),
     /// The n-gram rows of a window did not arrive.
     #[error(transparent)]
     Ngram(#[from] NgramError),

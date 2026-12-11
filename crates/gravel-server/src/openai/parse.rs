@@ -12,13 +12,26 @@ use crate::json::{
     opt_u64, parse_image_url, parse_object, refuse_unless_neutral, req_str,
 };
 
+/// What a stream reports about token counts (`stream_options`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UsageReport {
+    /// Nothing.
+    #[default]
+    Never,
+    /// A last chunk (`include_usage`).
+    AtEnd,
+    /// Every chunk has the counts so far, and a last chunk the final ones (`continuous_usage_stats` with
+    /// `include_usage`).
+    Always,
+}
+
 /// A parsed chat request.
 #[derive(Debug)]
 pub(crate) struct ParsedChat {
     /// The normalized request.
     pub request: ChatRequest,
-    /// Whether a last chunk reports usage (`stream_options.include_usage`).
-    pub include_usage: bool,
+    /// What a stream reports about token counts.
+    pub usage: UsageReport,
 }
 
 /// A parsed completion request.
@@ -26,8 +39,8 @@ pub(crate) struct ParsedChat {
 pub(crate) struct ParsedCompletion {
     /// The normalized request.
     pub request: CompletionRequest,
-    /// Whether a last chunk reports usage.
-    pub include_usage: bool,
+    /// What a stream reports about token counts.
+    pub usage: UsageReport,
 }
 
 /// Refuses `n` other than 1.
@@ -80,16 +93,26 @@ fn stop_sequences(object: &Object) -> Result<Vec<String>, ApiError> {
     }
 }
 
-/// Reads `stream` and `stream_options.include_usage`.
-fn stream_flags(object: &Object) -> Result<(bool, bool), ApiError> {
+/// Reads `stream` and `stream_options`.
+fn stream_flags(object: &Object) -> Result<(bool, UsageReport), ApiError> {
     let stream = opt_bool(object, "stream")?.unwrap_or(false);
-    let include_usage = match field(object, "stream_options") {
-        Some(options) => {
-            opt_bool(as_object(options, "stream_options")?, "include_usage")?.unwrap_or(false)
-        }
-        None => false,
+    let Some(options) = field(object, "stream_options") else {
+        return Ok((stream, UsageReport::Never));
     };
-    Ok((stream, include_usage))
+    let options = as_object(options, "stream_options")?;
+    let flag = |name| opt_bool(options, name).map(|value| value.unwrap_or(false));
+    let usage = match (flag("include_usage")?, flag("continuous_usage_stats")?) {
+        (false, false) => UsageReport::Never,
+        (true, false) => UsageReport::AtEnd,
+        (true, true) => UsageReport::Always,
+        (false, true) => {
+            return Err(ApiError::invalid(
+                "stream_options",
+                "continuous_usage_stats needs include_usage",
+            ));
+        }
+    };
+    Ok((stream, usage))
 }
 
 /// Reads `max_completion_tokens`, which wins, or the older `max_tokens`.
@@ -351,7 +374,7 @@ pub(crate) fn chat(body: &[u8]) -> Result<ParsedChat, ApiError> {
         .collect::<Result<Vec<_>, _>>()?;
     let tools = tools(&object)?;
     let tool_choice = tool_choice(&object, &tools)?;
-    let (stream, include_usage) = stream_flags(&object)?;
+    let (stream, usage) = stream_flags(&object)?;
     Ok(ParsedChat {
         request: ChatRequest {
             messages,
@@ -367,7 +390,7 @@ pub(crate) fn chat(body: &[u8]) -> Result<ParsedChat, ApiError> {
             stream,
             cancel: CancelToken::new(),
         },
-        include_usage,
+        usage,
     })
 }
 
@@ -406,7 +429,7 @@ pub(crate) fn completion(body: &[u8]) -> Result<ParsedCompletion, ApiError> {
     refuse_unless_neutral(&object, ("suffix", &none, "no insertion mode"))?;
     let raw = "raw completions have no reasoning";
     refuse_unless_neutral(&object, ("reasoning_effort", &none, raw))?;
-    let (stream, include_usage) = stream_flags(&object)?;
+    let (stream, usage) = stream_flags(&object)?;
     Ok(ParsedCompletion {
         request: CompletionRequest {
             prompt: prompt(&object)?,
@@ -416,7 +439,7 @@ pub(crate) fn completion(body: &[u8]) -> Result<ParsedCompletion, ApiError> {
             stream,
             cancel: CancelToken::new(),
         },
-        include_usage,
+        usage,
     })
 }
 
@@ -462,7 +485,8 @@ mod tests {
             })))
             .unwrap();
             let request = parsed.request;
-            assert!(request.stream && parsed.include_usage);
+            assert!(request.stream);
+            assert_eq!(parsed.usage, UsageReport::AtEnd);
             assert_eq!(request.sampling.temperature, Some(0.5));
             assert_eq!(request.sampling.seed, Some(7));
             assert_eq!(request.stop, ["END"]);
@@ -546,6 +570,10 @@ mod tests {
                 (
                     json!({"messages": [{"role": "function"}]}),
                     "messages[0].role",
+                ),
+                (
+                    json!({"stream_options": {"continuous_usage_stats": true}}),
+                    "stream_options",
                 ),
                 (json!({"model": ""}), "model"),
                 (

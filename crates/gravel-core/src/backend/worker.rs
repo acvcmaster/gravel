@@ -13,6 +13,9 @@ use super::answer::{Answer, Next};
 use crate::decode::{DecodeError, Finish, GenerationOptions, Step};
 use crate::response::ResponseError;
 
+/// How often the engine's counters are published while requests run.
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+
 /// What generates tokens, one sequence in each slot. The card does, and scripts do in tests.
 pub trait Runner {
     /// How many sequences can run at once, at least 1.
@@ -46,6 +49,10 @@ pub trait Runner {
 
     /// Makes the slot's next token this one.
     fn force(&mut self, forced: (usize, u32));
+
+    /// Puts this token in the place of the slot's last one, which was not run yet. It does not end the sequence, even if
+    /// the last one did, unless that was the last one allowed.
+    fn replace(&mut self, replaced: (usize, u32));
 
     /// Why the slot's sequence ended, once it has.
     fn finish(&self, slot: usize) -> Option<Finish>;
@@ -156,6 +163,8 @@ struct Scheduler<'a, R> {
     taken: Vec<u64>,
     /// Jobs admitted so far.
     admitted: u64,
+    /// When the engine's counters were published last.
+    published: Instant,
     /// How long windows may still take before the next pass. A pass sets it to its own time.
     owed: Duration,
 }
@@ -201,6 +210,11 @@ impl<R: Runner> Scheduler<'_, R> {
             .begin((slot, &job.prompt, job.options.clone()))
             .map_err(JobError::from)
             .and_then(|reused| job.note_reused((reused, self.metrics)));
+        // The first token comes with the end of the prompt, so what it has to be is settled before.
+        if let (Ok(()), Some(token)) = (&begun, job.answer.first()) {
+            self.runner.force((slot, token));
+        }
+
         self.jobs[slot] = Some(job);
         self.count_active();
         if let Err(error) = begun {
@@ -208,10 +222,16 @@ impl<R: Runner> Scheduler<'_, R> {
         }
     }
 
+    /// Publishes the engine's counters.
+    fn publish(&mut self) {
+        self.runner.publish(self.metrics);
+        self.published = Instant::now();
+    }
+
     /// Ends a slot's job.
     fn leave(&mut self, (slot, outcome): (usize, Result<(), JobError>)) {
         self.runner.end(slot);
-        self.runner.publish(self.metrics);
+        self.publish();
         if let Some(job) = self.jobs[slot].take() {
             job.report(outcome);
         }
@@ -276,6 +296,10 @@ impl<R: Runner> Scheduler<'_, R> {
                 }
             }
         }
+
+        if self.published.elapsed() >= PUBLISH_EVERY {
+            self.publish();
+        }
     }
 
     /// Takes what a slot got.
@@ -301,16 +325,30 @@ impl<R: Runner> Scheduler<'_, R> {
         pipeline.decode_tokens.inc();
         let (events, next) = job.answer.push(token)?;
         job.send(events)?;
-        // What the text ends is not the engine's reason.
-        let finish = self.runner.finish(slot);
         let ended = match next {
+            // What the text ends is not the engine's reason.
             Next::End => None,
-            Next::Continue | Next::Force(_) if finish.is_some() => finish,
-            Next::Force(token) => {
-                self.runner.force((slot, token));
-                return Ok(false);
+            next => {
+                let forced = match next {
+                    Next::Force(token) => Some(token),
+                    Next::Replace(token, forced) => {
+                        // This may go on after a token that had ended the sequence, so the reason is asked for after it.
+                        self.runner.replace((slot, token));
+                        forced
+                    }
+                    Next::Continue | Next::End => None,
+                };
+                if let Some(token) = forced {
+                    self.runner.force((slot, token));
+                }
+
+                let finish = self.runner.finish(slot);
+                if finish.is_none() {
+                    return Ok(false);
+                }
+
+                finish
             }
-            Next::Continue => return Ok(false),
         };
         let events = job.answer.finish(ended)?;
         job.send(events)?;
@@ -329,6 +367,7 @@ pub fn work(runner: &mut impl Runner, (queue, metrics): (&Receiver<Job>, &Arc<Re
         next_window: 0,
         taken: vec![0; slots],
         admitted: 0,
+        published: Instant::now(),
         owed: Duration::ZERO,
     };
     let mut is_open = true;

@@ -446,7 +446,11 @@ impl Registry {
     fn render_ngram(&self, w: &mut Writer) {
         let n = &self.ngram;
         w.histogram((
-            ("gravel_ngram_read_seconds", "Latency of one SSD read."),
+            (
+                "gravel_ngram_read_seconds",
+                "Time from issuing one SSD read to seeing it complete, which is later than its end for a read \
+                 issued ahead of time.",
+            ),
             &n.read_latency,
         ));
         w.scalar((

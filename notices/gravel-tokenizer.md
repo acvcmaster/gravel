@@ -9,7 +9,7 @@ Adapted into Rust, with these changes:
 
 | Source | Destination | Modifications |
 |---|---|---|
-| `encoding_qwen4.py` | `crates/gravel-tokenizer/src/chat.rs` | Rewritten in Rust over typed structs. Training labels (`trainable`) and the unreachable default tool system turn are left out. |
+| `encoding_qwen4.py` | `crates/gravel-tokenizer/src/chat.rs` | Rewritten in Rust over typed structs. Training labels (`trainable`) and the unreachable default tool system turn are left out. An option that leaves the last answer open is added. |
 | `encoding_qwen4.py`, `qwen4_detector.py` | `crates/gravel-tokenizer/src/parser.rs`, `call_stream.rs` | Rewritten as a streaming parser by token id. Regular expressions replaced by hand-written scans. Tool calls are delimited by control token ids, not text. Failures that raise in Python are reported as events. Arguments are streamed as JSON fragments, which the official detector does not do. |
 | `tokenization_qwen4.py` | `crates/gravel-tokenizer/src/tokenizer.rs`, `pattern.rs` | Rewritten in Rust. The split pattern is replaced by a hand-written matcher. |
 | `processing_qwen4.py` | `Tokenizer::expand_media` in `chat.rs` | Only the pad expansion, in Rust. |

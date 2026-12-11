@@ -35,7 +35,7 @@ mod window;
 
 pub use engine::{
     BatchOutput, Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, Segment,
-    WindowOutput, WindowRequest, WindowTiming, open_card,
+    WindowOutput, WindowRequest, WindowTiming, open_card, plan_card, probe_card,
 };
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions, Step};

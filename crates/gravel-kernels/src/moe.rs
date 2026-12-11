@@ -6,6 +6,8 @@
 //! the combine waits for the host only for rows with misses. Nothing is read back, so a window can be
 //! captured as a graph.
 //!
+//! With a second card, parameters that a [`peer::PeerLink`] was attached to make the plan and the combine use it.
+//!
 //! # Rounding
 //!
 //! Router logits and weights, the gated hidden value, the shared expert's switch and the block output
@@ -14,10 +16,11 @@
 //! stay FP32 until the one rounding of the block output, as the contract asks.
 
 pub mod mailbox;
+pub mod peer;
 
 use crate::dense::{Linear, LinearShape, RowRange, Uploader, WeightFormat};
 use crate::expert::TILED_STEP_BYTES;
-use crate::params::moe::{MoeJob, MoeParams, MoePlan, MoeRun, MoeTileParams};
+use crate::params::moe::{MoeJob, MoeParams, MoePlan, MoeRun, MoeTileParams, PeerAddresses};
 use crate::params::{EXPERT_HIDDEN, EXPERT_INPUT};
 use crate::{KernelError, Result};
 use gravel_sys::cuda::{
@@ -255,6 +258,15 @@ impl MoeScratch {
         ]
     }
 
+    /// Bytes of the scratch for windows of up to `rows` rows.
+    #[must_use]
+    pub fn bytes(rows: usize) -> usize {
+        Self::sizes(rows)
+            .iter()
+            .map(|size| size.next_multiple_of(128))
+            .sum()
+    }
+
     /// Allocates scratch for windows of up to `rows` rows.
     ///
     /// # Errors
@@ -268,12 +280,8 @@ impl MoeScratch {
             });
         }
 
-        let bytes = Self::sizes(rows)
-            .iter()
-            .map(|size| size.next_multiple_of(128))
-            .sum();
         Ok(Self {
-            buffer: context.alloc(bytes)?,
+            buffer: context.alloc(Self::bytes(rows))?,
             rows,
         })
     }
@@ -330,6 +338,28 @@ impl MoeScratch {
             hidden,
             shared_hidden,
         })
+    }
+
+    /// Copies the weighted outputs of one row of the last window, FP32 `[8, 2048]` by rank, for checks. The places of
+    /// experts that did not run on this card are stale.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the row does not exist.
+    pub fn read_outputs(&self, row: usize) -> Result<Vec<f32>> {
+        if row >= self.rows {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("row {row} of {}", self.rows),
+            });
+        }
+
+        let mut outputs = vec![0.0; PER_ROW * EXPERT_INPUT];
+        let offset = self.addresses()[7] - self.buffer.ptr().0;
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let row = row * outputs.len() * 4;
+        self.buffer.read((offset + row, outputs.as_mut_slice()))?;
+        Ok(outputs)
     }
 
     /// Returns the address of each array.
@@ -430,6 +460,10 @@ pub struct MoeKernels {
     down: Function,
     /// `moe_combine`.
     combine: Function,
+    /// `moe_plan_peer`.
+    plan_peer: Function,
+    /// `moe_combine_peer`.
+    combine_peer: Function,
     /// `moe_tile_expert`.
     tile: Function,
     /// Most blocks of an expert kernel.
@@ -452,6 +486,8 @@ impl MoeKernels {
             gate_up: moe.function("moe_gate_up")?,
             down: moe.function("moe_down")?,
             combine: moe.function("moe_combine")?,
+            plan_peer: moe.function("moe_plan_peer")?,
+            combine_peer: moe.function("moe_combine_peer")?,
             tile: slots.function("moe_tile_expert")?,
             blocks: context.device().sm_count()?.max(1) * BLOCKS_PER_SM,
         })
@@ -468,6 +504,8 @@ impl MoeKernels {
             (&self.gate_up, block),
             (&self.down, block),
             (&self.combine, block),
+            (&self.plan_peer, block),
+            (&self.combine_peer, block),
             (&self.tile, size_of::<MoeTileParams>()),
         ]
     }
@@ -542,6 +580,7 @@ impl MoeKernels {
             shared_output,
             logits,
             mailbox: tier.layout.addresses((tier.mailboxes, index)),
+            peer: PeerAddresses::default(),
             timeout_ns: tier.timeout_ns,
             rows: window.rows,
             layer: layer.layer,
@@ -569,13 +608,18 @@ impl MoeKernels {
     /// Fails if the driver refuses the launch.
     pub fn stage(&self, (stream, params, stage): (&Stream, &MoeParams, Stage)) -> Result<()> {
         let rows = params.rows;
+        let (plan, combine) = if params.peer.residency == 0 {
+            (&self.plan, &self.combine)
+        } else {
+            (&self.plan_peer, &self.combine_peer)
+        };
         let (function, threads, blocks) = match stage {
             Stage::Logits => (&self.logits, 256, 16 * rows.div_ceil(8)),
             Stage::Route => (&self.route, 256, rows),
-            Stage::Plan => (&self.plan, 256, 1),
+            Stage::Plan => (plan, 256, 1),
             Stage::GateUp => (&self.gate_up, 128, self.expert_blocks(rows)),
             Stage::Down => (&self.down, 128, self.expert_blocks(rows)),
-            Stage::Combine => (&self.combine, 256, rows),
+            Stage::Combine => (combine, 256, rows),
         };
         let dims = Dims {
             blocks,

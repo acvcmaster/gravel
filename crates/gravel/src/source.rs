@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use gravel_core::backend::{CardOptions, EngineBackend};
+use gravel_core::backend::{CardOptions, EngineBackend, PeerOptions};
 use gravel_kernels::dense::WeightFormat;
 use gravel_metrics::Registry;
 use gravel_server::Backend;
@@ -38,17 +38,29 @@ pub struct Source {
 }
 
 /// How to run the model, from the arguments.
-pub fn card_options((pack, card): (&Path, &CardArgs)) -> CardOptions {
-    CardOptions {
+pub fn card_options((pack, card): (&Path, &CardArgs)) -> Result<CardOptions, Failure> {
+    let peer = card.gpu.and_then(|gpus| gpus.peer);
+    if card.peer_alloc.is_some() && peer.is_none() {
+        return Err(Failure::Usage(
+            "--peer-alloc splits the experts over two cards, so it needs --gpu MAIN,PEER"
+                .to_owned(),
+        ));
+    }
+
+    Ok(CardOptions {
         pack: pack.to_owned(),
-        card: card.gpu.unwrap_or(0),
+        card: card.gpu.map_or(0, |gpus| gpus.main),
+        peer: peer.map(|peer| PeerOptions {
+            card: peer,
+            shares: card.peer_alloc,
+        }),
         context: usize::try_from(card.context.unwrap_or(DEFAULT_CONTEXT)).unwrap_or(usize::MAX),
         slots: 1,
         format: match card.dense.unwrap_or(Dense::Bf16) {
             Dense::Bf16 => WeightFormat::Bf16,
             Dense::Int8 => WeightFormat::Int8Rows,
         },
-    }
+    })
 }
 
 /// Loads the engine into this process.
@@ -74,7 +86,7 @@ impl Selection {
     /// Chooses from the arguments and the environment.
     pub fn from_args(args: &ServerArgs) -> Result<Self, Failure> {
         if let Some(pack) = &args.pack {
-            return Ok(Self::Local(card_options((pack, &args.card))));
+            return card_options((pack, &args.card)).map(Self::Local);
         }
 
         let Some(url) = &args.url else {
@@ -87,7 +99,7 @@ impl Selection {
         // clap waives what an option requires when that conflicts with another one that is there.
         if args.card.is_given() {
             return Err(Failure::Usage(
-                "--gpu, --context and --dense need --pack: a running server has its own settings"
+                "--gpu, --peer-alloc, --context and --dense need --pack: a running server has its own settings"
                     .to_owned(),
             ));
         }
@@ -145,6 +157,7 @@ mod tests {
 
     mod from_args {
         use super::*;
+        use crate::cli::Gpus;
 
         #[test]
         fn needs_a_server_or_a_pack() {
@@ -153,7 +166,11 @@ mod tests {
                 pack: None,
                 resumable: false,
                 card: CardArgs {
-                    gpu: Some(1),
+                    gpu: Some(Gpus {
+                        main: 1,
+                        peer: None,
+                    }),
+                    peer_alloc: None,
                     context: Some(4096),
                     dense: Some(Dense::Int8),
                 },
@@ -172,6 +189,20 @@ mod tests {
             };
             assert_eq!((options.card, options.context), (1, 4096));
             assert_eq!(options.format, WeightFormat::Int8Rows);
+            assert_eq!(options.peer, None);
+
+            args.card.peer_alloc = "35,65".parse().ok();
+            let failure = Selection::from_args(&args).unwrap_err();
+            assert!(failure.to_string().contains("--gpu MAIN,PEER"));
+            args.card.gpu = Some(Gpus {
+                main: 1,
+                peer: Some(0),
+            });
+            let Ok(Selection::Local(options)) = Selection::from_args(&args) else {
+                panic!("not the engine in this process");
+            };
+            assert_eq!(options.card, 1);
+            assert_eq!(options.peer.map(|peer| peer.card), Some(0));
         }
     }
 

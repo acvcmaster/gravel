@@ -95,8 +95,9 @@ fn round_to_huge_page(bytes: usize) -> Option<usize> {
     Some(bytes.checked_add(HUGE_PAGE - 1)? & !(HUGE_PAGE - 1))
 }
 
-/// Reads `MemAvailable` from `/proc/meminfo`, in KiB.
-fn available_kib() -> u64 {
+/// Reads `MemAvailable` from `/proc/meminfo`, in KiB. 0 if it cannot be read.
+#[must_use]
+pub fn available_kib() -> u64 {
     fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
@@ -108,8 +109,9 @@ fn available_kib() -> u64 {
         .unwrap_or(0)
 }
 
-/// Reads the soft `RLIMIT_MEMLOCK`.
-fn locked_limit() -> u64 {
+/// Reads the soft `RLIMIT_MEMLOCK` in bytes, `u64::MAX` for none. 0 if it cannot be read.
+#[must_use]
+pub fn locked_limit() -> u64 {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
