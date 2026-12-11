@@ -1,7 +1,27 @@
 # Prompt path (M4)
 
 How a long prompt gets through the model. The kernels and the state rules are those of `decode-contract.md`. **Calculated** means worked
-out from measured numbers; nothing here has been measured as a whole yet.
+out from measured numbers. Step 1 below is done: `gravel_core::decode::prompt` and `experts::ring`.
+
+## Measured
+
+5070, int8 dense weights, 32K context, memory clock 16,801 MHz, 250 W limit, LTO off, greedy, on the code of 2026-12-11. The
+prompts are this repository's documents and sources. `cargo run --release -p gravel-core --example prompt_bench`.
+
+| Prompt tokens | Decode windows of 8 | Passes of 4,096 in chunks of 512, ring of 288 |
+|---|---|---|
+| 320 | 536 to 573 ms | 445 ms |
+| 1,000 | 1,474 to 1,721 ms | 451 to 459 ms, about 2,200 tok/s |
+| 4,096 | not run | 1,259 to 1,361 ms |
+| 16,384 | not run | 5,108 to 5,783 ms, about 3,200 tok/s |
+
+- **The first two rows are from A-B-B-A runs,** two runs of each length per engine. The others are two runs of one engine.
+- **A pass costs about 445 ms however short it is:** that is the copying, near the 0.39 s calculated below. From about 320 tokens it is
+  faster than windows, so shorter prompts stay on those.
+- **Long prompts are limited by the computation,** about 0.31 ms per token. Passes of 8,192 tokens and chunks of 1,024 were no faster. Which
+  kernel takes the time has not been measured.
+- **Decoding is about 3% slower** (161.6 against 166.6 tok/s, means of 16 A-B-B-A runs), because the ring and the buffers take about 420 of 4,470
+  expert slots.
 
 ## Why not wider windows
 
@@ -43,11 +63,12 @@ for each layer:
 
 ## What it needs
 
-1. **A ring of slots** for the missing experts of two layers, one being used and one being filled. With an even placement that is about
-   2 * 137 slots on the 5070, 490 MB, which are then missing from the decode tier. The alternative is to lend the ring out of the resident
-   slots during a prompt and to refill them afterwards. Measure both.
-2. **The residency table** gets the ring's slots for a layer before it runs, and loses them after. The swap thread must not plan or copy
-   during a pass, and the table it then continues with must be the one it left.
+1. **A ring of slots** for the missing experts. It is circular: a layer takes the next slots, and a copy waits for the last layer that used its
+   slot. With 256 slots any layer fits, and more let the copies run further ahead. Lending the ring out of the resident slots during a
+   prompt is not tried.
+2. **One residency table for the whole pass.** Which slot an expert gets is fixed before the pass starts, and a layer's entries are read only
+   while it runs. The swap thread needs no pause, because the decode table changes only at a window's boundary and a pass counts as
+   one window. Only the last chunk's routes teach it.
 3. **A commit for one layer.** `GdnCommitTable` takes any list of layers, so a table with one entry does it. The n-gram block is in one
    layer only. QSA appends its cells as it runs.
 4. **The position word and the rotations** change from chunk to chunk inside a layer. The word is written on the stream before each chunk,
@@ -66,8 +87,8 @@ for each layer:
 
 ## Order of work
 
-1. The pass with the existing FP16 expert kernels. Compare its state and its logits with the decode path on the same prompt.
-2. A timing of each part, and the sizes of `P`, the chunk and the ring from it.
+1. **Done:** the pass with the existing FP16 expert kernels. In chunks of 8 it gives the same bits as decode windows (`tests/decode_prompt.rs`).
+2. A timing of each part. The sizes are chosen from whole passes so far.
 3. The FP4 tensor core for the experts. It rounds activations to 4 bits (W4A4), and that rule is inferred, so its accuracy is checked before
    its speed counts.
 4. Checkpoints of the state that cannot be rolled back (`text-decoder.md`), and prefix reuse on top. The gate is that reuse gives the same
