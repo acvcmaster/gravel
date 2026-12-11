@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use gravel_metrics::{Registry, WindowSize};
+use gravel_metrics::{CacheResult, Registry, WindowSize};
 use gravel_server::{BackendError, BackendEvent, CancelToken};
 
 use super::answer::{Answer, Next};
@@ -13,14 +13,15 @@ use crate::response::ResponseError;
 
 /// What generates tokens, one sequence at a time. The card does, and scripts do in tests.
 pub trait Runner {
-    /// Drops the last sequence and starts one, without running anything.
+    /// Starts a sequence in place of the last one, without running anything. Returns how many tokens of the prompt it
+    /// reuses from that one, which [`Self::feed`] then does not run.
     ///
     /// # Errors
     ///
     /// Fails if the sequence cannot start.
-    fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<(), DecodeError>;
+    fn begin(&mut self, start: (&[u32], GenerationOptions)) -> Result<usize, DecodeError>;
 
-    /// Runs the next part of the prompt and returns its tokens, or `None` after the last.
+    /// Runs the next part of what is left of the prompt and returns its tokens, or `None` after the last.
     ///
     /// # Errors
     ///
@@ -125,11 +126,27 @@ impl<R: Runner> Run<'_, R> {
             .observe_duration(start.elapsed());
     }
 
+    /// Counts the reused tokens and tells the client. The usage it has so far was sent before the engine had looked.
+    fn note_reused(&mut self, reused: usize) -> Result<(), JobError> {
+        let memory = &self.metrics.memory;
+        let result = if reused > 0 {
+            CacheResult::Hit
+        } else {
+            CacheResult::Miss
+        };
+        memory.prefix_cache_lookups.get(result).inc();
+        memory.prefix_cache_tokens.add(reused as u64);
+        self.job.answer.set_cached(reused as u64);
+        self.send(vec![BackendEvent::Usage(self.job.answer.usage())])
+    }
+
     /// Feeds the prompt.
     fn prefill(&mut self) -> Result<(), JobError> {
-        let pipeline = &self.metrics.pipeline;
-        self.runner
+        let reused = self
+            .runner
             .begin((&self.job.prompt, self.job.options.clone()))?;
+        self.note_reused(reused)?;
+        let pipeline = &self.metrics.pipeline;
         loop {
             self.check_cancel()?;
             let window = Instant::now();

@@ -50,6 +50,7 @@ fn setup() -> Setup {
         keep_free: 2 << 30,
         threads: 4,
         layers: LAYERS,
+        snapshots: 0,
     })
     .unwrap();
     Setup {
