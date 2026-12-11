@@ -38,6 +38,7 @@ use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::Context;
+use gravel_sys::nvml::Nvml;
 use gravel_tokenizer::{Conversation, Message, ReasoningEffort, Role, ids};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -363,6 +364,39 @@ fn reused_prefixes_change_no_greedy_token() {
             assert_eq!(found.0, expected.0);
             assert_eq!(found.1, expected.1);
         }
+    }
+}
+
+/// Bytes in use on the 5070.
+fn used() -> u64 {
+    let bus = setup().context.device().pci_bus_id().unwrap();
+    let nvml = Nvml::init().unwrap();
+    nvml.gpu(&bus).unwrap().sample().unwrap().memory_used
+}
+
+#[test]
+#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
+fn the_plan_covers_what_the_drafters_take() {
+    let measure = |drafter| {
+        let before = used();
+        let engine = engine((drafter, true));
+        (used() - before, engine.plan().drafter as u64)
+    };
+    let (plain, none) = measure(None);
+    assert_eq!(none, 0);
+    for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+        let (with, planned) = measure(Some(DraftConfig::new(kind)));
+        let taken = with.saturating_sub(plain);
+        println!("{kind:?}: planned {planned} B, took {taken} B more than an engine without it");
+        // The rest is kernels, graphs and the rounding of allocations, which the reserve of 512 MiB is for.
+        assert!(
+            taken < planned + (96 << 20),
+            "{taken} B for {planned} planned"
+        );
+        assert!(
+            planned < taken + (32 << 20),
+            "{planned} B planned for {taken}"
+        );
     }
 }
 

@@ -302,8 +302,9 @@ fn cells_do_not_depend_on_how_they_were_followed_or_on_dropped_chains() {
         };
         drafter.kernels.follow((&drafter.stream, &follow)).unwrap();
         done += rows;
-        // A chain of wrong tokens, whose cells the next rows replace.
-        drafter.chain((&parts, done - 1, &[77, 78, 79, 80, 81]));
+        // A chain whose drafts are wrong, and whose cells the next rows replace. Its first token is the one just followed,
+        // as always: the first step writes the last committed cell again.
+        drafter.chain((&parts, done - 1, &[ids[done], 78, 79, 80, 81]));
     }
 
     let found = drafter.chain((&parts, count - 1, &chained));
