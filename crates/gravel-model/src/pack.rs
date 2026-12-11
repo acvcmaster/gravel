@@ -855,6 +855,17 @@ pub struct TensorSpec<'a> {
     pub shape: &'a [usize],
 }
 
+impl TensorSpec<'_> {
+    /// Its size in bytes, unless that overflows.
+    fn byte_len(&self) -> Option<u64> {
+        self.shape
+            .iter()
+            .try_fold(self.dtype.size() as u64, |size, &dim| {
+                size.checked_mul(dim as u64)
+            })
+    }
+}
+
 /// A directory entry: where a named tensor is, relative to its section.
 #[derive(Debug, Clone)]
 struct DirectoryEntry {
@@ -892,6 +903,52 @@ pub struct FinishedPack {
     pub sections: Vec<Section>,
 }
 
+/// Works out the size of a pack before it is written. It follows the steps of [`PackWriter`].
+#[derive(Debug)]
+pub(crate) struct PackSizer {
+    /// Where the writer would be.
+    position: u64,
+    /// The named tensors so far. Their offsets stay zero, as they do not change the size.
+    directory: Vec<DirectoryEntry>,
+}
+
+impl PackSizer {
+    /// A pack with only its header page.
+    pub(crate) fn new() -> Self {
+        Self {
+            position: PAGE_BYTES,
+            directory: Vec::new(),
+        }
+    }
+
+    /// Adds bytes starting on the next page boundary, as a whole section without named tensors does.
+    pub(crate) fn add_aligned(&mut self, bytes: u64) {
+        self.position = self.position.next_multiple_of(PAGE_BYTES) + bytes;
+    }
+
+    /// Adds a named tensor to a section.
+    pub(crate) fn add_tensor(&mut self, (kind, spec): (SectionKind, TensorSpec<'_>)) {
+        // The sizes come from the manifest and from small files, so they cannot overflow.
+        let length = spec.byte_len().unwrap_or(0);
+        self.add_aligned(length);
+        self.directory.push(DirectoryEntry {
+            kind,
+            name: spec.name.to_owned(),
+            dtype: spec.dtype,
+            shape: spec.shape.to_vec(),
+            offset: 0,
+            length,
+        });
+    }
+
+    /// Adds the directory and returns the exact size of the file in bytes.
+    pub(crate) fn finish(mut self) -> u64 {
+        let directory = encode_directory(&self.directory).len() as u64;
+        self.add_aligned(directory);
+        self.position.next_multiple_of(PAGE_BYTES)
+    }
+}
+
 /// Writes a pack front to back: sections in order, with the header filled in at the end.
 #[derive(Debug)]
 pub struct PackWriter {
@@ -914,13 +971,15 @@ pub struct PackWriter {
 }
 
 impl PackWriter {
-    /// Creates the output file, truncating any existing one, and reserves the header page.
+    /// Starts a pack in a file just opened for writing, discarding what it holds, and reserves the
+    /// header page. The path is for error messages. The caller opens the file, so that it can lock it
+    /// before anything is discarded.
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be created or written.
-    pub fn create(path: &Path) -> Result<Self, Error> {
-        let mut file = File::create(path).map_err(io_error(path))?;
+    /// Fails if the file cannot be written.
+    pub fn new(path: &Path, mut file: File) -> Result<Self, Error> {
+        file.set_len(0).map_err(io_error(path))?;
         file.write_all(&[0; PAGE_USIZE]).map_err(io_error(path))?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -992,11 +1051,7 @@ impl PackWriter {
             ));
         };
         let length = spec
-            .shape
-            .iter()
-            .try_fold(spec.dtype.size() as u64, |size, &dim| {
-                size.checked_mul(dim as u64)
-            })
+            .byte_len()
             .ok_or_else(|| pack_error(&self.path, format!("{} overflows", spec.name)))?;
         self.directory.push(DirectoryEntry {
             kind: open.kind,
@@ -1699,10 +1754,15 @@ mod tests {
         },
     };
 
+    /// A writer to a new file.
+    fn new_writer(path: &Path) -> PackWriter {
+        PackWriter::new(path, File::create(path).unwrap()).unwrap()
+    }
+
     /// Writes a small valid pack and returns its path.
     fn write_small_pack(dir: &TestDir) -> PathBuf {
         let path = dir.0.join("small.gravel");
-        let mut writer = PackWriter::create(&path).unwrap();
+        let mut writer = new_writer(&path);
         writer.begin_section(SectionKind::Experts).unwrap();
         writer.write(&vec![1u8; 2 * EXPERT_STRIDE]).unwrap();
         writer.end_section().unwrap();
@@ -2207,7 +2267,7 @@ mod tests {
                 dtype: Dtype::U8,
                 shape: &[4],
             };
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Dense).unwrap();
             writer.begin_tensor(spec).unwrap();
             writer.write(&[0; 3]).unwrap();
@@ -2235,7 +2295,7 @@ mod tests {
                 dtype: Dtype::U8,
                 shape: &[4],
             };
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Dense).unwrap();
             writer.begin_tensor(spec).unwrap();
             writer.write(&[0; 4]).unwrap();
@@ -2251,7 +2311,7 @@ mod tests {
         #[test]
         fn refuses_a_section_written_twice() {
             let dir = TestDir::new("writer-twice");
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Mtp).unwrap();
             writer.end_section().unwrap();
             assert!(writer.begin_section(SectionKind::Mtp).is_err());
@@ -2260,7 +2320,7 @@ mod tests {
         #[test]
         fn refuses_to_finish_without_every_section() {
             let dir = TestDir::new("writer-missing");
-            let writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let writer = new_writer(&dir.0.join("a.gravel"));
             let error = writer.finish(SMALL.validated).unwrap_err().to_string();
             assert!(error.contains("was not written"), "{error}");
         }
