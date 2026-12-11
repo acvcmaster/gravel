@@ -3,7 +3,7 @@
 use gravel_kernels::head::Sampling;
 
 use super::WINDOW_ROWS;
-use super::engine::{Choose, Engine, WindowRequest, WindowTiming};
+use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
 
 /// How to generate.
@@ -135,8 +135,9 @@ impl Generation {
         })
     }
 
-    /// Runs the next window of the prompt, of up to 8 tokens, and returns how many it had, or `None` when
-    /// the whole prompt has run. The last window also chooses the first token, which comes out of the
+    /// Runs the next part of the prompt and returns how many tokens it had, or `None` when the whole prompt has
+    /// run. A part is a pass of the engine's prompt path if enough tokens are left for one, and otherwise a
+    /// window of up to 8. The last part also chooses the first token, which comes out of the
     /// first [`Self::next_token`].
     ///
     /// # Errors
@@ -144,12 +145,22 @@ impl Generation {
     /// Reports any failure of a window, and then the generation is over. Fails if the engine has started
     /// another sequence since.
     pub fn feed(&mut self, engine: &mut Engine) -> Result<Option<usize>> {
-        let end = self.prompt.len().min(self.fed + WINDOW_ROWS);
-        if self.fed == end {
+        let left = self.prompt.len() - self.fed;
+        if left == 0 {
             return Ok(None);
         }
 
         self.check_sequence(engine)?;
+        let pass = engine
+            .prompt_size()
+            .filter(|size| left >= size.shortest)
+            .map(|size| size.pass.min(left));
+        if let Some(rows) = pass {
+            self.feed_pass((engine, rows))?;
+            return Ok(Some(rows));
+        }
+
+        let end = self.fed + left.min(WINDOW_ROWS);
         let choose = if end == self.prompt.len() {
             Choose::Last
         } else {
@@ -159,6 +170,19 @@ impl Generation {
         self.last = self.run((engine, &tokens, choose))?;
         self.fed = end;
         Ok(Some(tokens.len()))
+    }
+
+    /// Runs the next tokens of the prompt as a pass.
+    fn feed_pass(&mut self, (engine, rows): (&mut Engine, usize)) -> Result<()> {
+        let end = self.fed + rows;
+        let choose =
+            (end == self.prompt.len()).then(|| (self.options.sampling, uniform(&mut self.random)));
+        self.last = engine.prompt(&PromptRequest {
+            tokens: &self.prompt[self.fed..end],
+            choose,
+        })?;
+        self.fed = end;
+        Ok(())
     }
 
     /// Makes the next token this one, whatever the model chooses. The model still runs as usual.

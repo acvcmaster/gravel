@@ -40,6 +40,8 @@ pub struct PromptSize {
     pub pass: usize,
     /// Slots for the experts that the card lacks, at least [`MIN_RING`].
     pub ring: usize,
+    /// The fewest tokens worth a pass. [`super::Generation`] sends fewer through decode windows.
+    pub shortest: usize,
 }
 
 impl PromptSize {
@@ -572,6 +574,7 @@ mod tests {
                 chunk: 512,
                 pass: 4096,
                 ring: 256,
+                shortest: 1,
             };
             assert!(good.check().is_ok());
             for bad in [

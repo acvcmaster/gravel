@@ -110,6 +110,7 @@ fn size((chunk, pass): (usize, usize)) -> PromptSize {
         chunk,
         pass,
         ring: 256,
+        shortest: 1,
     }
 }
 
