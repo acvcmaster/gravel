@@ -43,6 +43,7 @@ pub fn card_options((pack, card): (&Path, &CardArgs)) -> CardOptions {
         pack: pack.to_owned(),
         card: card.gpu.unwrap_or(0),
         context: usize::try_from(card.context.unwrap_or(DEFAULT_CONTEXT)).unwrap_or(usize::MAX),
+        slots: 1,
         format: match card.dense.unwrap_or(Dense::Bf16) {
             Dense::Bf16 => WeightFormat::Bf16,
             Dense::Int8 => WeightFormat::Int8Rows,
