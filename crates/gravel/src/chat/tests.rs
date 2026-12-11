@@ -511,6 +511,39 @@ mod drawing {
     }
 }
 
+mod reconnecting {
+    use super::*;
+
+    #[test]
+    fn shows_in_the_status_line_while_an_answer_is_coming() {
+        let mut bench = Bench::new(&[]);
+        bench.app.reconnecting = true;
+        assert!(!bench.screen().contains("reconnecting"));
+        bench.send("hi");
+        assert!(bench.screen().contains("reconnecting"));
+        bench.app.reconnecting = false;
+        assert!(!bench.screen().contains("reconnecting"));
+    }
+}
+
+mod wait_for_requests {
+    use super::*;
+
+    #[test]
+    fn ends_when_the_last_request_does() {
+        let (sender, updates) = channel();
+        let start = Instant::now();
+        let request = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop::<Sender<Update>>(sender);
+        });
+        wait_for_requests(&updates);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert!(start.elapsed() < STOP_WAIT);
+        request.join().unwrap();
+    }
+}
+
 mod pump {
     use super::*;
     use crate::remote::Link;

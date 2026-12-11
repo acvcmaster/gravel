@@ -123,9 +123,27 @@ pub struct EventParser {
     data: Vec<u8>,
     /// Whether the last byte was a carriage return, whose line feed is then not another line end.
     after_return: bool,
+    /// The number given to the current event.
+    id: Option<u64>,
+    /// The number of the last complete event that had one.
+    last_id: Option<u64>,
 }
 
 impl EventParser {
+    /// The number of the last complete event, if the server numbers them.
+    pub fn last_id(&self) -> Option<u64> {
+        self.last_id
+    }
+
+    /// Forgets an event that a lost connection cut off. The stream continues with the one after
+    /// [`Self::last_id`].
+    pub fn restart(&mut self) {
+        *self = Self {
+            last_id: self.last_id,
+            ..Self::default()
+        };
+    }
+
     /// Adds bytes and returns the data of the events they complete.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
         let mut events = Vec::new();
@@ -153,11 +171,17 @@ impl EventParser {
             self.data.push(b'\n');
         }
 
+        if let Some(value) = line.strip_prefix(b"id:") {
+            let digits = std::str::from_utf8(value).unwrap_or_default();
+            self.id = digits.trim().parse().ok();
+        }
+
         // Other fields and comments, which start with a colon, mean nothing here.
         if !line.is_empty() || self.data.is_empty() {
             return Ok(None);
         }
 
+        self.last_id = self.id.take().or(self.last_id);
         let mut data = std::mem::take(&mut self.data);
         data.pop();
         String::from_utf8(data)
@@ -245,6 +269,22 @@ mod tests {
                 .flat_map(|byte| parser.push(&[byte]).unwrap())
                 .collect();
             assert_eq!(events, EVENTS);
+        }
+
+        #[test]
+        fn counts_only_complete_events() {
+            let mut parser = EventParser::default();
+            assert_eq!(parser.last_id(), None);
+            parser
+                .push(b"id: 1\ndata: a\n\nid: 2\ndata: cut o")
+                .unwrap();
+            assert_eq!(parser.last_id(), Some(1));
+            parser.restart();
+            let events = parser.push(b"id: 2\ndata: whole\n\n").unwrap();
+            assert_eq!(
+                (events, parser.last_id()),
+                (vec!["whole".to_owned()], Some(2))
+            );
         }
 
         #[test]

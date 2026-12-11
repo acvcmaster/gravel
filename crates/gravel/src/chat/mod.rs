@@ -37,6 +37,10 @@ const IDLE_WAIT: Duration = Duration::from_millis(200);
 /// How often to redraw while waiting for an answer, for the clock in the status line.
 const CLOCK_TICK: Duration = Duration::from_millis(100);
 
+/// How long to wait for a stopped request when leaving. It may have to tell the server, which would go on
+/// generating otherwise.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// Runs the command.
 pub fn run(args: &ChatArgs) -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -97,6 +101,15 @@ impl Session {
     fn run(mut self) -> anyhow::Result<()> {
         let result = self.run_loop();
         self.app.cancel();
+        let Self {
+            screen,
+            sender,
+            updates,
+            ..
+        } = self;
+        drop(screen);
+        drop(sender);
+        wait_for_requests(&updates);
         result
     }
 
@@ -114,6 +127,7 @@ impl Session {
                 signal => return Err(Failure::Terminated(signal).into()),
             }
 
+            self.app.reconnecting = self.source.link.is_reconnecting();
             if dirty || (self.app.is_running() && drawn.elapsed() >= CLOCK_TICK) {
                 let app = &mut self.app;
                 drawn = Instant::now();
@@ -177,6 +191,15 @@ impl Session {
             .context("cannot start a request")?;
         Ok(())
     }
+}
+
+/// Waits until every request's thread is done, which is when no sender is left, but not for long.
+fn wait_for_requests(updates: &Receiver<Update>) {
+    let deadline = Instant::now() + STOP_WAIT;
+    while updates
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+    {}
 }
 
 /// Runs a request and passes its events on, until there are no more or nobody listens.

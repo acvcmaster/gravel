@@ -2,28 +2,30 @@
 
 mod body;
 mod endpoint;
+mod events;
 mod http;
 mod wire;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gravel_server::{
-    Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, EventStream,
-    ModelInfo,
+    Backend, BackendError, CancelToken, ChatRequest, CompletionRequest, EventStream, ModelInfo,
 };
 
 pub use endpoint::Endpoint;
 pub use http::Key;
 
-use body::EventParser;
-use http::{Body, Request, Response};
+use events::RemoteEvents;
+use http::{CONNECT_TIMEOUT, Request};
 use wire::Translator;
 
 /// The most bytes in a response that is not a stream.
 const MAX_BODY: usize = 256 * 1024 * 1024;
+
+/// Asks for a stream that can be resumed. Servers that cannot do that ignore it.
+const RESUMABLE: &str = "x-gravel-resumable: true\r\n";
 
 /// How long the server may take to name its model, which needs no generation.
 const MODEL_PATIENCE: Duration = Duration::from_secs(10);
@@ -42,19 +44,38 @@ pub enum RemoteError {
 /// Tells whether a backend's failure was one of the connection, which [`BackendError`] cannot say.
 /// Clones share the flag. A backend without a connection just never raises it.
 #[derive(Clone, Debug, Default)]
-pub struct Link(Arc<AtomicBool>);
+pub struct Link(Arc<LinkState>);
+
+/// The state of a connection.
+#[derive(Debug, Default)]
+struct LinkState {
+    /// Whether it failed for good.
+    lost: AtomicBool,
+    /// Whether it broke and is being made again.
+    reconnecting: AtomicBool,
+}
 
 impl Link {
     /// Whether the connection failed in the latest request.
     pub fn is_lost(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether the connection broke in the middle of an answer and is being made again.
+    pub fn is_reconnecting(&self) -> bool {
+        self.0.reconnecting.load(Ordering::Relaxed)
+    }
+
+    /// Records whether the connection is being made again.
+    fn set_reconnecting(&self, reconnecting: bool) {
+        self.0.reconnecting.store(reconnecting, Ordering::Relaxed);
     }
 
     /// Converts an error, recording its class.
     fn record(&self, error: RemoteError) -> BackendError {
         match error {
             RemoteError::Connection(message) => {
-                self.0.store(true, Ordering::Relaxed);
+                self.0.lost.store(true, Ordering::Relaxed);
                 BackendError::Internal(message)
             }
             RemoteError::Backend(error) => error,
@@ -83,6 +104,8 @@ impl RemoteBackend {
             path: "/models",
             body: &[],
             key: key.as_ref(),
+            headers: "",
+            connect: CONNECT_TIMEOUT,
             patience: Some(MODEL_PATIENCE),
         };
         let mut response = http::send(&endpoint, (&request, &CancelToken::new()))?;
@@ -115,6 +138,8 @@ impl RemoteBackend {
             path,
             body,
             key: self.key.as_ref(),
+            headers: if stream { RESUMABLE } else { "" },
+            connect: CONNECT_TIMEOUT,
             patience: None,
         };
         let mut response = http::send(&self.endpoint, (&request, &cancel))?;
@@ -123,41 +148,31 @@ impl RemoteBackend {
             return Err(wire::status_error((response.status, &body), self.key.as_ref()).into());
         }
 
-        let mut translator = Translator::new(self.key.clone());
-        if !stream {
-            let mut events = translator.events(&response.body.read_all(MAX_BODY)?)?;
-            events.push(translator.end());
-            return Ok(Box::new(events.into_iter()));
+        let translator = Translator::new(self.key.clone());
+        if stream {
+            return Ok(Box::new(RemoteEvents::new(
+                self,
+                (response, translator, cancel),
+            )?));
         }
 
-        let Response {
-            content_type, body, ..
-        } = response;
-        if !content_type.starts_with("text/event-stream") {
-            return Err(wire::unexpected("it is not an event stream").into());
-        }
-
-        Ok(Box::new(RemoteEvents {
-            body: Some(body),
-            parser: EventParser::default(),
-            translator,
-            ready: VecDeque::new(),
-            cancel,
-            link: self.link.clone(),
-        }))
+        let mut translator = translator;
+        let mut events = translator.events(&response.body.read_all(MAX_BODY)?)?;
+        events.push(translator.end());
+        Ok(Box::new(events.into_iter()))
     }
 }
 
 impl Backend for RemoteBackend {
     fn chat(&self, request: ChatRequest) -> Result<EventStream, BackendError> {
-        self.link.0.store(false, Ordering::Relaxed);
+        self.link.0.lost.store(false, Ordering::Relaxed);
         let body = wire::chat_body(&request, &self.info.id)?;
         self.start(("/chat/completions", &body, request.stream, request.cancel))
             .map_err(|error| self.link.record(error))
     }
 
     fn complete(&self, request: CompletionRequest) -> Result<EventStream, BackendError> {
-        self.link.0.store(false, Ordering::Relaxed);
+        self.link.0.lost.store(false, Ordering::Relaxed);
         let body = wire::completion_body(&request, &self.info.id);
         self.start(("/completions", &body, request.stream, request.cancel))
             .map_err(|error| self.link.record(error))
@@ -172,95 +187,6 @@ impl Backend for RemoteBackend {
 
     fn model_info(&self) -> ModelInfo {
         self.info.clone()
-    }
-}
-
-/// The events of a streamed response.
-struct RemoteEvents {
-    /// The response, until it ends. Dropping it closes the connection, which is how the server
-    /// learns of a cancellation.
-    body: Option<Body>,
-    /// Splits the events out of the body.
-    parser: EventParser,
-    /// Reads the events.
-    translator: Translator,
-    /// Events that are due.
-    ready: VecDeque<BackendEvent>,
-    /// The request's token.
-    cancel: CancelToken,
-    /// The state of the connection.
-    link: Link,
-}
-
-impl RemoteEvents {
-    /// Ends the stream with its last event, closing the connection.
-    fn end(&mut self, last: BackendEvent) {
-        self.ready.push_back(last);
-        self.body = None;
-    }
-
-    /// Ends the stream with the finish reason, or with an error if there was none.
-    fn finish(&mut self) {
-        let last = self.translator.end();
-        self.end(last);
-    }
-
-    /// Takes in decoded bytes.
-    fn take_in(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
-        for data in self.parser.push(bytes).map_err(BackendError::Internal)? {
-            if data.trim() == "[DONE]" {
-                self.finish();
-                return Ok(());
-            }
-
-            self.ready.extend(self.translator.events(data.as_bytes())?);
-        }
-
-        Ok(())
-    }
-
-    /// Reads once from the server.
-    fn advance(&mut self) {
-        let Some(body) = &mut self.body else {
-            return;
-        };
-        let result = match body.read() {
-            Ok(Some(bytes)) => self.take_in(&bytes),
-            // If the connection breaks after the finish reason, the answer is complete: only the usage
-            // and the end marker can be missing.
-            Err(RemoteError::Connection(_)) if self.translator.has_finish() => {
-                self.finish();
-                Ok(())
-            }
-            Ok(None) => {
-                self.finish();
-                Ok(())
-            }
-            Err(error) => Err(self.link.record(error)),
-        };
-        if let Err(error) = result {
-            self.end(BackendEvent::Error(error));
-        }
-    }
-}
-
-impl Iterator for RemoteEvents {
-    type Item = BackendEvent;
-
-    fn next(&mut self) -> Option<BackendEvent> {
-        loop {
-            if self.cancel.is_cancelled() {
-                self.body = None;
-                return None;
-            }
-
-            if let Some(event) = self.ready.pop_front() {
-                return Some(event);
-            }
-
-            self.body.as_ref()?;
-            self.advance();
-        }
     }
 }
 

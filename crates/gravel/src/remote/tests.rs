@@ -3,13 +3,15 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use gravel_metrics::Registry;
 use gravel_server::mock::{MOCK_MODEL, MockBackend, MockStep};
 use gravel_server::{
-    ApiKey, ContentPart, FinishReason, ImageSource, Message, ReasoningEffort, ResponseFormat, Role,
-    Sampling, Server, ServerConfig, ServerHandle, ServerParts, ToolChoice, ToolDefinition, Usage,
+    ApiKey, BackendEvent, ContentPart, FinishReason, ImageSource, Message, ReasoningEffort,
+    ResponseFormat, Role, Sampling, Server, ServerConfig, ServerHandle, ServerParts, ToolChoice,
+    ToolDefinition, Usage,
 };
 
 use super::*;
@@ -460,6 +462,138 @@ mod chat {
             .err()
             .unwrap();
         assert!(error.to_string().contains("413"), "{error}");
+    }
+}
+
+/// Passes connections on to a server, cutting the response of each after a number of bytes. After the last
+/// limit, connections are whole. Also returns the count of connections.
+fn flaky((server, limits): (SocketAddr, Vec<usize>)) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    std::thread::spawn(move || {
+        let mut limits = limits.into_iter();
+        for client in listener.incoming() {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let mut client = client.unwrap();
+            let mut left = limits.next().unwrap_or(usize::MAX);
+            let mut upstream = TcpStream::connect(server).unwrap();
+            let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut block = [0; 512];
+                while left > 0 {
+                    let most = left.min(block.len());
+                    let read = upstream.read(&mut block[..most]).unwrap_or(0);
+                    if read == 0 || client.write_all(&block[..read]).is_err() {
+                        break;
+                    }
+
+                    left -= read;
+                }
+
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = upstream.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (addr, count)
+}
+
+mod resume {
+    use super::*;
+
+    /// More than the head of a stream, so that the client knows the stream's id.
+    const HEAD: usize = 450;
+
+    #[test]
+    fn loses_nothing_wherever_the_connection_breaks() {
+        let (server, mock) = serve(None);
+        let mut connections = Vec::new();
+        for cut in (HEAD..1700).step_by(13) {
+            script(&mock, rich_script());
+            // The second connection breaks as well.
+            let (addr, count) = flaky((server.addr(), vec![cut, HEAD + 150]));
+            let backend = unchecked(addr);
+            let events: Vec<_> = backend.chat(ask("hi")).unwrap().collect();
+            let wanted = rich_script();
+            // A break after the finish reason may cost the usage, which follows it.
+            let without_usage: Vec<_> = wanted
+                .iter()
+                .filter(|event| !matches!(event, BackendEvent::Usage(_)))
+                .cloned()
+                .collect();
+            assert!(
+                events == wanted || events == without_usage,
+                "{cut}: {events:?}"
+            );
+            assert!(!backend.link().is_lost() && !backend.link().is_reconnecting());
+            connections.push(count.load(Ordering::Relaxed));
+        }
+
+        // Otherwise the cuts missed the stream. Every early one breaks twice.
+        assert!(
+            connections[..40].iter().all(|count| *count >= 3),
+            "{connections:?}"
+        );
+    }
+
+    #[test]
+    fn follows_an_answer_that_is_still_coming() {
+        let (server, mock) = serve(None);
+        let (gate, wait) = std::sync::mpsc::channel();
+        mock.push_script(vec![
+            MockStep::Emit(text("one ")),
+            MockStep::WaitGate(wait),
+            MockStep::Emit(text("two")),
+            MockStep::Emit(BackendEvent::Finish(FinishReason::Stop)),
+        ]);
+        // Cut in the middle of the first text, so that its event comes again as a whole.
+        let (addr, count) = flaky((server.addr(), vec![HEAD + 250]));
+        let backend = unchecked(addr);
+        let mut events = backend.chat(ask("hi")).unwrap();
+        assert_eq!(events.next(), Some(text("one ")));
+        gate.send(()).unwrap();
+        assert_eq!(events.next(), Some(text("two")));
+        assert_eq!(mock.cancellations(), 0);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn stops_the_generation_when_cancelled_after_coming_back() {
+        let (server, mock) = serve(None);
+        let (addr, count) = flaky((server.addr(), vec![HEAD + 250]));
+        let backend = unchecked(addr);
+        let request = ask("__wait_cancel__");
+        let cancel = request.cancel.clone();
+        let mut events = backend.chat(request).unwrap();
+        assert_eq!(events.next(), Some(text("waiting")));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        cancel.cancel();
+        assert_eq!(events.next(), None);
+        wait_for(|| mock.cancellations() == 1);
+    }
+
+    #[test]
+    fn gives_up_when_the_server_has_forgotten_the_stream() {
+        let stream =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-gravel-stream: ab\r\n\
+                       Transfer-Encoding: chunked\r\n\r\n\
+                       37\r\nid: 1\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let backend = unchecked(replay(vec![vec![stream.to_vec()], vec![gone.to_vec()]]));
+        let events: Vec<_> = backend.chat(ask("hi")).unwrap().collect();
+        assert_eq!(events[0], text("a"));
+        assert!(
+            matches!(&events[1..], [BackendEvent::Error(BackendError::Internal(message))]
+                if message.contains("no longer has the rest")),
+            "{events:?}"
+        );
+        assert!(backend.link().is_lost());
     }
 }
 

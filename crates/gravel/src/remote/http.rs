@@ -1,7 +1,7 @@
 //! An HTTP/1.1 client for one request per connection.
 //!
-//! Every wait polls the request's cancel token, and dropping the connection is what cancels a
-//! generation: the server watches for it.
+//! Every wait polls the request's cancel token. Dropping the connection cancels a generation, as the server
+//! watches for it, unless the stream is resumable.
 
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
@@ -14,8 +14,8 @@ use super::RemoteError;
 use super::body::{Chunked, Framing};
 use super::endpoint::Endpoint;
 
-/// How long to try each address of the server.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to try each address of the server, normally.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often a wait looks at the cancel token.
 const POLL: Duration = Duration::from_millis(50);
@@ -72,6 +72,10 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     /// The API key.
     pub key: Option<&'a Key>,
+    /// More headers, as whole lines.
+    pub headers: &'a str,
+    /// How long to try each address of the server.
+    pub connect: Duration,
     /// How long to wait for the response head. No limit for a generation, which may queue, and
     /// which may be complete before the head is sent.
     pub patience: Option<Duration>,
@@ -84,6 +88,8 @@ pub struct Response {
     pub status: u16,
     /// The content type, in lower case.
     pub content_type: String,
+    /// The id to resume this stream with.
+    pub stream_id: Option<String>,
     /// The body.
     pub body: Body,
 }
@@ -97,6 +103,8 @@ pub struct Body {
     framing: Framing,
     /// Bytes that came with the head.
     pending: Vec<u8>,
+    /// How long it may be silent.
+    stall: Duration,
 }
 
 /// A connection, its name for messages, and its cancel token.
@@ -111,7 +119,7 @@ struct Wire {
 }
 
 /// Connects to the first address that answers.
-fn connect(endpoint: &Endpoint) -> Result<TcpStream, RemoteError> {
+fn connect((endpoint, timeout): (&Endpoint, Duration)) -> Result<TcpStream, RemoteError> {
     let name = endpoint.authority();
     let failed =
         |error: io::Error| RemoteError::Connection(format!("cannot connect to {name}: {error}"));
@@ -121,7 +129,7 @@ fn connect(endpoint: &Endpoint) -> Result<TcpStream, RemoteError> {
         .collect();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&address, timeout) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
         }
@@ -207,10 +215,12 @@ impl Wire {
                     return Ok(Response {
                         status: head.status,
                         content_type: head.content_type,
+                        stream_id: head.stream_id,
                         body: Body {
                             wire: self,
                             framing: head.framing,
                             pending: buffer,
+                            stall: READ_STALL,
                         },
                     });
                 }
@@ -236,6 +246,11 @@ fn protocol(message: String) -> RemoteError {
 }
 
 impl Body {
+    /// Sets how long the body may be silent before the connection counts as lost.
+    pub fn set_stall(&mut self, stall: Duration) {
+        self.stall = stall;
+    }
+
     /// Reads the next decoded bytes, which can be none while a chunk header arrives. `Ok(None)`
     /// means the body is complete.
     pub fn read(&mut self) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -245,7 +260,7 @@ impl Body {
 
         let mut bytes = std::mem::take(&mut self.pending);
         if bytes.is_empty() {
-            bytes = self.wire.read(Some(READ_STALL))?;
+            bytes = self.wire.read(Some(self.stall))?;
         }
 
         if !bytes.is_empty() {
@@ -282,6 +297,8 @@ struct Head {
     status: u16,
     /// The content type, in lower case.
     content_type: String,
+    /// The id of a resumable stream.
+    stream_id: Option<String>,
     /// How the body is delimited.
     framing: Framing,
     /// The bytes the head took.
@@ -322,6 +339,9 @@ fn parse_head(buffer: &[u8]) -> Result<Option<Head>, String> {
     Ok(Some(Head {
         status,
         content_type: header("content-type").unwrap_or_default(),
+        // It goes into a path later, so nothing but a plain id may pass.
+        stream_id: header("x-gravel-stream")
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())),
         framing,
         used,
     }))
@@ -333,7 +353,7 @@ pub fn send(
     (request, cancel): (&Request<'_>, &CancelToken),
 ) -> Result<Response, RemoteError> {
     let mut wire = Wire {
-        stream: connect(endpoint)?,
+        stream: connect((endpoint, request.connect))?,
         name: endpoint.authority(),
         cancel: cancel.clone(),
     };
@@ -348,13 +368,14 @@ pub fn send(
     let head = format!(
         "{} {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: gravel/{}\r\nAccept: application/json, \
          text/event-stream\r\n{authorization}Content-Type: application/json\r\nContent-Length: \
-         {}\r\nConnection: close\r\n\r\n",
+         {}\r\n{}Connection: close\r\n\r\n",
         request.method,
         endpoint.base,
         request.path,
         wire.name,
         env!("CARGO_PKG_VERSION"),
         request.body.len(),
+        request.headers,
     );
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(request.body);
@@ -405,6 +426,16 @@ mod tests {
             ));
             assert!(framing("Transfer-Encoding: gzip\r\n").is_err());
             assert!(framing("Content-Length: x\r\n").is_err());
+        }
+
+        #[test]
+        fn takes_only_a_plain_stream_id() {
+            let id = |value: &str| {
+                let head = format!("HTTP/1.1 200 OK\r\nX-Gravel-Stream: {value}\r\n\r\n");
+                parse_head(head.as_bytes()).unwrap().unwrap().stream_id
+            };
+            assert_eq!(id("0a1b"), Some("0a1b".to_owned()));
+            assert_eq!((id(""), id("a/../b"), id("a b")), (None, None, None));
         }
 
         #[test]

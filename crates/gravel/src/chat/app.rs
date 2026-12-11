@@ -67,6 +67,8 @@ pub struct App {
     next_id: u64,
     /// Whether Ctrl+C was pressed with nothing to stop, so that the next one leaves.
     leaving: bool,
+    /// Whether the connection broke and is being made again.
+    pub reconnecting: bool,
 }
 
 impl App {
@@ -91,6 +93,7 @@ impl App {
             timing: None,
             next_id: 0,
             leaving: false,
+            reconnecting: false,
         }
     }
 
@@ -403,7 +406,12 @@ impl App {
 
     /// The parts of the status line, the most important first.
     pub fn status(&self, now: Instant) -> Vec<String> {
-        let mut parts = vec![self.model.id.clone(), self.activity(now)];
+        let activity = if self.reconnecting && self.is_running() {
+            "reconnecting".to_owned()
+        } else {
+            self.activity(now)
+        };
+        let mut parts = vec![self.model.id.clone(), activity];
         if let Some(timing) = &self.timing {
             parts.extend(timing.segments(self.model.context_length));
         }
