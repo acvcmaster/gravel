@@ -356,13 +356,60 @@ mod chat {
         assert!(!backend.link().is_lost());
     }
 
+    /// The counts that the mock gives ahead of an answer, which arrive with its first chunk.
+    fn prompt_counts() -> BackendEvent {
+        BackendEvent::Usage(Usage {
+            prompt_tokens: 2,
+            ..Usage::default()
+        })
+    }
+
+    #[test]
+    fn counts_tokens_while_the_answer_streams() {
+        let (server, mock) = serve(None);
+        let counts = |completion_tokens| {
+            BackendEvent::Usage(Usage {
+                prompt_tokens: 7,
+                completion_tokens,
+                ..Usage::default()
+            })
+        };
+        let finish = BackendEvent::Finish(FinishReason::Stop);
+        let sent = [
+            counts(1),
+            text("a"),
+            counts(2),
+            text("b"),
+            counts(3),
+            finish.clone(),
+        ];
+        script(&mock, sent.to_vec());
+        let events: Vec<_> = connect(server.addr()).chat(ask("hi")).unwrap().collect();
+        let wanted = [
+            text("a"),
+            counts(1),
+            text("b"),
+            counts(2),
+            counts(3),
+            finish,
+        ];
+        assert_eq!(events, wanted);
+    }
+
     #[test]
     fn passes_on_an_error_in_mid_stream() {
         let (server, _) = serve(None);
         let backend = connect(server.addr());
         let events: Vec<_> = backend.chat(ask("__stream_error__")).unwrap().collect();
         let failure = BackendError::Internal("the mock failed in mid-stream".to_owned());
-        assert_eq!(events, [text("partial"), BackendEvent::Error(failure)]);
+        assert_eq!(
+            events,
+            [
+                text("partial"),
+                prompt_counts(),
+                BackendEvent::Error(failure)
+            ]
+        );
         assert!(!backend.link().is_lost());
     }
 
@@ -373,6 +420,7 @@ mod chat {
         let cancel = request.cancel.clone();
         let mut events = connect(server.addr()).chat(request).unwrap();
         assert_eq!(events.next(), Some(text("waiting")));
+        assert_eq!(events.next(), Some(prompt_counts()));
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             cancel.cancel();

@@ -90,7 +90,7 @@ fn common(
         ("stream", Some(json!(stream))),
         (
             "stream_options",
-            stream.then(|| json!({"include_usage": true})),
+            stream.then(|| json!({"include_usage": true, "continuous_usage_stats": true})),
         ),
         ("temperature", sampling.temperature.map(Value::from)),
         ("top_p", sampling.top_p.map(Value::from)),
@@ -240,12 +240,17 @@ pub struct Translator {
     /// The finish reason, held back because the last usage follows it on the wire and precedes it
     /// in the event contract.
     finish: Option<FinishReason>,
+    /// The counts passed on last. Every chunk has some, and only new ones are news.
+    usage: Option<Usage>,
 }
 
 impl Translator {
     /// Creates a translator.
     pub fn new(key: Option<Key>) -> Self {
-        Self { key, finish: None }
+        Self {
+            key,
+            ..Self::default()
+        }
     }
 
     /// Whether the server sent a finish reason.
@@ -292,10 +297,12 @@ impl Translator {
             self.finish = Some(finish_reason(name)?);
         }
 
+        let counts = usage(&value["usage"]).filter(|counts| self.usage.as_ref() != Some(counts));
+        self.usage = counts.or(self.usage);
         let events = [
             reasoning.map(BackendEvent::ReasoningDelta),
             answer.map(BackendEvent::TextDelta),
-            usage(&value["usage"]).map(BackendEvent::Usage),
+            counts.map(BackendEvent::Usage),
         ];
         Ok(events.into_iter().flatten().collect())
     }

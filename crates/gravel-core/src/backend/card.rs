@@ -185,6 +185,12 @@ impl Runner for CardRunner {
         }
     }
 
+    fn replace(&mut self, token: u32) {
+        if let Some(generation) = &mut self.generation {
+            generation.replace(token);
+        }
+    }
+
     fn finish(&self) -> Option<Finish> {
         self.generation.as_ref().and_then(Generation::finish)
     }

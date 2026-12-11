@@ -37,6 +37,10 @@ pub trait Runner {
     /// Makes the next token this one.
     fn force(&mut self, token: u32);
 
+    /// Puts this token in the place of the last one, which was not run yet. It does not end the sequence, even if
+    /// the last one did, unless that was the last one allowed.
+    fn replace(&mut self, token: u32);
+
     /// Why the sequence ended, once it has.
     fn finish(&self) -> Option<Finish>;
 
@@ -152,6 +156,10 @@ impl<R: Runner> Run<'_, R> {
         let pipeline = &self.metrics.pipeline;
         let mut ended = false;
         let mut generated = 0;
+        if let Some(token) = self.job.answer.first() {
+            self.runner.force(token);
+        }
+
         while !ended {
             self.check_cancel()?;
             let window = Instant::now();
@@ -170,6 +178,12 @@ impl<R: Runner> Run<'_, R> {
             match next {
                 Next::Continue => {}
                 Next::Force(token) => self.runner.force(token),
+                Next::Replace(token, next) => {
+                    self.runner.replace(token);
+                    if let Some(next) = next {
+                        self.runner.force(next);
+                    }
+                }
                 Next::End => ended = true,
             }
         }
