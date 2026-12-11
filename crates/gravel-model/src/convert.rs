@@ -1865,6 +1865,89 @@ mod tests {
         }
     }
 
+    mod concurrent {
+        use super::*;
+
+        /// Plenty of free space.
+        const PLENTY: FreeBytes<'static> = &|_| Ok(u64::MAX);
+
+        #[test]
+        fn refuses_a_second_conversion_while_the_first_one_finishes() {
+            let fixture = Fixture::new("concurrent-second");
+            fixture.write();
+            let mut refused = 0;
+            let report = fixture.convert_with((PLENTY, &mut |progress| {
+                let due = matches!(
+                    progress.stage,
+                    Stage::Copying(SectionKind::Mtp) | Stage::Finishing
+                );
+                if !due {
+                    return;
+                }
+
+                let before = std::fs::metadata(fixture.partial()).unwrap().len();
+                let error = fixture.convert_with((PLENTY, &mut |_| {})).unwrap_err();
+                assert!(matches!(error, Error::ConversionRunning(_)), "{error}");
+                let after = std::fs::metadata(fixture.partial()).unwrap().len();
+                assert_eq!(before, after);
+                refused += 1;
+            }));
+            assert_eq!(report.unwrap().file_bytes, fixture.pack_bytes());
+            assert_eq!(refused, 2);
+            fixture.assert_valid_output();
+        }
+
+        #[test]
+        fn refuses_when_the_other_conversion_finished_during_validation() {
+            let fixture = Fixture::new("concurrent-finished");
+            fixture.write();
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                assert_eq!(progress.stage, Stage::Validating, "nothing is copied");
+                fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+            }));
+            assert!(matches!(result, Err(Error::OutputExists(_))));
+            assert!(!fixture.partial().exists());
+            fixture.assert_valid_output();
+        }
+
+        #[test]
+        fn releases_the_lock_after_success_and_after_failure() {
+            let fixture = Fixture::new("concurrent-release");
+            fixture.write();
+            fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+            File::open(fixture.output()).unwrap().try_lock().unwrap();
+            std::fs::remove_file(fixture.output()).unwrap();
+
+            let mut held = None;
+            let doomed = fixture.qwen_dir().join("tiktoken.model");
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                if progress.stage == Stage::Copying(SectionKind::Mtp) {
+                    held = Some(File::open(fixture.partial()).unwrap());
+                    std::fs::remove_file(&doomed).unwrap();
+                }
+            }));
+            assert!(result.is_err());
+            held.unwrap().try_lock().unwrap();
+            fixture.assert_no_output();
+            std::fs::write(&doomed, b"back").unwrap();
+            fixture.convert_with((PLENTY, &mut |_| {})).unwrap();
+        }
+
+        #[test]
+        fn keeps_an_output_that_appears_during_the_conversion() {
+            let fixture = Fixture::new("concurrent-output");
+            fixture.write();
+            let result = fixture.convert_with((PLENTY, &mut |progress| {
+                if progress.stage == Stage::Finishing {
+                    std::fs::write(fixture.output(), b"precious").unwrap();
+                }
+            }));
+            assert!(matches!(result, Err(Error::OutputExists(_))));
+            assert_eq!(std::fs::read(fixture.output()).unwrap(), b"precious");
+            assert!(!fixture.partial().exists());
+        }
+    }
+
     mod refusals {
         use super::*;
 
