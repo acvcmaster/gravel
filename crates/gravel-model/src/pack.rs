@@ -914,13 +914,15 @@ pub struct PackWriter {
 }
 
 impl PackWriter {
-    /// Creates the output file, truncating any existing one, and reserves the header page.
+    /// Starts a pack in a file just opened for writing, discarding what it holds, and reserves the
+    /// header page. The path is for error messages. The caller opens the file, so that it can lock it
+    /// before anything is discarded.
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be created or written.
-    pub fn create(path: &Path) -> Result<Self, Error> {
-        let mut file = File::create(path).map_err(io_error(path))?;
+    /// Fails if the file cannot be written.
+    pub fn new(path: &Path, mut file: File) -> Result<Self, Error> {
+        file.set_len(0).map_err(io_error(path))?;
         file.write_all(&[0; PAGE_USIZE]).map_err(io_error(path))?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -1699,10 +1701,15 @@ mod tests {
         },
     };
 
+    /// A writer to a new file.
+    fn new_writer(path: &Path) -> PackWriter {
+        PackWriter::new(path, File::create(path).unwrap()).unwrap()
+    }
+
     /// Writes a small valid pack and returns its path.
     fn write_small_pack(dir: &TestDir) -> PathBuf {
         let path = dir.0.join("small.gravel");
-        let mut writer = PackWriter::create(&path).unwrap();
+        let mut writer = new_writer(&path);
         writer.begin_section(SectionKind::Experts).unwrap();
         writer.write(&vec![1u8; 2 * EXPERT_STRIDE]).unwrap();
         writer.end_section().unwrap();
@@ -2207,7 +2214,7 @@ mod tests {
                 dtype: Dtype::U8,
                 shape: &[4],
             };
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Dense).unwrap();
             writer.begin_tensor(spec).unwrap();
             writer.write(&[0; 3]).unwrap();
@@ -2235,7 +2242,7 @@ mod tests {
                 dtype: Dtype::U8,
                 shape: &[4],
             };
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Dense).unwrap();
             writer.begin_tensor(spec).unwrap();
             writer.write(&[0; 4]).unwrap();
@@ -2251,7 +2258,7 @@ mod tests {
         #[test]
         fn refuses_a_section_written_twice() {
             let dir = TestDir::new("writer-twice");
-            let mut writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let mut writer = new_writer(&dir.0.join("a.gravel"));
             writer.begin_section(SectionKind::Mtp).unwrap();
             writer.end_section().unwrap();
             assert!(writer.begin_section(SectionKind::Mtp).is_err());
@@ -2260,7 +2267,7 @@ mod tests {
         #[test]
         fn refuses_to_finish_without_every_section() {
             let dir = TestDir::new("writer-missing");
-            let writer = PackWriter::create(&dir.0.join("a.gravel")).unwrap();
+            let writer = new_writer(&dir.0.join("a.gravel"));
             let error = writer.finish(SMALL.validated).unwrap_err().to_string();
             assert!(error.contains("was not written"), "{error}");
         }

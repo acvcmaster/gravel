@@ -12,6 +12,7 @@
 //! renamed only on success. [`scan_checkpoint`] runs the same scan without writing, and
 //! [`Pack::scan_values`](crate::pack::Pack::scan_values) runs it on an existing pack.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1066,10 +1067,11 @@ fn run(params: ConvertParams<'_>, plan: &Plan) -> Result<ConvertReport, Error> {
     let mut partial = output.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    let file = File::create(&partial).map_err(io_error(&partial))?;
     let bytes_total = sources.source_bytes(plan);
     let copier = Copier {
         sources: &sources,
-        writer: PackWriter::create(&partial)?,
+        writer: PackWriter::new(&partial, file)?,
         buffer: vec![0; STREAM_BYTES],
         scanner: ValueScanner::new(),
         progress,
@@ -1098,7 +1100,7 @@ fn sync_parent(path: &Path) -> Result<(), Error> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let parent = parent.unwrap_or_else(|| Path::new("."));
-    let directory = std::fs::File::open(parent).map_err(io_error(parent))?;
+    let directory = File::open(parent).map_err(io_error(parent))?;
     directory.sync_all().map_err(io_error(parent))
 }
 
