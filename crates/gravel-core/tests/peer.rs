@@ -26,11 +26,15 @@ use gravel_core::decode::{
 };
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::card::{CardSetup, CardTier};
+use gravel_core::experts::counters::ExpertSnapshot;
 use gravel_core::experts::peer::{PeerCard, PeerConfig, PeerSetup};
 use gravel_core::experts::placement::PlacementError;
 use gravel_core::experts::policy::Policy;
+use gravel_core::experts::service::{MissService, decode_pool};
+use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
+use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::moe::peer::ReplyForm;
 use gravel_kernels::moe::{
     MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT,
@@ -358,6 +362,30 @@ fn swaps_move_experts_between_the_cards_and_keep_the_counts() {
             last = now;
         }
 
+        // The output must stay that of one card while experts move: a table that names the wrong slot would show at
+        // once. Sums and CPU experts still differ from it by rounding.
+        let before = engine.expert_counters();
+        let got = traced((&mut engine, &tokens[300..]));
+        let after = engine.expert_counters();
+        let moved = |now: ExpertSnapshot| now.peer.unwrap().card.copies_landed;
+        assert!(moved(after) > moved(before) + 50, "nothing moved");
+        drop(engine);
+        let want = traced((&mut setup.one((order[0], EXPERTS)), &tokens[300..]));
+        let mut each: Vec<f64> = got
+            .chunks(WIDTH)
+            .zip(want.chunks(WIDTH))
+            .map(|(ours, theirs)| distance((ours, theirs)).0)
+            .collect();
+        each.sort_by(f64::total_cmp);
+        let at = |percent: usize| each[(each.len() - 1) * percent / 100];
+        println!(
+            "  relative error per row and layer while swapping: median {:.2e}, p90 {:.2e}, p99 {:.2e}, max {:.2e}",
+            at(50),
+            at(90),
+            at(99),
+            at(100)
+        );
+        assert!(at(50) < 1e-2 && at(90) < 3e-2);
         assert!(last.card.copies_landed > 50);
         assert!(last.peer.unwrap().card.copies_landed > 50);
         assert_eq!(last.peer.unwrap().deadline_misses, 0);
@@ -648,5 +676,207 @@ fn the_whole_model_gives_the_same_tokens_for_every_split() {
             assert_eq!(counters.peer.unwrap().deadline_misses, 0);
             assert!(name == "default" || counters.host.evaluations > 0);
         }
+    }
+}
+
+/// The logits of every row of a text, in windows of 8, as numbers.
+fn text_logits((engine, text): (&mut Engine, &[u32])) -> Vec<Vec<f32>> {
+    engine.begin_sequence().unwrap();
+    let mut all = Vec::new();
+    for window in text.chunks(8) {
+        engine
+            .window(&WindowRequest {
+                tokens: window,
+                choose: Choose::All,
+                sampling: Sampling::GREEDY,
+                uniforms: &[],
+            })
+            .unwrap();
+        all.extend((0..window.len()).map(|row| {
+            let bits = engine.logits(row).unwrap();
+            bits.iter()
+                .map(|bits| f32::from_bits(u32::from(*bits) << 16))
+                .collect::<Vec<f32>>()
+        }));
+        engine.commit(window.len()).unwrap();
+    }
+
+    all
+}
+
+/// The best token of a row.
+fn best(logits: &[f32]) -> usize {
+    (0..logits.len()).fold(0, |best, token| {
+        if logits[token] > logits[best] {
+            token
+        } else {
+            best
+        }
+    })
+}
+
+/// With the same tokens given, how far each way of running the experts is from two cards with `ReplyForm::Outputs`. One
+/// card and the CPU, which is the mode without a peer, is the yardstick: a peer's sums must not be further away.
+#[test]
+#[ignore = "needs both GPUs, the pack and 20 GB of free RAM"]
+fn sums_differ_from_outputs_no_more_than_the_cpu_tier_does() {
+    let setup = setup_layers(40);
+    let text = tokens(512);
+    let config = |peer, copies_per_window| EngineConfig {
+        format: WeightFormat::Int8Rows,
+        copies_per_window,
+        peer,
+        ..EngineConfig::new(4096)
+    };
+    let of = |config: EngineConfig| {
+        let mut engine = setup.load((0, &config)).unwrap();
+        let logits = text_logits((&mut engine, &text));
+        (logits, engine.expert_counters())
+    };
+    let peer = |shares, form| Some(setup.peer((1, shares, form)));
+    let (want, _) = of(config(peer("35,65", ReplyForm::Outputs), 0));
+    let mut shares = Vec::new();
+    for (name, config) in [
+        ("one card and the CPU, frozen", config(None, 0)),
+        ("sums, frozen", config(peer("35,65", ReplyForm::Sums), 0)),
+        ("sums, swapping", config(peer("35,65", ReplyForm::Sums), 32)),
+        (
+            "sums, 30% in RAM, swapping",
+            config(peer("20,50", ReplyForm::Sums), 32),
+        ),
+    ] {
+        let (got, counters) = of(config);
+        let mut margins = Vec::new();
+        let mut errors = Vec::new();
+        for (ours, theirs) in got.iter().zip(&want) {
+            let (a, b) = (best(ours), best(theirs));
+            if a != b {
+                margins.push(theirs[b] - theirs[a]);
+            }
+
+            let error: f32 = ours.iter().zip(theirs).map(|(a, b)| (a - b).powi(2)).sum();
+            errors.push((error / ours.len() as f32).sqrt());
+        }
+
+        margins.sort_by(f32::total_cmp);
+        errors.sort_by(f32::total_cmp);
+        println!(
+            "{name}: {} of {} best tokens differ, by these margins of the others' logits {margins:?}; RMS logit difference \
+             median {:.3}, p90 {:.3}; peer {}, CPU {} evaluations",
+            margins.len(),
+            want.len(),
+            errors[errors.len() / 2],
+            errors[errors.len() * 9 / 10],
+            counters.peer_evaluations(),
+            counters.host.evaluations
+        );
+        shares.push((margins.len(), errors[errors.len() / 2]));
+    }
+
+    // Twice the yardstick, because 512 tokens are a small sample.
+    let (differing, error) = shares[0];
+    for (count, median) in &shares[1..] {
+        assert!(*count <= 2 * differing.max(4) && *median <= 2.0 * error);
+    }
+}
+
+/// A peer that never runs: its region stays zero, so the output can only be right if the main card takes the CPU's answer.
+/// It must then have the bits of the same experts as ordinary misses.
+#[test]
+#[ignore = "needs both GPUs and the pack"]
+fn a_peer_that_never_answers_gives_the_bits_of_ordinary_misses() {
+    const LAYER: usize = 1;
+    const ROWS: usize = 8;
+    let setup = setup();
+    let store = setup.host.store();
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let executor = PartialExecutor::detect((pool, ROWS)).unwrap();
+    let mut service = MissService::new((Arc::clone(store), executor, ROWS));
+    let layout = service.layout();
+    // The main card has 100 experts of the layer, and the peer the other 156.
+    let order: Vec<ExpertId> = (0..256)
+        .filter_map(|expert| ExpertId::new((LAYER, expert)))
+        .collect();
+    for [main, other] in ORDERS {
+        let context = &setup.cards[main];
+        let kernels = MoeKernels::load(context).unwrap();
+        let dense = dense_layer((&setup.pack, context, LAYER as u32));
+        let scratch = MoeScratch::new(context, ROWS).unwrap();
+        let stream = context.stream().unwrap();
+        let number = context.alloc(4).unwrap();
+        let (x, y) = (
+            context.alloc(ROWS * 4096).unwrap(),
+            context.alloc(ROWS * 4096).unwrap(),
+        );
+        x.write((0, inputs(ROWS).as_slice())).unwrap();
+        let tier_of = |(context, slots)| CardSetup {
+            context,
+            store,
+            slots,
+            ring: 0,
+            copies_per_window: 0,
+            policy: Policy::DEFAULT,
+            order: &order,
+        };
+        let card = CardTier::new(&tier_of((context, 100))).unwrap();
+        let config = PeerConfig {
+            deadline: Duration::from_millis(2),
+            ..PeerConfig::new(setup.cards[other].clone())
+        };
+        let peer = PeerCard::new((
+            &PeerSetup {
+                config: &config,
+                tier: tier_of((&config.context, 156)),
+                main: context,
+                rows: ROWS,
+                layers: LAYERS,
+                limit: Duration::from_millis(100),
+            },
+            &card,
+        ))
+        .unwrap();
+        let mailboxes = context.alloc_mapped_host(40 * layout.stride()).unwrap();
+        let zeros = vec![0u8; mailboxes.view().len()];
+        mailboxes.view().write((0, zeros.as_slice())).unwrap();
+        let tier = MoeTier {
+            slots: card.slots(),
+            residency: card.table(),
+            window: &number,
+            mailboxes: context.device_pointer(mailboxes.view()).unwrap(),
+            layout,
+            timeout_ns: 2_000_000_000,
+        };
+        let window = MoeWindow {
+            x: x.ptr(),
+            y: y.ptr(),
+            report: DevicePtr::NULL,
+            partial: DevicePtr::NULL,
+            rows: ROWS as u32,
+        };
+        let alone = MoeKernels::params((&dense, &scratch, &tier, &window)).unwrap();
+        let mut attached = alone;
+        peer.link().attach(&mut attached).unwrap();
+        let mut run = |params: &_, window: u32| {
+            let before = service.counters().evaluations;
+            stream.write((&number, 0, &[window])).unwrap();
+            service.warm_up();
+            kernels.forward((&stream, params)).unwrap();
+            let views = [mailboxes.view(), peer.fallback()];
+            let mut done = || stream.is_idle();
+            let served = service.serve_all((&views, window, &mut done)).unwrap();
+            assert_eq!((served.requests, served.failure), (1, None));
+            let faulted = views
+                .iter()
+                .any(|view| Mailbox::new((view, layout, LAYER)).fault(window).is_some());
+            assert!(!faulted);
+            let mut output = vec![0u16; ROWS * 2048];
+            y.read((0, output.as_mut_slice())).unwrap();
+            (output, service.counters().evaluations - before)
+        };
+        let (want, misses) = run(&alone, 1);
+        let (got, fallbacks) = run(&attached, 2);
+        println!("[{main}, {other}]: {misses} evaluations as misses, {fallbacks} as fallback");
+        assert!(misses > 8 && misses == fallbacks);
+        assert!(got == want, "the CPU's answer for the peer was not used");
     }
 }

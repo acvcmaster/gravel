@@ -62,7 +62,7 @@ Kernels write and read the mapped memory with 16-byte accesses. That was measure
 | Peer for a doorbell | that of the kernels that wait for the host | the peer skips the rest of the window at once |
 | Main card for a reply | `PeerConfig::deadline` (20 ms, not tuned) | it asks the CPU. For the rest of that window the limit is a sixteenth |
 | Main card for the CPU | unchanged | a fault, and the window is lost |
-| Host for the peer's stream after a window | the engine's limit for a window | the peer is **lost** |
+| Host for the peer's stream after a window | twice the peer's own limit | the peer is **lost** |
 
 - **The CPU fallback is a second miss mailbox per layer,** with the same layout and the same service. Its entries and inputs are what the main card
   wrote for the peer, so asking the CPU is a single word. Its partial sums have their own place, so a late peer cannot write into them.
@@ -90,6 +90,10 @@ So there are two forms of the reply, `ReplyForm`:
 **When the bits are equal:** with `Outputs`, a frozen placement (`copies_per_window: 0`), the same experts in RAM with and without the peer, and
 no deadline miss. The comparison is with one card that holds the main card's and the peer's experts together. One card with fewer experts runs
 the rest on the CPU, whose sums inside an expert have another order, so that comparison can only have a tolerance in any form.
+
+**Greedy text with `Sums` diverges early,** because a few percent of the choices are near ties that any rounding flips. This is not specific to
+the peer: with the same tokens given, sums are about as far from `Outputs` as one card with the CPU tier is
+(`sums_differ_from_outputs_no_more_than_the_cpu_tier_does`).
 
 ## Placement
 
@@ -120,3 +124,23 @@ streaming path costs a copy of about 4,400 to 5,500 experts per pass instead.
 Per tier: percent, count and GiB at the start, and hits. For the peer: round trip (doorbell to reply seen, on the main card's clock), how long the
 main card really waited, the peer's own time from doorbell to reply, and deadline misses. The kernels write the times next to the doorbell, and
 the host reads them between windows.
+
+## Checked by `gravel-core/tests/peer.rs`, in both card orders
+
+- Every expert's output row has the same bits on both cards, with 24 rows, more than a decode window has.
+- Two cards with `Outputs` give the bits of one card with the experts of both, over four layers, as graphs and launch by launch, with and without
+  40% of the experts in RAM.
+- The whole model gives the same 96 greedy tokens for two splits. No card holds it alone, so the splits are compared with each other.
+- A late peer, one that never answers, and one that was disconnected. The last two have the bits of ordinary misses.
+- Prompt passes have the bits of one card, and the output stays right while experts are swapped.
+
+**Not covered:** a card that fails with a driver error, or whose stream hangs in spite of the limits. The first takes the same path as
+`disconnect_peer`, which is tested. Nothing was measured as a benchmark.
+
+## Open
+
+- **The deadline, the reserve and the copies per window** are guesses. The 32 copies per window were chosen for one card.
+- **Swapping between the cards costs two copies** for each expert that moves up, and it moves many: an expert on the peer is copied to the main card
+  as readily as one in RAM, although a miss there costs far less.
+- **Second copies of main-card experts in the peer's spare memory** (`docs/plan.md`) are not built.
+- **The peer spins during a window,** also in layers that have no work for it.
