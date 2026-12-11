@@ -855,6 +855,17 @@ pub struct TensorSpec<'a> {
     pub shape: &'a [usize],
 }
 
+impl TensorSpec<'_> {
+    /// Its size in bytes, unless that overflows.
+    fn byte_len(&self) -> Option<u64> {
+        self.shape
+            .iter()
+            .try_fold(self.dtype.size() as u64, |size, &dim| {
+                size.checked_mul(dim as u64)
+            })
+    }
+}
+
 /// A directory entry: where a named tensor is, relative to its section.
 #[derive(Debug, Clone)]
 struct DirectoryEntry {
@@ -890,6 +901,52 @@ pub struct FinishedPack {
     pub file_bytes: u64,
     /// All its sections, in file order.
     pub sections: Vec<Section>,
+}
+
+/// Works out the size of a pack before it is written. It follows the steps of [`PackWriter`].
+#[derive(Debug)]
+pub(crate) struct PackSizer {
+    /// Where the writer would be.
+    position: u64,
+    /// The named tensors so far. Their offsets stay zero, as they do not change the size.
+    directory: Vec<DirectoryEntry>,
+}
+
+impl PackSizer {
+    /// A pack with only its header page.
+    pub(crate) fn new() -> Self {
+        Self {
+            position: PAGE_BYTES,
+            directory: Vec::new(),
+        }
+    }
+
+    /// Adds bytes starting on the next page boundary, as a whole section without named tensors does.
+    pub(crate) fn add_aligned(&mut self, bytes: u64) {
+        self.position = self.position.next_multiple_of(PAGE_BYTES) + bytes;
+    }
+
+    /// Adds a named tensor to a section.
+    pub(crate) fn add_tensor(&mut self, (kind, spec): (SectionKind, TensorSpec<'_>)) {
+        // The sizes come from the manifest and from small files, so they cannot overflow.
+        let length = spec.byte_len().unwrap_or(0);
+        self.add_aligned(length);
+        self.directory.push(DirectoryEntry {
+            kind,
+            name: spec.name.to_owned(),
+            dtype: spec.dtype,
+            shape: spec.shape.to_vec(),
+            offset: 0,
+            length,
+        });
+    }
+
+    /// Adds the directory and returns the exact size of the file in bytes.
+    pub(crate) fn finish(mut self) -> u64 {
+        let directory = encode_directory(&self.directory).len() as u64;
+        self.add_aligned(directory);
+        self.position.next_multiple_of(PAGE_BYTES)
+    }
 }
 
 /// Writes a pack front to back: sections in order, with the header filled in at the end.
@@ -994,11 +1051,7 @@ impl PackWriter {
             ));
         };
         let length = spec
-            .shape
-            .iter()
-            .try_fold(spec.dtype.size() as u64, |size, &dim| {
-                size.checked_mul(dim as u64)
-            })
+            .byte_len()
             .ok_or_else(|| pack_error(&self.path, format!("{} overflows", spec.name)))?;
         self.directory.push(DirectoryEntry {
             kind: open.kind,

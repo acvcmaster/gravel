@@ -88,6 +88,23 @@ pub enum Error {
     /// Another conversion is writing the same output.
     #[error("another conversion to the same output is running: it is writing {}", .0.display())]
     ConversionRunning(PathBuf),
+    /// The output's filesystem has no room for the pack.
+    #[error(
+        "not enough disk space for {}: the pack needs {needed} bytes, but its filesystem has {} \
+         available ({free} free and {reclaimable} in the partial file of an interrupted conversion)",
+        path.display(),
+        free.saturating_add(*reclaimable)
+    )]
+    NoSpace {
+        /// The pack to create.
+        path: PathBuf,
+        /// The size of the pack in bytes.
+        needed: u64,
+        /// The bytes an unprivileged user can still write.
+        free: u64,
+        /// The bytes that overwriting an old partial file frees.
+        reclaimable: u64,
+    },
 }
 
 /// A tensor element type, as named in safetensors headers.

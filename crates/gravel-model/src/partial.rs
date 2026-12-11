@@ -11,11 +11,13 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{CWD, RenameFlags, fstatvfs, renameat_with};
 use rustix::io::Errno;
 
 use crate::safetensors::{Error, io_error};
 
+/// The unit of [`MetadataExt::blocks`], whatever the filesystem's block size.
+const STAT_BLOCK_BYTES: u64 = 512;
 /// How often to open the file again when its path changes meanwhile. Each time means that another
 /// conversion just ended, so running out means something is wrong with the filesystem.
 const CLAIM_ATTEMPTS: usize = 16;
@@ -99,6 +101,16 @@ impl PartialFile {
         &self.file
     }
 
+    /// The bytes on disk that overwriting the file frees.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file's metadata cannot be read.
+    pub(crate) fn reclaimable_bytes(&self) -> Result<u64, Error> {
+        let metadata = self.file.metadata().map_err(io_error(&self.path))?;
+        Ok(metadata.blocks() * STAT_BLOCK_BYTES)
+    }
+
     /// Whether the path still leads to the locked file.
     fn is_current(&self) -> Result<bool, Error> {
         let at_path = match self.path.symlink_metadata() {
@@ -152,6 +164,16 @@ impl Drop for PartialFile {
             drop(std::fs::remove_file(&self.path));
         }
     }
+}
+
+/// The bytes an unprivileged user can still write to the filesystem of a file.
+///
+/// # Errors
+///
+/// Fails if the filesystem cannot be queried.
+pub(crate) fn free_bytes(file: &File) -> std::io::Result<u64> {
+    let stats = fstatvfs(file)?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
 /// An error about a partial file that cannot be used.
@@ -279,6 +301,20 @@ mod tests {
             let error = partial.link_into_place(&output).unwrap_err();
             assert!(matches!(error, Error::OutputExists(_)));
             assert_eq!(std::fs::read(&output).unwrap(), b"precious");
+        }
+    }
+
+    mod free_bytes {
+        use super::*;
+
+        #[test]
+        fn matches_what_the_filesystem_reports() {
+            let dir = TestDir::new("partial-free");
+            let file = File::create(dir.0.join("file")).unwrap();
+            let free = super::super::free_bytes(&file).unwrap();
+            let stats = fstatvfs(&file).unwrap();
+            assert!(free > 0);
+            assert!(free <= stats.f_blocks * stats.f_frsize);
         }
     }
 }
