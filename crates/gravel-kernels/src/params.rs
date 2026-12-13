@@ -84,6 +84,8 @@ macro_rules! param_structs {
 pub mod batch;
 #[path = "params/dense.rs"]
 pub mod dense;
+#[path = "params/dflash.rs"]
+pub mod dflash;
 #[path = "params/gdn.rs"]
 pub mod gdn;
 #[path = "params/head.rs"]
@@ -92,6 +94,8 @@ pub mod head;
 pub mod hyper;
 #[path = "params/moe.rs"]
 pub mod moe;
+#[path = "params/mtp.rs"]
+pub mod mtp;
 #[path = "params/ple.rs"]
 pub mod ple;
 #[path = "params/qsa.rs"]
@@ -104,10 +108,12 @@ pub const FAMILIES: &[&[StructLayout]] = &[
     STRUCTS,
     batch::STRUCTS,
     dense::STRUCTS,
+    dflash::STRUCTS,
     gdn::STRUCTS,
     head::STRUCTS,
     hyper::STRUCTS,
     moe::STRUCTS,
+    mtp::STRUCTS,
     ple::STRUCTS,
     qsa::STRUCTS,
     vision::STRUCTS,

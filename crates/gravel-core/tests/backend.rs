@@ -326,7 +326,13 @@ fn told(events: &[BackendEvent]) -> Told {
             BackendEvent::ReasoningDelta(text) => told.reasoning.push_str(text),
             BackendEvent::TextDelta(text) => told.text.push_str(text),
             BackendEvent::ToolCallStart { name, .. } => told.calls.push(name.clone()),
-            BackendEvent::Usage(usage) => told.usage = *usage,
+            // No two runs take the same time, and `running_counts` looks at it.
+            BackendEvent::Usage(usage) => {
+                told.usage = Usage {
+                    prompt_time: None,
+                    ..*usage
+                }
+            }
             BackendEvent::Finish(reason) => told.finish = Some(reason.clone()),
             _ => {}
         }
@@ -953,6 +959,29 @@ mod forced_call {
 
 mod running_counts {
     use super::*;
+
+    #[test]
+    fn have_the_time_of_the_prompt_from_the_first_token_on() {
+        let answer: &[Piece] = &[THOUGHT, Piece::Text("Hello world"), END];
+        for stream in [true, false] {
+            let bench = Bench::new(&[answer]);
+            let times: Vec<_> = bench
+                .chat(request(stream))
+                .iter()
+                .filter_map(|event| match event {
+                    BackendEvent::Usage(usage) => {
+                        Some((usage.completion_tokens, usage.prompt_time))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let last = times.last().unwrap().1;
+            assert!(last.is_some_and(|time| !time.is_zero()));
+            for (tokens, time) in times {
+                assert_eq!(time, last.filter(|_| tokens > 0), "{tokens}");
+            }
+        }
+    }
 
     #[test]
     fn come_ahead_of_the_text_they_count() {

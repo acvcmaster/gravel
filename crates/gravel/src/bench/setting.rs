@@ -6,7 +6,7 @@ use clap::ValueEnum as _;
 
 use gravel_core::experts::placement::Shares;
 
-use crate::cli::{CardArgs, Dense, Gpus};
+use crate::cli::{CardArgs, Dense, DrafterChoice, Gpus};
 
 /// The default context, which holds the long prompt of about 64K tokens.
 const CONTEXT: u32 = 69_632;
@@ -26,6 +26,8 @@ pub struct Setting {
     pub context: u32,
     /// How the weights outside the experts are stored.
     pub dense: Dense,
+    /// How tokens are drafted.
+    pub drafter: DrafterChoice,
 }
 
 impl Setting {
@@ -39,6 +41,7 @@ impl Setting {
             peer_alloc: card.peer_alloc,
             context: card.context.unwrap_or(CONTEXT),
             dense: card.dense.unwrap_or(Dense::Bf16),
+            drafter: card.drafter.unwrap_or(DrafterChoice::Off),
         }
     }
 
@@ -78,8 +81,12 @@ impl Setting {
                 dense: Dense::from_str(value, false)?,
                 ..self
             }),
+            "drafter" => Ok(Self {
+                drafter: DrafterChoice::from_str(value, false)?,
+                ..self
+            }),
             _ => Err(format!(
-                "unknown option {name:?}: gpu, peer-alloc, context and dense can be compared"
+                "unknown option {name:?}: gpu, peer-alloc, context, dense and drafter can be compared"
             )),
         }
     }
@@ -91,6 +98,7 @@ impl Setting {
             peer_alloc: self.peer_alloc,
             context: Some(self.context),
             dense: Some(self.dense),
+            drafter: Some(self.drafter),
         }
     }
 }
@@ -101,6 +109,11 @@ impl fmt::Display for Setting {
             Dense::Bf16 => "bf16",
             Dense::Int8 => "int8",
         };
+        let drafter = match self.drafter {
+            DrafterChoice::Off => "off",
+            DrafterChoice::Dflash2 => "dflash2",
+            DrafterChoice::Mtp => "mtp",
+        };
         write!(formatter, "gpu={}", self.gpu)?;
         match (self.peer_alloc, self.gpu.peer) {
             (Some(shares), _) => write!(formatter, " peer-alloc={shares}")?,
@@ -108,7 +121,11 @@ impl fmt::Display for Setting {
             (None, None) => {}
         }
 
-        write!(formatter, " context={} dense={dense}", self.context)
+        write!(
+            formatter,
+            " context={} dense={dense} drafter={drafter}",
+            self.context
+        )
     }
 }
 
@@ -123,9 +140,9 @@ mod tests {
         fn changes_every_option_that_the_text_form_shows() {
             let start = Setting::new(&CardArgs::default());
             for other in [
-                "gpu=3 context=77 dense=int8",
-                "gpu=1,0 peer-alloc=35,65 context=77 dense=int8",
-                "gpu=1,0 peer-alloc=default context=77 dense=int8",
+                "gpu=3 context=77 dense=int8 drafter=dflash2",
+                "gpu=1,0 peer-alloc=35,65 context=77 dense=int8 drafter=off",
+                "gpu=1,0 peer-alloc=default context=77 dense=int8 drafter=mtp",
             ] {
                 let changed = other.split(' ').try_fold(start, Setting::with).unwrap();
                 assert_eq!(changed.to_string(), other);

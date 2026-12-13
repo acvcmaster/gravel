@@ -206,11 +206,13 @@ impl<R: Runner> Scheduler<'_, R> {
         };
         self.admitted += 1;
         self.taken[slot] = self.admitted;
+        let start = Instant::now();
         let begun = self
             .runner
             .begin((slot, &job.prompt, job.options.clone()))
             .map_err(JobError::from)
             .and_then(|reused| job.note_reused((reused, self.metrics)));
+        job.answer.add_prompt_time(start.elapsed());
         // The first token comes with the end of the prompt, so what it has to be is settled before.
         if let (Ok(()), Some(token)) = (&begun, job.answer.first()) {
             self.runner.force((slot, token));
@@ -279,7 +281,7 @@ impl<R: Runner> Scheduler<'_, R> {
                 self.next_pass = (slot + 1) % slots;
                 let result = self.runner.pass((slot, !others.is_empty()));
                 self.owed = start.elapsed();
-                self.take((slot, result));
+                self.take((slot, result, self.owed));
             }
             _ => {
                 self.next_window = (self.next_window + 1) % slots;
@@ -293,7 +295,7 @@ impl<R: Runner> Scheduler<'_, R> {
                 }
 
                 for (slot, result) in others.into_iter().zip(results) {
-                    self.take((slot, result));
+                    self.take((slot, result, elapsed));
                 }
             }
         }
@@ -303,10 +305,17 @@ impl<R: Runner> Scheduler<'_, R> {
         }
     }
 
-    /// Takes what a slot got.
-    fn take(&mut self, (slot, result): (usize, Result<Step, DecodeError>)) {
+    /// Takes what a slot got, and how long that took.
+    fn take(&mut self, (slot, result, elapsed): (usize, Result<Step, DecodeError>, Duration)) {
         let outcome = match result {
-            Ok(step) => self.pass_on((slot, step)),
+            Ok(step) => {
+                // Decoding time is the answer's, not the prompt's.
+                if let Some(job) = self.jobs[slot].as_mut().filter(|_| step.fed > 0) {
+                    job.answer.add_prompt_time(elapsed);
+                }
+
+                self.pass_on((slot, step))
+            }
             Err(error) => Err(error.into()),
         };
         match outcome {

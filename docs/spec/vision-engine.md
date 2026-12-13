@@ -103,23 +103,21 @@ not be stored. `PromptImages::shared_prefix` cuts a common prefix of tokens to w
 reuse ends before an image that differs and goes on through one that is the same. **Anything else that compares prompts by their tokens
 has to do the same.**
 
-## What drafting has to know
+## With a drafter
 
-Read from the code of the drafting branch, not tested:
+A request with an image anywhere in its conversation runs without drafts, because the drafters know neither its positions nor its rows. It gives the
+tokens and the state of an engine without a drafter. See "Images" in `drafting.md`, also for what drafting after images would need.
 
-- **The target is safe.** A window of drafts takes its positions from `ImagePositions`, also past the end of the prompt, so verification uses the right ones.
-  A merge must keep `places` in `ControlWords` and write it for every row of a draft window.
-- **MTP rotates by position.** After an image the rotary position is behind the token count, so its cells and queries need `ImagePositions::at`. Over an image
-  its input is the tower's row and not the embedding of the pad. Its code makes cell 0 any position because only differences matter; across an image the
-  differences are not those of the indexes.
-- **DFlash 2** has the same question for its context cells (**inferred**).
-- **A window with rows of an image runs launch by launch,** not as its graph. Whatever a drafter reads between layers has to be queued there too.
-- **Going back:** a drafter's state has to go back to what `Engine::resume` returns, which has compared the images. It must not compare tokens itself.
-- **Until that is built,** a request with images should run without drafts, and say so. A wrong draft costs only speed, because the target decides.
+## Open question for the accuracy work
+
+Asked for the shape and the colour of a green triangle (400x400, greedy, no reasoning), the engine with **int8 dense weights answered "triangle"**, both times that it
+was asked (2026-12-13: one card with one slot, two cards with two slots). With BF16 it answered "triangle green". Asked for the colour alone, int8 says
+"green". The tower has the same BF16 weights either way. Whether int8 costs accuracy here or the choice of words was just close is not known. The check in
+`vision_e2e.py` stays as it is, so it fails with int8.
 
 ## Not done
 
-- Drafting does not know about these positions. MTP rotates by position, and DFlash 2 probably does.
+- Drafting after images.
 - The tower cannot be interrupted or run in slices, so a large image is a pause for every slot.
 - Video. A patch already has two times, and `ImagePositions` would need a time that grows.
 - The detail levels of the `OpenAI` API are not applied. Every image is taken at its own size.

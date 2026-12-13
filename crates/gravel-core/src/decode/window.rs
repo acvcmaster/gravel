@@ -18,7 +18,7 @@ use gravel_kernels::gdn::{
     GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow,
 };
 use gravel_kernels::head::{
-    Choices, HeadKernels, Logits, Lookup, Sampling, Selection, VOCAB, logits_bytes,
+    Choices, HeadKernels, Logits, Lookup, Sampling, Selection, SupportLayout, VOCAB, logits_bytes,
     scratch_bytes as head_scratch,
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
@@ -42,6 +42,7 @@ use super::plan::window_rows;
 pub(super) use super::sequence::AttentionMemory;
 use super::sequence::SequenceState;
 use super::weights::{Attention, DenseWeights, Hyper};
+use crate::draft::Taps;
 use crate::experts::card::{CardTier, RouteReport};
 
 /// How often [`CardWindow::wait_idle`] looks at the stream.
@@ -95,6 +96,23 @@ pub(super) struct ControlWords {
     pub uniforms: [f32; WINDOW_ROWS],
     /// The rotary positions of the rows, after those of the [`PLACES_BEFORE`] tokens before them.
     pub places: [[u32; 3]; PLACES_BEFORE + WINDOW_ROWS],
+}
+
+impl ControlWords {
+    /// The words of a window: its number and the committed tokens, then its tokens and the rotary positions of those and of
+    /// the [`PLACES_BEFORE`] tokens before them. The random numbers are 0.
+    pub fn new((window, position, tokens, places): (u32, u32, &[u32], &[[u32; 3]])) -> Self {
+        let mut words = Self {
+            window,
+            position,
+            tokens: [0; WINDOW_ROWS],
+            uniforms: [0.0; WINDOW_ROWS],
+            places: [[qsa::NO_PLACE; 3]; PLACES_BEFORE + WINDOW_ROWS],
+        };
+        words.tokens[..tokens.len()].copy_from_slice(tokens);
+        words.places[..places.len()].copy_from_slice(places);
+        words
+    }
 }
 
 /// Consecutive rows of an image in a window or a pass.
@@ -269,6 +287,10 @@ pub(super) struct CardWindow {
     moe: Vec<Vec<MoeParams>>,
     /// How long a kernel waits for the host.
     pub limit: Duration,
+    /// What a drafter reads of the hidden states, if there is one.
+    pub taps: Option<Taps>,
+    /// What each chosen row is sampled from, `u32 [8, 196]`, if a drafter verifies against it.
+    support: Option<MappedHost>,
     /// The captured body for each number of rows, or empty before [`Self::capture`].
     graphs: Vec<GraphExec>,
 }
@@ -388,6 +410,8 @@ impl CardWindow {
             _moe_scratch: moe_scratch,
             moe,
             limit: setup.limit,
+            taps: None,
+            support: None,
             graphs: Vec::new(),
         })
     }
@@ -395,6 +419,31 @@ impl CardWindow {
     /// The card.
     pub fn context(&self) -> &Context {
         &self.context
+    }
+
+    /// Makes every later window copy what a drafter reads, and report what its tokens are sampled from.
+    pub fn observe(&mut self, taps: Option<Taps>) -> Result<()> {
+        let bytes = WINDOW_ROWS * SupportLayout::WORDS * 4;
+        let support = self.context.alloc_mapped_host(bytes)?;
+        support.view().write((0, vec![0u8; bytes].as_slice()))?;
+        self.support = Some(support);
+        self.taps = taps;
+        Ok(())
+    }
+
+    /// Reads what a chosen row of the last window is sampled from. The stream must be idle.
+    pub fn support(&self, (row, words): (usize, &mut [u32; SupportLayout::WORDS])) -> Result<()> {
+        let support = self.support.as_ref().ok_or(DecodeError::Misuse(
+            "windows report no distributions without a drafter",
+        ))?;
+        Ok(support
+            .view()
+            .read((row * size_of_val(words), words.as_mut_slice()))?)
+    }
+
+    /// Where a window leaves the streams of its rows, BF16 `[8, 4, 2048]`.
+    pub fn streams_at(&self) -> DevicePtr {
+        self.buffers.streams.ptr()
     }
 
     /// The most rows of a window.
@@ -597,6 +646,10 @@ impl CardWindow {
         }
 
         self.read((&layer.attention_mix, rows, pending))?;
+        if let Some(taps) = &self.taps {
+            taps.window((&self.stream, index, (self.buffers.mixed.ptr(), rows)))?;
+        }
+
         match (&layer.attention, &self.attention[index]) {
             (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
                 let Some(window) = &self.gdn_windows[index] else {
@@ -704,7 +757,14 @@ impl CardWindow {
             scratch: self.buffers.select.ptr(),
             rows: count,
         };
-        Ok(self.kernels.head.select((&self.stream, &selection))?)
+        let support = match &self.support {
+            Some(support) => self.context.device_pointer(support.view())?,
+            None => DevicePtr::NULL,
+        };
+        Ok(self
+            .kernels
+            .head
+            .select_and_report((&self.stream, &selection, support))?)
     }
 
     /// Queues the head and the selection for the first `count` chosen rows of the [`MixedWords`].

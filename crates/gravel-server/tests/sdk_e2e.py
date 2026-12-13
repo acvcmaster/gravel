@@ -70,6 +70,8 @@ def check_openai(base):
     reply = client.chat.completions.create(model="any", messages=USER)
     check("openai chat", reply.choices[0].message.content == HELLO, reply.choices[0].message.content)
     check("openai usage", reply.usage.total_tokens == 7, str(reply.usage.total_tokens))
+    timings = {"prompt_n": 2, "cache_n": 0, "prompt_ms": 1.0, "prompt_per_second": 2000.0}
+    check("openai timings", reply.model_extra == {"timings": timings}, str(reply.model_extra))
 
     chunks = list(
         client.chat.completions.create(
@@ -79,6 +81,8 @@ def check_openai(base):
     text = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
     check("openai stream text", text == HELLO, f"{len(chunks)} chunks: {text!r}")
     check("openai stream usage", chunks[-1].usage.total_tokens == 7 and not chunks[-1].choices)
+    extras = [chunk.model_extra for chunk in chunks]
+    check("openai stream timings", extras[-1] == {"timings": timings} and not any(extras[:-1]), str(extras[-1]))
     finishes = [c.choices[0].finish_reason for c in chunks if c.choices and c.choices[0].finish_reason]
     check("openai stream finish", finishes == ["stop"], str(finishes))
 

@@ -15,8 +15,8 @@ use dense_support::{Card, PREFIX, TOKENS, cards, collect_final, fetch, real, to_
 use gravel_kernels::dense::{DenseKernels, Linear, RowRange, Uploader, WeightFormat};
 use gravel_kernels::fixture::{Rng, bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::head::{
-    Candidates, HEAD_SHAPE, HeadKernels, INVALID_TOKEN, Logits, Lookup, Sampling, Selection, VOCAB,
-    logits_bytes, scratch_bytes,
+    Candidates, HEAD_SHAPE, HeadKernels, INVALID_TOKEN, Logits, Lookup, Sampling, Selection,
+    SupportLayout, VOCAB, logits_bytes, scratch_bytes,
 };
 use gravel_model::geometry;
 use gravel_sys::cuda::{DeviceBuffer, DevicePtr};
@@ -538,5 +538,137 @@ fn parameter_structs_have_the_compiled_sizes() {
         for (function, size) in head.kernels.param_sizes() {
             assert_eq!(function.param_bytes(), size, "{}", function.name());
         }
+    }
+}
+
+/// The distribution that a row is sampled from: temperature, top-k, top-p, in `f64`.
+fn ranked_distribution((logits, sampling): (&[f32], Sampling)) -> Vec<(u32, f32, f64)> {
+    let mut ranked: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).collect();
+    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    ranked.truncate(SupportLayout::RANKS);
+    let temperature = f64::from(sampling.temperature);
+    let weights: Vec<f64> = ranked
+        .iter()
+        .take(sampling.top_k as usize)
+        .map(|(_, logit)| (f64::from(logit - ranked[0].1) / temperature).exp())
+        .collect();
+    let limit = f64::from(sampling.top_p) * weights.iter().sum::<f64>();
+    let mut total = 0.0;
+    let kept = weights
+        .iter()
+        .take_while(|weight| {
+            let keeps = total == 0.0 || total < limit;
+            total += if keeps { **weight } else { 0.0 };
+            keeps
+        })
+        .count();
+    let probability = |rank: usize| {
+        if rank < kept {
+            weights[rank] / total
+        } else {
+            0.0
+        }
+    };
+    ranked
+        .iter()
+        .enumerate()
+        .map(|(rank, (id, logit))| (*id, *logit, probability(rank)))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_support_is_the_distribution_that_tokens_come_from() {
+    let head = heads().remove(0);
+    let mut rng = Rng::new(11);
+    let rows = 3;
+    let mut bits: Vec<u16> = (0..rows * WORDS)
+        .map(|_| f32_to_bf16_bits(rng.normal() * 3.0))
+        .collect();
+    // A row without a usable logit.
+    bits[2 * WORDS + 5] = f32_to_bf16_bits(f32::NAN);
+    let logits = head.card.store(&bits);
+    let uniforms = head.card.store(&vec![0.3f32; rows]);
+    let tokens = head.card.store(&vec![0u32; rows]);
+    let count = u32::try_from(rows).unwrap();
+    let scratch = head.card.context.alloc(scratch_bytes(count)).unwrap();
+    let support = head
+        .card
+        .store(&vec![7u32; (rows + 1) * SupportLayout::WORDS]);
+    for sampling in [
+        (1.0, 20, 0.95),
+        (0.6, 64, 1.0),
+        (2.0, 5, 0.5),
+        (0.0, 20, 0.95),
+    ]
+    .map(|(temperature, top_k, top_p)| Sampling {
+        temperature,
+        top_k,
+        top_p,
+    }) {
+        let selection = Selection {
+            logits: logits.ptr(),
+            sampling,
+            uniforms: uniforms.ptr(),
+            tokens: tokens.ptr(),
+            candidates: None,
+            scratch: scratch.ptr(),
+            rows: count,
+        };
+        head.kernels
+            .select((&head.card.stream, &selection))
+            .unwrap();
+        head.card.stream.sync().unwrap();
+        let plain: Vec<u32> = fetch((&tokens, rows));
+        head.kernels
+            .select_and_report((&head.card.stream, &selection, support.ptr()))
+            .unwrap();
+        head.card.stream.sync().unwrap();
+        assert_eq!(
+            fetch::<u32>((&tokens, rows)),
+            plain,
+            "reporting changed a choice"
+        );
+        let words: Vec<u32> = fetch((&support, (rows + 1) * SupportLayout::WORDS));
+        assert!(
+            words[rows * SupportLayout::WORDS..]
+                .iter()
+                .all(|word| *word == 7)
+        );
+        for row in 0..rows - 1 {
+            let values: Vec<f32> = bits[row * WORDS..][..WORDS]
+                .iter()
+                .map(|bits| bf16_bits_to_f32(*bits))
+                .collect();
+            let found = &words[row * SupportLayout::WORDS..][..SupportLayout::WORDS];
+            let mut kept = 0;
+            for (rank, (id, logit, probability)) in ranked_distribution((&values, sampling))
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(found[SupportLayout::IDS + rank], id, "rank {rank}");
+                assert_eq!(found[SupportLayout::LOGITS + rank], logit.to_bits());
+                let reported =
+                    f64::from(f32::from_bits(found[SupportLayout::PROBABILITIES + rank]));
+                let expected = match (sampling.temperature > 0.0, rank) {
+                    (true, _) => probability,
+                    (false, 0) => 1.0,
+                    (false, _) => 0.0,
+                };
+                assert!(
+                    (reported - expected).abs() < 1e-6,
+                    "rank {rank}: {reported}, {expected}"
+                );
+                kept += u32::from(expected > 0.0);
+            }
+
+            assert_eq!(found[0], kept, "{sampling:?}");
+        }
+
+        assert_eq!(
+            words[2 * SupportLayout::WORDS],
+            0,
+            "a broken row keeps nothing"
+        );
     }
 }

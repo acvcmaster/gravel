@@ -137,6 +137,9 @@ pub enum DecodeError {
         /// Tokens there is room for.
         context: usize,
     },
+    /// Several sequences and a drafter, which do not work together.
+    #[error("drafting works with one slot only, not with {0}: use 1 slot, or no drafter")]
+    DraftSlots(usize),
     /// A prompt without tokens.
     #[error("the prompt is empty")]
     EmptyPrompt,

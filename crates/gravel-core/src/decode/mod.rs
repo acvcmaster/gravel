@@ -21,6 +21,7 @@
 //! the sequence is lost, and [`Engine::begin_sequence`] starts a new one. Otherwise every later call
 //! returns [`DecodeError::Broken`].
 
+mod drafting;
 mod engine;
 mod error;
 mod generation;
@@ -33,6 +34,7 @@ mod snapshots;
 mod weights;
 mod window;
 
+pub(crate) use drafting::Fed;
 pub use engine::{
     BatchOutput, Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, Segment,
     WindowOutput, WindowRequest, WindowTiming, open_card, plan_card, probe_card,

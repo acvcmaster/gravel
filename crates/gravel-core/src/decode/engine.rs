@@ -9,7 +9,6 @@ use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::params::batch::BATCH_SEGMENTS;
-use gravel_kernels::qsa::NO_PLACE;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, Device, init};
@@ -19,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
+use super::drafting::{self, Drafting};
 use super::error::{DecodeError, Result};
 use super::mixed::MixedWords;
 use super::plan::{MemoryPlan, PlanError, PlanRequest, window_rows};
@@ -27,7 +27,8 @@ use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
 use super::sequence::Sequence;
 use super::snapshots::{Snapshots, read_state};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
-use super::window::{CardWindow, ControlWords, Families, HeadRows, PLACES_BEFORE, WindowSetup};
+use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
+use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
@@ -174,6 +175,9 @@ pub struct EngineConfig {
     /// Whether prompts may have images. The vision tower borrows the ring of the prompt path, so it needs one, and its kernels
     /// come out of the reserve: no expert slot is lost to it.
     pub vision: bool,
+    /// How to draft, which takes memory from the expert slots. Without it, every window decodes one token. Only an engine
+    /// for one sequence drafts.
+    pub drafter: Option<DraftConfig>,
     /// Snapshots of each sequence's state to keep in RAM, so that a [`super::Generation`] can start from the tokens it has in
     /// common with the last one. They are pinned when the engine loads, out of [`HostRequest::snapshots`]. 0 turns
     /// prefix reuse off, and every generation starts cold.
@@ -200,6 +204,7 @@ impl EngineConfig {
             layers: LAYERS,
             prompt: None,
             vision: false,
+            drafter: None,
             snapshots: 0,
             peer: None,
         }
@@ -382,11 +387,13 @@ pub struct Engine {
     /// The memory plan it was loaded with.
     plan: MemoryPlan,
     /// The card's side of a window.
-    card: CardWindow,
+    pub(super) card: CardWindow,
     /// The experts on the cards.
     experts: Tiers,
+    /// The drafter, if one is configured.
+    pub(super) drafting: Option<Drafting>,
     /// The prompt path, if it is configured.
-    prompt: Option<PromptPath>,
+    pub(super) prompt: Option<PromptPath>,
     /// Runs the experts the card lacks.
     service: MissService,
     /// Reads the routes.
@@ -404,7 +411,7 @@ pub struct Engine {
     /// Sequences begun so far.
     begun: u64,
     /// The last window's number, never 0 once one ran.
-    window: u32,
+    pub(super) window: u32,
     /// A window that is not committed yet.
     open: Option<Vec<OpenSegment>>,
     /// The vision tower, if it is configured.
@@ -457,6 +464,7 @@ fn plan_request((free, config): (usize, &EngineConfig)) -> PlanRequest {
         spares: 2 * config.copies_per_window,
         layers: config.layers,
         prompt: config.prompt,
+        drafter: drafting::bytes(config).card,
     }
 }
 
@@ -562,6 +570,7 @@ impl Engine {
             return Err(DecodeError::Misuse("an engine runs 1 to 8 sequences"));
         }
 
+        config.check_drafter()?;
         config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
         let families = Families::load(context)?;
         let request = plan_request((free_bytes(context)?, config));
@@ -597,6 +606,7 @@ impl Engine {
             sequences: config.sequences,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        let drafting = Drafting::load((pack, &mut card, config))?;
         if config.graphs {
             card.capture()?;
         }
@@ -630,6 +640,7 @@ impl Engine {
         Ok(Self {
             plan,
             card,
+            drafting,
             experts,
             prompt,
             service,
@@ -748,6 +759,10 @@ impl Engine {
         self.images[self.slot] = SequenceImages::default();
         if let Some(prefix) = self.prefixes.get_mut(self.slot) {
             prefix.history.clear();
+        }
+
+        if let Some(drafting) = &mut self.drafting {
+            drafting.forget();
         }
 
         Ok(self.begun)
@@ -973,7 +988,7 @@ impl Engine {
     }
 
     /// Records what a failure leaves usable.
-    fn note_failure(&mut self, error: Option<&DecodeError>) {
+    pub(super) fn note_failure(&mut self, error: Option<&DecodeError>) {
         match error {
             None => {}
             Some(error) if error.spares_the_engine() => self.sequences[self.slot].is_lost = true,
@@ -990,19 +1005,12 @@ impl Engine {
     /// The control words of a window of one sequence.
     fn control(&mut self, request: &WindowRequest<'_>) -> Result<ControlWords> {
         let position = self.position();
-        let mut words = ControlWords {
-            window: self.next_window(),
-            position: u32::try_from(position).map_err(|_| DecodeError::ContextFull {
-                needed: position,
-                context: self.plan.context,
-            })?,
-            tokens: [0; WINDOW_ROWS],
-            uniforms: [0.0; WINDOW_ROWS],
-            places: [[NO_PLACE; 3]; PLACES_BEFORE + WINDOW_ROWS],
-        };
-        words.tokens[..request.tokens.len()].copy_from_slice(request.tokens);
         let places = self.images[self.slot].places(&(position..position + request.tokens.len()));
-        words.places[..places.len()].copy_from_slice(&places);
+        let committed = u32::try_from(position).map_err(|_| DecodeError::ContextFull {
+            needed: position,
+            context: self.plan.context,
+        })?;
+        let mut words = ControlWords::new((self.next_window(), committed, request.tokens, &places));
         for (word, uniform) in words.uniforms.iter_mut().zip(request.uniforms) {
             *word = *uniform;
         }

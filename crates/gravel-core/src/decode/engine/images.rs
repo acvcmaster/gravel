@@ -215,6 +215,25 @@ mod tests {
 
     mod places {
         use super::{SequenceImages, sequence};
+        use crate::decode::window::ControlWords;
+
+        #[test]
+        fn of_a_draft_window_of_text_are_the_indexes_of_all_its_rows() {
+            // An anchor and up to 7 drafts, also where the 3 tokens before them do not exist.
+            for rows in 1..=8usize {
+                for position in [0, 1, 2, 3, 4095] {
+                    let places = SequenceImages::default().places(&(position..position + rows));
+                    let committed = u32::try_from(position).unwrap();
+                    let tokens = vec![7; rows];
+                    let words = ControlWords::new((1, committed, &tokens, &places));
+                    for (at, place) in words.places.iter().enumerate() {
+                        let index = (position + at).checked_sub(3).filter(|_| at < rows + 3);
+                        let want = index.map_or(u32::MAX, |index| u32::try_from(index).unwrap());
+                        assert_eq!(*place, [want; 3], "{rows} rows at {position}, place {at}");
+                    }
+                }
+            }
+        }
 
         #[test]
         fn follow_from_the_slots_own_images() {

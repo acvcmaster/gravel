@@ -426,6 +426,7 @@ mod tests {
                     cached_prompt_tokens: 2,
                     completion_tokens: 3,
                     reasoning_tokens: 1,
+                    prompt_time: None,
                 }),
                 BackendEvent::Finish(FinishReason::ToolCalls),
             ]);

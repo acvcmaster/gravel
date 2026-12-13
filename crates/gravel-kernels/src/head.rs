@@ -96,6 +96,24 @@ pub struct Candidates {
     pub per_row: u32,
 }
 
+/// Where `head_sample` reports what a row samples from, in `u32` words. A row has [`Self::WORDS`] of them.
+#[derive(Clone, Copy, Debug)]
+pub struct SupportLayout;
+
+impl SupportLayout {
+    /// Ranks of a row.
+    pub const RANKS: usize = MAX_TOP_K as usize;
+    /// The first id. Word 0 is the number of ranks that top-k and top-p keep: 1 at temperature 0, and 0 for a row
+    /// whose logits are not finite.
+    pub const IDS: usize = 4;
+    /// The first probability, FP32. They add up to 1 over the kept ranks and are 0 after them.
+    pub const PROBABILITIES: usize = Self::IDS + Self::RANKS;
+    /// The first logit, FP32.
+    pub const LOGITS: usize = Self::PROBABILITIES + Self::RANKS;
+    /// Words of a row.
+    pub const WORDS: usize = Self::LOGITS + Self::RANKS;
+}
+
 /// Choosing a token for each row of logits.
 #[derive(Clone, Copy, Debug)]
 pub struct Selection {
@@ -286,7 +304,24 @@ impl HeadKernels {
     /// Fails if the row count, the sampling settings or the candidate count is out of range, or the
     /// driver refuses a launch.
     pub fn select(&self, (stream, selection): (&Stream, &Selection)) -> Result<()> {
-        let params = self.queue_shortlist((stream, selection))?;
+        self.select_and_report((stream, selection, DevicePtr::NULL))
+    }
+
+    /// Queues token selection and reports, for every row, the best [`SupportLayout::RANKS`] ids with their logits and the
+    /// probabilities they are sampled with, best first. `support` is device or mapped host memory of
+    /// [`SupportLayout::WORDS`] words per row, or null.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::select`].
+    pub fn select_and_report(
+        &self,
+        (stream, selection, support): (&Stream, &Selection, DevicePtr),
+    ) -> Result<()> {
+        let params = HeadSampleParams {
+            support: support.0,
+            ..self.queue_shortlist((stream, selection))?
+        };
         Ok(stream.launch((&self.sample, dims(selection.rows), &params))?)
     }
 
@@ -322,7 +357,7 @@ impl HeadKernels {
         Ok(stream.launch((&self.sample_batch, dims(selection.rows), &params))?)
     }
 
-    /// Checks a selection and queues its first launch. Returns the parameters of the second.
+    /// Checks a selection and queues its first launch. Returns the parameters of the second, which reports nothing.
     fn queue_shortlist(
         &self,
         (stream, selection): (&Stream, &Selection),
@@ -345,6 +380,7 @@ impl HeadKernels {
             tokens: selection.tokens.0,
             candidates: candidates.map_or(0, |set| set.ids.0),
             probabilities: candidates.map_or(0, |set| set.probabilities.0),
+            support: 0,
             candidates_per_row: candidates.map_or(0, |set| set.per_row),
             top_k: selection.sampling.top_k,
             temperature: selection.sampling.temperature,

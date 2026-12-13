@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- The block of crates/gravel/src/gravel_block.txt: light from above, dark on the right, with stones in it. -->
+  <path d="M16 2 29 9 16 16 3 9Z" fill="#c3c7cb"/>
+  <path d="M3 9 16 16V30L3 23Z" fill="#8b9298"/>
+  <path d="M29 9 16 16V30L29 23Z" fill="#555c63"/>
+  <path d="M16 4.8 20.2 7 16 9.3 11.8 7ZM10.2 8.4 13 9.9 10.2 11.4 7.4 9.9Z" fill="#e6e8ea"/>
+  <path d="M21.4 8 25 10 21.4 11.9 17.8 10Z" fill="#9aa1a7"/>
+  <path d="M5 12.6 9.4 15V19L5 16.6ZM10.6 21.4 14.2 23.4V26.8L10.6 24.8Z" fill="#b0b6bb"/>
+  <path d="M10.8 15.8 14.4 17.8V20.4L10.8 18.4ZM5 19 8.6 21V23.8L5 21.8Z" fill="#6c747b"/>
+  <path d="M27.2 12.4 22.8 14.8V18.6L27.2 16.2Z" fill="#d9692f"/>
+  <path d="M21.4 18.6 17.8 20.6V24L21.4 22ZM26.6 19.2 23.4 21V23.8L26.6 22Z" fill="#767e85"/>
+</svg>
