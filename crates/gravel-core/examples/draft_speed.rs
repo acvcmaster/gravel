@@ -294,6 +294,7 @@ fn main() {
                 seed: seed as u64,
                 max_tokens: get("--tokens").map_or(400, |text| text.parse().unwrap()),
                 stop: ids::STOP_TOKENS.to_vec(),
+                images: Arc::default(),
             };
             let run = run((&mut engine, &prompt((&tokenizer, text)), options));
             if pass == 0 {
