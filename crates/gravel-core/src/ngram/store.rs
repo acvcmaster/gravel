@@ -154,8 +154,8 @@ struct Pending {
 
 /// Where rows are delivered, `[tokens, 16, 128]` bytes.
 enum Target<'a> {
-    /// Memory the GPU reads.
-    Mailbox(&'a RowMailbox),
+    /// Memory the GPU reads, from this token on.
+    Mailbox(&'a RowMailbox, usize),
     /// Ordinary memory.
     Bytes(&'a mut [u8]),
 }
@@ -164,7 +164,9 @@ impl Target<'_> {
     /// Writes one n-gram's rows at its place in the window.
     fn put(&mut self, (place, rows): (usize, &[u8])) -> Result<(), NgramError> {
         match self {
-            Self::Mailbox(mailbox) => Ok(mailbox.write((place * GRAM_BYTES, rows))?),
+            Self::Mailbox(mailbox, first) => {
+                Ok(mailbox.write(((*first * TOKEN_GRAMS + place) * GRAM_BYTES, rows))?)
+            }
             Self::Bytes(bytes) => {
                 bytes[place * GRAM_BYTES..(place + 1) * GRAM_BYTES].copy_from_slice(rows);
                 Ok(())
@@ -175,7 +177,7 @@ impl Target<'_> {
     /// Checks that a window fits.
     fn check(&self, tokens: usize) -> Result<(), NgramError> {
         let limit = match self {
-            Self::Mailbox(mailbox) => mailbox.capacity(),
+            Self::Mailbox(mailbox, first) => mailbox.capacity().saturating_sub(*first),
             Self::Bytes(bytes) => bytes.len() / TOKEN_BYTES,
         };
         if tokens <= limit {
@@ -332,7 +334,26 @@ impl NgramStore {
         &mut self,
         (window, mailbox): (NgramWindow<'_>, &RowMailbox),
     ) -> Result<(), NgramError> {
-        let delivered = self.deliver((window, Target::Mailbox(mailbox)));
+        self.collect_batch((&[window], mailbox))
+    }
+
+    /// As [`Self::collect`], for the windows of several sequences, whose rows are delivered one after the other.
+    /// The timeout counts for all of them together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::collect`], and then no window's rows are usable.
+    pub fn collect_batch(
+        &mut self,
+        (windows, mailbox): (&[NgramWindow<'_>], &RowMailbox),
+    ) -> Result<(), NgramError> {
+        let start = Instant::now();
+        let mut first = 0;
+        let delivered = windows.iter().try_for_each(|window| {
+            let target = Target::Mailbox(mailbox, first);
+            first += window.tokens.len();
+            self.deliver((start, *window, target))
+        });
         match delivered {
             Ok(()) => mailbox.publish(),
             Err(_) => mailbox.fail(),
@@ -350,7 +371,7 @@ impl NgramStore {
         &mut self,
         (window, out): (NgramWindow<'_>, &mut [u8]),
     ) -> Result<(), NgramError> {
-        self.deliver((window, Target::Bytes(out)))
+        self.deliver((Instant::now(), window, Target::Bytes(out)))
     }
 
     /// Takes in finished reads without waiting.
@@ -485,9 +506,9 @@ impl NgramStore {
     /// Delivers a window's rows, in as many rounds as the queue and the cache sets make necessary.
     fn deliver(
         &mut self,
-        (window, mut target): (NgramWindow<'_>, Target<'_>),
+        (start, window, mut target): (Instant, NgramWindow<'_>, Target<'_>),
     ) -> Result<(), NgramError> {
-        let start = Instant::now();
+        let began = Instant::now();
         target.check(window.tokens.len())?;
         self.load_grams(window)?;
         self.advance()?;
@@ -503,7 +524,7 @@ impl NgramStore {
             self.finish_round((start, &mut target))?;
         }
 
-        self.counters.waited(start.elapsed());
+        self.counters.waited(began.elapsed());
         Ok(())
     }
 

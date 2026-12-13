@@ -7,6 +7,7 @@ use gravel_kernels::dense::{LinearShape, WeightFormat};
 use gravel_kernels::head::{HEAD_SHAPE, logits_bytes, scratch_bytes as head_scratch};
 use gravel_kernels::hyper::{HyperWeights, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::params::batch::BATCH_ROWS;
 use gravel_kernels::{gdn, ple};
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, STREAM_WIDTH};
 use std::fmt;
@@ -30,8 +31,10 @@ pub struct PlanRequest {
     pub free: usize,
     /// How dense weights are stored.
     pub format: WeightFormat,
-    /// Tokens of context.
+    /// Tokens of context of each sequence.
     pub context: usize,
+    /// Sequences that can run at once. Each has its own state and KV.
+    pub sequences: usize,
     /// Bytes to leave free.
     pub reserve: usize,
     /// Expert slots, or as many as fit.
@@ -51,9 +54,9 @@ pub struct MemoryPlan {
     pub free: usize,
     /// Dense weights, without the embedding, which stays in RAM.
     pub dense: usize,
-    /// GDN and n-gram state.
+    /// GDN and n-gram state of every sequence.
     pub state: usize,
-    /// Cells and indexer keys of the QSA layers.
+    /// Cells and indexer keys of the QSA layers, of every sequence.
     pub kv: usize,
     /// Window buffers.
     pub window: usize,
@@ -63,15 +66,17 @@ pub struct MemoryPlan {
     pub reserve: usize,
     /// Expert slots, spares included.
     pub slots: usize,
-    /// Tokens of context.
+    /// Tokens of context of each sequence.
     pub context: usize,
+    /// Sequences that can run at once.
+    pub sequences: usize,
 }
 
 /// A configuration that does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
     "the card has {free} B free, but needs {needed} B: {dense} B of dense weights, {state} B of state, \
-     {kv} B of KV for {context} tokens, {window} B of window buffers, {prompt} B for the prompt path, \
+     {kv} B of KV for {sequences} x {context} tokens, {window} B of window buffers, {prompt} B for the prompt path, \
      {reserve} B of reserve and \
      {slots} expert slots of {SLOT_STRIDE} B"
 )]
@@ -86,8 +91,10 @@ pub struct PlanError {
     pub state: usize,
     /// KV.
     pub kv: usize,
-    /// Tokens of context.
+    /// Tokens of context of each sequence.
     pub context: usize,
+    /// Sequences that can run at once.
+    pub sequences: usize,
     /// Window buffers.
     pub window: usize,
     /// The prompt path.
@@ -141,9 +148,22 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
         + size.ring * SLOT_STRIDE
 }
 
+/// The most rows of a window of an engine with this many sequences.
+pub(super) const fn window_rows(sequences: usize) -> usize {
+    if sequences > 1 {
+        BATCH_ROWS
+    } else {
+        WINDOW_ROWS
+    }
+}
+
+/// Bytes that a mixed window needs beside those of its rows: the partial sums of attention for twice the rows,
+/// and the rows that get a token.
+const MIXED: usize = 4_230_000 + BATCH_ROWS * HIDDEN * 2;
+
 /// Bytes of the buffers a window works in.
-fn window_bytes((context, layers): (usize, usize)) -> usize {
-    let rows = WINDOW_ROWS;
+fn window_bytes((context, layers, sequences): (usize, usize, usize)) -> usize {
+    let rows = window_rows(sequences);
     let count = u32::try_from(rows).unwrap_or(u32::MAX);
     let gdn_layers = (0..layers).filter(|layer| !is_qsa(*layer)).count();
     let qsa = if gdn_layers < layers {
@@ -161,6 +181,7 @@ fn window_bytes((context, layers): (usize, usize)) -> usize {
         + rows * (PLE_ROW + MOE_ROW)
         + EXPERTS_TOTAL * 4
         + qsa
+        + if sequences > 1 { MIXED } else { 0 }
 }
 
 impl MemoryPlan {
@@ -174,10 +195,12 @@ impl MemoryPlan {
         let qsa_layers = (0..layers).filter(|layer| is_qsa(*layer)).count();
         let cells = request.context.next_multiple_of(QSA_CAPACITY_STEP);
         let dense = dense_bytes((request.format, layers));
-        let state = (layers - qsa_layers) * (gdn::STATE_BYTES + gdn::HISTORY_BYTES)
-            + ple::HISTORY_ROWS * STREAM_WIDTH * 2;
-        let kv = qsa_layers * (cells * QSA_TOKEN_BYTES + QSA_RING_BYTES);
-        let window = window_bytes((request.context, layers));
+        let sequences = request.sequences;
+        let state = sequences
+            * ((layers - qsa_layers) * (gdn::STATE_BYTES + gdn::HISTORY_BYTES)
+                + ple::HISTORY_ROWS * STREAM_WIDTH * 2);
+        let kv = sequences * qsa_layers * (cells * QSA_TOKEN_BYTES + QSA_RING_BYTES);
+        let window = window_bytes((request.context, layers, sequences));
         let prompt = request
             .prompt
             .map_or(0, |size| prompt_bytes((size, request.context)));
@@ -192,6 +215,7 @@ impl MemoryPlan {
                 state,
                 kv,
                 context: request.context,
+                sequences,
                 window,
                 prompt,
                 reserve: request.reserve,
@@ -214,6 +238,7 @@ impl MemoryPlan {
             reserve: request.reserve,
             slots,
             context: request.context,
+            sequences,
         })
     }
 
@@ -261,8 +286,9 @@ impl fmt::Display for MemoryPlan {
         )?;
         writeln!(
             formatter,
-            "KV                   {:>9.1} MiB for {} tokens",
+            "KV                   {:>9.1} MiB for {} x {} tokens",
             mib(self.kv),
+            self.sequences,
             self.context
         )?;
         writeln!(
@@ -305,6 +331,7 @@ mod tests {
         free: 15_700 << 20,
         format: WeightFormat::Bf16,
         context: 8192,
+        sequences: 1,
         reserve: 512 << 20,
         slots: None,
         spares: 64,
@@ -358,7 +385,35 @@ mod tests {
             })
             .unwrap_err();
             assert!(error.kv > 20_000_000_000);
-            assert!(error.to_string().contains("1048576 tokens"), "{error}");
+            assert!(error.to_string().contains("1 x 1048576 tokens"), "{error}");
+        }
+
+        #[test]
+        fn every_sequence_takes_its_whole_state_from_the_expert_slots() {
+            let with = |sequences| {
+                MemoryPlan::new(&PlanRequest {
+                    sequences,
+                    ..REQUEST
+                })
+            };
+            let (one, four) = (with(1).unwrap(), with(4).unwrap());
+            assert_eq!((four.kv, four.state), (4 * one.kv, 4 * one.state));
+            assert!(four.window > one.window);
+            let taken = four.kv + four.state + four.window - one.kv - one.state - one.window;
+            let lost = one.slots - four.slots;
+            assert!(lost.abs_diff(taken / SLOT_STRIDE) <= 1, "{lost} slots");
+        }
+
+        #[test]
+        fn sequences_that_do_not_fit_are_refused_with_the_numbers() {
+            let error = MemoryPlan::new(&PlanRequest {
+                context: 65_536,
+                sequences: 8,
+                ..REQUEST
+            })
+            .unwrap_err();
+            assert!(error.needed > error.free);
+            assert!(error.to_string().contains("8 x 65536 tokens"), "{error}");
         }
     }
 }

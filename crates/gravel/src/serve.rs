@@ -5,7 +5,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use gravel_core::backend::GpuProbe;
+use gravel_core::backend::{CardOptions, GpuProbe};
 use gravel_metrics::{Registry, SummaryTracker};
 use gravel_server::{ApiKey, Server, ServerConfig, ServerParts};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -30,7 +30,10 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     };
     interrupt::watch(&[SIGINT, SIGTERM], reaction).context("cannot handle signals")?;
     let metrics = Arc::new(Registry::new());
-    let options = card_options((&args.pack, &args.card))?;
+    let options = CardOptions {
+        slots: usize::from(args.slots),
+        ..card_options((&args.pack, &args.card))?
+    };
     let probes = std::iter::once(options.card)
         .chain(options.peer.map(|peer| peer.card))
         .map(GpuProbe::open)

@@ -23,10 +23,12 @@ use gravel_core::decode::{
     Choose, DecodeError, Engine, EngineConfig, Generation, GenerationOptions, HostRequest,
     HostWeights, PromptRequest, PromptSize, WindowRequest, open_card,
 };
+use gravel_core::experts::peer::PeerConfig;
 use gravel_core::vision::{CardVision, ImageFile, PreparedImage, PromptImages, Region};
 use gravel_kernels::fixture::{bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::head::Sampling;
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::peer::ReplyForm;
 use gravel_model::geometry::HIDDEN;
 use gravel_model::pack::Pack;
 use gravel_model::reference::{Nvfp4Weights, ReferenceModel, Shape, StepRow};
@@ -70,6 +72,34 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    fn load(&self, config: &EngineConfig) -> Engine {
+        Engine::load((&self.context, &self.pack, &self.host, config)).unwrap()
+    }
+
+    /// For some sequences, with every expert on the card and a fixed placement. Prompts from `shortest` tokens on go
+    /// through passes. The engine has snapshots or not.
+    fn config((sequences, shortest, snapshots): (usize, usize, usize)) -> EngineConfig {
+        EngineConfig {
+            slots: Some(LAYERS * 256),
+            sequences,
+            copies_per_window: 0,
+            layers: LAYERS,
+            prompt: Some(PromptSize {
+                chunk: 8,
+                pass: 128,
+                ring: RING,
+                shortest,
+            }),
+            vision: true,
+            snapshots,
+            ..EngineConfig::new(1024)
+        }
+    }
+
+    fn batch(&self, shape: (usize, usize, usize)) -> Engine {
+        self.load(&Self::config(shape))
+    }
+
     fn engine(&self, (chunk, pass): (usize, usize)) -> Engine {
         let config = EngineConfig {
             slots: Some(LAYERS * 256 + 64),
@@ -154,7 +184,7 @@ fn reference((setup, tokens, images): (&Setup, &[u32], &PromptImages)) -> Vec<u1
     let weights = Nvfp4Weights::open((&root, &shape)).unwrap();
     let model = ReferenceModel::load((Box::new(weights), shape)).unwrap();
     let placed = &images.images()[0];
-    let rows = setup.rows(&placed.image);
+    let rows = setup.rows(placed.image.as_ref().unwrap());
     let mut state = model.new_state();
     state.enable_trace();
     tokens
@@ -307,19 +337,189 @@ fn windows_run_the_tokens_of_an_image_as_passes_do() {
     }
 }
 
+/// Answers of some prompts from an engine that runs each alone, and the state after each.
+fn answers_alone((engine, prompts): (&mut Engine, &[Prompt])) -> Vec<(Vec<u32>, Vec<u8>)> {
+    prompts
+        .iter()
+        .map(|(tokens, images)| {
+            engine.begin_sequence().unwrap();
+            let (_, answer, state) = generate((engine, tokens, images));
+            (answer, state)
+        })
+        .collect()
+}
+
+/// A prompt and its images.
+type Prompt = (Vec<u32>, Arc<PromptImages>);
+
+/// Answers of the same prompts together, one in each slot. The first slots start first. Returns how much each reused, too.
+fn answers_together(
+    (engine, prompts): (&mut Engine, &[Prompt]),
+) -> Vec<(usize, Vec<u32>, Vec<u8>)> {
+    let mut running: Vec<(usize, Generation)> = Vec::new();
+    let mut answers = vec![Vec::new(); prompts.len()];
+    let mut reused = vec![0; prompts.len()];
+    let mut step = 0;
+    loop {
+        if step % 3 == 0 && step / 3 < prompts.len() {
+            let slot = step / 3;
+            let (tokens, images) = &prompts[slot];
+            engine.select(slot).unwrap();
+            let begun = Generation::begin((engine, tokens, greedy(images))).unwrap();
+            reused[slot] = begun.reused();
+            running.push((slot, begun));
+        }
+
+        for (slot, generation) in &mut running {
+            if generation.needs_pass(engine) {
+                engine.select(*slot).unwrap();
+                generation.feed_part((engine, true)).unwrap();
+                if generation.left() == 0 {
+                    answers[*slot].extend(generation.next_token(engine).unwrap());
+                }
+            }
+        }
+
+        let mut ready: Vec<(usize, &mut Generation)> = running
+            .iter_mut()
+            .filter(|(_, generation)| {
+                generation.finish().is_none() && !generation.needs_pass(engine)
+            })
+            .map(|(slot, generation)| (*slot, generation))
+            .collect();
+        let slots: Vec<usize> = ready.iter().map(|(slot, _)| *slot).collect();
+        for (slot, result) in slots
+            .iter()
+            .zip(Generation::step_together((engine, &mut ready)))
+        {
+            answers[*slot].extend(result.unwrap().token);
+        }
+
+        step += 1;
+        if step > 3 * prompts.len() && slots.is_empty() {
+            break;
+        }
+    }
+
+    (0..prompts.len())
+        .map(|slot| {
+            engine.select(slot).unwrap();
+            // As the backend does when a request ends.
+            engine.release_images(slot);
+            let state = engine.committed_state().unwrap();
+            (reused[slot], answers[slot].clone(), state)
+        })
+        .collect()
+}
+
+/// Four slots at once: two with the same tokens and different images, one with the same tokens and no image, and one with text.
+/// Each has to end as if it had been alone, whether its prompt goes through windows, where rows of two images can
+/// share one, or through passes. A second turn then has to find its own image in its own slot.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn slots_with_different_images_do_not_affect_each_other() {
+    let setup = setup();
+    let (tokens, first) = prompt(&image("alpha.png"));
+    let (others, second) = prompt(&image("grey.png"));
+    assert_eq!(tokens, others);
+    let none = Arc::new(PromptImages::default());
+    let prompts = [
+        (tokens.clone(), first),
+        (tokens.clone(), second),
+        (tokens.clone(), Arc::clone(&none)),
+        (vec![1234; 30], none),
+    ];
+    for shortest in [1000, 16] {
+        let want = answers_alone((&mut setup.batch((1, shortest, 1)), &prompts));
+        for (left, right) in [(0, 1), (0, 2), (1, 2)] {
+            assert!(want[left].1 != want[right].1, "nothing to tell apart");
+        }
+
+        let mut engine = setup.batch((prompts.len(), shortest, 1));
+        let got = answers_together((&mut engine, &prompts));
+        for (slot, (want, got)) in want.iter().zip(&got).enumerate() {
+            assert!(
+                want.0 == got.1 && want.1 == got.2,
+                "slot {slot}, passes from {shortest} tokens: {:?} and alone {:?}",
+                got.1,
+                want.0
+            );
+        }
+
+        // What each slot would reuse of the first one's next turn.
+        let next = [&tokens[..], &got[0].1, &tokens[..BEFORE]].concat();
+        let reusable = |slot| engine.reusable((slot, &next, &prompts[0].1));
+        println!("reusable: {:?}", [0, 1, 2, 3].map(reusable));
+        assert!(reusable(0) >= tokens.len());
+        assert!(reusable(1) <= BEFORE && reusable(2) <= BEFORE && reusable(3) == 0);
+
+        // The images of slots 0 and 1 trade places, and both start again. Nothing after the text before them is reused.
+        let traded = [prompts[1].clone(), prompts[0].clone()];
+        let again = answers_together((&mut engine, &traded));
+        for (slot, run) in again.iter().enumerate() {
+            assert!(run.0 <= BEFORE, "slot {slot} reused {}", run.0);
+            assert_eq!(run.1, want[1 - slot].0, "slot {slot} after the trade");
+        }
+    }
+}
+
+/// The second card runs experts only, so it never sees an image. This needs both cards.
+#[test]
+#[ignore = "needs both GPUs and the pack"]
+fn a_second_card_gives_images_the_bits_of_one_card() {
+    let setup = setup();
+    let (tokens, first) = prompt(&image("alpha.png"));
+    let (_, second) = prompt(&image("grey.png"));
+    let prompts = [(tokens.clone(), first), (tokens, second)];
+    let want = answers_alone((&mut setup.batch((1, 1000, 1)), &prompts));
+    for sequences in [1, 2] {
+        let config = EngineConfig {
+            slots: None,
+            peer: Some(PeerConfig {
+                // Every expert is on a card, because the CPU's bits are others.
+                shares: Some("50,50".parse().unwrap()),
+                deadline: Duration::from_secs(1),
+                form: ReplyForm::Outputs,
+                ..PeerConfig::new(open_card(1).unwrap())
+            }),
+            ..Setup::config((sequences, 1000, 0))
+        };
+        let mut engine = setup.load(&config);
+        let got = if sequences == 1 {
+            answers_alone((&mut engine, &prompts))
+        } else {
+            answers_together((&mut engine, &prompts))
+                .into_iter()
+                .map(|(_, answer, state)| (answer, state))
+                .collect()
+        };
+        assert!(got == want, "{sequences} slots");
+        let peer = engine.expert_counters().peer.unwrap();
+        println!(
+            "{sequences} slots: {} experts ran on the second card",
+            peer.evaluations
+        );
+        assert!(peer.evaluations > 1000 && !peer.is_lost);
+    }
+}
+
 /// What a generation did: how much it reused, its answer, and the state after it.
 type Run = (usize, Vec<u32>, Vec<u8>);
 
-/// Generates a few tokens greedily.
-fn generate((engine, tokens, images): (&mut Engine, &[u32], &Arc<PromptImages>)) -> Run {
-    let options = GenerationOptions {
+/// The options for a few greedy tokens.
+fn greedy(images: &Arc<PromptImages>) -> GenerationOptions {
+    GenerationOptions {
         sampling: Sampling::GREEDY,
         seed: 1,
         max_tokens: 4,
         stop: Vec::new(),
         images: Arc::clone(images),
-    };
-    let mut generation = Generation::start((engine, tokens, options)).unwrap();
+    }
+}
+
+/// Generates them.
+fn generate((engine, tokens, images): (&mut Engine, &[u32], &Arc<PromptImages>)) -> Run {
+    let mut generation = Generation::start((engine, tokens, greedy(images))).unwrap();
     let mut answer = Vec::new();
     while let Some(token) = generation.next_token(engine).unwrap() {
         answer.push(token);

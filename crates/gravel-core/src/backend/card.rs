@@ -16,12 +16,13 @@ use gravel_model::pack::Pack;
 use super::worker::Runner;
 use crate::decode::{
     DecodeError, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest,
-    HostWeights, PromptSize, open_card,
+    HostWeights, PromptSize, Step, open_card,
 };
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::PeerConfig;
 use crate::experts::placement::Shares;
 use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
+use crate::vision::PromptImages;
 
 /// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
 /// with 1 GiB here the development machine swapped. Not measured further.
@@ -30,8 +31,20 @@ pub(crate) const KEEP_FREE: u64 = 2 << 30;
 /// two are spread over the rest, for a conversation that shares only its start. More would mostly save parts of
 /// long prompts that are rarely left in the middle. Reasoned, not measured.
 pub(crate) const SNAPSHOTS: usize = 4;
+/// Snapshots for each slot if there are several: where the last turn began, and one before it. Fewer, because they are
+/// pinned RAM for every slot, 129 MB each. Reasoned, not measured.
+const SNAPSHOTS_OF_MANY: usize = 2;
 /// Threads that read the pack.
 const READERS: usize = 6;
+
+/// Snapshots for each of some slots.
+const fn snapshots_of(slots: usize) -> usize {
+    if slots > 1 {
+        SNAPSHOTS_OF_MANY
+    } else {
+        SNAPSHOTS
+    }
+}
 
 /// How long prompts run. Measured on the 5070 with int8 weights (`docs/spec/prompt-path.md`).
 const PROMPT: PromptSize = PromptSize {
@@ -50,8 +63,10 @@ pub struct CardOptions {
     pub card: u32,
     /// A second card for experts.
     pub peer: Option<PeerOptions>,
-    /// Tokens of context.
+    /// Tokens of context of each request.
     pub context: usize,
+    /// Requests that can run at once, 1 to 8. Each takes the memory of a whole context.
+    pub slots: usize,
     /// How dense weights are stored.
     pub format: WeightFormat,
 }
@@ -65,10 +80,10 @@ pub struct PeerOptions {
     pub shares: Option<Shares>,
 }
 
-/// The engine and its current sequence.
+/// The engine and the sequence in each of its slots.
 pub struct CardRunner {
-    /// The sequence.
-    generation: Option<Generation>,
+    /// The sequences.
+    generations: Vec<Option<Generation>>,
     /// The engine.
     engine: Engine,
     /// The card, for its metrics.
@@ -81,13 +96,16 @@ pub struct CardRunner {
     ngram: NgramSnapshot,
 }
 
-/// How the engine runs with these options.
-pub(crate) fn engine_config((format, context): (WeightFormat, usize)) -> EngineConfig {
+/// How the engine runs with a format, a context and a number of slots. `gravel doctor` plans with it too.
+pub(crate) fn engine_config(
+    (format, context, slots): (WeightFormat, usize, usize),
+) -> EngineConfig {
     EngineConfig {
         format,
+        sequences: slots,
         prompt: Some(PROMPT),
         vision: true,
-        snapshots: SNAPSHOTS,
+        snapshots: snapshots_of(slots),
         ..EngineConfig::new(context)
     }
 }
@@ -142,27 +160,29 @@ impl CardRunner {
                 })
             })
             .transpose()?;
+        let snapshots = snapshots_of(options.slots);
         let host = Arc::new(HostWeights::load(&HostRequest {
             pack,
             context: &context,
             keep_free: KEEP_FREE,
             threads: READERS,
             layers: LAYERS,
-            snapshots: SNAPSHOTS,
+            snapshots: snapshots * options.slots,
         })?);
         let config = EngineConfig {
             peer,
-            ..engine_config((options.format, options.context))
+            ..engine_config((options.format, options.context, options.slots))
         };
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         tracing::info!(
-            "{} B of RAM are pinned for the experts and the embedding, and {} B for {SNAPSHOTS} snapshots of prefix reuse",
+            "{} B of RAM are pinned for the experts and the embedding, and {} B for {} snapshots of prefix reuse",
             HostWeights::bytes(LAYERS),
-            HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS))
+            options.slots * HostWeights::snapshot_bytes((snapshots, LAYERS)),
+            snapshots * options.slots
         );
         Ok(Self {
-            generation: None,
+            generations: (0..engine.slots()).map(|_| None).collect(),
             experts: engine.expert_counters(),
             ngram: engine.ngram_counters().snapshot(),
             engine,
@@ -221,56 +241,115 @@ impl CardRunner {
             metrics.record_vram(((gpu, VramPurpose::Experts), gauge(bytes)));
         }
 
-        let pinned = HostWeights::bytes(LAYERS) + HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS));
+        let slots = self.generations.len();
+        let snapshots = slots * HostWeights::snapshot_bytes((snapshots_of(slots), LAYERS));
+        let pinned = HostWeights::bytes(LAYERS) + snapshots;
         metrics.memory.pinned_ram.set(gauge(pinned));
-        metrics.memory.kv_cells_total.set(gauge(plan.context));
-        metrics.pipeline.slots_total.set(1);
+        metrics
+            .memory
+            .kv_cells_total
+            .set(gauge(plan.context * plan.sequences));
+        metrics.pipeline.slots_total.set(gauge(plan.sequences));
     }
 
-    /// The current sequence and the engine.
-    fn current(&mut self) -> Result<(&mut Generation, &mut Engine), DecodeError> {
-        let generation = self
-            .generation
-            .as_mut()
+    /// Runs the next part of a slot's prompt, or its next token if there is none, with nothing else in the window.
+    fn alone(&mut self, (slot, others_wait): (usize, bool)) -> Result<Step, DecodeError> {
+        let Self {
+            generations,
+            engine,
+            ..
+        } = self;
+        let generation = generations
+            .get_mut(slot)
+            .and_then(Option::as_mut)
             .ok_or(DecodeError::Misuse("no sequence was started"))?;
-        Ok((generation, &mut self.engine))
+        engine.select(slot)?;
+        let fed = generation.feed_part((engine, others_wait))?.unwrap_or(0);
+        // The last part of a prompt chooses the first token, which then comes without a window.
+        let token = match generation.left() {
+            0 => generation.next_token(engine)?,
+            _ => None,
+        };
+        Ok(Step {
+            rows: fed.max(1),
+            fed,
+            token,
+        })
     }
 }
 
 impl Runner for CardRunner {
+    fn slots(&self) -> usize {
+        self.generations.len()
+    }
+
+    fn reusable(&self, start: (usize, &[u32], &PromptImages)) -> usize {
+        self.engine.reusable(start)
+    }
+
     fn begin(
         &mut self,
-        (prompt, options): (&[u32], GenerationOptions),
+        (slot, prompt, options): (usize, &[u32], GenerationOptions),
     ) -> Result<usize, DecodeError> {
-        self.generation = None;
+        self.generations[slot] = None;
+        self.engine.select(slot)?;
         let generation = Generation::begin((&mut self.engine, prompt, options))?;
-        Ok(self.generation.insert(generation).reused())
+        Ok(self.generations[slot].insert(generation).reused())
     }
 
-    fn feed(&mut self) -> Result<Option<usize>, DecodeError> {
-        let (generation, engine) = self.current()?;
-        generation.feed(engine)
+    fn needs_pass(&self, slot: usize) -> bool {
+        self.generations[slot]
+            .as_ref()
+            .is_some_and(|generation| generation.needs_pass(&self.engine))
     }
 
-    fn next_token(&mut self) -> Result<Option<u32>, DecodeError> {
-        let (generation, engine) = self.current()?;
-        generation.next_token(engine)
+    fn pass(&mut self, pass: (usize, bool)) -> Result<Step, DecodeError> {
+        self.alone(pass)
     }
 
-    fn force(&mut self, token: u32) {
-        if let Some(generation) = &mut self.generation {
+    fn step(&mut self, slots: &[usize]) -> Vec<Result<Step, DecodeError>> {
+        if self.generations.len() == 1 {
+            return slots
+                .iter()
+                .map(|slot| self.alone((*slot, false)))
+                .collect();
+        }
+
+        let mut taken: Vec<(usize, Generation)> = slots
+            .iter()
+            .filter_map(|slot| Some((*slot, self.generations[*slot].take()?)))
+            .collect();
+        let mut together: Vec<(usize, &mut Generation)> = taken
+            .iter_mut()
+            .map(|(slot, generation)| (*slot, generation))
+            .collect();
+        let results = Generation::step_together((&mut self.engine, &mut together));
+        for (slot, generation) in taken {
+            self.generations[slot] = Some(generation);
+        }
+
+        results
+    }
+
+    fn force(&mut self, (slot, token): (usize, u32)) {
+        if let Some(generation) = &mut self.generations[slot] {
             generation.force(token);
         }
     }
 
-    fn replace(&mut self, token: u32) {
-        if let Some(generation) = &mut self.generation {
+    fn replace(&mut self, (slot, token): (usize, u32)) {
+        if let Some(generation) = &mut self.generations[slot] {
             generation.replace(token);
         }
     }
 
-    fn finish(&self) -> Option<Finish> {
-        self.generation.as_ref().and_then(Generation::finish)
+    fn finish(&self, slot: usize) -> Option<Finish> {
+        self.generations[slot].as_ref().and_then(Generation::finish)
+    }
+
+    fn end(&mut self, slot: usize) {
+        self.generations[slot] = None;
+        self.engine.release_images(slot);
     }
 
     fn publish(&mut self, metrics: &Registry) {
@@ -334,7 +413,7 @@ impl Runner for CardRunner {
         metrics
             .memory
             .kv_cells_used
-            .set(gauge(self.engine.position()));
+            .set(gauge(self.engine.committed()));
     }
 }
 

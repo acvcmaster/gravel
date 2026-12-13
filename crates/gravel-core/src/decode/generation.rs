@@ -1,5 +1,7 @@
 //! A prompt and the tokens that follow it.
 
+mod together;
+
 use std::sync::Arc;
 
 use gravel_kernels::head::Sampling;
@@ -9,6 +11,7 @@ use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
 use super::prompt::PromptSize;
 use crate::vision::PromptImages;
+pub use together::Step;
 
 /// How to generate.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +61,8 @@ pub struct Generation {
     reused: usize,
     /// Prompt tokens that are committed, the reused ones included.
     fed: usize,
+    /// Where the pass ends that is being run in slices. Not after `fed` if there is none.
+    pass_end: usize,
     /// The state of the random numbers.
     random: u64,
     /// The last token, not yet run.
@@ -100,6 +105,20 @@ fn cut((left, size, reuses): (usize, Option<PromptSize>, bool)) -> Piece {
         None | Some(0) => window,
         Some(rows) => Piece::Pass(rows),
     }
+}
+
+/// Tokens of a slice of a pass, about, while others wait for the card. See "Scheduling" in `docs/spec/batching.md`.
+const SLICE: usize = 1024;
+
+/// Cuts a slice off the `rows` tokens left of a pass. It ends at a multiple of the chunk, so that the kernels get the
+/// same chunks as in one piece and give the same bits. What would be left is added if it is not worth a pass.
+fn slice((rows, size): (usize, PromptSize)) -> usize {
+    let wanted = (SLICE / size.chunk).max(1) * size.chunk;
+    if rows < wanted + size.shortest {
+        return rows;
+    }
+
+    wanted
 }
 
 /// One `SplitMix64` step.
@@ -168,6 +187,7 @@ impl Generation {
             prompt: prompt.to_vec(),
             reused,
             fed: reused,
+            pass_end: 0,
             last: None,
             forced: None,
             generated: 0,
@@ -188,20 +208,51 @@ impl Generation {
     /// Reports any failure of a window, and then the generation is over. Fails if the engine has started
     /// another sequence since.
     pub fn feed(&mut self, engine: &mut Engine) -> Result<Option<usize>> {
-        let left = self.prompt.len() - self.fed;
+        self.feed_part((engine, false))
+    }
+
+    /// The next part of the prompt. The rest of a pass that was begun comes first.
+    fn piece(&self, engine: &Engine) -> Piece {
+        if self.fed < self.pass_end {
+            return Piece::Pass(self.pass_end - self.fed);
+        }
+
+        cut((self.left(), engine.prompt_size(), engine.reuses_prefixes()))
+    }
+
+    /// Whether the next part of the prompt is a pass, or a slice of one.
+    #[must_use]
+    pub fn needs_pass(&self, engine: &Engine) -> bool {
+        self.left() > 0 && matches!(self.piece(engine), Piece::Pass(_))
+    }
+
+    /// As [`Self::feed`]. If others wait for the card, a pass is run in slices, one for each call. The result has the
+    /// same bits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::feed`].
+    pub fn feed_part(
+        &mut self,
+        (engine, others_wait): (&mut Engine, bool),
+    ) -> Result<Option<usize>> {
+        let left = self.left();
         if left == 0 {
             return Ok(None);
         }
 
         self.check_sequence(engine)?;
-        let piece = cut((left, engine.prompt_size(), engine.reuses_prefixes()));
-        let rows = match piece {
-            // What was reused is covered by a snapshot or by the end of the last answer.
+        let rows = match self.piece(engine) {
             Piece::Pass(rows) => {
-                if self.fed > self.reused {
+                let is_new = self.fed >= self.pass_end;
+                // What was reused is covered by a snapshot or by the end of the last answer.
+                if is_new && self.fed > self.reused {
                     engine.take_snapshot()?;
                 }
 
+                self.pass_end = self.fed + rows;
+                let size = engine.prompt_size().filter(|_| others_wait);
+                let rows = size.map_or(rows, |size| slice((rows, size)));
                 self.feed_pass((engine, rows))?;
                 return Ok(Some(rows));
             }
@@ -345,6 +396,54 @@ impl Generation {
 
 #[cfg(test)]
 mod tests {
+    mod slice {
+        use super::super::{PromptSize, slice};
+
+        /// The slices of a pass.
+        fn slices((mut rows, size): (usize, PromptSize)) -> Vec<usize> {
+            let mut slices = Vec::new();
+            while rows > 0 {
+                let slice = slice((rows, size));
+                slices.push(slice);
+                rows -= slice;
+            }
+
+            slices
+        }
+
+        #[test]
+        fn end_at_chunks_and_leave_no_tail_that_is_too_short() {
+            let size = PromptSize {
+                chunk: 512,
+                pass: 4096,
+                ring: 288,
+                shortest: 320,
+            };
+            assert_eq!(slices((4096, size)), [1024; 4]);
+            assert_eq!(slices((1300, size)), [1300]);
+            assert_eq!(slices((1344, size)), [1024, 320]);
+            for rows in 1..=4096 {
+                let slices = slices((rows, size));
+                assert_eq!(slices.iter().sum::<usize>(), rows);
+                let (last, whole) = slices.split_last().unwrap();
+                assert!(whole.iter().all(|slice| slice.is_multiple_of(512)));
+                assert!(whole.is_empty() || *last >= size.shortest, "{rows}");
+                assert!(slices.iter().all(|slice| *slice < 1024 + 320), "{rows}");
+            }
+        }
+
+        #[test]
+        fn are_a_whole_chunk_if_chunks_are_large() {
+            let size = PromptSize {
+                chunk: 1000,
+                pass: 3000,
+                ring: 288,
+                shortest: 1,
+            };
+            assert_eq!(slices((3000, size)), [1000; 3]);
+        }
+    }
+
     mod cut {
         use super::super::{Piece, PromptSize, cut};
 

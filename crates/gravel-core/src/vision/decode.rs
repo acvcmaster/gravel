@@ -8,6 +8,8 @@ use gravel_model::vision::{Grid, SizeError};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
+use super::resize::resize;
+
 /// The most bytes of an image file.
 pub const MAX_FILE_BYTES: usize = 64 << 20;
 /// The most pixels on a side.
@@ -17,7 +19,7 @@ pub const MAX_PIXELS: u64 = 50_000_000;
 /// The most memory that decoding may take beside the file.
 const MAX_DECODED_BYTES: u64 = 256 << 20;
 
-/// Held while an image is decoded, so that the memory above is taken once and not once per client.
+/// Held while an image is decoded and resized, so that the memory above is taken once and not once per client.
 static DECODING: Mutex<()> = Mutex::new(());
 
 /// An image that cannot be used.
@@ -182,9 +184,15 @@ impl ImageFile {
         self.grid
     }
 
-    /// Decodes it to upright RGB pixels, with transparency over white. Returns them with the height and width.
-    pub(super) fn pixels(&self) -> Result<(Vec<u8>, (usize, usize))> {
+    /// Decodes it and gives it the size of its patches.
+    pub(super) fn resized(&self) -> Result<Vec<u8>> {
         let _turn = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (pixels, size) = self.pixels()?;
+        Ok(resize((pixels, size, self.grid.pixels())))
+    }
+
+    /// Decodes it to upright RGB pixels, with transparency over white. Returns them with the height and width.
+    fn pixels(&self) -> Result<(Vec<u8>, (usize, usize))> {
         let decoder = reader((&self.bytes, self.format)).into_decoder()?;
         let mut picture = DynamicImage::from_decoder(decoder)?;
         picture.apply_orientation(self.orientation);
@@ -307,7 +315,7 @@ mod tests {
         #[test]
         fn a_file_without_its_pixels_is_an_error_and_not_a_panic() {
             let file = ImageFile::new(claiming((300, 300, 8))).unwrap();
-            assert!(matches!(file.pixels(), Err(ImageError::Broken(_))));
+            assert!(matches!(file.resized(), Err(ImageError::Broken(_))));
         }
 
         #[test]
@@ -328,10 +336,59 @@ mod tests {
                     changed[at] ^= 0x55;
                     for bytes in [whole[..at].to_vec(), changed] {
                         // Any outcome but a panic.
-                        let _ = ImageFile::new(bytes).and_then(|file| file.pixels());
+                        let _ = ImageFile::new(bytes).and_then(|file| file.resized());
                     }
                 }
             }
+        }
+    }
+
+    mod resized {
+        use super::*;
+
+        /// The quick version of this is `survives_files_cut_off_or_changed_anywhere`. A release build ends the process on
+        /// a panic, so this one looks at many more damaged files.
+        #[test]
+        #[ignore = "takes minutes in a release build"]
+        fn survives_random_damage() {
+            let mut random = 0x9e37_79b9_7f4a_7c15u64;
+            let mut below = |limit: usize| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                usize::try_from(random % u64::try_from(limit).unwrap()).unwrap()
+            };
+            let (mut tried, mut decoded) = (0, 0);
+            for name in [
+                "small.png",
+                "alpha.png",
+                "photo.jpg",
+                "turned.jpg",
+                "indexed.gif",
+                "lossless.webp",
+            ] {
+                let whole = crate::vision::golden::file(name);
+                for _ in 0..4000 {
+                    let mut bytes = whole.clone();
+                    for _ in 0..=below(6) {
+                        // Mostly near the start, where the headers and tables are.
+                        let near = if below(3) == 0 { bytes.len() } else { 200 };
+                        let at = below(near.min(bytes.len()));
+                        match below(4) {
+                            0 => drop(bytes.drain(at..(at + 1 + below(40)).min(bytes.len()))),
+                            1 => bytes.insert(at, 0xff),
+                            _ => bytes[at] = u8::try_from(below(256)).unwrap(),
+                        }
+                    }
+
+                    tried += 1;
+                    let result = ImageFile::new(bytes).and_then(|file| file.resized());
+                    decoded += usize::from(result.is_ok());
+                }
+            }
+
+            println!("{decoded} of {tried} damaged files were still decoded");
+            assert!(decoded > 0 && decoded < tried);
         }
     }
 

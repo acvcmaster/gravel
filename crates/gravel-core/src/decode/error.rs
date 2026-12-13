@@ -6,6 +6,7 @@ use crate::experts::placement::PlacementError;
 use crate::experts::service::FailureStatus;
 use crate::experts::store::StoreError;
 use crate::ngram::NgramError;
+use crate::vision::TowerError;
 use gravel_cpu::{ExpertError, PoolError, TopologyError};
 use gravel_kernels::KernelError;
 use gravel_kernels::moe::mailbox::Fault;
@@ -69,7 +70,7 @@ pub enum DecodeError {
     Ngram(#[from] NgramError),
     /// The vision tower failed.
     #[error(transparent)]
-    Vision(#[from] crate::vision::TowerError),
+    Vision(#[from] TowerError),
     /// The CPU layout is unknown.
     #[error(transparent)]
     Topology(#[from] TopologyError),
@@ -145,6 +146,23 @@ pub enum DecodeError {
     /// An earlier failure left the engine's memory unknown.
     #[error("the engine failed earlier and has to be loaded again")]
     Broken,
+}
+
+impl DecodeError {
+    /// Whether the card and the host are in order after this failure of a window, so that at most the sequences in
+    /// it are lost.
+    #[must_use]
+    pub fn spares_the_engine(&self) -> bool {
+        matches!(
+            self,
+            Self::Ngram(_)
+                | Self::NgramFault
+                | Self::Experts { .. }
+                | Self::Mailbox { .. }
+                | Self::NotFinite { .. }
+                | Self::Vision(TowerError::Read(_) | TowerError::Tensor(..) | TowerError::Room(..))
+        )
+    }
 }
 
 /// The result of an engine operation.

@@ -17,7 +17,8 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
-use crate::params::qsa::{QsaParams, QsaPlaceParams};
+use crate::params::batch::BATCH_SEGMENTS;
+use crate::params::qsa::{QsaBatchParams, QsaParams, QsaPlaceParams, QsaSlotMemory};
 use crate::{KernelError, Result};
 
 /// The kernels that append to the state.
@@ -71,6 +72,8 @@ const SELECT_BINS: usize = 2048;
 const SCORE_CHUNK: usize = 64;
 /// Warps per row of `qsa_prepare`.
 const PREPARE_UNITS: usize = 25;
+/// Rows of rotations for each segment of a mixed window, `QSA_SEGMENT_ROTATIONS` in the kernels.
+pub const SEGMENT_ROTATIONS: usize = 11;
 
 /// One layer's weights as the checkpoint stores them, little-endian BF16.
 #[derive(Clone, Copy, Debug)]
@@ -268,6 +271,55 @@ impl State {
     }
 }
 
+/// The state of every slot for one layer, in a device table, for mixed windows.
+#[derive(Debug)]
+pub struct Slots {
+    /// The table.
+    states: DeviceBuffer,
+}
+
+impl Slots {
+    /// Writes the table. The states must outlive every launch that uses it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there are not between 1 and 8 slots, or the driver refuses.
+    pub fn new((context, states): (&Context, &[&State])) -> Result<Self> {
+        if states.is_empty() || states.len() > BATCH_SEGMENTS {
+            return Err(KernelError::Invalid {
+                kernel: "qsa",
+                reason: format!("{} slots are not 1 to {BATCH_SEGMENTS}", states.len()),
+            });
+        }
+
+        let entries: Vec<QsaSlotMemory> = states
+            .iter()
+            .map(|state| QsaSlotMemory {
+                keys: state.keys.ptr().0,
+                values: state.values.ptr().0,
+                compressed: state.compressed.ptr().0,
+                raw_keys: state.raw_keys.ptr().0,
+            })
+            .collect();
+        let buffer = context.alloc(entries.len() * size_of::<QsaSlotMemory>())?;
+        buffer.write_structs((0, &entries))?;
+        Ok(Self { states: buffer })
+    }
+}
+
+/// What turns a [`Window`] into a mixed one. The position and the state that it names are then not used, apart
+/// from the state's capacity, which every slot must have. Its workspace must be one of
+/// [`Workspace::alloc_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct Batch<'a> {
+    /// The slots.
+    pub slots: &'a Slots,
+    /// The segments, a [`crate::params::batch::BatchWindow`] in device memory.
+    pub batch: DevicePtr,
+    /// The most segments that the launch has to cover. Fewer may be in `batch`.
+    pub segments: usize,
+}
+
 /// The largest window and context a [`Workspace`] serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -305,6 +357,15 @@ pub struct Workspace {
     pub gated: DeviceBuffer,
 }
 
+/// The sizes that mixed windows need larger.
+#[derive(Clone, Copy, Debug)]
+struct SharedSizes {
+    /// Rows of rotations.
+    rotations: usize,
+    /// Lanes of all rows that attend at once, per KV head.
+    lanes: usize,
+}
+
 /// Groups between the scores of two rows.
 fn score_stride(context: usize) -> usize {
     (context / GROUP).next_multiple_of(SCORE_CHUNK * 4)
@@ -333,6 +394,29 @@ impl Workspace {
     ///
     /// Fails if `limits.rows` is not between 1 and 1,024, or the card has no room.
     pub fn alloc((context, limits): (&Context, Limits)) -> Result<Self> {
+        let sizes = SharedSizes {
+            rotations: limits.rows + 3,
+            lanes: ATTEND_BATCH.max(LANE_BUDGET),
+        };
+        Self::with_sizes((context, limits, sizes))
+    }
+
+    /// Allocates the buffers for mixed windows of up to `limits.rows` rows, which attend in as many lanes as
+    /// the windows of one sequence do.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::alloc`].
+    pub fn alloc_batch((context, limits): (&Context, Limits)) -> Result<Self> {
+        let sizes = SharedSizes {
+            rotations: BATCH_SEGMENTS * SEGMENT_ROTATIONS,
+            lanes: limits.rows * MAX_LANES,
+        };
+        Self::with_sizes((context, limits, sizes))
+    }
+
+    /// Allocates the buffers.
+    fn with_sizes((context, limits, sizes): (&Context, Limits, SharedSizes)) -> Result<Self> {
         let rows = limits.rows;
         if !(1..=1024).contains(&rows) {
             return Err(KernelError::Invalid {
@@ -342,20 +426,19 @@ impl Workspace {
         }
 
         let scored = rows.min(SELECT_BATCH) * score_stride(limits.context);
-        let attended = rows.min(ATTEND_BATCH);
         let frequencies_buffer = context.alloc(32 * 4)?;
         frequencies_buffer.write((0, &frequencies()))?;
         Ok(Self {
             limits,
             frequencies: frequencies_buffer,
             projected: context.alloc(rows * INPUT_ROWS * 2)?,
-            rotations: context.alloc((rows + 3) * 64 * 2)?,
+            rotations: context.alloc(sizes.rotations * 64 * 2)?,
             queries: context.alloc(rows * HEADS * 256 * 2)?,
             index_queries: context.alloc(rows * 4 * INDEX_KEY_BYTES)?,
             scores: context.alloc(scored * 4)?,
             selected: context.alloc(rows * BUDGET * 4)?,
             selected_count: context.alloc(rows * 4)?,
-            partial: context.alloc(attended.max(LANE_BUDGET) * 2 * PARTIAL_VALUES * 4)?,
+            partial: context.alloc(sizes.lanes * 2 * PARTIAL_VALUES * 4)?,
             gated: context.alloc(rows * GATED * 2)?,
         })
     }
@@ -428,6 +511,25 @@ pub struct QsaKernels {
     flash: Function,
     /// `qsa_merge`.
     merge: Function,
+    /// The kernels of mixed windows.
+    batch: BatchKernels,
+}
+
+/// The kernels of mixed windows.
+#[derive(Clone, Debug)]
+struct BatchKernels {
+    /// `qsa_rotations_batch`.
+    rotations: Function,
+    /// `qsa_prepare_batch`.
+    prepare: Function,
+    /// `qsa_score_batch`.
+    score: Function,
+    /// `qsa_select_batch`.
+    select: Function,
+    /// `qsa_flash_batch`.
+    flash: Function,
+    /// `qsa_merge_batch`.
+    merge: Function,
 }
 
 /// Converts a count to `u32`.
@@ -481,6 +583,41 @@ impl Window<'_> {
         Ok(())
     }
 
+    /// The launch that selects for this many rows.
+    fn select_dims(&self, rows: usize) -> Result<Dims> {
+        let words = (self.bound / GROUP).div_ceil(32);
+        Ok(Dims {
+            blocks: small(rows)?,
+            threads: SELECT_THREADS,
+            shared_bytes: small((SELECT_WORDS + words.max(SELECT_BINS)) * 4)?,
+        })
+    }
+
+    /// The parameters of a mixed window. It attends in as many lanes as a window of one sequence, whatever
+    /// its rows, because the number of lanes decides the order of the sums.
+    fn batch_params(&self, batch: &Batch<'_>) -> Result<QsaBatchParams> {
+        self.check()?;
+        let fits = self.rows * MAX_LANES * 2 * PARTIAL_VALUES * 4 <= self.workspace.partial.len()
+            && batch.segments * SEGMENT_ROTATIONS * 64 * 2 <= self.workspace.rotations.len();
+        if batch.segments == 0 || !fits {
+            return Err(KernelError::Invalid {
+                kernel: "qsa",
+                reason: format!(
+                    "a mixed window of {} segments and {} rows does not fit the workspace",
+                    batch.segments, self.rows
+                ),
+            });
+        }
+
+        Ok(QsaBatchParams {
+            window: self.params((0, self.rows, MAX_LANES))?,
+            slots: batch.slots.states.ptr().0,
+            batch: batch.batch.0,
+            segments: small(batch.segments)?,
+            reserved: 0,
+        })
+    }
+
     /// The parameters of a batch of rows.
     fn params(&self, (first, count, lanes): (usize, usize, usize)) -> Result<QsaParams> {
         let (state, workspace) = (self.state, self.workspace);
@@ -530,12 +667,29 @@ impl QsaKernels {
             select: select.function("qsa_select")?,
             flash: attend.function("qsa_flash")?,
             merge: attend.function("qsa_merge")?,
+            batch: BatchKernels {
+                rotations: state.function("qsa_rotations_batch")?,
+                prepare: state.function("qsa_prepare_batch")?,
+                score: select.function("qsa_score_batch")?,
+                select: select.function("qsa_select_batch")?,
+                flash: attend.function("qsa_flash_batch")?,
+                merge: attend.function("qsa_merge_batch")?,
+            },
         })
     }
 
     /// Every kernel with the size of its Rust parameter struct, to check against the compiled images.
     #[must_use]
     pub fn param_sizes(&self) -> Vec<(&Function, usize)> {
+        let batch = &self.batch;
+        let batched = [
+            &batch.rotations,
+            &batch.prepare,
+            &batch.score,
+            &batch.select,
+            &batch.flash,
+            &batch.merge,
+        ];
         [
             &self.rotations,
             &self.prepare,
@@ -550,6 +704,11 @@ impl QsaKernels {
             &self.rotations_at,
             size_of::<QsaPlaceParams>(),
         )))
+        .chain(
+            batched
+                .into_iter()
+                .map(|function| (function, size_of::<QsaBatchParams>())),
+        )
         .collect()
     }
 
@@ -583,6 +742,66 @@ impl QsaKernels {
             rotations: window.workspace.rotations.ptr().0,
         };
         Ok(stream.launch((&self.rotations_at, warps(window.rows + 3)?, &params))?)
+    }
+
+    /// As [`Self::rotations_at`] for a mixed window, instead of [`Self::rotations_batch`]. `places` is `u32 [segments][11][3]`,
+    /// with [`NO_PLACE`] also after the last row of a segment.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit the buffers or the driver refuses.
+    pub fn rotations_batch_at(
+        &self,
+        (stream, window, (batch, places)): (&Stream, &Window<'_>, (&Batch<'_>, DevicePtr)),
+    ) -> Result<()> {
+        let shared = window.batch_params(batch)?.window;
+        let params = QsaPlaceParams {
+            places: places.0,
+            frequencies: shared.frequencies,
+            rotations: shared.rotations,
+        };
+        let dims = warps(batch.segments * SEGMENT_ROTATIONS)?;
+        Ok(stream.launch((&self.rotations_at, dims, &params))?)
+    }
+
+    /// Queues the rotations of every segment of a mixed window. Once serves every QSA layer.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit the buffers or the driver refuses.
+    pub fn rotations_batch(
+        &self,
+        (stream, window, batch): (&Stream, &Window<'_>, &Batch<'_>),
+    ) -> Result<()> {
+        let params = window.batch_params(batch)?;
+        let dims = warps(batch.segments * SEGMENT_ROTATIONS)?;
+        Ok(stream.launch((&self.batch.rotations, dims, &params))?)
+    }
+
+    /// Queues the whole block for a mixed window, in the launches of [`Self::forward`].
+    /// [`Self::rotations_batch`] must have run for these segments.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit the buffers or the driver refuses.
+    pub fn forward_batch(
+        &self,
+        (stream, window, batch): (&Stream, &Window<'_>, &Batch<'_>),
+    ) -> Result<()> {
+        let params = window.batch_params(batch)?;
+        let kernels = &self.batch;
+        let (rows, groups) = (window.rows, window.bound / GROUP);
+        self.project((stream, window))?;
+        stream.launch((&kernels.prepare, warps(rows * PREPARE_UNITS)?, &params))?;
+        if groups > BUDGET {
+            let dims = warps(groups.div_ceil(SCORE_CHUNK) * batch.segments)?;
+            stream.launch((&kernels.score, dims, &params))?;
+        }
+
+        stream.launch((&kernels.select, window.select_dims(rows)?, &params))?;
+        stream.launch((&kernels.flash, warps(rows * 2 * MAX_LANES)?, &params))?;
+        stream.launch((&kernels.merge, warps(rows * HEADS)?, &params))?;
+        self.finish((stream, window))
     }
 
     /// Queues the whole block. [`Self::rotations`] must have run for this position and window size.
@@ -660,13 +879,7 @@ impl QsaKernels {
         (stream, window, (first, count)): (&Stream, &Window<'_>, (usize, usize)),
     ) -> Result<()> {
         let params = window.params((first, count, 1))?;
-        let words = (window.bound / GROUP).div_ceil(32);
-        let dims = Dims {
-            blocks: small(count)?,
-            threads: SELECT_THREADS,
-            shared_bytes: small((SELECT_WORDS + words.max(SELECT_BINS)) * 4)?,
-        };
-        Ok(stream.launch((&self.select, dims, &params))?)
+        Ok(stream.launch((&self.select, window.select_dims(count)?, &params))?)
     }
 
     /// Queues attention and the gate of a batch of rows.

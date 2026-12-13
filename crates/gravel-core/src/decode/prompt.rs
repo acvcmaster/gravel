@@ -121,7 +121,7 @@ struct LayerEvents {
     done: Event,
 }
 
-/// The buffers and the order of a pass.
+/// The buffers and the order of a pass. It runs for the current sequence of the card and touches no other.
 pub(super) struct PromptPath {
     /// The sizes.
     size: PromptSize,
@@ -151,8 +151,8 @@ pub(super) struct PromptPath {
     gdn_window: GdnWindow,
     /// Scratch of the GDN layers.
     gdn_scratch: GdnScratch,
-    /// The commit of each GDN layer alone.
-    gdn_commits: Vec<Option<GdnCommitTable>>,
+    /// The commit of each GDN layer alone, for the state of each sequence, `[sequences][layers]`.
+    gdn_commits: Vec<Vec<Option<GdnCommitTable>>>,
     /// Scratch of the QSA layers.
     qsa_workspace: qsa::Workspace,
     /// The n-gram block's window.
@@ -187,15 +187,16 @@ impl PromptPath {
         let chunk = size.chunk;
         let chunks = size.pass / chunk;
         let gdn_window = GdnWindow::new((context, chunk))?;
+        let commit = |memory: &AttentionMemory| match memory {
+            AttentionMemory::Gdn(memory) => {
+                GdnCommitTable::new((context, &[(&memory.state, &gdn_window)])).map(Some)
+            }
+            AttentionMemory::Qsa(_) => Ok(None),
+        };
         let gdn_commits = card
-            .attention
+            .sequences()
             .iter()
-            .map(|memory| match memory {
-                AttentionMemory::Gdn(memory) => {
-                    GdnCommitTable::new((context, &[(&memory.state, &gdn_window)])).map(Some)
-                }
-                AttentionMemory::Qsa(_) => Ok(None),
-            })
+            .map(|sequence| sequence.attention.iter().map(commit).collect())
             .collect::<gravel_kernels::Result<Vec<_>>>()?;
         let layout = MailboxLayout::new(chunk);
         let report = RouteReport::new(chunk);
@@ -468,7 +469,7 @@ impl PromptPath {
                     tokens: small(chunk.rows),
                 };
                 kernels.gdn.forward((stream, &forward))?;
-                if let Some(commit) = &self.gdn_commits[index] {
+                if let Some(commit) = &self.gdn_commits[card.current()][index] {
                     kernels.gdn.commit((stream, commit, small(chunk.rows)))?;
                 }
             }

@@ -13,7 +13,7 @@ use gravel_model::vision::{
 use gravel_tokenizer::ids;
 
 use super::decode::{ImageError, ImageFile, Result};
-use super::resize::{CHANNELS, resize};
+use super::resize::CHANNELS;
 
 /// The most bytes that the pixels of all requests may take, waiting ones included: about 170,000 image tokens.
 const MAX_HELD_BYTES: usize = 512 << 20;
@@ -95,8 +95,7 @@ impl PreparedImage {
         let grid = file.grid();
         let (height, width) = grid.pixels();
         let held = Held::take(height * width * CHANNELS)?;
-        let (pixels, size) = file.pixels()?;
-        let pixels = resize((pixels, size, (height, width)));
+        let pixels = file.resized()?;
         Ok(Self {
             id: ImageId::new((grid, &pixels)),
             grid,
@@ -175,8 +174,10 @@ impl PreparedImage {
 pub struct PlacedImage {
     /// Where its tokens are.
     pub span: ImageSpan,
-    /// The image.
-    pub image: Arc<PreparedImage>,
+    /// What tells it apart.
+    pub id: ImageId,
+    /// The image, or `None` after [`PromptImages::without_pixels`].
+    pub image: Option<Arc<PreparedImage>>,
 }
 
 /// The images of a prompt. Together with the tokens they say what the prompt is: the tokens alone do not, because the
@@ -193,7 +194,7 @@ impl PartialEq for PromptImages {
     /// Whether both have the same images in the same places.
     fn eq(&self, other: &Self) -> bool {
         let same = |(left, right): (&PlacedImage, &PlacedImage)| {
-            left.span == right.span && left.image.id() == right.image.id()
+            left.span == right.span && left.id == right.id
         };
         self.images.len() == other.images.len() && self.images.iter().zip(&other.images).all(same)
     }
@@ -223,7 +224,11 @@ impl PromptImages {
                 };
                 let span = span.filter(is_there).ok_or(ImageError::Tokens)?;
                 from = span.end();
-                Ok(PlacedImage { span, image })
+                Ok(PlacedImage {
+                    span,
+                    id: image.id(),
+                    image: Some(image),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         if tokens[from..].contains(&ids::IMAGE_PAD) {
@@ -255,6 +260,20 @@ impl PromptImages {
         &self.positions
     }
 
+    /// The same images without their pixels, so that their memory is free. They still tell prompts apart and give the rotary
+    /// positions, but cannot run through the tower.
+    #[must_use]
+    pub fn without_pixels(&self) -> Self {
+        let images = self.images.iter().map(|placed| PlacedImage {
+            image: None,
+            ..*placed
+        });
+        Self {
+            images: images.collect(),
+            positions: self.positions.clone(),
+        }
+    }
+
     /// Whether any token of this range is an image's.
     #[must_use]
     pub fn touches(&self, range: &Range<usize>) -> bool {
@@ -271,7 +290,7 @@ impl PromptImages {
                 .images
                 .get(index)
                 .filter(|placed| placed.span.first < tokens)
-                .map(|placed| (placed.span, placed.image.id()))
+                .map(|placed| (placed.span, placed.id))
         };
         (0..=left.images.len().max(right.images.len()))
             .find_map(|index| match (within(left, index), within(right, index)) {
@@ -417,6 +436,17 @@ mod tests {
 
     mod prompt_images {
         use super::*;
+
+        #[test]
+        fn tells_prompts_apart_without_the_pixels() {
+            let (one, other) = (prompt((1, 2)), prompt((1, 9)));
+            let bare = one.without_pixels();
+            assert!(bare.images().iter().all(|placed| placed.image.is_none()));
+            assert_eq!(bare, one);
+            assert_eq!(PromptImages::shared_prefix((&bare, &one, 13)), 13);
+            assert_eq!(PromptImages::shared_prefix((&bare, &other, 13)), 8);
+            assert_eq!(bare.positions().at(12), one.positions().at(12));
+        }
 
         /// Two images: tokens 2 to 5 and 8 to 11.
         fn prompt((first, second): (u8, u8)) -> PromptImages {

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gravel_core::backend::{EngineBackend, Runner};
+use gravel_core::backend::{EngineBackend, Runner, Step};
 use gravel_core::decode::{DecodeError, Finish, GenerationOptions};
 use gravel_core::vision::PromptImages;
 use gravel_metrics::Registry;
@@ -68,11 +68,57 @@ struct Script {
     seen: Arc<Mutex<Seen>>,
 }
 
+impl Script {
+    /// The next token of the answer.
+    fn generate(&mut self) -> Result<u32, DecodeError> {
+        let scripted = self.current.pop_front();
+        let token = self
+            .forced
+            .take()
+            .or(scripted)
+            .ok_or(DecodeError::NgramFault)?;
+        self.count += 1;
+        self.seen.lock().unwrap().generated.push(token);
+        let options = self.options.as_ref().unwrap();
+        self.finish = match () {
+            () if options.stop.contains(&token) => Some(Finish::Stop),
+            () if self.count == options.max_tokens => Some(Finish::Length),
+            () => None,
+        };
+        Ok(token)
+    }
+
+    /// One window of the only slot.
+    fn window(&mut self) -> Result<Step, DecodeError> {
+        let fed = self.left.min(WINDOW);
+        if fed > 0 {
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv();
+            }
+
+            self.left -= fed;
+            self.seen.lock().unwrap().windows += 1;
+        }
+
+        let token = (self.left == 0).then(|| self.generate()).transpose()?;
+        Ok(Step {
+            rows: fed.max(1),
+            fed,
+            token,
+        })
+    }
+}
+
 impl Runner for Script {
+    fn slots(&self) -> usize {
+        1
+    }
+
     fn begin(
         &mut self,
-        (prompt, options): (&[u32], GenerationOptions),
+        (slot, prompt, options): (usize, &[u32], GenerationOptions),
     ) -> Result<usize, DecodeError> {
+        assert_eq!(slot, 0);
         let mut seen = self.seen.lock().unwrap();
         seen.prompts.push(prompt.to_vec());
         seen.options.push(options.clone());
@@ -91,57 +137,39 @@ impl Runner for Script {
         Ok(reused)
     }
 
-    fn feed(&mut self) -> Result<Option<usize>, DecodeError> {
-        if self.left == 0 {
-            return Ok(None);
-        }
-
-        if let Some(gate) = &self.gate {
-            let _ = gate.recv();
-        }
-
-        let rows = self.left.min(WINDOW);
-        self.left -= rows;
-        self.seen.lock().unwrap().windows += 1;
-        Ok(Some(rows))
+    fn reusable(&self, _start: (usize, &[u32], &PromptImages)) -> usize {
+        0
     }
 
-    fn next_token(&mut self) -> Result<Option<u32>, DecodeError> {
-        if self.finish.is_some() {
-            return Ok(None);
-        }
-
-        let scripted = self.current.pop_front();
-        let token = self
-            .forced
-            .take()
-            .or(scripted)
-            .ok_or(DecodeError::NgramFault)?;
-        self.count += 1;
-        self.seen.lock().unwrap().generated.push(token);
-        let options = self.options.as_ref().unwrap();
-        self.finish = match () {
-            () if options.stop.contains(&token) => Some(Finish::Stop),
-            () if self.count == options.max_tokens => Some(Finish::Length),
-            () => None,
-        };
-        Ok(Some(token))
+    fn needs_pass(&self, _slot: usize) -> bool {
+        false
     }
 
-    fn force(&mut self, token: u32) {
+    fn pass(&mut self, _pass: (usize, bool)) -> Result<Step, DecodeError> {
+        Err(DecodeError::Misuse("the script has no passes"))
+    }
+
+    fn step(&mut self, slots: &[usize]) -> Vec<Result<Step, DecodeError>> {
+        assert_eq!(slots, [0]);
+        vec![self.window()]
+    }
+
+    fn force(&mut self, (_slot, token): (usize, u32)) {
         self.forced = Some(token);
     }
 
-    fn replace(&mut self, token: u32) {
+    fn replace(&mut self, (_slot, token): (usize, u32)) {
         *self.seen.lock().unwrap().generated.last_mut().unwrap() = token;
         self.seen.lock().unwrap().replaced += 1;
         let options = self.options.as_ref().unwrap();
         self.finish = (self.count == options.max_tokens).then_some(Finish::Length);
     }
 
-    fn finish(&self) -> Option<Finish> {
+    fn finish(&self, _slot: usize) -> Option<Finish> {
         self.finish
     }
+
+    fn end(&mut self, _slot: usize) {}
 
     fn publish(&mut self, metrics: &Registry) {
         metrics.ngram.reads.inc();
