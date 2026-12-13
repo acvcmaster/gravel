@@ -96,8 +96,16 @@ jobs:
         run: |
           # Two groups of tests read from the disk as the engine does, which refuses a rotational one. Some virtual disks say that they are.
           skip=()
-          device=/sys/dev/block/$(stat -c '%Hd:%Ld' .)
-          if [ "$(cat "$device/queue/rotational" "$device/../queue/rotational" 2>/dev/null | head -1)" != 0 ]; then
+          # Some file systems have device numbers of their own. The name of the device then says which one it is.
+          number=$(python3 -c 'import os; d = os.stat(".").st_dev; print(f"{os.major(d)}:{os.minor(d)}")')
+          source=$(findmnt -no SOURCE -T . | sed 's/\[.*//')
+          rotational=""
+          for device in "/sys/dev/block/$number" "/sys/class/block/${source##*/}"; do
+            for file in "$device/queue/rotational" "$device/../queue/rotational"; do
+              if [ -z "$rotational" ] && [ -r "$file" ]; then rotational=$(cat "$file"); fi
+            done
+          done
+          if [ "$rotational" != 0 ]; then
             echo "::notice::The disk is rotational or unknown, so the tests that read from it are left out"
             skip=(-- --skip direct_io:: --skip ngram::)
           fi
