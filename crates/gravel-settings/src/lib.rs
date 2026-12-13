@@ -23,6 +23,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use args::{EngineOptions, Options, ServerOptions};
+pub use check::Use;
 pub use table::{Group, SETTINGS, Setting, Settings};
 
 /// Why settings cannot be used.
@@ -74,6 +75,8 @@ pub enum Origin {
     File,
     /// The command line.
     CommandLine,
+    /// The second side of a comparison, `gravel bench --against`.
+    Comparison,
 }
 
 impl fmt::Display for Origin {
@@ -82,6 +85,7 @@ impl fmt::Display for Origin {
             Self::Default => "default",
             Self::File => "config file",
             Self::CommandLine => "command line",
+            Self::Comparison => "--against",
         })
     }
 }
@@ -133,22 +137,28 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// Puts the sources together.
+    /// Puts the config file and the command line together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_sources`].
+    pub fn new((file, command_line): (&Given, &Given)) -> Result<Self, SettingsError> {
+        Self::from_sources(&[(file, Origin::File), (command_line, Origin::CommandLine)])
+    }
+
+    /// Puts sources together. Later ones win over earlier ones, and all of them over the defaults.
     ///
     /// # Errors
     ///
     /// Fails if a value is not allowed, which a [`Given`] rules out.
-    pub fn new((file, command_line): (&Given, &Given)) -> Result<Self, SettingsError> {
+    pub fn from_sources(sources: &[(&Given, Origin)]) -> Result<Self, SettingsError> {
         let values: Vec<(String, Origin)> = SETTINGS
             .iter()
             .map(|setting| {
-                let sources = [
-                    (command_line.get(setting.name), Origin::CommandLine),
-                    (file.get(setting.name), Origin::File),
-                ];
                 let given = sources
-                    .into_iter()
-                    .find_map(|(text, origin)| Some((text?, origin)));
+                    .iter()
+                    .rev()
+                    .find_map(|(given, origin)| Some((given.get(setting.name)?, *origin)));
                 let (text, origin) = given.unwrap_or((setting.default, Origin::Default));
                 (text.to_owned(), origin)
             })

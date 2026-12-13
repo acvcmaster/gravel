@@ -59,8 +59,11 @@ that it works and nothing better is known. No default was changed or tuned in th
 | `--gpu` | `0` | the number of a card, or of two different ones | The first card. No more than two are supported |
 | `--context` | `32768` | 1 to 262144 | Guessed. The upper limit is the one the option always had. The model allows 1,048,576, but its KV, 21.1 KB per token and slot, fits no supported card |
 | `--dense` | `bf16` | bf16 or int8 | The checkpoint's values, until the effect of int8 on the answers is measured |
+| `--drafter` | `off` | off or dflash2 or mtp | Off until its gain is measured and one wrong answer is explained (`drafting.md`). With one slot only |
 | `--slots` | `1` | 1 to 8 | One slot runs the kernels of before batching. 8 is `BATCH_SEGMENTS`, an array in the kernels' parameters |
 | `--listen` | `127.0.0.1:8080` | an IP address and a port | Only this machine |
+| `--web-ui` | `on` | on or off | `--no-web-ui` was released first and is still there, as the same as `--web-ui off` |
+| `--web-search` | `off` | off or ddg or exa | Nothing is sent anywhere unless the owner of the server asks for it (`web-search.md`). `exa` needs `GRAVEL_EXA_API_KEY`, or the server does not start |
 
 ### Memory
 
@@ -106,6 +109,18 @@ that it works and nothing better is known. No default was changed or tuned in th
 | `--peer-vram-free-mib` | `512` | 0 to 1048576 | Guessed |
 | `--peer-deadline-ms` | `20` | 1 to 1000 | Guessed. A round trip takes well under a millisecond (`peer-mode.md`) |
 
+### Images
+
+All were reasoned by whoever built images (`vision-engine.md`), and none was measured.
+
+| Option | Default | Allowed | Where the default comes from, and what limits the range |
+|---|---|---|---|
+| `--vision` | `on` | on or off | The vision tower borrows the ring of the prompt path, so `--prompt-path off` needs `--vision off` |
+| `--max-images` | `100` | 1 to 1000 | |
+| `--max-image-mib` | `64` | 1 to 4096 | `--max-body-mib` usually comes first |
+| `--max-image-megapixels` | `50` | 1 to 400 | Some more than a phone's camera has. 20,000 pixels on a side are fixed, which makes 400 million. What the decoder may take grows with it, 256 MiB by default |
+| `--image-memory-mib` | `512` | 64 to 65536 | About 170,000 image tokens. The largest image takes 48 MiB |
+
 ### Defaults of requests
 
 A request's own value always wins.
@@ -146,6 +161,8 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `--batch-rows` | `16` | 1 to 16 | Guessed. 16 is `BATCH_ROWS`, an array in the kernels' parameters. At least `--slots` |
 | `--prompt-slice-tokens` | `1024` | 1 to 262144 | Reasoned (`batching.md`). A multiple of the chunk, or the bits would change with who else is running |
 | `--prompt-timeout-secs` | `120` | 1 to 3600 | Guessed. The slowest passes are seconds |
+| `--image-timeout-secs` | `300` | 1 to 3600 | Guessed. The largest image took 25 s on the 5070 |
+| `--draft-tokens` | `auto` | auto, or 1 to 7 | The engine learns the number while it runs (`drafting.md`). A window has 8 rows and the first is no draft. MTP drafts 3 at most |
 | `--swap-policy` | `decayed` | decayed or lru | Replayed over two texts (`policy_replay`) |
 | `--swap-half-life-tokens` | `64` | a number from 1 to 1000000 | The same. It is the best of 16 to 256 for windows of 8 on the 5070, and 3.4% from the best on the 5060 Ti |
 | `--swap-copies-per-window` | `32` | 0 to 1024 | Guessed, for one card. Two spare slots each. 0 freezes the placement, which some tests and comparisons need |

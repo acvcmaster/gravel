@@ -94,6 +94,8 @@ fn the_whole_model_gives_the_same_bits_from_either_place() {
         layers: 40,
         snapshots: 0,
         ngram: config(TablePlace::Ram),
+        drafter: 0,
+        images: 0,
         keep_free: KEEP_FREE,
     })
     .check()

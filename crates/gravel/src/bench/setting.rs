@@ -2,130 +2,110 @@
 
 use std::fmt;
 
-use clap::ValueEnum as _;
-
-use gravel_core::experts::placement::Shares;
-
-use crate::cli::{CardArgs, Dense, DrafterChoice, Gpus};
+use gravel_settings::{
+    EngineOptions, Given, Origin, Resolved, Setting as Definition, SettingsError,
+};
 
 /// The default context, which holds the long prompt of about 64K tokens.
-const CONTEXT: u32 = 69_632;
+const CONTEXT: &str = "69632";
 
-/// The text form of no configured shares.
-const DEFAULT_SHARES: &str = "default";
+/// What stands for the default value of any setting.
+const DEFAULT: &str = "default";
 
-/// How to run the engine. A new option of the engine goes here, in [`Self::with`] and in the [`fmt::Display`]
-/// form, and is then shown in every report and can be compared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The settings that every report shows. Others are only shown where they are not at their default.
+const ALWAYS: [&str; 4] = ["gpu", "context", "dense", "drafter"];
+
+/// How to run the engine.
+#[derive(Clone, Debug)]
 pub struct Setting {
-    /// The card, or the main card and the second one, as CUDA numbers them.
-    pub gpu: Gpus,
-    /// The share of the experts on each of two cards. `None` fills the main card first.
-    pub peer_alloc: Option<Shares>,
-    /// Tokens of context.
-    pub context: u32,
-    /// How the weights outside the experts are stored.
-    pub dense: Dense,
-    /// How tokens are drafted.
-    pub drafter: DrafterChoice,
+    /// The settings in effect.
+    pub resolved: Resolved,
+    /// Those of this command, where they differ from other commands.
+    own: Given,
+    /// Those of the config file.
+    file: Given,
+    /// Those of the command line.
+    line: Given,
+    /// Those that `--against` changed.
+    against: Given,
+}
+
+impl PartialEq for Setting {
+    /// Whether both run the same engine.
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+/// Finds a setting of the engine.
+fn find(name: &str) -> Option<&'static Definition> {
+    Definition::find(name).filter(|setting| !setting.group.is_for_the_server())
 }
 
 impl Setting {
-    /// The setting of the command line.
-    pub fn new(card: &CardArgs) -> Self {
-        Self {
-            gpu: card.gpu.unwrap_or(Gpus {
-                main: 0,
-                peer: None,
-            }),
-            peer_alloc: card.peer_alloc,
-            context: card.context.unwrap_or(CONTEXT),
-            dense: card.dense.unwrap_or(Dense::Bf16),
-            drafter: card.drafter.unwrap_or(DrafterChoice::Off),
+    /// The settings of the command line and its config file.
+    pub fn new(options: &EngineOptions) -> Result<Self, SettingsError> {
+        let mut own = Given::default();
+        if let Some(context) = find("context") {
+            own.set((context, CONTEXT))?;
         }
+
+        let file = options.file()?;
+        Self::resolve((own, file, options.given.clone(), Given::default()))
     }
 
-    /// This setting with one option changed, given as `NAME=VALUE` like the options of the command line.
+    /// Puts the sources together.
+    fn resolve(
+        (own, file, line, against): (Given, Given, Given, Given),
+    ) -> Result<Self, SettingsError> {
+        let resolved = Resolved::from_sources(&[
+            (&own, Origin::Default),
+            (&file, Origin::File),
+            (&line, Origin::CommandLine),
+            (&against, Origin::Comparison),
+        ])?;
+        Ok(Self {
+            resolved,
+            own,
+            file,
+            line,
+            against,
+        })
+    }
+
+    /// These settings with one changed, given as `NAME=VALUE` like the options of the command line.
     pub fn with(self, change: &str) -> Result<Self, String> {
         let (name, value) = change
             .split_once('=')
             .ok_or_else(|| format!("{change:?} is not NAME=VALUE"))?;
-        let number = || {
-            value
-                .parse::<u32>()
-                .map_err(|_| format!("{name} needs a number, not {value:?}"))
+        let setting = find(name).ok_or_else(|| {
+            format!("there is no option {name:?} of the engine, see `gravel bench --help`")
+        })?;
+        let value = match value {
+            DEFAULT => setting.default,
+            _ => value,
         };
-        match name {
-            "gpu" => {
-                let gpu: Gpus = value.parse()?;
-                Ok(Self {
-                    gpu,
-                    // One card has nothing to share.
-                    peer_alloc: self.peer_alloc.filter(|_| gpu.peer.is_some()),
-                    ..self
-                })
-            }
-            "peer-alloc" if value == DEFAULT_SHARES => Ok(Self {
-                peer_alloc: None,
-                ..self
-            }),
-            "peer-alloc" => Ok(Self {
-                peer_alloc: Some(value.parse().map_err(|error| format!("{error}"))?),
-                ..self
-            }),
-            "context" => Ok(Self {
-                context: number()?,
-                ..self
-            }),
-            "dense" => Ok(Self {
-                dense: Dense::from_str(value, false)?,
-                ..self
-            }),
-            "drafter" => Ok(Self {
-                drafter: DrafterChoice::from_str(value, false)?,
-                ..self
-            }),
-            _ => Err(format!(
-                "unknown option {name:?}: gpu, peer-alloc, context, dense and drafter can be compared"
-            )),
-        }
-    }
-
-    /// The options in the form of the other commands.
-    pub fn card(self) -> CardArgs {
-        CardArgs {
-            gpu: Some(self.gpu),
-            peer_alloc: self.peer_alloc,
-            context: Some(self.context),
-            dense: Some(self.dense),
-            drafter: Some(self.drafter),
-        }
+        let mut against = self.against;
+        against
+            .set((setting, value))
+            .map_err(|error| error.to_string())?;
+        Self::resolve((self.own, self.file, self.line, against)).map_err(|error| error.to_string())
     }
 }
 
 impl fmt::Display for Setting {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dense = match self.dense {
-            Dense::Bf16 => "bf16",
-            Dense::Int8 => "int8",
-        };
-        let drafter = match self.drafter {
-            DrafterChoice::Off => "off",
-            DrafterChoice::Dflash2 => "dflash2",
-            DrafterChoice::Mtp => "mtp",
-        };
-        write!(formatter, "gpu={}", self.gpu)?;
-        match (self.peer_alloc, self.gpu.peer) {
-            (Some(shares), _) => write!(formatter, " peer-alloc={shares}")?,
-            (None, Some(_)) => write!(formatter, " peer-alloc={DEFAULT_SHARES}")?,
-            (None, None) => {}
+        let shown = self.resolved.iter().filter(|(setting, text, _)| {
+            let counts = *text != setting.default && !setting.group.is_for_the_server();
+            ALWAYS.contains(&setting.name)
+                || counts && !self.resolved.is_without_effect(setting.name)
+        });
+        for (index, (setting, text, _)) in shown.enumerate() {
+            let space = if index > 0 { " " } else { "" };
+            write!(formatter, "{space}{}={text}", setting.name)?;
         }
 
-        write!(
-            formatter,
-            " context={} dense={dense} drafter={drafter}",
-            self.context
-        )
+        Ok(())
     }
 }
 
@@ -133,18 +113,33 @@ impl fmt::Display for Setting {
 mod tests {
     use super::*;
 
+    /// The settings of a command line with these options.
+    fn start(pairs: &[(&str, &str)]) -> Setting {
+        let mut options = EngineOptions::default();
+        for (name, value) in pairs {
+            options.given.set((find(name).unwrap(), value)).unwrap();
+        }
+
+        Setting::new(&options).unwrap()
+    }
+
     mod with {
         use super::*;
 
         #[test]
         fn changes_every_option_that_the_text_form_shows() {
-            let start = Setting::new(&CardArgs::default());
+            let start = start(&[]);
+            assert_eq!(
+                start.to_string(),
+                "gpu=0 context=69632 dense=bf16 drafter=off"
+            );
             for other in [
                 "gpu=3 context=77 dense=int8 drafter=dflash2",
-                "gpu=1,0 peer-alloc=35,65 context=77 dense=int8 drafter=off",
-                "gpu=1,0 peer-alloc=default context=77 dense=int8 drafter=mtp",
+                "gpu=1,0 context=77 dense=int8 drafter=off peer-alloc=35,65",
+                "gpu=0 context=77 dense=bf16 drafter=mtp ngram-table=ram prompt-chunk-tokens=256",
             ] {
-                let changed = other.split(' ').try_fold(start, Setting::with).unwrap();
+                let changed = other.split(' ').try_fold(start.clone(), Setting::with);
+                let changed = changed.unwrap();
                 assert_eq!(changed.to_string(), other);
                 assert_ne!(start, changed);
             }
@@ -152,14 +147,21 @@ mod tests {
 
         #[test]
         fn drops_the_shares_when_the_second_card_goes() {
-            let start = Setting::new(&CardArgs::default());
-            let two = start.with("gpu=0,1").unwrap().with("peer-alloc=35,65");
-            assert_eq!(two.unwrap().with("gpu=0").unwrap(), start);
+            let two = start(&[("gpu", "0,1"), ("peer-alloc", "35,65")]);
+            let one = two.with("gpu=0").unwrap();
+            assert_eq!(one, start(&[]));
+            one.resolved.check(gravel_settings::Use::Alone).unwrap();
+        }
+
+        #[test]
+        fn goes_back_to_the_default_value() {
+            let shares = start(&[("gpu", "0,1"), ("peer-alloc", "35,65")]);
+            let without = shares.with("peer-alloc=default").unwrap();
+            assert_eq!(without, start(&[("gpu", "0,1")]));
         }
 
         #[test]
         fn refuses_what_it_does_not_know() {
-            let start = Setting::new(&CardArgs::default());
             for bad in [
                 "dense",
                 "dense=fp4",
@@ -167,9 +169,10 @@ mod tests {
                 "gpu=0,0",
                 "peer-alloc=90,20",
                 "speed=9",
+                "slots=2",
                 "=1",
             ] {
-                assert!(start.with(bad).is_err(), "{bad}");
+                assert!(start(&[]).with(bad).is_err(), "{bad}");
             }
         }
     }

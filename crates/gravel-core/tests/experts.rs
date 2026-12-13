@@ -276,7 +276,7 @@ fn a_card_gives_the_same_output_while_its_misses_turn_into_residents() {
     let contexts = contexts();
     let pack = pack();
     let store = store(&contexts[0]);
-    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap().engine())).unwrap();
     let executor = PartialExecutor::detect((pool, ROWS)).unwrap();
     let mut service = MissService::new((Arc::clone(&store), executor, ROWS));
     let inputs = layer_inputs();

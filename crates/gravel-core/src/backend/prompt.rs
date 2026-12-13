@@ -15,6 +15,7 @@ use gravel_tokenizer::{
     Role, SamplingDefaults, Tokenizer, ToolCall, ids, message_order,
 };
 
+use super::RequestSettings;
 use super::images;
 use crate::decode::GenerationOptions;
 use crate::vision::ImageFile;
@@ -156,7 +157,10 @@ fn effort(effort: ApiEffort) -> ReasoningEffort {
 /// # Errors
 ///
 /// Refuses what the engine cannot honour and what the model's format cannot express.
-pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, BackendError> {
+pub fn chat(
+    (tokenizer, settings): (&Tokenizer, &RequestSettings),
+    request: &ChatRequest,
+) -> Result<ChatPrompt, BackendError> {
     check(request)?;
     // A model that does not see the tools does not call them.
     let offered = match request.tool_choice {
@@ -171,7 +175,7 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
     let conversation = Conversation {
         messages: request.messages.iter().map(message).collect(),
         tools,
-        reasoning_effort: request.reasoning.map(effort),
+        reasoning_effort: Some(effort(request.reasoning.unwrap_or(settings.effort))),
         continue_final: continues(request)?,
         ..Conversation::default()
     };
@@ -179,7 +183,7 @@ pub fn chat(tokenizer: &Tokenizer, request: &ChatRequest) -> Result<ChatPrompt, 
         .render_prompt(&conversation)
         .map_err(|error| refuse(("messages", error.to_string())))?;
     let order = message_order(&conversation.messages);
-    let files = images::files((&request.messages, &order))?;
+    let files = images::files((&request.messages, &order), settings.images.as_ref())?;
     Ok(ChatPrompt {
         tokens: images::expand((tokenizer, rendered.ids, &files))?,
         images: files,
@@ -199,13 +203,12 @@ fn fresh_seed() -> u64 {
     std::hash::RandomState::new().build_hasher().finish()
 }
 
-/// Translates the sampling parameters, with the checkpoint's defaults for those not set.
+/// Translates the sampling parameters, with defaults for those not set.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the kernel samples with FP32 parameters"
 )]
-fn choice(sampling: &Sampling) -> Result<Choice, BackendError> {
-    let defaults = SamplingDefaults::OFFICIAL;
+fn choice(sampling: &Sampling, defaults: &SamplingDefaults) -> Result<Choice, BackendError> {
     let top_k = sampling.top_k.unwrap_or(defaults.top_k);
     if !(1..=MAX_TOP_K).contains(&top_k) {
         return Err(refuse((
@@ -243,6 +246,8 @@ pub struct Room {
     pub max_tokens: Option<u32>,
     /// The engine's context.
     pub context: usize,
+    /// The most tokens to generate if the client set no limit, as far as they fit.
+    pub default: Option<usize>,
 }
 
 impl Room {
@@ -267,7 +272,7 @@ impl Room {
 
         let fits = context - prompt + 1;
         let Some(wanted) = self.max_tokens else {
-            return Ok(fits);
+            return Ok(self.default.map_or(fits, |most| most.min(fits)));
         };
         let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
         if wanted > fits {
@@ -286,9 +291,12 @@ impl Room {
 /// # Errors
 ///
 /// Refuses sampling parameters the kernels cannot apply, and requests that do not fit the context.
-pub fn options(sampling: &Sampling, room: Room) -> Result<GenerationOptions, BackendError> {
+pub fn options(
+    (sampling, defaults): (&Sampling, &SamplingDefaults),
+    room: Room,
+) -> Result<GenerationOptions, BackendError> {
     Ok(GenerationOptions {
-        sampling: choice(sampling)?,
+        sampling: choice(sampling, defaults)?,
         seed: sampling.seed.unwrap_or_else(fresh_seed),
         max_tokens: room.limit()?,
         stop: ids::STOP_TOKENS.to_vec(),
@@ -302,6 +310,32 @@ mod tests {
 
     mod choice {
         use super::*;
+
+        /// Chooses with the checkpoint's defaults.
+        fn choice(sampling: &Sampling) -> Result<Choice, BackendError> {
+            super::super::choice(sampling, &SamplingDefaults::OFFICIAL)
+        }
+
+        #[test]
+        fn takes_other_defaults_only_where_the_request_is_silent() {
+            let defaults = SamplingDefaults {
+                temperature: 0.5,
+                top_k: 7,
+                top_p: 0.25,
+                ..SamplingDefaults::OFFICIAL
+            };
+            let request = Sampling {
+                top_k: Some(9),
+                ..Sampling::default()
+            };
+            let found = super::super::choice(&request, &defaults).unwrap();
+            let want = Choice {
+                temperature: 0.5,
+                top_k: 9,
+                top_p: 0.25,
+            };
+            assert_eq!(found, want);
+        }
 
         #[test]
         fn uses_the_checkpoints_defaults() {
@@ -352,8 +386,24 @@ mod tests {
                 prompt,
                 max_tokens,
                 context: 100,
+                default: None,
             }
             .limit()
+        }
+
+        #[test]
+        fn takes_the_default_as_far_as_it_fits() {
+            let limit = |prompt, max_tokens| {
+                let room = Room {
+                    prompt,
+                    max_tokens,
+                    context: 100,
+                    default: Some(30),
+                };
+                room.limit().unwrap()
+            };
+            assert_eq!((limit(40, None), limit(90, None)), (30, 11));
+            assert_eq!(limit(40, Some(50)), 50, "a request's own limit wins");
         }
 
         #[test]

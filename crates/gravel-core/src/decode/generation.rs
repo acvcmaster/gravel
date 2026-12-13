@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use gravel_kernels::head::Sampling;
 
-use super::WINDOW_ROWS;
 use super::drafting::Fed;
 use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
@@ -90,14 +89,14 @@ enum Piece {
     Window(usize),
 }
 
-/// Cuts the next part off the `left` tokens of a prompt.
+/// Cuts the next part off the `left` tokens of a prompt, in windows of up to `rows`.
 ///
-/// With prefix reuse, a pass never ends the prompt: a window of up to 8 tokens does. The snapshot before that
+/// With prefix reuse, a pass never ends the prompt: such a window does. The snapshot before that
 /// window serves both a prompt that continues this one and the same prompt again, which needs a token to run.
 /// And every prompt is cut after each whole pass, if any tokens follow, so that those snapshots are what a cold run
 /// of another prompt would have made.
-fn cut((left, size, reuses): (usize, Option<PromptSize>, bool)) -> Piece {
-    let window = Piece::Window(left.min(WINDOW_ROWS));
+fn cut((left, size, reuses): (usize, Option<PromptSize>, bool), rows: usize) -> Piece {
+    let window = Piece::Window(left.min(rows));
     let Some(size) = size.filter(|size| left >= size.shortest) else {
         return window;
     };
@@ -105,19 +104,16 @@ fn cut((left, size, reuses): (usize, Option<PromptSize>, bool)) -> Piece {
         return Piece::Pass(size.pass);
     }
 
-    match left.checked_sub(if reuses { WINDOW_ROWS } else { 0 }) {
+    match left.checked_sub(if reuses { rows } else { 0 }) {
         None | Some(0) => window,
         Some(rows) => Piece::Pass(rows),
     }
 }
 
-/// Tokens of a slice of a pass, about, while others wait for the card. See "Scheduling" in `docs/spec/batching.md`.
-const SLICE: usize = 1024;
-
-/// Cuts a slice off the `rows` tokens left of a pass. It ends at a multiple of the chunk, so that the kernels get the
+/// Cuts a slice of about `slice` tokens off the `rows` left of a pass. It ends at a multiple of the chunk, so that the kernels get the
 /// same chunks as in one piece and give the same bits. What would be left is added if it is not worth a pass.
-fn slice((rows, size): (usize, PromptSize)) -> usize {
-    let wanted = (SLICE / size.chunk).max(1) * size.chunk;
+fn slice((rows, size): (usize, PromptSize), slice: usize) -> usize {
+    let wanted = (slice / size.chunk).max(1) * size.chunk;
     if rows < wanted + size.shortest {
         return rows;
     }
@@ -226,7 +222,10 @@ impl Generation {
             return Piece::Pass(self.pass_end - self.fed);
         }
 
-        cut((self.left(), engine.prompt_size(), engine.reuses_prefixes()))
+        cut(
+            (self.left(), engine.prompt_size(), engine.reuses_prefixes()),
+            engine.row_limits().window,
+        )
     }
 
     /// Whether the next part of the prompt is a pass, or a slice of one.
@@ -261,7 +260,7 @@ impl Generation {
 
                 self.pass_end = self.fed + rows;
                 let size = engine.prompt_size().filter(|_| others_wait);
-                let rows = size.map_or(rows, |size| slice((rows, size)));
+                let rows = size.map_or(rows, |size| slice((rows, size), engine.row_limits().slice));
                 self.feed_pass((engine, rows))?;
                 return Ok(Some(rows));
             }
@@ -448,7 +447,7 @@ mod tests {
         fn slices((mut rows, size): (usize, PromptSize)) -> Vec<usize> {
             let mut slices = Vec::new();
             while rows > 0 {
-                let slice = slice((rows, size));
+                let slice = slice((rows, size), 1024);
                 slices.push(slice);
                 rows -= slice;
             }
@@ -503,7 +502,7 @@ mod tests {
         fn cuts((mut at, length): (usize, usize)) -> Vec<usize> {
             let mut cuts = Vec::new();
             while at < length {
-                at += match cut((length - at, Some(SIZE), true)) {
+                at += match cut((length - at, Some(SIZE), true), 8) {
                     Piece::Pass(rows) | Piece::Window(rows) => rows,
                 };
                 cuts.push(at);
@@ -515,19 +514,21 @@ mod tests {
 
         #[test]
         fn ends_a_prompt_with_a_window_only_if_it_may_be_reused() {
-            assert_eq!(cut((4096, Some(SIZE), false)), Piece::Pass(4096));
-            assert_eq!(cut((4096, Some(SIZE), true)), Piece::Pass(4088));
-            assert_eq!(cut((4097, Some(SIZE), true)), Piece::Pass(4096));
-            assert_eq!(cut((320, Some(SIZE), true)), Piece::Pass(312));
-            assert_eq!(cut((319, Some(SIZE), true)), Piece::Window(8));
-            assert_eq!(cut((3, None, true)), Piece::Window(3));
+            assert_eq!(cut((4096, Some(SIZE), false), 8), Piece::Pass(4096));
+            assert_eq!(cut((4096, Some(SIZE), true), 8), Piece::Pass(4088));
+            assert_eq!(cut((4097, Some(SIZE), true), 8), Piece::Pass(4096));
+            assert_eq!(cut((320, Some(SIZE), true), 8), Piece::Pass(312));
+            assert_eq!(cut((319, Some(SIZE), true), 8), Piece::Window(8));
+            assert_eq!(cut((3, None, true), 8), Piece::Window(3));
+            assert_eq!(cut((3, None, true), 2), Piece::Window(2));
+            assert_eq!(cut((4096, Some(SIZE), true), 2), Piece::Pass(4094));
             let any = PromptSize {
                 shortest: 1,
                 ..SIZE
             };
-            assert_eq!(cut((8, Some(any), true)), Piece::Window(8));
-            assert_eq!(cut((9, Some(any), true)), Piece::Pass(1));
-            assert_eq!(cut((8, Some(any), false)), Piece::Pass(8));
+            assert_eq!(cut((8, Some(any), true), 8), Piece::Window(8));
+            assert_eq!(cut((9, Some(any), true), 8), Piece::Pass(1));
+            assert_eq!(cut((8, Some(any), false), 8), Piece::Pass(8));
         }
 
         #[test]

@@ -188,6 +188,30 @@ choices! {
 }
 
 choices! {
+    /// The drafters.
+    Drafter {
+        /// None: every step gives one token.
+        Off = "off",
+        /// `DFlash` 2, up to 7 tokens at a time.
+        Dflash2 = "dflash2",
+        /// The model's own MTP layer, up to 3 tokens at a time.
+        Mtp = "mtp",
+    }
+}
+
+choices! {
+    /// Who searches the web for the page.
+    WebSearch {
+        /// Nobody.
+        Off = "off",
+        /// `DuckDuckGo`, without a key.
+        Ddg = "ddg",
+        /// Exa, with a key.
+        Exa = "exa",
+    }
+}
+
+choices! {
     /// How experts are ranked for the slots of a card.
     Ranking {
         /// By a count of uses that fades.
@@ -455,6 +479,8 @@ mod tests {
 
         #[test]
         fn are_read_as_they_are_printed() {
+            accepts::<Drafter>(&[("off", "off"), ("dflash2", "dflash2"), ("mtp", "mtp")]);
+            accepts::<WebSearch>(&[("off", "off"), ("ddg", "ddg"), ("exa", "exa")]);
             accepts::<Switch>(&[("on", "on"), ("off", "off")]);
             accepts::<Dense>(&[("bf16", "bf16"), ("int8", "int8")]);
             accepts::<Ranking>(&[("decayed", "decayed"), ("lru", "lru")]);

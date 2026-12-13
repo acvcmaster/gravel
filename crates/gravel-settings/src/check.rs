@@ -1,14 +1,26 @@
-//! Refuses settings that are allowed one by one and cannot be honoured together, or not on this machine.
-//!
-//! Everything here runs before the weights are read. What depends on the free memory of a card is for the engine's own
-//! plan, which comes next.
+//! Refuses settings that are allowed one by one and cannot be honoured together, whatever the machine. What this machine
+//! cannot do is for the engine, which finds out before it reads the weights: see `CardRunner::load`.
 
-use gravel_core::ngram::{NgramStore, TablePlace};
-use gravel_core::ram::RamPlan;
-use gravel_model::pack::Pack;
+use gravel_core::ngram::TablePlace;
 
-use super::value::{Ranking, Switch};
+use super::value::{Drafter, Ranking, Switch, WebSearch};
 use super::{Origin, Resolved, SettingsError};
+
+/// The most drafts of the MTP layer.
+const MTP_DRAFTS: usize = 3;
+
+/// Who uses the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// `gravel serve`.
+    Server,
+    /// A command that runs one request at a time for itself. The slots and the settings of the server come from a file that is
+    /// made for `gravel serve` too, and mean nothing here.
+    Alone,
+}
+
+/// Settings that mean something only with several slots.
+const FOR_SLOTS: &[&str] = &["batch-rows", "prompt-slice-tokens"];
 
 /// Settings that mean nothing because of another one.
 struct Moot {
@@ -33,7 +45,7 @@ fn refuse(problems: Vec<String>) -> Result<(), SettingsError> {
 
 impl Resolved {
     /// What makes other settings meaningless.
-    fn moot(&self) -> [Moot; 6] {
+    fn moot(&self) -> [Moot; 9] {
         let settings = &self.settings;
         [
             Moot {
@@ -79,10 +91,34 @@ impl Resolved {
                 names: &["swap-half-life-tokens"],
             },
             Moot {
+                applies: settings.vision == Switch::Off,
+                by: "vision",
+                why: "has no effect with --vision off",
+                names: &[
+                    "max-images",
+                    "max-image-mib",
+                    "max-image-megapixels",
+                    "image-memory-mib",
+                    "image-timeout-secs",
+                ],
+            },
+            Moot {
+                applies: settings.drafter == Drafter::Off,
+                by: "drafter",
+                why: "has no effect without a --drafter",
+                names: &["draft-tokens"],
+            },
+            Moot {
+                applies: settings.web_ui == Switch::Off,
+                by: "web-ui",
+                why: "is for the web page, which --no-web-ui turns off, so it would do nothing",
+                names: &["web-search"],
+            },
+            Moot {
                 applies: settings.slots.get() == 1,
                 by: "slots",
                 why: "has no effect with one slot",
-                names: &["batch-rows", "prompt-slice-tokens"],
+                names: FOR_SLOTS,
             },
         ]
     }
@@ -107,30 +143,60 @@ impl Resolved {
     }
 
     /// Whether a setting has a value of its own that means nothing.
-    pub(crate) fn is_without_effect(&self, name: &str) -> bool {
+    #[must_use]
+    pub fn is_without_effect(&self, name: &str) -> bool {
         self.without_effect().iter().any(|(moot, ..)| *moot == name)
     }
 
     /// What was asked for and cannot happen. A setting of the config file is left alone if the command line made it
     /// meaningless: the command line wins, and the file is still right without it.
-    fn unheard(&self) -> Vec<String> {
+    fn unheard(&self, by_whom: Use) -> Vec<String> {
+        let is_used =
+            |name| by_whom == Use::Server || !FOR_SLOTS.contains(&name) && name != "web-search";
         self.without_effect()
             .into_iter()
-            .filter(|(name, _, by)| self.origin(name) >= *by)
+            .filter(|(name, _, by)| is_used(*name) && self.origin(name) >= *by)
             .map(|(name, why, _)| format!("--{name} {why}"))
             .collect()
     }
 
     /// The numbers that do not go together.
-    fn mismatches(&self) -> Vec<String> {
+    fn mismatches(&self, by_whom: Use) -> Vec<String> {
         let settings = &self.settings;
         let chunk = settings.prompt_chunk_tokens.get();
         let pass = settings.prompt_pass_tokens.get();
         let slice = settings.prompt_slice_tokens.get();
-        let (slots, rows) = (settings.slots.get(), settings.batch_rows.get());
+        let slots = match by_whom {
+            Use::Server => settings.slots.get(),
+            Use::Alone => 1,
+        };
+        let rows = settings.batch_rows.get();
         let context = settings.context.get();
         let runs_passes = settings.prompt_path == Switch::On;
         let mut problems = Vec::new();
+        if !runs_passes && settings.vision == Switch::On {
+            problems.push(
+                "--prompt-path off does not work with images, which need it: give --vision off too"
+                    .to_owned(),
+            );
+        }
+
+        if settings.drafter != Drafter::Off && slots > 1 {
+            problems.push(format!(
+                "--drafter {} works with one slot only, not with --slots {slots}",
+                settings.drafter
+            ));
+        }
+
+        if let Some(drafts) = settings.draft_tokens.get()
+            && settings.drafter == Drafter::Mtp
+            && drafts.get() > MTP_DRAFTS
+        {
+            problems.push(format!(
+                "--draft-tokens {drafts} is more than the {MTP_DRAFTS} that --drafter mtp drafts"
+            ));
+        }
+
         if runs_passes && !pass.is_multiple_of(chunk) {
             problems.push(format!(
                 "--prompt-pass-tokens {pass} is no multiple of --prompt-chunk-tokens {chunk}"
@@ -165,38 +231,29 @@ impl Resolved {
     /// # Errors
     ///
     /// Fails with every problem there is, not only the first.
-    pub fn check(&self) -> Result<(), SettingsError> {
-        refuse([self.unheard(), self.mismatches()].concat())
+    pub fn check(&self, by_whom: Use) -> Result<(), SettingsError> {
+        refuse([self.unheard(by_whom), self.mismatches(by_whom)].concat())
     }
 
-    /// Refuses what this machine cannot do: too little RAM, CPUs that the engine's threads must not use, and a pack that
-    /// the n-gram rows cannot be read from. Nothing is loaded. `slots` are those the command uses.
-    ///
-    /// # Errors
-    ///
-    /// Fails with every problem there is, not only the first.
-    pub fn check_machine(&self, (pack, slots): (&Pack, usize)) -> Result<(), SettingsError> {
-        let cpus = self.settings.cpu_choice().resolve();
-        let ram = RamPlan::new(&self.settings.ram(slots)).check();
-        let ngram = NgramStore::probe((pack, self.settings.ngram()));
-        let problems = [
-            cpus.err().map(|error| error.to_string()),
-            ram.err().map(|error| error.to_string()),
-            ngram.err().map(|error| error.to_string()),
-        ];
-        refuse(problems.into_iter().flatten().collect())
+    /// Who searches the web for the page, as far as there is a page.
+    #[must_use]
+    pub fn web_search(&self) -> WebSearch {
+        match self.settings.web_ui {
+            Switch::On => self.settings.web_search,
+            Switch::Off => WebSearch::Off,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::tests::{given, resolve};
-    use crate::{Given, Resolved, SETTINGS};
+    use crate::{Given, Resolved, SETTINGS, Use};
 
     /// What is wrong with settings of the command line.
     fn problems(pairs: &[(&str, &str)]) -> String {
         resolve(pairs)
-            .check()
+            .check(Use::Server)
             .map_or_else(|error| error.to_string(), |()| String::new())
     }
 
@@ -207,7 +264,7 @@ mod tests {
         fn accepts_the_defaults_and_each_setting_by_itself_at_its_default() {
             assert_eq!(problems(&[]), "");
             let two = resolve(&[("gpu", "0,1"), ("slots", "8")]);
-            assert!(two.check().is_ok());
+            assert!(two.check(Use::Server).is_ok());
         }
 
         #[test]
@@ -255,14 +312,29 @@ mod tests {
         #[test]
         fn accepts_settings_of_the_file_that_the_command_line_makes_meaningless() {
             let file = given(&[("prompt-min-tokens", "9"), ("prompt-path", "on")]);
-            let off = given(&[("prompt-path", "off")]);
-            assert!(Resolved::new((&file, &off)).unwrap().check().is_ok());
+            let off = given(&[("prompt-path", "off"), ("vision", "off")]);
+            assert!(
+                Resolved::new((&file, &off))
+                    .unwrap()
+                    .check(Use::Server)
+                    .is_ok()
+            );
             // The other way round the user asks for something that will not happen.
             let min = given(&[("prompt-min-tokens", "9")]);
-            assert!(Resolved::new((&off, &min)).unwrap().check().is_err());
+            assert!(
+                Resolved::new((&off, &min))
+                    .unwrap()
+                    .check(Use::Server)
+                    .is_err()
+            );
             let both = given(&[("prompt-path", "off"), ("prompt-min-tokens", "9")]);
             let none = Given::default();
-            assert!(Resolved::new((&both, &none)).unwrap().check().is_err());
+            assert!(
+                Resolved::new((&both, &none))
+                    .unwrap()
+                    .check(Use::Server)
+                    .is_err()
+            );
         }
 
         #[test]
@@ -276,14 +348,18 @@ mod tests {
         #[test]
         fn accepts_what_is_printed_of_settings_that_it_accepts() {
             let file = given(&[("prompt-min-tokens", "9"), ("slots", "3")]);
-            let line = given(&[("prompt-path", "off"), ("ngram-table", "ram")]);
+            let line = given(&[
+                ("prompt-path", "off"),
+                ("vision", "off"),
+                ("ngram-table", "ram"),
+            ]);
             let before = Resolved::new((&file, &line)).unwrap();
-            before.check().unwrap();
+            before.check(Use::Server).unwrap();
             let text = before.to_string();
             assert!(text.contains("\n# prompt-min-tokens = 9 "), "{text}");
             let printed = Given::from_toml(&text).unwrap();
             let after = Resolved::new((&printed, &Given::default())).unwrap();
-            after.check().unwrap();
+            after.check(Use::Server).unwrap();
             assert_eq!(after.settings.slots, before.settings.slots);
             assert_eq!(after.settings.prompt(), None);
         }
@@ -306,8 +382,63 @@ mod tests {
             );
             let most = problems(&[("context", "1000"), ("default-max-tokens", "1001")]);
             assert!(most.contains("1001") && most.contains("1000"), "{most}");
-            let off = problems(&[("prompt-path", "off"), ("slots", "2")]);
+            let off = problems(&[("prompt-path", "off"), ("vision", "off"), ("slots", "2")]);
             assert_eq!(off, "");
+        }
+
+        #[test]
+        fn refuses_what_drafting_and_images_cannot_do() {
+            for (pairs, parts) in [
+                (
+                    &[("drafter", "mtp"), ("slots", "2")][..],
+                    ["mtp works with one slot", "--slots 2"],
+                ),
+                (
+                    &[("drafter", "mtp"), ("draft-tokens", "4")],
+                    ["--draft-tokens 4", "the 3 that"],
+                ),
+                (
+                    &[("draft-tokens", "4")],
+                    ["--draft-tokens", "without a --drafter"],
+                ),
+                (
+                    &[("prompt-path", "off")],
+                    ["--prompt-path off", "--vision off"],
+                ),
+                (
+                    &[("vision", "off"), ("max-images", "4")],
+                    ["--max-images", "--vision off"],
+                ),
+                (
+                    &[("web-ui", "off"), ("web-search", "ddg")],
+                    ["--web-search", "--no-web-ui"],
+                ),
+            ] {
+                let found = problems(pairs);
+                for part in parts {
+                    assert!(found.contains(part), "{pairs:?}: {found}");
+                }
+            }
+
+            assert_eq!(
+                problems(&[("drafter", "dflash2"), ("draft-tokens", "7")]),
+                ""
+            );
+        }
+
+        #[test]
+        fn leaves_the_settings_of_the_server_alone_in_other_commands() {
+            let file = given(&[
+                ("slots", "4"),
+                ("batch-rows", "3"),
+                ("web-ui", "off"),
+                ("web-search", "exa"),
+            ]);
+            let line = given(&[("drafter", "mtp")]);
+            let resolved = Resolved::new((&file, &line)).unwrap();
+            resolved.check(Use::Alone).unwrap();
+            let refused = resolved.check(Use::Server).unwrap_err().to_string();
+            assert_eq!(refused.lines().count(), 4, "{refused}");
         }
 
         #[test]

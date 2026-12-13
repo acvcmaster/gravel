@@ -6,8 +6,9 @@ use crate::experts::placement::PlacementError;
 use crate::experts::service::FailureStatus;
 use crate::experts::store::StoreError;
 use crate::ngram::NgramError;
+use crate::ram::RamError;
 use crate::vision::TowerError;
-use gravel_cpu::{ExpertError, PoolError, TopologyError};
+use gravel_cpu::{ChoiceError, ExpertError, PoolError, TopologyError};
 use gravel_kernels::KernelError;
 use gravel_kernels::moe::mailbox::Fault;
 use gravel_sys::cuda::CudaError;
@@ -74,6 +75,12 @@ pub enum DecodeError {
     /// The CPU layout is unknown.
     #[error(transparent)]
     Topology(#[from] TopologyError),
+    /// The CPUs cannot be used as configured.
+    #[error(transparent)]
+    Cpus(#[from] ChoiceError),
+    /// The RAM does not hold what is configured. Nothing was loaded.
+    #[error(transparent)]
+    Ram(#[from] RamError),
     /// The CPU workers could not start.
     #[error(transparent)]
     Pool(#[from] PoolError),

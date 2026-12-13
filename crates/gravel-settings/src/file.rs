@@ -35,12 +35,17 @@ fn text(value: &DeValue<'_>) -> Result<String, String> {
 
 /// What to say about a key that is no setting. Its value may be a secret and is never repeated.
 fn unknown(name: &str) -> String {
-    let dashes = name.replace('_', "-");
+    let dashes = name.replace('_', "-").to_ascii_lowercase();
     match dashes.as_str() {
         "api-key" | "gravel-api-key" => {
             "the API key is no setting: put it into the environment variable GRAVEL_API_KEY"
                 .to_owned()
         }
+        "exa-api-key" | "exa-key" | "gravel-exa-api-key" => {
+            "the key for Exa is no setting: put it into the environment variable GRAVEL_EXA_API_KEY"
+                .to_owned()
+        }
+        "no-web-ui" => "there is no setting no-web-ui: write web-ui = false".to_owned(),
         "pack" | "url" | "config" => {
             format!("{dashes} is no setting of the engine: give it on the command line")
         }
@@ -180,6 +185,7 @@ mod tests {
                 ("context = 1.5", 1, &["context", "'1.5'"]),
                 ("[memory]\nram-free-mib = 1", 1, &["memory is a table"]),
                 ("pack = \"p\"", 1, &["on the command line"]),
+                ("no-web-ui = true", 1, &["web-ui = false"]),
                 ("context =", 1, &[]),
             ] {
                 let found = error(text);
@@ -205,6 +211,11 @@ mod tests {
             }
 
             assert!(error("api-key = \"x\"").contains("GRAVEL_API_KEY"));
+            for name in ["exa-api-key", "GRAVEL_EXA_API_KEY", "exa_key"] {
+                let found = error(&format!("{name} = \"hunter2\""));
+                assert!(found.contains("variable GRAVEL_EXA_API_KEY"), "{found}");
+                assert!(!found.contains("hunter2"), "{found}");
+            }
         }
     }
 

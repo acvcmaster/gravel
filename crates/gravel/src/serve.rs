@@ -5,17 +5,17 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use gravel_core::backend::{CardOptions, GpuProbe};
+use gravel_core::backend::GpuProbe;
 use gravel_metrics::{Registry, SummaryTracker};
-use gravel_server::{
-    ApiKey, DuckDuckGo, Exa, ExaKey, SearchError, Server, ServerConfig, ServerParts, WebSearch,
-};
+use gravel_server::{ApiKey, DuckDuckGo, Exa, ExaKey, SearchError, Server, ServerParts, WebSearch};
+use gravel_settings::Use;
+use gravel_settings::value::{Switch, WebSearch as Choice};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use crate::cli::{SearchChoice, ServeArgs};
+use crate::cli::ServeArgs;
 use crate::failure::Failure;
 use crate::interrupt::{self, Reaction};
-use crate::source::{api_key, card_options, load_engine, secret};
+use crate::source::{api_key, load_engine, resolve, secret};
 
 /// How often to read the card and close an interval of the rates.
 const TICK: Duration = Duration::from_secs(5);
@@ -26,7 +26,9 @@ const EXA_KEY_VARIABLE: &str = "GRAVEL_EXA_API_KEY";
 /// Runs the command until a signal ends it.
 pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     let key = api_key()?.map(ApiKey::new);
-    let web_search = web_search(args, || secret(EXA_KEY_VARIABLE))?;
+    let resolved = resolve((&args.settings, Use::Server))?;
+    let settings = &resolved.settings;
+    let web_search = web_search(resolved.web_search(), || secret(EXA_KEY_VARIABLE))?;
     let provider = web_search.as_ref().map(|search| search.provider());
     let (ask, asked) = channel();
     let reaction = Reaction {
@@ -37,10 +39,11 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     };
     interrupt::watch(&[SIGINT, SIGTERM], reaction).context("cannot handle signals")?;
     let metrics = Arc::new(Registry::new());
-    let options = CardOptions {
-        slots: usize::from(args.slots),
-        ..card_options((&args.pack, &args.card))?
-    };
+    for difference in resolved.differences() {
+        tracing::info!("setting: {difference}");
+    }
+
+    let options = settings.card((&args.pack, settings.slots.get()));
     let probes = std::iter::once(options.card)
         .chain(options.peer.map(|peer| peer.card))
         .map(GpuProbe::open)
@@ -48,19 +51,13 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         .context("cannot read the card's sensors")?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
     let server = Server::bind(ServerParts {
-        config: ServerConfig {
-            addr: args.listen,
-            api_key: key,
-            web_ui: !args.no_web_ui,
-            web_search,
-            ..ServerConfig::default()
-        },
+        config: settings.server((key, web_search)),
         backend,
         metrics: Arc::clone(&metrics),
     })?;
     let mut server = server.spawn()?;
     tracing::info!("listening on http://{}", server.addr());
-    if !args.no_web_ui {
+    if settings.web_ui == Switch::On {
         tracing::info!("the web page is at http://{}/", server.addr());
     }
 
@@ -106,23 +103,14 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
 
 /// The web search of the page, if one was chosen. `key` gives the key for Exa, and is only asked then.
 fn web_search(
-    args: &ServeArgs,
+    choice: Choice,
     key: impl FnOnce() -> Result<Option<String>, Failure>,
 ) -> Result<Option<Arc<dyn WebSearch>>, Failure> {
-    let Some(choice) = args.web_search else {
-        return Ok(None);
-    };
-    if args.no_web_ui {
-        return Err(Failure::Usage(
-            "--web-search is for the web page, which --no-web-ui turns off, so it would do nothing"
-                .to_owned(),
-        ));
-    }
-
     let unusable = |error: SearchError| Failure::Server(error.to_string());
     Ok(Some(match choice {
-        SearchChoice::Ddg => Arc::new(DuckDuckGo::new().map_err(unusable)?),
-        SearchChoice::Exa => {
+        Choice::Off => return Ok(None),
+        Choice::Ddg => Arc::new(DuckDuckGo::new().map_err(unusable)?),
+        Choice::Exa => {
             let key = key()?.ok_or_else(|| {
                 Failure::Usage(format!(
                     "--web-search exa needs an API key of Exa in {EXA_KEY_VARIABLE}"
@@ -153,7 +141,7 @@ mod tests {
         use clap::Parser as _;
         use gravel_server::SearchProvider;
 
-        use super::super::{Failure, web_search};
+        use super::super::{Failure, Use, resolve, web_search};
         use crate::cli::{Cli, Command};
 
         /// What `gravel serve` with these options and this key makes of them.
@@ -163,7 +151,8 @@ mod tests {
                 panic!("parsed as another command");
             };
             let key = key.map(str::to_owned);
-            let search = web_search(&args, || Ok(key))?;
+            let resolved = resolve((&args.settings, Use::Server))?;
+            let search = web_search(resolved.web_search(), || Ok(key))?;
             Ok(search.map(|search| search.provider()))
         }
 

@@ -15,6 +15,7 @@ gravel-kernels.workspace = true
 gravel-metrics.workspace = true
 gravel-model.workspace = true
 gravel-server.workspace = true
+gravel-settings.workspace = true
 httparse.workspace = true
 ratatui.workspace = true
 rustix.workspace = true

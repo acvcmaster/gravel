@@ -1,11 +1,9 @@
 //! Several generations in one window.
 
 use gravel_kernels::head::Sampling;
-use gravel_kernels::params::batch::BATCH_ROWS;
 
 use super::{Finish, Generation, uniform};
-use crate::decode::WINDOW_ROWS;
-use crate::decode::engine::{Choose, Engine, Segment};
+use crate::decode::engine::{Choose, Engine, RowLimits, Segment};
 use crate::decode::error::{DecodeError, Result};
 
 /// What a generation got from a piece of work.
@@ -38,17 +36,17 @@ struct Part {
 }
 
 /// Divides a window's rows. Each generation says how many prompt tokens it has left. One that decodes has none left and
-/// gets a row, and the others get up to 8 each, in order, of what remains.
-fn shares(left: &[usize]) -> Vec<usize> {
+/// gets a row, and the others get up to a window's worth each, in order, of what remains.
+fn shares((left, limits): (&[usize], RowLimits)) -> Vec<usize> {
     let decoding = left.iter().filter(|left| **left == 0).count();
-    let mut room = BATCH_ROWS.saturating_sub(decoding);
+    let mut room = limits.batch.saturating_sub(decoding);
     left.iter()
         .map(|left| {
             if *left == 0 {
                 return 1;
             }
 
-            let rows = (*left).min(WINDOW_ROWS).min(room);
+            let rows = (*left).min(limits.window).min(room);
             room -= rows;
             rows
         })
@@ -134,7 +132,7 @@ impl Generation {
             .collect();
         let mut results: Vec<Result<Step>> = left.iter().map(|_| Ok(Step::default())).collect();
         let mut parts = Vec::with_capacity(generations.len());
-        for (index, rows) in shares(&left).into_iter().enumerate() {
+        for (index, rows) in shares((&left, engine.row_limits())).into_iter().enumerate() {
             if rows == 0 {
                 continue;
             }
@@ -213,7 +211,12 @@ fn run_window((engine, parts): (&mut Engine, &[Part])) -> Result<Vec<Result<Vec<
 #[cfg(test)]
 mod tests {
     mod shares {
-        use super::super::shares;
+        use super::super::{RowLimits, shares as divide};
+
+        /// Divides a window with the most rows there can be.
+        fn shares(left: &[usize]) -> Vec<usize> {
+            divide((left, RowLimits::DEFAULT))
+        }
 
         #[test]
         fn give_every_decoding_slot_a_row_and_prompts_the_rest() {
@@ -225,6 +228,17 @@ mod tests {
                 shares(&[0, 0, 0, 0, 0, 0, 0, 100]),
                 [1, 1, 1, 1, 1, 1, 1, 8]
             );
+        }
+
+        #[test]
+        fn keep_to_the_limits_that_were_set() {
+            let limits = RowLimits {
+                window: 3,
+                batch: 5,
+                ..RowLimits::DEFAULT
+            };
+            assert_eq!(divide((&[0, 100, 100], limits)), [1, 3, 1]);
+            assert_eq!(divide((&[0, 0, 0, 0, 100], limits)), [1, 1, 1, 1, 1]);
         }
 
         #[test]

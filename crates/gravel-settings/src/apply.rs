@@ -1,22 +1,23 @@
 //! Translates the settings into what the engine and the server take. Every value comes from [`super::SETTINGS`]: there
 //! are no defaults here.
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use gravel_core::decode::{EngineConfig, PromptSize};
-use gravel_core::experts::peer::PeerConfig;
+use gravel_core::backend::{CardOptions, PeerOptions, RequestSettings};
+use gravel_core::decode::{EngineConfig, PromptSize, RowLimits};
+use gravel_core::draft::{DraftConfig, DrafterKind};
 use gravel_core::experts::policy::Policy;
 use gravel_core::ngram::NgramConfig;
-use gravel_core::ram::RamRequest;
+use gravel_core::vision::ImageLimits;
 use gravel_cpu::CpuChoice;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::moe::peer::ReplyForm;
-use gravel_model::geometry::LAYERS;
-use gravel_server::{ApiKey, ServerConfig};
-use gravel_sys::cuda::Context;
+use gravel_server::{ApiKey, ReasoningEffort, ServerConfig, WebSearch};
 use gravel_tokenizer::SamplingDefaults;
 
-use super::value::{Dense, Ranking, Reply, Switch};
+use super::value::{Dense, Drafter, Effort, Ranking, Reply, Switch};
 use super::{Settings, value::Count};
 
 /// Snapshots of a lone slot with `auto`: one where the last turn began, one where the turn before did, and two spread over
@@ -71,8 +72,58 @@ impl Settings {
         })
     }
 
-    /// The engine's configuration for some slots, without a second card. `gravel serve` uses [`Self::slots`] of them, and
-    /// every other command one.
+    /// How to draft, if at all.
+    #[must_use]
+    pub fn drafter(&self) -> Option<DraftConfig> {
+        let kind = match self.drafter {
+            Drafter::Off => return None,
+            Drafter::Dflash2 => DrafterKind::Dflash2,
+            Drafter::Mtp => DrafterKind::Mtp,
+        };
+        Some(DraftConfig {
+            kind,
+            drafts: self.draft_tokens.get().map(|count| count.get()),
+        })
+    }
+
+    /// How requests are treated.
+    #[must_use]
+    pub fn requests(&self) -> RequestSettings {
+        RequestSettings {
+            sampling: self.sampling(),
+            max_tokens: self.default_max_tokens.get().map(|count| count.get()),
+            effort: match self.default_effort {
+                Effort::None => ReasoningEffort::Off,
+                Effort::Low => ReasoningEffort::Low,
+                Effort::High => ReasoningEffort::High,
+                Effort::Xhigh => ReasoningEffort::XHigh,
+            },
+            images: (self.vision == Switch::On).then(|| ImageLimits {
+                images: self.max_images.get(),
+                file_bytes: mebibytes(self.max_image_mib),
+                pixels: self.max_image_megapixels.get() as u64 * 1_000_000,
+                held_bytes: mebibytes(self.image_memory_mib),
+            }),
+            queue: self.queue_requests.get(),
+        }
+    }
+
+    /// How to run the model from a pack with some slots. `gravel serve` uses [`Self::slots`] of them, and every other command
+    /// one.
+    #[must_use]
+    pub fn card(&self, (pack, slots): (&Path, usize)) -> CardOptions {
+        CardOptions {
+            pack: pack.to_owned(),
+            card: self.gpu.main,
+            peer: self.peer(),
+            engine: self.engine(slots),
+            keep_free: mebibytes(self.ram_free_mib) as u64,
+            readers: self.load_threads.get(),
+            requests: self.requests(),
+        }
+    }
+
+    /// The engine's configuration for some slots, without a second card.
     #[must_use]
     pub fn engine(&self, slots: usize) -> EngineConfig {
         let copies = self.swap_copies_per_window.get();
@@ -97,16 +148,26 @@ impl Settings {
             },
             ngram: self.ngram(),
             prompt: self.prompt(),
+            vision: self.vision == Switch::On,
+            drafter: self.drafter(),
             snapshots: self.snapshots_per_slot(slots),
+            rows: RowLimits {
+                window: self.window_rows.get(),
+                batch: self.batch_rows.get(),
+                slice: self.prompt_slice_tokens.get(),
+            },
+            cpus: self.cpu_choice(),
+            pass_limit: seconds(self.prompt_timeout_secs),
+            image_limit: seconds(self.image_timeout_secs),
             ..EngineConfig::new(self.context.get())
         }
     }
 
-    /// How a second card is used.
+    /// How a second card is used, if there is one.
     #[must_use]
-    pub fn peer(&self, context: Context) -> PeerConfig {
-        PeerConfig {
-            context,
+    pub fn peer(&self) -> Option<PeerOptions> {
+        self.gpu.peer.map(|card| PeerOptions {
+            card,
             shares: self.peer_alloc.get().copied(),
             reserve: mebibytes(self.peer_vram_free_mib),
             deadline: Duration::from_millis(self.peer_deadline_ms.get() as u64),
@@ -114,18 +175,7 @@ impl Settings {
                 Reply::Sums => ReplyForm::Sums,
                 Reply::Outputs => ReplyForm::Outputs,
             },
-        }
-    }
-
-    /// What the engine takes of the RAM with some slots.
-    #[must_use]
-    pub fn ram(&self, slots: usize) -> RamRequest {
-        RamRequest {
-            layers: LAYERS,
-            snapshots: slots * self.snapshots_per_slot(slots),
-            ngram: self.ngram(),
-            keep_free: mebibytes(self.ram_free_mib) as u64,
-        }
+        })
     }
 
     /// The CPUs of the engine's threads.
@@ -152,10 +202,15 @@ impl Settings {
         }
     }
 
-    /// The server's configuration, with the key from the environment.
+    /// The server's configuration, with the key from the environment and who searches the web.
     #[must_use]
-    pub fn server(&self, api_key: Option<ApiKey>) -> ServerConfig {
+    pub fn server(
+        &self,
+        (api_key, web_search): (Option<ApiKey>, Option<Arc<dyn WebSearch>>),
+    ) -> ServerConfig {
         ServerConfig {
+            web_ui: self.web_ui == Switch::On,
+            web_search,
             addr: self.listen,
             api_key,
             max_connections: self.max_connections.get(),
@@ -197,78 +252,195 @@ mod tests {
             assert_eq!(ours.ngram, theirs.ngram);
             assert_eq!((ours.graphs, ours.layers), (theirs.graphs, theirs.layers));
             assert!(ours.peer.is_none());
+            assert_eq!(ours.rows, theirs.rows);
+            assert_eq!(ours.pass_limit, theirs.pass_limit);
+            assert_eq!(ours.image_limit, theirs.image_limit);
         }
 
-        /// `card.rs`, `generation.rs` and the others have these as private constants until they take the settings.
         #[test]
-        fn for_what_the_engine_still_has_as_constants() {
-            let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let card = squeeze(include_str!("../../gravel-core/src/backend/card.rs"));
-            let others = [
-                include_str!("../../gravel-core/src/backend/mod.rs"),
-                include_str!("../../gravel-core/src/decode/generation.rs"),
-                include_str!("../../gravel-core/src/decode/engine.rs"),
-                include_str!("../../gravel-core/src/decode/mod.rs"),
-                include_str!("../../gravel-core/src/experts/peer.rs"),
-                include_str!("../../gravel-kernels/src/params/batch.rs"),
-            ];
-            let others = squeeze(&others.concat());
+        fn for_what_only_the_settings_know() {
             let settings = defaults();
-            let prompt = settings.prompt().unwrap();
-            let in_card = [
-                format!(
-                    "PromptSize {{ chunk: {}, pass: {}, ring: {}, shortest: {}, }}",
-                    prompt.chunk, prompt.pass, prompt.ring, prompt.shortest
-                ),
-                format!("SNAPSHOTS: usize = {};", settings.snapshots_per_slot(1)),
-                format!(
-                    "SNAPSHOTS_OF_MANY: usize = {};",
-                    settings.snapshots_per_slot(2)
-                ),
-                format!(
-                    "KEEP_FREE: u64 = {} << 30;",
-                    settings.ram_free_mib.get() >> 10
-                ),
-                format!("READERS: usize = {};", settings.load_threads),
-            ];
-            for text in in_card {
-                assert!(card.contains(&text), "{text}");
-            }
-
-            let elsewhere = [
-                format!("const QUEUE: usize = {};", settings.queue_requests),
-                format!("const SLICE: usize = {};", settings.prompt_slice_tokens),
-                format!(
-                    "PASS_LIMIT: Duration = Duration::from_secs({});",
-                    settings.prompt_timeout_secs
-                ),
-                format!("WINDOW_ROWS: usize = {};", settings.window_rows),
-                format!("BATCH_ROWS: usize = {};", settings.batch_rows),
-                format!(
-                    "reserve: {} << 20, deadline: Duration::from_millis({}), form: ReplyForm::Sums,",
-                    settings.peer_vram_free_mib, settings.peer_deadline_ms
-                ),
-            ];
-            for text in elsewhere {
-                assert!(others.contains(&text), "{text}");
-            }
+            let one = settings.card((Path::new("p"), 1));
+            let prompt = PromptSize {
+                chunk: 512,
+                pass: 4096,
+                ring: 288,
+                shortest: 320,
+            };
+            assert_eq!(one.engine.prompt, Some(prompt));
+            assert_eq!((one.card, one.keep_free, one.readers), (0, 2 << 30, 6));
+            assert_eq!((one.engine.snapshots, one.engine.vision), (4, true));
+            assert_eq!(settings.engine(2).snapshots, 2);
+            assert_eq!((one.engine.drafter, one.peer), (None, None));
+            let two = resolve(&[("gpu", "1,0")]).settings.peer();
+            let peer = PeerOptions {
+                card: 0,
+                shares: None,
+                reserve: 512 << 20,
+                deadline: Duration::from_millis(20),
+                form: ReplyForm::Sums,
+            };
+            assert_eq!(two, Some(peer));
+            assert_eq!(defaults().web_search, crate::value::WebSearch::Off);
         }
 
         #[test]
         fn for_the_server() {
-            let ours = format!("{:?}", defaults().server(None));
+            let ours = format!("{:?}", defaults().server((None, None)));
             assert_eq!(ours, format!("{:?}", ServerConfig::default()));
         }
 
         #[test]
         fn for_requests() {
-            assert_eq!(defaults().sampling(), SamplingDefaults::OFFICIAL);
-            assert_eq!(defaults().default_max_tokens.get(), None);
+            assert_eq!(defaults().requests(), RequestSettings::default());
         }
 
         #[test]
         fn for_the_threads() {
             assert_eq!(defaults().cpu_choice(), CpuChoice::default());
+        }
+    }
+
+    mod every_setting {
+        use super::*;
+        use crate::SETTINGS;
+
+        /// Settings with another value than the default one, what they need beside them, and what they must lead to.
+        const CHANGES: &[(&str, &str, &str, &str)] = &[
+            ("gpu", "3", "", "card: 3,"),
+            ("context", "1000", "", "context: 1000,"),
+            ("dense", "int8", "", "format: Int8Rows,"),
+            (
+                "drafter",
+                "mtp",
+                "",
+                "drafter: Some(DraftConfig { kind: Mtp, drafts: None })",
+            ),
+            ("slots", "3", "", "sequences: 3,"),
+            ("listen", "0.0.0.0:99", "", "addr: 0.0.0.0:99,"),
+            ("web-ui", "off", "", "web_ui: false,"),
+            ("web-search", "ddg", "", "search: Ddg"),
+            ("gpu-experts", "50%", "", "slots: Some(5184),"),
+            ("vram-free-mib", "3", "", "reserve: 3145728,"),
+            ("ram-free-mib", "3", "", "keep_free: 3145728,"),
+            ("snapshots", "7", "", "snapshots: 7,"),
+            ("ngram-table", "ram", "", "table: Ram,"),
+            ("ngram-cache-mib", "3", "", "cache_bytes: 3145728,"),
+            ("ngram-queue-depth", "64", "", "queue_depth: 64,"),
+            ("ngram-timeout-secs", "3", "", "timeout: 3s }, graphs"),
+            ("prompt-path", "off", "vision=off", "prompt: None,"),
+            ("prompt-pass-tokens", "8192", "", "pass: 8192,"),
+            ("prompt-chunk-tokens", "256", "", "chunk: 256,"),
+            ("prompt-ring-experts", "300", "", "ring: 300,"),
+            ("prompt-min-tokens", "100", "", "shortest: 100 }"),
+            ("cpus", "2-4", "", "cpus: Some([2, 3, 4]),"),
+            ("cpu-threads", "2", "", "threads: Some(2) }"),
+            ("load-threads", "3", "", "readers: 3,"),
+            (
+                "peer-alloc",
+                "35,65",
+                "gpu=0,1",
+                "shares: Some(Shares { main: 3500, peer: 6500 })",
+            ),
+            (
+                "peer-vram-free-mib",
+                "3",
+                "gpu=0,1",
+                "reserve: 3145728, deadline",
+            ),
+            ("peer-deadline-ms", "3", "gpu=0,1", "deadline: 3ms,"),
+            ("vision", "off", "", "vision: false,"),
+            (
+                "max-images",
+                "3",
+                "",
+                "images: Some(ImageLimits { images: 3,",
+            ),
+            ("max-image-mib", "3", "", "file_bytes: 3145728,"),
+            ("max-image-megapixels", "3", "", "pixels: 3000000,"),
+            ("image-memory-mib", "65", "", "held_bytes: 68157440 }"),
+            ("default-temperature", "0.5", "", "temperature: 0.5,"),
+            ("default-top-p", "0.5", "", "top_p: 0.5 }"),
+            ("default-top-k", "3", "", "top_k: 3,"),
+            ("default-max-tokens", "3", "", "max_tokens: Some(3),"),
+            ("default-effort", "low", "", "effort: Low,"),
+            ("queue-requests", "3", "", "queue: 3 }"),
+            ("max-connections", "3", "", "max_connections: 3,"),
+            ("max-body-mib", "3", "", "max_body_bytes: 3145728,"),
+            ("max-head-kib", "3", "", "max_head_bytes: 3072,"),
+            ("idle-timeout-secs", "3", "", "idle_timeout: 3s,"),
+            ("request-timeout-secs", "3", "", "request_timeout: 3s,"),
+            ("write-timeout-secs", "3", "", "write_timeout: 3s,"),
+            ("keepalive-secs", "3", "", "keepalive_interval: 3s,"),
+            ("resume-window-secs", "3", "", "resume_window: 3s,"),
+            ("resume-memory-mib", "3", "", "resume_bytes: 3145728,"),
+            ("shutdown-timeout-secs", "3", "", "shutdown_timeout: 3s"),
+            ("window-rows", "3", "", "rows: RowLimits { window: 3,"),
+            ("batch-rows", "9", "slots=2", "batch: 9,"),
+            ("prompt-slice-tokens", "512", "slots=2", "slice: 512 }"),
+            ("prompt-timeout-secs", "3", "", "pass_limit: 3s,"),
+            ("image-timeout-secs", "3", "", "image_limit: 3s }"),
+            (
+                "draft-tokens",
+                "2",
+                "drafter=mtp",
+                "kind: Mtp, drafts: Some(2) }",
+            ),
+            ("swap-policy", "lru", "", "policy: Lru,"),
+            ("swap-half-life-tokens", "32.5", "", "half_life: 32.5 }"),
+            ("swap-copies-per-window", "3", "", "copies_per_window: 3,"),
+            ("peer-reply", "outputs", "gpu=0,1", "form: Outputs }"),
+        ];
+
+        /// Everything that `gravel serve` starts with.
+        fn effect(pairs: &[(&str, &str)]) -> String {
+            let resolved = resolve(pairs);
+            resolved.check(crate::Use::Server).unwrap();
+            let settings = &resolved.settings;
+            let options = settings.card((Path::new("p"), settings.slots.get()));
+            let server = settings.server((None, None));
+            let search = resolved.web_search();
+            format!("{options:?} {server:?} search: {search:?}")
+        }
+
+        #[test]
+        fn reaches_the_place_that_uses_it() {
+            for (name, value, beside, want) in CHANGES {
+                let beside = beside.split_once('=');
+                let without: Vec<_> = beside.into_iter().collect();
+                // The setting may be what the other one is about.
+                let with: Vec<_> = without.iter().copied().chain([(*name, *value)]).collect();
+                let (before, after) = (effect(&without), effect(&with));
+                assert!(!before.contains(want), "{name} proves nothing: {before}");
+                assert!(after.contains(want), "{name}: no {want:?} in {after}");
+            }
+        }
+
+        #[test]
+        fn is_in_this_test() {
+            for setting in SETTINGS {
+                let count = CHANGES.iter().filter(|change| change.0 == setting.name);
+                assert_eq!(count.count(), 1, "{}", setting.name);
+            }
+        }
+    }
+
+    mod ram {
+        use super::*;
+
+        /// What the engine is planned to take.
+        fn ram(pairs: &[(&str, &str)]) -> gravel_core::ram::RamRequest {
+            resolve(pairs).settings.card((Path::new("p"), 1)).ram()
+        }
+
+        #[test]
+        fn counts_the_drafter_and_the_images() {
+            let plain = ram(&[]);
+            // 512 MiB of pixels, and 256 MiB for the decoder.
+            assert_eq!((plain.drafter, plain.images), (0, 768 << 20));
+            assert_eq!(ram(&[("vision", "off")]).images, 0);
+            assert_eq!(ram(&[("max-image-megapixels", "100")]).images, 1 << 30);
+            assert!(ram(&[("drafter", "dflash2")]).drafter > 0);
         }
     }
 
@@ -309,7 +481,7 @@ mod tests {
             };
             assert_eq!((config.prompt, config.snapshots), (Some(size), 7));
             assert!(size.check().is_ok());
-            assert_eq!(settings.ram(3).snapshots, 21);
+            assert_eq!(settings.card((Path::new("p"), 3)).ram().snapshots, 21);
             let lru = resolve(&[("swap-policy", "lru"), ("prompt-path", "off")]).settings;
             assert_eq!(lru.engine(1).policy, Policy::Lru);
             assert_eq!(lru.engine(1).prompt, None);

@@ -11,7 +11,8 @@ use gravel_core::ngram::TablePlace;
 
 use super::SettingsError;
 use super::value::{
-    Auto, Cards, Count, CpuList, Dense, Effort, Experts, Ranking, Real, Reply, Switch, Value,
+    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, Experts, Ranking, Real, Reply, Switch,
+    Value, WebSearch,
 };
 
 /// A part of the help. The order is that of the help.
@@ -31,6 +32,8 @@ pub enum Group {
     Cpu,
     /// A second card.
     Peer,
+    /// Images in prompts.
+    Images,
     /// What a request gets that does not say.
     Requests,
     /// Limits of the server.
@@ -50,6 +53,7 @@ impl Group {
             Self::Prompts => Some("Prompts"),
             Self::Cpu => Some("CPU"),
             Self::Peer => Some("Second card"),
+            Self::Images => Some("Images"),
             Self::Requests => Some("Defaults of requests"),
             Self::Limits => Some("Server limits"),
             Self::Tuning => Some("Tuning, for experiments with a benchmark"),
@@ -182,6 +186,12 @@ settings! {
         /// bf16 are the checkpoint's values. int8 is faster and leaves more room for experts. Its effect on the answers has
         /// not been measured yet.
         dense: Dense, "dense" "FORMAT" = "bf16";
+
+        /// How to draft tokens, so that one step of the model can check several.
+        ///
+        /// dflash2 drafts up to 7 tokens at a time, and mtp, the model's own layer, up to 3. Works with one slot only. A request
+        /// with an image anywhere in its conversation runs without drafts.
+        drafter: Drafter, "drafter" "DRAFTER" = "off";
     }
 
     Serving {
@@ -195,6 +205,26 @@ settings! {
         ///
         /// Set `GRAVEL_API_KEY` before you let other machines reach it.
         listen: SocketAddr, "listen" "ADDRESS" = "127.0.0.1:8080";
+
+        /// Whether to serve a page for chatting at `/`, beside the APIs.
+        ///
+        /// If the server has an API key, the page is public and asks for the key. --no-web-ui is the same as --web-ui off.
+        web_ui: Switch, "web-ui" "on|off" = "on";
+
+        /// Let the web page search the web, through this server.
+        ///
+        /// With off there is no search and nothing is sent anywhere. Otherwise the reader of the page still has to turn it on.
+        /// The model then writes queries with words from the conversation, and they go to the provider from this machine's
+        /// address.
+        ///
+        /// ddg is `DuckDuckGo`, without a key. It has no official interface for this, so the server reads a page made for browsers,
+        /// which can change or refuse at any time. Its acceptable use policy forbids to "frame, inline link, or similarly
+        /// display any portion of the services within another service", which may cover this: decide for yourself. See
+        /// <https://duckduckgo.com/acceptable-use>
+        ///
+        /// exa is Exa, through its official API. It needs a key in `GRAVEL_EXA_API_KEY`, and each search costs the owner of the key
+        /// money. Exa may keep the queries and train models with them.
+        web_search: WebSearch, "web-search" "PROVIDER" = "off";
     }
 
     Memory {
@@ -250,7 +280,7 @@ settings! {
     Prompts {
         /// Whether long prompts run layer by layer, with each missing expert copied to the card once.
         ///
-        /// off runs every prompt in small windows, as answers are. That is several times slower for long prompts, and leaves
+        /// Images need it, so off works only with --vision off. It runs every prompt in small windows, as answers are. That is several times slower for long prompts, and leaves
         /// the card about 420 more experts.
         prompt_path: Switch, "prompt-path" "on|off" = "on";
 
@@ -310,6 +340,29 @@ settings! {
         ///
         /// Too short wastes work that was nearly done. Too long makes a card in trouble stop everything for longer.
         peer_deadline_ms: Count<1, 1000>, "peer-deadline-ms" "MS" = "20";
+    }
+
+    Images {
+        /// Whether the model can look at images.
+        ///
+        /// They need --prompt-path. off frees the RAM that is kept for them, and refuses every request with an image.
+        vision: Switch, "vision" "on|off" = "on";
+
+        /// The most images of a request.
+        max_images: Count<1, 1000>, "max-images" "N" = "100";
+
+        /// The largest image file. --max-body-mib usually comes first, as files are a third larger in a request.
+        max_image_mib: Count<1, 4096>, "max-image-mib" "MIB" = "64";
+
+        /// The most pixels of an image, in millions, before it is made smaller for the model.
+        ///
+        /// Decoding takes about 5.4 MB of RAM for each, for one image at a time.
+        max_image_megapixels: Count<1, 400>, "max-image-megapixels" "N" = "50";
+
+        /// The most RAM for the images of all requests together, waiting ones included. More are refused as overload.
+        ///
+        /// An image takes 3 KiB for each of its tokens, at most 48 MiB.
+        image_memory_mib: Count<64, 65_536>, "image-memory-mib" "MIB" = "512";
     }
 
     Requests {
@@ -391,6 +444,15 @@ settings! {
 
         /// How long a pass of a prompt may take before the engine gives up on the card.
         prompt_timeout_secs: Count<1, 3600>, "prompt-timeout-secs" "SECONDS" = "120";
+
+        /// How long the vision tower may take for the images of a prompt before the engine gives up on the card.
+        image_timeout_secs: Count<1, 3600>, "image-timeout-secs" "SECONDS" = "300";
+
+        /// Drafts that every window checks, with a --drafter.
+        ///
+        /// auto lets the engine pick the number for each window, from how often drafts were right and how long windows took.
+        /// mtp drafts 3 at most.
+        draft_tokens: Auto<Count<1, 7>>, "draft-tokens" "N" = "auto";
 
         /// How experts are ranked for a place on a card: by a count of uses that fades, or by the last use.
         swap_policy: Ranking, "swap-policy" "POLICY" = "decayed";

@@ -18,6 +18,7 @@ gravel-tokenizer = { path = "crates/gravel-tokenizer" }
 gravel-core = { path = "crates/gravel-core" }
 gravel-metrics = { path = "crates/gravel-metrics" }
 gravel-server = { path = "crates/gravel-server" }
+gravel-settings = { path = "crates/gravel-settings" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 httparse = "1"

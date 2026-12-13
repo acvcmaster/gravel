@@ -185,15 +185,15 @@ impl CardTier {
         Self::build((setup, cpu, None))
     }
 
-    /// As [`Self::new`], for a card below another one, whose table is given. It starts with the most wanted experts
+    /// As [`Self::with_swap_cpu`], for a card below another one, whose table is given. It starts with the most wanted experts
     /// that the card above does not hold. [`Self::set_above`] keeps it informed.
     ///
     /// # Errors
     ///
     /// As [`Self::new`].
-    pub fn below((setup, above): (&CardSetup<'_>, &[u32])) -> Result<Self, CardError> {
-        let ordinal = setup.context.device().ordinal() as usize;
-        let cpu = Topology::detect()?.engine().swap_cpu(ordinal);
+    pub fn below(
+        (setup, above, cpu): (&CardSetup<'_>, &[u32], Option<usize>),
+    ) -> Result<Self, CardError> {
         Self::build((setup, cpu, Some(above)))
     }
 

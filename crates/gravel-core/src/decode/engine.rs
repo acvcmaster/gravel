@@ -3,12 +3,12 @@
 mod batch;
 mod images;
 
-use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
+use gravel_cpu::{CpuChoice, EngineCpus, PartialExecutor, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::mailbox::Mailbox;
-use gravel_kernels::params::batch::BATCH_SEGMENTS;
+use gravel_kernels::params::batch::{BATCH_ROWS, BATCH_SEGMENTS};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, STREAM_WIDTH, VOCAB};
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, Device, init};
@@ -47,8 +47,6 @@ use crate::vision::{CardVision, PromptImages};
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
 const HOST_MARGIN: Duration = Duration::from_secs(5);
-/// The longest a pass of the prompt path may take. The slowest are seconds, over a slow link.
-const PASS_LIMIT: Duration = Duration::from_secs(120);
 /// Pinned memory is accounted in steps of this.
 const PIN_STEP: usize = 2 << 20;
 
@@ -147,6 +145,40 @@ impl HostWeights {
     }
 }
 
+/// How windows and passes are divided. The kernels set the upper limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowLimits {
+    /// Tokens of a prompt in a window of one sequence, 1 to [`WINDOW_ROWS`].
+    pub window: usize,
+    /// Rows of a window of several sequences, at least one for each of them and at most 16.
+    pub batch: usize,
+    /// Tokens of a slice of a pass while others wait for the card, a multiple of the chunk. See "Scheduling" in
+    /// `docs/spec/batching.md`.
+    pub slice: usize,
+}
+
+impl RowLimits {
+    /// The most that the kernels take, and slices of 1,024 tokens, which was reasoned and not measured.
+    pub const DEFAULT: Self = Self {
+        window: WINDOW_ROWS,
+        batch: BATCH_ROWS,
+        slice: 1024,
+    };
+
+    /// Refuses limits that the kernels or this number of sequences rule out.
+    fn check(&self, sequences: usize) -> Result<()> {
+        let window = (1..=WINDOW_ROWS).contains(&self.window);
+        let batch = (sequences..=BATCH_ROWS).contains(&self.batch);
+        if window && batch && self.slice > 0 {
+            return Ok(());
+        }
+
+        Err(DecodeError::Misuse(
+            "a window has 1 to 8 rows, and one of several sequences up to 16 and at least one for each",
+        ))
+    }
+}
+
 /// How to run a card.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -184,6 +216,14 @@ pub struct EngineConfig {
     pub snapshots: usize,
     /// A second card for experts. Its windows are captured, and its experts swapped, as the main card's are.
     pub peer: Option<PeerConfig>,
+    /// How windows and passes are divided.
+    pub rows: RowLimits,
+    /// The CPUs of the threads that matter for speed.
+    pub cpus: CpuChoice,
+    /// The longest a pass of the prompt path may take. The slowest are seconds, over a slow link.
+    pub pass_limit: Duration,
+    /// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
+    pub image_limit: Duration,
 }
 
 impl EngineConfig {
@@ -207,7 +247,28 @@ impl EngineConfig {
             drafter: None,
             snapshots: 0,
             peer: None,
+            rows: RowLimits::DEFAULT,
+            cpus: CpuChoice::default(),
+            pass_limit: Duration::from_secs(120),
+            image_limit: Duration::from_secs(300),
         }
+    }
+}
+
+impl EngineConfig {
+    /// Refuses what no machine can run. [`Engine::load`] does it too.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the reason.
+    pub fn check(&self) -> Result<()> {
+        self.check_drafter()?;
+        self.rows.check(self.sequences)?;
+        if self.vision && self.prompt.is_none() {
+            return Err(DecodeError::Misuse("images need the prompt path"));
+        }
+
+        self.prompt.as_ref().map_or(Ok(()), PromptSize::check)
     }
 }
 
@@ -402,6 +463,12 @@ pub struct Engine {
     ngram: NgramStore,
     /// Limits the wait for a window.
     limit: Duration,
+    /// Limits the wait for a pass.
+    pass_limit: Duration,
+    /// Limits the wait for the vision tower.
+    image_limit: Duration,
+    /// How windows and passes are divided.
+    row_limits: RowLimits,
     /// What is left to do.
     health: Health,
     /// The sequence in each slot.
@@ -479,6 +546,20 @@ pub fn plan_card(
     MemoryPlan::new(&plan_request((free, config)))
 }
 
+/// Plans the memory of the cards as [`Engine::load`] does, without loading anything but the kernels. What is pinned later
+/// takes a little of a card as well, so a plan at the very limit can still fail when the engine loads.
+///
+/// # Errors
+///
+/// Fails with the numbers if the configuration does not fit, and reports any failure of the driver.
+pub fn plan_cards(
+    (context, config): (&Context, &EngineConfig),
+) -> Result<(MemoryPlan, Option<Placement>)> {
+    config.check()?;
+    let request = plan_request((probe_card(context)?, config));
+    split(&request, config.peer.as_ref())
+}
+
 /// Plans the main card's memory, and with a second card how many experts each of them holds.
 fn split(
     request: &PlanRequest,
@@ -505,17 +586,16 @@ fn split(
     Ok((plan, Some(placement)))
 }
 
+/// What [`load_tiers`] divides: the main card's plan, the experts of two cards, and the CPUs.
+type Shares<'a> = (&'a MemoryPlan, Option<Placement>, &'a EngineCpus);
+
 /// Fills the slots of the main card, and of the second one if the experts are split over two. That card waits for
 /// the main one longer than the main one waits for the host.
 fn load_tiers(
-    (context, store, config, plan): (
-        &Context,
-        &Arc<HostStore>,
-        &EngineConfig,
-        (&MemoryPlan, Option<Placement>),
-    ),
+    (context, store, config, plan): (&Context, &Arc<HostStore>, &EngineConfig, Shares<'_>),
 ) -> Result<Tiers> {
-    let (plan, placement) = plan;
+    let (plan, placement, cpus) = plan;
+    let swap_cpu = |context: &Context| cpus.swap_cpu(context.device().ordinal() as usize);
     let order = ExpertId::interleaved();
     let setup = CardSetup {
         context,
@@ -526,7 +606,7 @@ fn load_tiers(
         policy: config.policy,
         order: &order,
     };
-    let main = CardTier::new(&setup)?;
+    let main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
     let (Some(peer), Some(placement)) = (&config.peer, placement) else {
         return Ok(Tiers::new((main, None)));
     };
@@ -539,6 +619,7 @@ fn load_tiers(
             ..setup
         },
         main: context,
+        swap_cpu: swap_cpu(&peer.context),
         rows: window_rows(config.sequences),
         layers: config.layers,
         limit: (config.ngram.timeout + HOST_MARGIN) * 2,
@@ -570,8 +651,8 @@ impl Engine {
             return Err(DecodeError::Misuse("an engine runs 1 to 8 sequences"));
         }
 
-        config.check_drafter()?;
-        config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
+        config.check()?;
+        let cpus = config.cpus.resolve()?;
         let families = Families::load(context)?;
         let request = plan_request((free_bytes(context)?, config));
         let (plan, placement) = split(&request, config.peer.as_ref())?;
@@ -588,8 +669,8 @@ impl Engine {
             DenseWeights::load((&target, config.layers))?
         };
         let limit = config.ngram.timeout + HOST_MARGIN;
-        let experts = load_tiers((context, &host.store, config, (&plan, placement)))?;
-        let pool = WorkerPool::new(&decode_pool(&Topology::detect()?))?;
+        let experts = load_tiers((context, &host.store, config, (&plan, placement, &cpus)))?;
+        let pool = WorkerPool::new(&decode_pool(&cpus))?;
         let rows = window_rows(config.sequences);
         let executor = PartialExecutor::detect((pool, rows))?;
         let service = MissService::new((Arc::clone(&host.store), executor, rows));
@@ -647,6 +728,9 @@ impl Engine {
             report,
             ngram: NgramStore::open((pack, config.ngram))?,
             limit: limit * 2,
+            pass_limit: config.pass_limit,
+            image_limit: config.image_limit,
+            row_limits: config.rows,
             health: Health::Ready,
             sequences: vec![Sequence::start(0); config.sequences],
             slot: 0,
@@ -666,6 +750,12 @@ impl Engine {
     #[must_use]
     pub fn plan(&self) -> &MemoryPlan {
         &self.plan
+    }
+
+    /// How windows and passes are divided.
+    #[must_use]
+    pub fn row_limits(&self) -> RowLimits {
+        self.row_limits
     }
 
     /// Tokens of context the engine has room for.
@@ -1181,8 +1271,8 @@ impl Engine {
             words.choose(&self.card)?;
         }
 
-        if !self.card.wait_idle(PASS_LIMIT)? {
-            return Err(DecodeError::Stuck(PASS_LIMIT));
+        if !self.card.wait_idle(self.pass_limit)? {
+            return Err(DecodeError::Stuck(self.pass_limit));
         }
 
         if prompt.is_missing_rows(rows) {

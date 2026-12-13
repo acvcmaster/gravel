@@ -16,6 +16,10 @@ pub struct RamRequest {
     pub snapshots: usize,
     /// Where the n-gram table is, and its cache.
     pub ngram: NgramConfig,
+    /// Bytes that the drafter pins.
+    pub drafter: u64,
+    /// Bytes that the images of requests may take: see [`crate::vision::ImageLimits::ram_bytes`].
+    pub images: u64,
     /// Bytes that must stay available. The n-gram cache is taken out of them, up to the size it has by default.
     pub keep_free: u64,
 }
@@ -31,6 +35,10 @@ pub struct RamPlan {
     pub table: u64,
     /// What the n-gram cache takes beyond its default size.
     pub cache: u64,
+    /// What the drafter pins.
+    pub drafter: u64,
+    /// What the images of requests may take, which is not taken before there are any.
+    pub images: u64,
     /// What must stay available.
     pub keep_free: u64,
 }
@@ -41,12 +49,15 @@ pub enum RamError {
     /// It is too large.
     #[error(
         "too little RAM: {weights} B for the experts and the embedding, {snapshots} B for the snapshots of prefix \
-         reuse, {table} B for the n-gram table, {cache} B of n-gram cache beyond the default and {keep_free} B that \
+         reuse, {table} B for the n-gram table, {cache} B of n-gram cache beyond the default, {drafter} B for the drafter, {images} B for the images of \
+         requests and {keep_free} B that \
          must stay free are {needed} B, but only {available} B are available{advice}",
         weights = plan.weights,
         snapshots = plan.snapshots,
         table = plan.table,
         cache = plan.cache,
+        drafter = plan.drafter,
+        images = plan.images,
         keep_free = plan.keep_free,
         needed = plan.needed(),
         advice = plan.advice(*available)
@@ -78,6 +89,8 @@ impl RamPlan {
             snapshots: request.snapshots.saturating_mul(snapshot) as u64,
             table: table as u64,
             cache: cache as u64,
+            drafter: request.drafter,
+            images: request.images,
             keep_free: request.keep_free,
         }
     }
@@ -91,9 +104,15 @@ impl RamPlan {
     /// Bytes that the engine takes, without what the n-gram cache has by default.
     #[must_use]
     pub fn taken(&self) -> u64 {
-        [self.weights, self.snapshots, self.table, self.cache]
-            .into_iter()
-            .fold(0, u64::saturating_add)
+        let parts = [
+            self.weights,
+            self.snapshots,
+            self.table,
+            self.cache,
+            self.drafter,
+            self.images,
+        ];
+        parts.into_iter().fold(0, u64::saturating_add)
     }
 
     /// What would make it fit, if the table alone is too much.
@@ -140,6 +159,8 @@ mod tests {
         layers: 40,
         snapshots: 4,
         ngram: NgramConfig::DEFAULT,
+        drafter: 0,
+        images: 0,
         keep_free: 2 << 30,
     };
 
@@ -157,6 +178,18 @@ mod tests {
             assert_eq!((plan.table, plan.cache), (0, 0));
             let pinned = HostWeights::bytes(40) + HostWeights::snapshot_bytes((4, 40));
             assert_eq!(plan.taken(), pinned as u64);
+        }
+
+        #[test]
+        fn counts_the_drafter_and_the_images() {
+            let plan = RamPlan::new(&RamRequest {
+                drafter: 11,
+                images: 13,
+                ..REQUEST
+            });
+            assert_eq!(plan.taken(), RamPlan::new(&REQUEST).taken() + 24);
+            let error = plan.check_against(0).unwrap_err().to_string();
+            assert!(error.contains(" 11 B for the drafter, 13 B for"), "{error}");
         }
 
         #[test]

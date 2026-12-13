@@ -402,6 +402,7 @@ dependencies = [
  "gravel-metrics",
  "gravel-model",
  "gravel-server",
+ "gravel-settings",
  "httparse",
  "ratatui",
  "rustix",

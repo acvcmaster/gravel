@@ -12,7 +12,7 @@ use super::ExpertId;
 use super::counters::HostCounters;
 use super::store::HostStore;
 use gravel_cpu::{
-    ExpertError, ExpertRows, Item, PartialExecutor, PartialJob, PoolConfig, TokenInputs, Topology,
+    EngineCpus, ExpertError, ExpertRows, Item, PartialExecutor, PartialJob, PoolConfig, TokenInputs,
 };
 use gravel_kernels::moe::mailbox::{Mailbox, MailboxLayout, MissEntry, Request, STATUS_OK};
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, HIDDEN, LAYERS};
@@ -27,12 +27,12 @@ const POLLS_PER_DONE_CHECK: u32 = 16;
 /// the engine is idle.
 const SPIN: Duration = Duration::from_millis(20);
 
-/// The pool for the miss service, kept awake between the layers of a window. [`Topology::engine`] chooses the
+/// The pool for the miss service, kept awake between the layers of a window. [`gravel_cpu::CpuChoice`] chooses the
 /// CPUs: one thread on each P-core that the engine may use, the caller's first. Building the pool pins the
 /// calling thread, so build it on the thread that launches windows.
 #[must_use]
-pub fn decode_pool(topology: &Topology) -> PoolConfig {
-    let cpus = topology.engine().pool;
+pub fn decode_pool(cpus: &EngineCpus) -> PoolConfig {
+    let cpus = cpus.pool.clone();
     PoolConfig {
         threads: cpus.len(),
         cpus,

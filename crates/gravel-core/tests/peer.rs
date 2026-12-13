@@ -513,6 +513,7 @@ fn every_experts_rows_have_the_same_bits_on_both_cards() {
                 config: &config,
                 tier: tier_of((&config.context, 256, &order)),
                 main: context,
+                swap_cpu: None,
                 rows: ROWS,
                 layers: LAYERS,
                 limit: Duration::from_millis(100),
@@ -790,7 +791,7 @@ fn a_peer_that_never_answers_gives_the_bits_of_ordinary_misses() {
     const ROWS: usize = 8;
     let setup = setup();
     let store = setup.host.store();
-    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap().engine())).unwrap();
     let executor = PartialExecutor::detect((pool, ROWS)).unwrap();
     let mut service = MissService::new((Arc::clone(store), executor, ROWS));
     let layout = service.layout();
@@ -829,6 +830,7 @@ fn a_peer_that_never_answers_gives_the_bits_of_ordinary_misses() {
                 config: &config,
                 tier: tier_of((&config.context, 156)),
                 main: context,
+                swap_cpu: None,
                 rows: ROWS,
                 layers: LAYERS,
                 limit: Duration::from_millis(100),

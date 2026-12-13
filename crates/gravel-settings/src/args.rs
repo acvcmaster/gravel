@@ -3,9 +3,12 @@
 use std::path::PathBuf;
 
 use clap::builder::ValueParser;
-use clap::{Arg, ArgMatches, Args, Command, Error, FromArgMatches};
+use clap::{Arg, ArgAction, ArgMatches, Args, Command, Error, FromArgMatches};
 
 use super::{Given, Resolved, SETTINGS, Setting, SettingsError};
+
+/// Options without a value that set another one, with its name and the value: those that were released before it had one.
+const FLAGS: [(&str, &str, &str); 1] = [("no-web-ui", "web-ui", "off")];
 
 /// The options of the settings and `--config`. With `SERVER`, those that only `gravel serve` needs are among them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,17 +32,24 @@ impl<const SERVER: bool> Options<SERVER> {
             .filter(|setting| SERVER || !setting.group.is_for_the_server())
     }
 
-    /// Reads the config file, if there is one, and puts everything together.
+    /// Reads the config file, or gives nothing if none is named.
     ///
     /// # Errors
     ///
     /// Reports anything wrong with the file.
+    pub fn file(&self) -> Result<Given, SettingsError> {
+        self.config
+            .as_deref()
+            .map_or_else(|| Ok(Given::default()), Given::from_file)
+    }
+
+    /// Reads the config file, if there is one, and puts everything together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file`].
     pub fn resolve(&self) -> Result<Resolved, SettingsError> {
-        let file = match &self.config {
-            Some(path) => Given::from_file(path)?,
-            None => Given::default(),
-        };
-        Resolved::new((&file, &self.given))
+        Resolved::new((&self.file()?, &self.given))
     }
 
     /// Whether any of the options was given.
@@ -70,7 +80,17 @@ impl<const SERVER: bool> Args for Options<SERVER> {
                 .long_help(setting.long_help())
                 .help_heading(setting.group.heading())
         });
-        command.arg(config).args(options)
+        let flags = FLAGS
+            .iter()
+            .filter(|(_, name, _)| Self::settings().any(|setting| setting.name == *name))
+            .map(|(flag, name, value)| {
+                Arg::new(*flag)
+                    .long(*flag)
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with(*name)
+                    .help(format!("The same as --{name} {value}"))
+            });
+        command.arg(config).args(options).args(flags)
     }
 
     fn augment_args_for_update(command: Command) -> Command {
@@ -94,6 +114,16 @@ impl<const SERVER: bool> FromArgMatches for Options<SERVER> {
             if let Some(text) = matches.get_one::<String>(setting.name) {
                 self.given
                     .set((setting, text))
+                    .map_err(|error| Error::raw(clap::error::ErrorKind::ValueValidation, error))?;
+            }
+        }
+
+        for (flag, name, value) in FLAGS {
+            // A command without the option does not know the flag either.
+            let is_set = matches!(matches.try_get_one::<bool>(flag), Ok(Some(true)));
+            if let Some(setting) = Setting::find(name).filter(|_| is_set) {
+                self.given
+                    .set((setting, value))
                     .map_err(|error| Error::raw(clap::error::ErrorKind::ValueValidation, error))?;
             }
         }
@@ -166,6 +196,16 @@ mod tests {
             let names: Vec<_> = some.given.names().collect();
             assert_eq!(names, ["context", "ngram-table"]);
             assert_eq!(some.given.get("context"), Some("1000"));
+        }
+
+        #[test]
+        fn still_takes_the_flag_that_was_there_first() {
+            let flag = parse::<true>(&["--no-web-ui"]).unwrap();
+            assert_eq!(flag.given.get("web-ui"), Some("off"));
+            let both = parse::<true>(&["--no-web-ui", "--web-ui", "on"]).unwrap_err();
+            assert_eq!(both.kind(), ErrorKind::ArgumentConflict);
+            assert_eq!(parse::<true>(&[]).unwrap().given.get("web-ui"), None);
+            assert!(parse::<false>(&["--no-web-ui"]).is_err());
         }
 
         #[test]

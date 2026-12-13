@@ -36,8 +36,9 @@ mod window;
 
 pub(crate) use drafting::Fed;
 pub use engine::{
-    BatchOutput, Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, Segment,
-    WindowOutput, WindowRequest, WindowTiming, open_card, plan_card, probe_card,
+    BatchOutput, Choose, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, RowLimits,
+    Segment, WindowOutput, WindowRequest, WindowTiming, open_card, plan_card, plan_cards,
+    probe_card,
 };
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions, Step};
