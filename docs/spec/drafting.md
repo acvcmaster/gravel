@@ -235,6 +235,8 @@ conditions above with a CPU limit of 95 W, two runs for each limit in the order 
 
 - **Proposed default: 8 with a second card, 32 with one.** On two cards nothing from 2 to 8 differs clearly, and right after a change of text a low limit does not hurt.
   On the 5070 alone a missing expert runs on the CPU, so it needs its swaps.
+- **Without a drafter** on two cards, 8 gives 163.4 tok/s over all texts and 32 gives 156.5, and no text is slower with 8 (two runs each, same conditions). The same
+  on the 5070 alone was running when this was written: `models/artifacts/2026-12-13/draft/swaps-none-one.log`, limits 32 and 64.
 - **Above 32 on one card there is no clear gain:** 226 and 235 tok/s with 64 and 96 against 227 with 32. These are from the half of one run that nothing
   disturbed.
 - **Many copies go back and forth.** With 32 on two cards, 15 to 23 of 33 to 64 copies in a window were of experts that had been copied at most 200
