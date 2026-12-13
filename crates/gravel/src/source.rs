@@ -79,11 +79,17 @@ pub fn load_engine(
 
 /// The API key in the environment, if one is set.
 pub fn api_key() -> Result<Option<String>, Failure> {
-    match std::env::var(KEY_VARIABLE) {
+    secret(KEY_VARIABLE)
+}
+
+/// The value of an environment variable that holds a secret, if it is set. Without it there is no way to pass one, so
+/// that it is in no list of processes.
+pub fn secret(variable: &str) -> Result<Option<String>, Failure> {
+    match std::env::var(variable) {
         Ok(key) => Ok(Some(key).filter(|key| !key.is_empty())),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            Err(Failure::Usage(format!("{KEY_VARIABLE} is not valid text")))
+            Err(Failure::Usage(format!("{variable} is not valid text")))
         }
     }
 }

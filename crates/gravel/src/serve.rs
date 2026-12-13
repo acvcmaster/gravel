@@ -7,20 +7,27 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use gravel_core::backend::{CardOptions, GpuProbe};
 use gravel_metrics::{Registry, SummaryTracker};
-use gravel_server::{ApiKey, Server, ServerConfig, ServerParts};
+use gravel_server::{
+    ApiKey, DuckDuckGo, Exa, ExaKey, SearchError, Server, ServerConfig, ServerParts, WebSearch,
+};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use crate::cli::ServeArgs;
+use crate::cli::{SearchChoice, ServeArgs};
 use crate::failure::Failure;
 use crate::interrupt::{self, Reaction};
-use crate::source::{api_key, card_options, load_engine};
+use crate::source::{api_key, card_options, load_engine, secret};
 
 /// How often to read the card and close an interval of the rates.
 const TICK: Duration = Duration::from_secs(5);
 
+/// The environment variable with the key for Exa.
+const EXA_KEY_VARIABLE: &str = "GRAVEL_EXA_API_KEY";
+
 /// Runs the command until a signal ends it.
 pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     let key = api_key()?.map(ApiKey::new);
+    let web_search = web_search(args, || secret(EXA_KEY_VARIABLE))?;
+    let provider = web_search.as_ref().map(|search| search.provider());
     let (ask, asked) = channel();
     let reaction = Reaction {
         ask: move |signal| {
@@ -44,6 +51,8 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         config: ServerConfig {
             addr: args.listen,
             api_key: key,
+            web_ui: !args.no_web_ui,
+            web_search,
             ..ServerConfig::default()
         },
         backend,
@@ -51,6 +60,16 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     })?;
     let mut server = server.spawn()?;
     tracing::info!("listening on http://{}", server.addr());
+    if !args.no_web_ui {
+        tracing::info!("the web page is at http://{}/", server.addr());
+    }
+
+    if let Some(provider) = provider {
+        tracing::info!(
+            "the web page can search the web through {}, if its reader turns that on",
+            provider.name()
+        );
+    }
 
     let mut tracker = SummaryTracker::new();
     let mut last = Instant::now();
@@ -85,6 +104,40 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     }
 }
 
+/// The web search of the page, if one was chosen. `key` gives the key for Exa, and is only asked then.
+fn web_search(
+    args: &ServeArgs,
+    key: impl FnOnce() -> Result<Option<String>, Failure>,
+) -> Result<Option<Arc<dyn WebSearch>>, Failure> {
+    let Some(choice) = args.web_search else {
+        return Ok(None);
+    };
+    if args.no_web_ui {
+        return Err(Failure::Usage(
+            "--web-search is for the web page, which --no-web-ui turns off, so it would do nothing"
+                .to_owned(),
+        ));
+    }
+
+    let unusable = |error: SearchError| Failure::Server(error.to_string());
+    Ok(Some(match choice {
+        SearchChoice::Ddg => Arc::new(DuckDuckGo::new().map_err(unusable)?),
+        SearchChoice::Exa => {
+            let key = key()?.ok_or_else(|| {
+                Failure::Usage(format!(
+                    "--web-search exa needs an API key of Exa in {EXA_KEY_VARIABLE}"
+                ))
+            })?;
+            let key = ExaKey::new(key).ok_or_else(|| {
+                Failure::Usage(format!(
+                    "{EXA_KEY_VARIABLE} has characters that an API key cannot have"
+                ))
+            })?;
+            Arc::new(Exa::new(key).map_err(unusable)?)
+        }
+    }))
+}
+
 /// The outcome of a server that a signal ended.
 fn ended(signal: u8) -> Failure {
     if i32::from(signal) == SIGINT {
@@ -96,6 +149,54 @@ fn ended(signal: u8) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    mod web_search {
+        use clap::Parser as _;
+        use gravel_server::SearchProvider;
+
+        use super::super::{Failure, web_search};
+        use crate::cli::{Cli, Command};
+
+        /// What `gravel serve` with these options and this key makes of them.
+        fn choose(options: &[&str], key: Option<&str>) -> Result<Option<SearchProvider>, Failure> {
+            let line = ["gravel", "serve", "--pack", "p"].iter().chain(options);
+            let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            let key = key.map(str::to_owned);
+            let search = web_search(&args, || Ok(key))?;
+            Ok(search.map(|search| search.provider()))
+        }
+
+        #[test]
+        fn is_off_unless_one_was_chosen() {
+            assert_eq!(choose(&[], Some("k")), Ok(None));
+            assert_eq!(choose(&["--no-web-ui"], None), Ok(None));
+            let ddg = choose(&["--web-search", "ddg"], None);
+            assert_eq!(ddg, Ok(Some(SearchProvider::Ddg)));
+            let exa = choose(&["--web-search", "exa"], Some("k"));
+            assert_eq!(exa, Ok(Some(SearchProvider::Exa)));
+        }
+
+        #[test]
+        fn is_refused_without_the_page_or_without_a_usable_key() {
+            for (options, key, part) in [
+                (
+                    &["--web-search", "ddg", "--no-web-ui"][..],
+                    None,
+                    "--no-web-ui",
+                ),
+                (&["--web-search", "exa"], None, "GRAVEL_EXA_API_KEY"),
+                (&["--web-search", "exa"], Some("hunter2 \n"), "characters"),
+            ] {
+                let Err(Failure::Usage(message)) = choose(options, key) else {
+                    panic!("{options:?} was taken");
+                };
+                assert!(message.contains(part), "{message}");
+                assert!(!message.contains("hunter2"));
+            }
+        }
+    }
+
     mod ended {
         use super::super::{SIGINT, SIGTERM, ended};
 
