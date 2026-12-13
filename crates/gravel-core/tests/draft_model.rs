@@ -32,6 +32,7 @@ use gravel_core::decode::{
     PromptSize, WindowRequest, open_card,
 };
 use gravel_core::draft::{DraftConfig, DraftCounters, DrafterKind};
+use gravel_core::experts::peer::PeerConfig;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::bf16_bits_to_f32;
 use gravel_kernels::head::Sampling;
@@ -157,20 +158,42 @@ struct Answer {
     position: usize,
 }
 
-/// Generates, and puts `forced` tokens in the place of those with these numbers.
+/// What the caller does about a token.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    /// Says what it will be before it is generated.
+    Force(u32),
+    /// Puts another in its place after it was taken.
+    Replace(u32),
+    /// Forces the first, which ends the generation, and puts the second in its place, which takes that back.
+    Revive(u32, u32),
+}
+
+/// Generates, and changes the tokens with these numbers.
 fn answer(
-    (engine, prompt, options, forced): (&mut Engine, &[u32], &GenerationOptions, &[(usize, u32)]),
+    (engine, prompt, options, changes): (
+        &mut Engine,
+        &[u32],
+        &GenerationOptions,
+        &[(usize, Change)],
+    ),
 ) -> Answer {
     let mut generation = Generation::start((engine, prompt, options.clone())).unwrap();
     let mut tokens = Vec::new();
     loop {
-        if let Some((_, token)) = forced.iter().find(|(at, _)| *at == tokens.len()) {
+        let change = changes.iter().find(|(at, _)| *at == tokens.len());
+        if let Some((_, Change::Force(token) | Change::Revive(token, _))) = change {
             generation.force(*token);
         }
 
-        let Some(token) = generation.next_token(engine).unwrap() else {
+        let Some(mut token) = generation.next_token(engine).unwrap() else {
             break;
         };
+        if let Some((_, Change::Replace(other) | Change::Revive(_, other))) = change {
+            generation.replace(*other);
+            token = *other;
+        }
+
         tokens.push(token);
     }
 
@@ -191,7 +214,7 @@ fn options((sampling, max_tokens, stop): (Sampling, usize, &[u32])) -> Generatio
 }
 
 /// What both kinds of engine are asked: a name, a prompt, the options and the forced tokens.
-type Case = (String, Vec<u32>, GenerationOptions, Vec<(usize, u32)>);
+type Case = (String, Vec<u32>, GenerationOptions, Vec<(usize, Change)>);
 
 fn cases() -> Vec<Case> {
     let mut cases: Vec<Case> = QUESTIONS
@@ -218,9 +241,31 @@ fn cases() -> Vec<Case> {
     let colon = tokenizer().encode_text(":")[0];
     cases.push((
         "forced".to_owned(),
-        code,
+        code.clone(),
         options((Sampling::GREEDY, 80, &[])),
-        vec![(0, colon), (7, colon), (8, colon), (20, colon), (43, colon)],
+        [0, 7, 8, 20, 43]
+            .map(|at| (at, Change::Force(colon)))
+            .to_vec(),
+    ));
+    cases.push((
+        "replaced".to_owned(),
+        code.clone(),
+        options((Sampling::GREEDY, 80, &[])),
+        [0, 7, 8, 20, 43, 79]
+            .map(|at| (at, Change::Replace(colon)))
+            .to_vec(),
+    ));
+    // A stop token ends the generation, and replacing it lets it go on.
+    let stop = ids::STOP_TOKENS[0];
+    cases.push((
+        "replaced stop".to_owned(),
+        code,
+        options((Sampling::GREEDY, 60, &[stop])),
+        vec![
+            (5, Change::Force(colon)),
+            (11, Change::Revive(stop, colon)),
+            (30, Change::Replace(colon)),
+        ],
     ));
     cases
 }
@@ -363,6 +408,50 @@ fn reused_prefixes_change_no_greedy_token() {
             );
             assert_eq!(found.0, expected.0);
             assert_eq!(found.1, expected.1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs both cards, 19 GB of RAM and some minutes"]
+fn drafts_change_no_greedy_token_in_peer_mode() {
+    let setup = setup();
+    let load = |drafter| {
+        let config = EngineConfig {
+            format: WeightFormat::Int8Rows,
+            copies_per_window: 0,
+            drafter,
+            peer: Some(PeerConfig {
+                shares: Some("28,72".parse().unwrap()),
+                ..PeerConfig::new(open_card(1).unwrap())
+            }),
+            ..EngineConfig::new(4096)
+        };
+        Engine::load((&setup.context, &setup.pack, &setup.host, &config)).unwrap()
+    };
+    let run = |engine: &mut Engine| -> Vec<Answer> {
+        let answers = QUESTIONS
+            .iter()
+            .map(|(_, question)| {
+                let prompt = chat((question, ReasoningEffort::Off));
+                let options = options((Sampling::GREEDY, 200, &ids::STOP_TOKENS));
+                answer((engine, &prompt, &options, &[]))
+            })
+            .collect();
+        // A late peer is replaced by the CPU, which gives other bits, and then this test would say nothing.
+        let counters = engine.expert_counters();
+        assert_eq!(counters.peer.unwrap().deadline_misses, 0);
+        assert_eq!(counters.host.evaluations, 0);
+        answers
+    };
+    let expected = run(&mut load(None));
+    for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+        for drafts in [Some(7), None] {
+            let mut engine = load(Some(DraftConfig { kind, drafts }));
+            let found = run(&mut engine);
+            let length = engine.draft_counters().acceptance_length();
+            println!("{kind:?}, {drafts:?} drafts, two cards: {length:.2} tokens per window");
+            assert_eq!(found, expected);
         }
     }
 }
