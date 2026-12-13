@@ -1,5 +1,7 @@
 //! Reads a card's sensors into the metrics.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gravel_metrics::{GpuSnapshot, Registry};
 use gravel_sys::cuda::{Device, init};
 use gravel_sys::nvml::{Nvml, Telemetry};
@@ -49,12 +51,17 @@ impl GpuProbe {
     pub fn record(&self, metrics: &Registry) -> Result<(), DecodeError> {
         let gpu = self.nvml.gpu(&self.bus_id)?;
         let sample = gpu.sample()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let traffic = gpu.pcie_throughput()?;
         let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         metrics.record_gpu(&GpuSnapshot {
             gpu: usize::try_from(self.card).unwrap_or(usize::MAX),
             utilization_percent: f64::from(sample.gpu_utilization),
             power_watts: f64::from(sample.power_mw) / 1e3,
+            power_limit_watts: f64::from(sample.power_limit_mw) / 1e3,
+            sampled_seconds: now.as_secs_f64(),
             graphics_clock_mhz: f64::from(sample.graphics_clock_mhz),
             memory_clock_mhz: f64::from(sample.memory_clock_mhz),
             temperature_celsius: f64::from(sample.temperature_c),

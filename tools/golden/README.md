@@ -13,10 +13,18 @@ tools/golden/.venv/bin/pip install -r tools/golden/requirements.txt
 
 `.venv` is gitignored. Tests never touch the network or this environment; only regenerating does.
 
+For `vision.py`, also the two packages below. No torchvision names this torch as its own yet, hence `--no-deps`; its resize is torch's.
+
+```sh
+tools/golden/.venv/bin/pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torchvision==0.29.2+cpu
+tools/golden/.venv/bin/pip install --no-deps pillow==13.0.0
+```
+
 ## Use
 
 ```sh
 tools/golden/.venv/bin/python tools/golden/generate.py                  # rewrites tests/golden/tiny-*
+tools/golden/.venv/bin/python -I tools/golden/vision.py                 # rewrites tests/golden/vision, needs the checkpoint
 tools/golden/.venv/bin/python -I tools/golden/encode_prompt.py models/Qwen4-35B-A3B-NVFP4 "Some text"
 ```
 
@@ -37,6 +45,18 @@ mid-sequence, twice in a row and (in `tiny-f32`) first.
 the Rust reference on the real checkpoint: `{prompt}.tokens`, `{prompt}.top_ids` and `{prompt}.top_logits` `[T, 100]`. The same
 run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safetensors` (57 MB, gitignored), as
 `{prompt}.tokens` and `{prompt}.logits` `[T, 248320]`. No Hugging Face run backs these: they pin the reference for later kernels.
+
+`vision/` comes from `vision.py`, which runs the official preprocessing and the official tower on the real weights.
+
+- The images: several shapes, transparency, grey, a palette, EXIF orientation, and each format that is accepted.
+- `expected/model.safetensors`: for each image `{name}.grid`, and `{name}.patches`, the FNV-1a hash of its 8-bit values in patch order. For the
+  four that run through the tower, `{name}.embeddings` has every 4th token of the FP32 run, and `{name}.bf16_error` the largest and the median
+  relative error of a token, over all tokens, of two official BF16 runs: with `sdpa` attention, which is the default, and with
+  `eager`. They are off by 2 to 3% for a typical token. Their worst tokens are off by 11 to 38% and differ by up to 2 times between
+  the two runs, so a single worst token says little. `photo.jpg.noise_error` has the same two numbers for the FP32 run on
+  the same pixels with one level of noise on 40% of the values, which is what a decoder may differ by: the largest of 8 draws. `resize.*` are hashes of resized patterns, `positions.*` the output of `get_rope_index`, `rotations.*` the text
+  model's cosines and sines.
+- `tiny-text/model.safetensors`: the logits of `tiny-f32` over a prompt with the rows and the positions of two images.
 
 `dflash/model.safetensors` and `mtp/model.safetensors` check the drafters of `gravel_model::drafting`. `dflash.py` and `mtp.py`
 write them from SpecForge's and Transformers' own code, with the real weights and made-up inputs, and their headers have the

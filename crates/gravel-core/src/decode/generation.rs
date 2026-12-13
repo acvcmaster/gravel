@@ -2,6 +2,8 @@
 
 mod together;
 
+use std::sync::Arc;
+
 use gravel_kernels::head::Sampling;
 
 use super::WINDOW_ROWS;
@@ -10,6 +12,7 @@ use super::engine::{Choose, Engine, PromptRequest, WindowRequest, WindowTiming};
 use super::error::{DecodeError, Result};
 use super::prompt::PromptSize;
 use crate::draft::{Limits, Rounds};
+use crate::vision::PromptImages;
 pub use together::Step;
 
 /// How to generate.
@@ -23,6 +26,8 @@ pub struct GenerationOptions {
     pub max_tokens: usize,
     /// Tokens that end the generation. They are returned like any other.
     pub stop: Vec<u32>,
+    /// The images of the prompt, which its tokens do not tell apart.
+    pub images: Arc<PromptImages>,
 }
 
 /// Why a generation ended.
@@ -72,7 +77,7 @@ pub struct Generation {
     finish: Option<Finish>,
     /// Timing of the last window.
     timing: WindowTiming,
-    /// Drafts the tokens after the prompt, if the engine has a drafter.
+    /// Drafts the tokens after the prompt, if the engine has a drafter and the prompt has no images.
     rounds: Option<Rounds>,
 }
 
@@ -178,11 +183,15 @@ impl Generation {
             });
         }
 
-        let reused = engine.resume(prompt)?;
+        let reused = engine.resume((prompt, &options.images))?;
+        // The drafters do not know the positions and the rows of images. Beginning still brings the drafter to where the engine is,
+        // so that what it holds later is not from a text that this sequence has replaced.
+        let rounds = Rounds::begin((engine, options.seed, prompt[reused]))?
+            .filter(|_| options.images.is_empty());
         Ok(Self {
             random: options.seed,
             sequence: engine.sequence(),
-            rounds: Rounds::begin((engine, options.seed, prompt[reused]))?,
+            rounds,
             options,
             prompt: prompt.to_vec(),
             reused,

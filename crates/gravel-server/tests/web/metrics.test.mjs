@@ -1,0 +1,189 @@
+// The metrics view without a page: `node --test metrics.test.mjs`.
+
+import assert from "node:assert/strict";
+import {describe, it} from "node:test";
+
+import {
+  INTERVAL, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, observed, parseMetrics, summary, ticks, tiersOf,
+  wasRestarted,
+} from "../../web/src/metrics.ts";
+import {runs} from "../../web/src/metrics.ts";
+
+const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
+const counter = (name, ...lines) => `# TYPE ${name} counter\n${lines.map((line) => `${name}${line}\n`).join("")}`;
+const histogram = (name, {sum, count, buckets}) => `# TYPE ${name} histogram\n${
+  buckets.map(([le, n]) => `${name}_bucket{le="${le}"} ${n}\n`).join("")}${name}_sum ${sum}\n${name}_count ${count}\n`;
+const card = (gpu, {power, read, limit = 200}) => `gravel_gpu_power_watts{gpu="${gpu}"} ${power}
+gravel_gpu_power_limit_watts{gpu="${gpu}"} ${limit}
+gravel_gpu_sampled_timestamp_seconds{gpu="${gpu}"} ${read}\n`;
+const parse = (text) => parseMetrics(ANY + text);
+
+describe("parseMetrics", () => {
+  it("reads names, labels in any order, and every kind of number", () => {
+    const now = parse('gravel_a{x="1",y="2"} 3\ngravel_b 1e3\ngravel_c -1.5\ngravel_d{x="1",} .5\ngravel_e 7 1700000000000\n');
+    assert.equal(now.get("gravel_a", {y: "2", x: "1"}), 3);
+    assert.deepEqual(["gravel_b", "gravel_c", "gravel_e"].map((name) => now.get(name)), [1000, -1.5, 7]);
+    assert.equal(now.get("gravel_d", {x: "1"}), 0.5);
+  });
+  it("reads escapes in labels", () => {
+    assert.equal(parse(String.raw`gravel_a{x="a\"b\\c\nd} 9"} 1`).all("gravel_a")[0].labels.x, 'a"b\\c\nd} 9');
+  });
+  it("has null for what is missing, and for what is not a number", () => {
+    const now = parse("gravel_nan NaN\ngravel_inf +Inf\ngravel_text abc\ngravel_empty\ngravel_hex 0x10\ngravel_huge 1e308\n");
+    for (const name of ["gravel_huge", "gravel_nan", "gravel_inf", "gravel_text", "gravel_empty", "gravel_hex", "gravel_missing"]) assert.equal(now.get(name), null, name);
+    assert.equal(now.sum("gravel_missing"), null);
+  });
+  it("adds series up by some of their labels", () => {
+    const now = parse('gravel_a{x="1",y="1"} 1\ngravel_a{x="1",y="2"} 2\ngravel_a{x="2",y="1"} 4\n');
+    assert.deepEqual([now.sum("gravel_a"), now.sum("gravel_a", {x: "1"}), now.sum("gravel_a", {x: "3"})], [7, 3, null]);
+  });
+  it("is not confused by names that objects have", () => {
+    const now = parse('gravel_a{__proto__="x",constructor="y"} 1\n');
+    assert.equal({}.x, undefined);
+    assert.equal(now.all("gravel_a")[0].labels.constructor, "y");
+    assert.equal(now.get("constructor"), null);
+  });
+  it("refuses what is not from Gravel and what is too much", () => {
+    for (const text of ["", "<html>hello</html>", "node_cpu 1\n", "{}"]) assert.throws(() => parseMetrics(text), /no metrics/);
+    assert.throws(() => parseMetrics(" ".repeat(MOST_TEXT + 1)), /too long/);
+    assert.throws(() => parse(Array.from({length: 30000}, (_, i) => `gravel_a{x="${i}"} 1`).join("\n")), /too many/);
+  });
+  it("takes no time to speak of for text made to take long", () => {
+    const n = 500000;
+    for (const text of [`gravel_a{x="${"\\".repeat(n)}`, `gravel_a{${'x="",'.repeat(n / 5)}`, `gravel_a ${"1".repeat(n)}x`, `gravel_a${" ".repeat(n)}x`,
+      "gravel_".repeat(n / 7), "{".repeat(n), "#\n".repeat(n / 2), `gravel_a ${"1e".repeat(n / 2)}`]) {
+      const start = performance.now();
+      parse(text);
+      assert.ok(performance.now() - start < 1000, text.slice(0, 20));
+    }
+  });
+});
+
+describe("counters", () => {
+  const total = (value) => parse(counter("gravel_decode_tokens_total", ` ${value}`));
+  it("grow, and are null without an earlier sample", () => {
+    assert.equal(growth(total(10), total(25), "gravel_decode_tokens_total"), 15);
+    assert.equal(growth(null, total(25), "gravel_decode_tokens_total"), null);
+    assert.equal(growth(total(10), parse(""), "gravel_decode_tokens_total"), null);
+  });
+  it("show a restart by going back, and gauges do not", () => {
+    assert.equal(wasRestarted(total(10), total(9)), true);
+    assert.equal(wasRestarted(total(10), total(10)), false);
+    assert.equal(wasRestarted(parse("gravel_gauge 5\n"), parse("gravel_gauge 1\n")), false);
+  });
+  it("tell an average and a quantile of a histogram", () => {
+    const of = (count, sum, buckets) => parse(histogram("gravel_ngram_read_seconds", {count, sum, buckets}));
+    const before = of(10, 100, [["0.1", 0], ["0.2", 0], ["+Inf", 10]]), now = of(20, 101, [["0.1", 5], ["0.2", 10], ["+Inf", 20]]);
+    const found = observed(before, now, "gravel_ngram_read_seconds");
+    assert.deepEqual([found.count, found.average], [10, 0.1]);
+    assert.ok(Math.abs(found.quantile(0.5) - 0.1) < 1e-9);
+    assert.ok(Math.abs(found.quantile(0.75) - 0.15) < 1e-9);
+    assert.equal(observed(now, now, "gravel_ngram_read_seconds").average, null);
+    // Beyond the last bound there is nothing to tell.
+    assert.equal(observed(now, of(30, 200, [["0.1", 5], ["0.2", 10], ["+Inf", 30]]), "gravel_ngram_read_seconds").quantile(0.99), null);
+  });
+});
+
+describe("derive", () => {
+  const sample = (text) => ({now: parse(text), before: null, seconds: 0, wide: null, wideSeconds: 0});
+  it("never makes up a number", () => {
+    const {inFlight, ...rest} = derive(sample(""));
+    assert.equal(inFlight, 0);
+    for (const [key, value] of Object.entries(rest)) assert.equal(value, null, key);
+    // Zeros that the server exports for what it does not have or has not done yet.
+    const zeros = derive(sample('gravel_slots_total 0\ngravel_slots_active 0\ngravel_tier_allocation_experts{tier="peer"} 0\n'));
+    assert.equal(zeros.slots, null);
+    assert.ok(!("hits/peer" in zeros));
+  });
+  it("has rates and shares from differences", () => {
+    const at = (n) => parse(`${counter("gravel_decode_tokens_total", ` ${100 * n}`)}${
+      counter("gravel_expert_hits_total", `{tier="main"} ${30 * n}`, `{tier="ram"} ${10 * n}`, '{tier="peer"} 0')}${
+      'gravel_tier_allocation_experts{tier="main"} 4\ngravel_tier_allocation_experts{tier="ram"} 6\n'}`);
+    const values = derive({now: at(3), before: at(2), seconds: 2, wide: at(1), wideSeconds: 10});
+    assert.deepEqual([values.decode, values["hits/main"], values["hits/ram"]], [50, 75, 25]);
+    assert.equal(derive({now: at(3), before: at(3), seconds: 2, wide: at(3), wideSeconds: 10})["hits/main"], null);
+    assert.deepEqual(tiersOf(at(1)), ["main", "ram"]);
+  });
+  it("has both cards, the main one first", () => {
+    const now = parse(`${card(0, {power: 50, read: 1})}${card(1, {power: 90, read: 1})}gravel_vram_bytes{gpu="1",purpose="dense"} 5\n`);
+    assert.deepEqual(cardsOf(now), [{gpu: "1", main: true}, {gpu: "0", main: false}]);
+    const values = derive({now, before: null, seconds: 0, wide: null, wideSeconds: 0});
+    assert.deepEqual([values["power/0"], values["power/1"], values["busy/0"]], [50, 90, null]);
+  });
+  it("has drafters only once they proposed something", () => {
+    const at = (n) => parse(counter("gravel_draft_proposed_tokens_total", `{drafter="mtp",position="1"} ${n}`, '{drafter="dflash2",position="1"} 0'));
+    assert.deepEqual(draftersOf(at(0)), []);
+    assert.deepEqual(draftersOf(at(5)), ["mtp"]);
+  });
+});
+
+describe("the history", () => {
+  const at = ({tokens, power = 100, read, cards = 1}) => parse(counter("gravel_decode_tokens_total", ` ${tokens}`)
+    + Array.from({length: cards}, (_, gpu) => card(gpu, {power, read})).join(""));
+  it("has rates from the second sample on, and none over a restart", () => {
+    const history = createHistory();
+    [0, 100, 200, 5, 25].forEach((tokens, i) => history.add(at({tokens, read: 1}), i * 2));
+    const decode = history.since(0).map(({values}) => values.decode ?? null);
+    assert.deepEqual(decode, [null, 50, 50, null, null, 10]);
+    assert.ok(decode.every((value) => value === null || value >= 0));
+  });
+  it("breaks the lines where nobody looked", () => {
+    const history = createHistory();
+    for (const time of [0, 2, 4, 60, 62]) history.add(at({tokens: time, read: time}), time);
+    assert.deepEqual(runs(history.since(0), "power/0").map((run) => run.length), [3, 2]);
+    assert.deepEqual(runs(history.since(0), "decode").map((run) => run.length), [2, 1]);
+  });
+  it("stays bounded", () => {
+    const history = createHistory();
+    for (let i = 0; i < MOST_POINTS + 500; i++) history.add(at({tokens: i, read: i}), i * INTERVAL);
+    assert.equal(history.since(0).length, MOST_POINTS);
+  });
+  it("adds up the energy between readings, for all cards", () => {
+    const history = createHistory();
+    // 100 W and then 200 W, read every 5 s and asked for more often.
+    const steps = [[0, 100, 0, 0], [2, 100, 0, 40], [4, 100, 0, 80], [6, 200, 5, 100], [8, 200, 5, 100], [10, 200, 10, 100]];
+    for (const [time, power, read, tokens] of steps) history.add(at({tokens, power, read: 1000 + read, cards: 2}), time);
+    const {joules, seconds, perToken} = history.energy();
+    assert.deepEqual([joules, seconds], [2 * (750 + 1000), 10]);
+    // The second part made no tokens, so it is idle time.
+    assert.equal(perToken, (2 * 750) / 100);
+  });
+  it("has no energy for the time that nobody watched", () => {
+    const history = createHistory();
+    for (const time of [0, 5, 600, 605]) history.add(at({tokens: 1, read: time}), time);
+    assert.deepEqual([history.energy().joules, history.energy().seconds, history.energy().perToken], [1000, 10, null]);
+    assert.equal(createHistory().energy().joules, null);
+  });
+  it("has no energy without a time of the reading", () => {
+    const history = createHistory();
+    for (const time of [0, 2, 4]) history.add(parse('gravel_gpu_power_watts{gpu="0"} 100\n'), time);
+    assert.equal(history.energy().joules, null);
+  });
+  it("notices that a card is not read any more", () => {
+    const history = createHistory();
+    for (let time = 0; time <= 30; time += 2) history.add(at({tokens: 1, read: Math.min(time, 10)}), time);
+    assert.equal(history.readingAge(30), 20);
+  });
+  it("sums a series up, without the gaps", () => {
+    const points = [1, null, 3, 8].map((decode, time) => ({time, values: {decode}}));
+    assert.deepEqual(summary(points, "decode"), {low: 1, high: 8, average: 4});
+    assert.equal(summary(points, "other"), null);
+  });
+});
+
+describe("numbers", () => {
+  it("are short and have units", () => {
+    assert.deepEqual([format.watts(7.84), format.watts(183.4), format.bytes(11 * 2 ** 30), format.bytesPerSecond(1.4e9), format.duration(0.00012),
+      format.duration(0.0123), format.duration(0.5), format.duration(90), format.energy(500), format.energy(7200), format.percent(99.95), format.speed(88.25)],
+    ["7.8 W", "183 W", "11 GiB", "1.4 GB/s", "120 µs", "12.3 ms", "500 ms", "2 min", "500 J", "2 Wh", "100%", "88.3 tok/s"]);
+  });
+  it("make round axes", () => {
+    assert.deepEqual(ticks(100), [0, 25, 50, 75, 100]);
+    assert.deepEqual(ticks(250), [0, 100, 200, 300]);
+    assert.deepEqual(ticks(1, {whole: true}), [0, 1]);
+    for (const top of [0, 1e-6, 0.003, 7, 1234, 9e12]) {
+      const lines = ticks(top);
+      assert.ok(lines.length >= 2 && lines.length <= 6 && lines.at(-1) >= top * 0.999, `${top}: ${lines}`);
+    }
+  });
+});

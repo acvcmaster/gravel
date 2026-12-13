@@ -1,0 +1,274 @@
+// The metrics view in a real browser against the mock server: `node dashboard.mjs PATH_OF_MOCK_SERVER [DIRECTORY_FOR_PICTURES]`.
+//
+// The page reaches the server through a proxy in this script, which can lead to another server, change /metrics and slow answers.
+
+import assert from "node:assert/strict";
+import {spawn} from "node:child_process";
+import {mkdir} from "node:fs/promises";
+import {createServer, request} from "node:http";
+import {join} from "node:path";
+
+import {lineOf, startFirefox} from "./firefox.mjs";
+
+const [, , binary, pictures] = process.argv;
+if (pictures) await mkdir(pictures, {recursive: true});
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+const servers = [];
+async function startServer(variables = {}) {
+  const env = {...process.env, ...variables};
+  if (!variables.GRAVEL_API_KEY) delete env.GRAVEL_API_KEY;
+  const server = spawn(binary, ["0"], {stdio: ["ignore", "pipe", "inherit"], env});
+  servers.push(server);
+  const [, port] = await lineOf(server.stdout, /listening on .*:(\d+)/);
+  return Number(port);
+}
+
+const proxy = {port: 0, reads: 0, metrics: null, slow: false};
+const front = createServer((incoming, outgoing) => {
+  if (incoming.url === "/metrics") {
+    proxy.reads++;
+    if (proxy.metrics === "down") { incoming.socket.destroy(); return; }
+    if (proxy.metrics) { outgoing.end(proxy.metrics); return; }
+  }
+  const far = request({port: proxy.port, host: "127.0.0.1", path: incoming.url, method: incoming.method, headers: incoming.headers}, async (response) => {
+    outgoing.writeHead(response.statusCode, response.headers);
+    for await (const data of response) {
+      const slow = proxy.slow && incoming.method === "POST", size = slow ? 1500 : data.length;
+      for (let at = 0; at < data.length && !outgoing.destroyed; at += size) {
+        outgoing.write(data.subarray(at, at + size));
+        if (slow && proxy.slow) await sleep(25);
+      }
+    }
+    outgoing.end();
+  });
+  far.on("error", () => outgoing.destroy());
+  outgoing.on("close", () => far.destroy());
+  incoming.pipe(far);
+});
+await new Promise((resolve) => { front.listen(0, "127.0.0.1", resolve); });
+const origin = `http://127.0.0.1:${front.address().port}`;
+
+// What the page shows, by the names that a reader sees.
+const tile = (name) => [...document.querySelectorAll(".tile")].find((element) => element.firstChild.textContent.startsWith(name))
+  ?.querySelector(".tile-value").textContent;
+const chartIndex = (title) => [...document.querySelectorAll(".chart")].findIndex((element) => element.querySelector("strong").textContent === title);
+const headings = () => [...document.querySelectorAll(".metrics-section:not([hidden]) h2")].map((element) => element.textContent);
+const problem = () => { const element = document.querySelector("#metrics .problem"); return element.hidden ? "" : element.textContent; };
+const later = async (tab) => { const reads = proxy.reads; while (proxy.reads < reads + 2) await sleep(100); await tab.run(() => new Promise(requestAnimationFrame)); };
+
+const checks = {
+  async "shows both cards and figures that move"(tab) {
+    await tab.open(`${origin}/#metrics`);
+    await tab.until("the cards", () => document.querySelectorAll(".gpu").length === 2);
+    assert.deepEqual(await tab.run(() => [...document.querySelectorAll(".gpu .card-title")].map((element) => element.textContent)),
+      ["Card 0, main", "Card 1, second"]);
+    assert.deepEqual(await tab.run(headings), ["Speed", "Cards", "Experts", "N-gram table", "Drafting", "Memory and requests"]);
+    const seen = new Set();
+    for (let i = 0; i < 5; i++) { await later(tab); seen.add(await tab.run(tile, "Power")); }
+    assert.ok(seen.size >= 3, [...seen].join());
+    for (const power of seen) assert.match(power, /^\d+ W$/);
+    // The mock makes 100 tokens a second. The machine may be busy.
+    const speed = parseFloat(await tab.run(tile, "Generating"));
+    assert.ok(speed > 70 && speed < 130, `${speed}`);
+    await tab.until("the energy", () => / (?:J|Wh)$/.test([...document.querySelectorAll(".tile-value")][2].textContent));
+    assert.equal(await tab.run(tile, "First token"), "–");
+    const index = await tab.run(chartIndex, "Power");
+    assert.equal(await tab.run((at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length, index), 2);
+  },
+
+  async "reads values by mouse, touch and keyboard"(tab) {
+    const index = await tab.run(chartIndex, "Power");
+    const readout = (at) => { const element = document.querySelectorAll(".chart")[at].querySelector(".readout"); return element ? element.innerText : ""; };
+    const point = (at, type, pointerType) => {
+      const plot = document.querySelectorAll(".chart")[at].querySelector(".plot"), box = plot.getBoundingClientRect();
+      plot.dispatchEvent(new PointerEvent(type, {clientX: box.right - 14, clientY: box.top + 40, pointerType, bubbles: true}));
+    };
+    await tab.run(point, index, "pointermove", "mouse");
+    assert.match(await tab.run(readout, index), /\d\d:\d\d:\d\d\s+\d+ W\s+Card 0, main\s+\d+ W\s+Card 1, second/);
+    await tab.run(point, index, "pointerout", "mouse");
+    assert.equal(await tab.run(readout, index), "");
+    await tab.run(point, index, "pointerdown", "touch");
+    await tab.run(point, index, "pointerout", "touch");
+    assert.match(await tab.run(readout, index), /Card 0/);
+    await tab.run((at) => { const plot = document.querySelectorAll(".chart")[at].querySelector(".plot"); plot.focus(); plot.blur(); plot.focus(); }, index);
+    await tab.press("\uE012");
+    const last = await tab.run(readout, index);
+    await tab.press("\uE012");
+    assert.notEqual(last, "");
+    assert.notEqual(await tab.run(readout, index), last);
+    await tab.press("\uE00C");
+    assert.equal(await tab.run(readout, index), "");
+    await tab.run(() => { document.querySelector(".numbers").open = true; });
+    await later(tab);
+    assert.match(await tab.run(() => document.querySelector(".numbers tbody").innerText), /Power, Card 1, second\s+\d+ W\s+\d+ W\s+\d+ W\s+\d+ W/);
+  },
+
+  async "has an address, and an answer goes on behind it"(tab) {
+    await tab.run(() => document.getElementById("view-button").click());
+    await tab.until("the chat", () => !document.getElementById("chat").hidden && document.getElementById("status").dataset.state === "ready");
+    await tab.run(() => document.getElementById("tool-date_time").click());
+    const words = Array.from({length: 1500}, (_, i) => `secret${i}`).join(" ");
+    proxy.slow = true;
+    await tab.run(async (text) => {
+      document.getElementById("input").value = `__echo__ ${text}`;
+      document.getElementById("input").dispatchEvent(new Event("input", {bubbles: true}));
+      await new Promise((resolve) => { setTimeout(resolve); });
+      document.getElementById("send-button").click();
+    }, words);
+    await tab.until("the start", () => document.querySelector(".answer")?.textContent.includes("secret1"));
+    const length = () => document.querySelector(".answer").textContent.length;
+    const before = await tab.run(length);
+    await tab.run(() => document.getElementById("view-button").click());
+    await tab.until("the view", () => location.hash === "#metrics" && !document.getElementById("metrics").hidden && document.getElementById("chat").hidden);
+    await sleep(1500);
+    assert.equal(await tab.run(() => document.getElementById("stop-button").hidden), false, "too fast to see anything");
+    assert.ok(await tab.run(length) > before, "the answer stopped");
+    assert.doesNotMatch(await tab.run(() => document.getElementById("metrics").innerText), /secret/);
+    proxy.slow = false;
+    await tab.until("the first token", () => / (?:ms|s|µs)$/.test([...document.querySelectorAll(".tile-value")].at(-1).textContent));
+    await tab.run(() => history.back());
+    await tab.until("the chat", () => !document.getElementById("chat").hidden && document.getElementById("stop-button").hidden);
+    assert.equal((await tab.run(() => document.querySelector(".answer").textContent)).trim(), words);
+    const away = () => { const area = document.getElementById("scroll"); return area.scrollHeight - area.scrollTop - area.clientHeight; };
+    assert.ok(await tab.run(away) <= 2, "the end is not in view");
+    // A reader who scrolled up comes back to the same place.
+    await tab.wheel(600, 400, -300);
+    await sleep(600);
+    const top = await tab.run(() => document.getElementById("scroll").scrollTop);
+    assert.ok(await tab.run(away) > 50);
+    for (const hash of ["metrics", "chat"]) { await tab.run((next) => { location.hash = next; }, hash); await sleep(400); }
+    assert.ok(Math.abs(await tab.run(() => document.getElementById("scroll").scrollTop) - top) < 2);
+  },
+
+  async "asks only while it can be seen"(tab) {
+    await sleep(300);
+    const quiet = async (what) => { const reads = proxy.reads; await sleep(4500); assert.equal(proxy.reads, reads, what); };
+    await quiet("with the chat open");
+    await tab.run(() => { location.hash = "metrics"; });
+    const reads = proxy.reads;
+    await sleep(5000);
+    assert.ok(proxy.reads >= reads + 2 && proxy.reads <= reads + 4, `${proxy.reads - reads} reads in 5 s`);
+    const hide = (hidden) => { Object.defineProperty(document, "hidden", {value: hidden, configurable: true}); document.dispatchEvent(new Event("visibilitychange")); };
+    await tab.run(hide, true);
+    await sleep(300);
+    await quiet("with the tab hidden");
+    await tab.run(hide, false);
+    await later(tab);
+  },
+
+  async "has no jump over a restart of the server, and says when it is gone"(tab) {
+    proxy.metrics = "down";
+    await tab.until("the problem", () => !document.querySelector("#metrics .problem").hidden);
+    assert.match(await tab.run(problem), /cannot be reached/);
+    const port = proxy.port;
+    proxy.port = await startServer({GRAVEL_MOCK_LOAD: "1"});
+    proxy.metrics = null;
+    await later(tab);
+    await later(tab);
+    assert.equal(await tab.run(problem), "");
+    assert.equal(await tab.run(() => document.querySelectorAll(".gpu").length), 1);
+    assert.ok(!(await tab.run(headings)).includes("Drafting"), "one card has no drafts in the mock");
+    const speed = parseFloat(await tab.run(tile, "Generating"));
+    assert.ok(speed > 70 && speed < 130, `${speed}`);
+    const index = await tab.run(chartIndex, "Generated tokens per second");
+    const path = await tab.run((at) => document.querySelectorAll(".chart")[at].querySelector("path.line").getAttribute("d"), index);
+    assert.ok(path.split("M").length >= 3, "the line is not broken");
+    const low = await tab.run(() => [...document.querySelectorAll(".numbers tbody tr")][0].innerText);
+    assert.doesNotMatch(low, /-\d/);
+    proxy.port = port;
+  },
+
+  async "shows what is missing as missing"(tab) {
+    const port = proxy.port;
+    proxy.metrics = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    await later(tab);
+    await later(tab);
+    assert.deepEqual(await tab.run(() => [...document.querySelectorAll(".tile-value")].map((element) => element.textContent)), ["–", "–", "–", "–", "0", "–"]);
+    assert.deepEqual(await tab.run(headings), ["Speed", "Memory and requests"]);
+    proxy.metrics = null;
+    proxy.port = port;
+  },
+
+  async "stays a page with hostile metrics"(tab) {
+    const evil = "<img src=x onerror='window.hacked=1'>";
+    const lines = [`gravel_gpu_power_watts{gpu="${evil}"} 1e19`, `gravel_gpu_power_limit_watts{gpu="${evil}"} 1e-300`, 'gravel_gpu_power_watts{gpu="1"} -5',
+      "gravel_requests_in_flight 1e308", `gravel_gpu_temperature_celsius{gpu="${evil}"} 1e308`, "gravel_slots_total -1", `gravel_tier_allocation_experts{tier="main"} 1e308`, `gravel_expert_hits_total{tier="main"} 1e308`];
+    proxy.metrics = `${lines.join("\n")}\n`;
+    await later(tab);
+    await later(tab);
+    const state = () => ({hacked: window.hacked ?? null, images: document.querySelectorAll("#metrics img").length, text: document.getElementById("metrics").innerText});
+    const found = await tab.run(state);
+    assert.deepEqual([found.hacked, found.images], [null, 0]);
+    assert.match(found.text, /Card <img/);
+    assert.equal(await tab.run(problem), "");
+    proxy.metrics = `gravel_a 1\n${"gravel_b 1\n".repeat(400000)}`;
+    await tab.until("the refusal", () => /too long/.test(document.querySelector("#metrics .problem").textContent));
+    proxy.metrics = "<html>not Gravel</html>";
+    await tab.until("the other refusal", () => /no metrics of Gravel/.test(document.querySelector("#metrics .problem").textContent));
+    proxy.metrics = null;
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+  },
+
+  async "fits a phone and a narrow window"(tab) {
+    await tab.until("the cards", () => document.querySelectorAll(".gpu").length === 2);
+    for (const width of [320, 390, 800, 1200]) {
+      await tab.size(width, 800);
+      await later(tab);
+      const found = await tab.run(() => ({
+        wide: [document.documentElement, document.getElementById("metrics")].some((element) => element.scrollWidth > innerWidth),
+        outside: [...document.querySelectorAll(".card, .plot, #view-button, #about-button")].filter((element) => element.getBoundingClientRect().right > innerWidth).length,
+        cut: [...document.querySelectorAll(".plot text")].filter((element) => {
+          const box = element.getBoundingClientRect(), plot = element.ownerSVGElement.getBoundingClientRect();
+          return box.left < plot.left - 1 || box.right > plot.right + 1;
+        }).map((element) => element.textContent),
+      }));
+      assert.deepEqual(found, {wide: false, outside: 0, cut: []}, `${width} px`);
+    }
+  },
+
+  async "needs no key"(tab) {
+    const port = proxy.port;
+    proxy.port = await startServer({GRAVEL_MOCK_LOAD: "1", GRAVEL_API_KEY: "key-for-the-test"});
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    await tab.until("the card", () => document.querySelectorAll(".gpu").length === 1);
+    assert.equal(await tab.run(() => document.getElementById("key-dialog").open), false);
+    await tab.run(() => { location.hash = "chat"; });
+    await tab.until("the question for the key", () => document.getElementById("key-dialog").open);
+    proxy.port = port;
+  },
+};
+
+const main = await startServer({GRAVEL_MOCK_LOAD: "2"});
+proxy.port = main;
+const firefox = await startFirefox();
+let failures = 0;
+try {
+  const tab = await firefox.openTab();
+  await tab.size(1200, 900);
+  for (const [name, check] of Object.entries(checks)) {
+    const before = firefox.logs.length;
+    try {
+      await check(tab);
+      const complaints = firefox.logs.slice(before).filter(({method, params}) => method === "log.entryAdded" && params.level === "error");
+      assert.deepEqual(complaints.map(({params}) => params.text), []);
+      console.log(`ok      ${name}`);
+    } catch (error) {
+      failures++;
+      console.log(`FAILED  ${name}\n${error.stack.slice(0, 1500)}`);
+      if (pictures) await tab.screenshot(join(pictures, `failure-${failures}.png`)).catch(() => {});
+    }
+    Object.assign(proxy, {metrics: null, slow: false, port: main});
+  }
+} finally {
+  await firefox.stop();
+  front.closeAllConnections();
+  front.close();
+  for (const server of servers) server.kill();
+}
+console.log(failures ? `${failures} failed` : "all passed");
+process.exitCode = failures ? 1 : 0;

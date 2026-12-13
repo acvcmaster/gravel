@@ -4,9 +4,21 @@
 /// Warps of one row in `qsa_prepare`: 16 queries, 2 keys, 2 values, 4 indexer queries, 1 indexer key.
 #define PREPARE_UNITS 25u
 
-/// Cosines and sines of the window's positions, and of the 3 before it. The angle is FP32, as in the
-/// reference; its cosine is taken in FP64 so that the BF16 rounding sees what a correct FP32 cosine
-/// would give.
+/// The position of a row before the first token.
+#define QSA_NO_PLACE 0xffffffffu
+
+/// Stores this thread's cosine and sine of a position. The angle is FP32, as in the reference; its cosine is
+/// taken in FP64 so that the BF16 rounding sees what a correct FP32 cosine would give.
+__device__ __forceinline__ void store_rotation(unsigned short *row, unsigned position, float frequency) {
+  const float angle = static_cast<float>(position) * frequency;
+  double sine;
+  double cosine;
+  sincos(static_cast<double>(angle), &sine, &cosine);
+  row[threadIdx.x] = f32_to_bf16(static_cast<float>(cosine));
+  row[32 + threadIdx.x] = f32_to_bf16(static_cast<float>(sine));
+}
+
+/// Cosines and sines of the window's positions, and of the 3 before it.
 __device__ __forceinline__ void rotation_row(const QsaParams &p, unsigned block) {
   const unsigned i = threadIdx.x;
   const unsigned shifted = *p.position + block;
@@ -14,17 +26,24 @@ __device__ __forceinline__ void rotation_row(const QsaParams &p, unsigned block)
     return;
   }
 
-  const float angle = static_cast<float>(shifted - 3) * p.frequencies[i];
-  double sine;
-  double cosine;
-  sincos(static_cast<double>(angle), &sine, &cosine);
-  unsigned short *row = p.rotations + block * 64;
-  row[i] = f32_to_bf16(static_cast<float>(cosine));
-  row[32 + i] = f32_to_bf16(static_cast<float>(sine));
+  store_rotation(p.rotations + block * 64, shifted - 3, p.frequencies[i]);
 }
 
 /// The rotations of one sequence's window.
 extern "C" __global__ void qsa_rotations(QsaParams p) { rotation_row(p, blockIdx.x); }
+
+/// As `qsa_rotations`, from the positions of each row in time, rows and columns, which take the angles in turn. They are
+/// equal for text. A prompt with images needs this, because its positions do not follow from the token count. A mixed window
+/// has `QSA_SEGMENT_ROTATIONS` rows for each segment.
+extern "C" __global__ void qsa_rotations_at(QsaPlaceParams p) {
+  const unsigned i = threadIdx.x;
+  const unsigned place = p.places[blockIdx.x * 3 + i % 3];
+  if (place == QSA_NO_PLACE) {
+    return;
+  }
+
+  store_rotation(p.rotations + blockIdx.x * 64, place, p.frequencies[i]);
+}
 
 /// The rotations of every segment: block `11 * segment + row`.
 extern "C" __global__ void qsa_rotations_batch(QsaBatchParams p) {

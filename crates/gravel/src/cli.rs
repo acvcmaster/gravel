@@ -166,6 +166,7 @@ pub struct CardArgs {
     pub dense: Option<Dense>,
 
     /// How to draft tokens, so that one step of the model can check several. off by default. Works with one slot only.
+    /// A request with an image anywhere in its conversation runs without drafts.
     #[arg(long, value_name = "DRAFTER", requires = "pack")]
     pub drafter: Option<DrafterChoice>,
 }
@@ -478,8 +479,8 @@ pub struct CompleteArgs {
     #[command(flatten)]
     pub generation: GenerationArgs,
 
-    /// An image to send ahead of the prompt: a PNG, JPEG, GIF or WebP file, or an http(s) URL for
-    /// the server to fetch. Can be repeated.
+    /// An image to send ahead of the prompt: a PNG, JPEG, GIF or WebP file. Can be repeated. An http(s) URL is passed on
+    /// as it is, and the engine and `gravel serve` refuse it, because they fetch nothing.
     #[arg(long = "image", value_name = "FILE|URL")]
     pub images: Vec<String>,
 

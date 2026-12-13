@@ -7,7 +7,8 @@ use gravel_kernels::head::Sampling;
 use gravel_kernels::params::batch::BATCH_ROWS;
 
 use super::{
-    Choose, Engine, Health, OpenSegment, Rows, WindowOutput, WindowRequest, WindowTiming, Words,
+    Choose, Engine, Health, OpenSegment, Placed, Rows, WindowOutput, WindowRequest, WindowTiming,
+    Words,
 };
 use crate::decode::WINDOW_ROWS;
 use crate::decode::error::{DecodeError, Result};
@@ -303,8 +304,17 @@ impl Engine {
             .collect();
         let mut words = MixedWords::new((self.next_window(), &placed))?;
         let mut first = 0;
-        for segment in segments {
+        let mut placed = Vec::with_capacity(segments.len());
+        for (index, segment) in segments.iter().enumerate() {
+            let position = self.sequences[segment.slot].position;
+            let range = position..position + segment.tokens.len();
             words.set_tokens((first, segment.tokens));
+            words.set_places((index, &self.images[segment.slot].places(&range)));
+            placed.push(Placed {
+                slot: segment.slot,
+                range,
+                first,
+            });
             first += segment.tokens.len();
         }
 
@@ -332,6 +342,7 @@ impl Engine {
                     tokens: segment.tokens,
                 })
                 .collect(),
+            placed,
             count: first,
             words: Words::Mixed(Box::new(words), chosen.len()),
         })

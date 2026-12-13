@@ -9,3 +9,4 @@ pub mod draft;
 pub mod experts;
 pub mod ngram;
 pub mod response;
+pub mod vision;

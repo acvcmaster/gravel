@@ -48,19 +48,20 @@ pub struct Card {
 
 /// Opens both cards.
 pub fn cards() -> Vec<Card> {
-    (0..2)
-        .map(|ordinal| {
-            let device = Device::get(ordinal).unwrap();
-            let context = Context::new(&device).unwrap();
-            Card {
-                dense: DenseKernels::load(&context).unwrap(),
-                kernels: QsaKernels::load(&context).unwrap(),
-                stream: context.stream().unwrap(),
-                name: device.name().unwrap(),
-                context,
-            }
-        })
-        .collect()
+    (0..2).map(card).collect()
+}
+
+/// One card.
+pub fn card(ordinal: u32) -> Card {
+    let device = Device::get(ordinal).unwrap();
+    let context = Context::new(&device).unwrap();
+    Card {
+        dense: DenseKernels::load(&context).unwrap(),
+        kernels: QsaKernels::load(&context).unwrap(),
+        stream: context.stream().unwrap(),
+        name: device.name().unwrap(),
+        context,
+    }
 }
 
 /// Reads part of a buffer.

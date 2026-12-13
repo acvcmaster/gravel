@@ -564,6 +564,7 @@ fn slices_of_a_pass_leave_the_bits_of_the_whole_pass() {
         seed: 5,
         max_tokens,
         stop: Vec::new(),
+        images: Arc::default(),
     };
     let rest = |engine: &mut Engine, generation: &mut Generation| -> Vec<u32> {
         std::iter::from_fn(|| generation.next_token(engine).unwrap()).collect()
@@ -638,6 +639,7 @@ fn requests() -> Vec<Request> {
             seed: 1000 + index as u64,
             max_tokens,
             stop: Vec::new(),
+            images: Arc::default(),
         },
         arrives,
     })

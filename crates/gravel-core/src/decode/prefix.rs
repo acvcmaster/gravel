@@ -3,6 +3,8 @@
 
 use std::cmp::Ordering;
 
+use crate::vision::PromptImages;
+
 /// A snapshot and the committed tokens it was taken after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Point {
@@ -76,10 +78,15 @@ impl History {
     }
 
     /// The latest place a prompt can start at. One token is always left to run, because the first new token is
-    /// chosen from its row.
-    pub fn start(&self, prompt: &[u32]) -> Start {
+    /// chosen from its row. The images are those that the committed tokens ran with and those of the prompt: equal
+    /// tokens are not enough where an image is.
+    pub fn start(
+        &self,
+        (prompt, (ours, theirs)): (&[u32], (&PromptImages, &PromptImages)),
+    ) -> Start {
         let pairs = self.tokens.iter().zip(prompt);
-        let common = pairs.take_while(|(ours, theirs)| ours == theirs).count();
+        let common = pairs.take_while(|(left, right)| left == right).count();
+        let common = PromptImages::shared_prefix((ours, theirs, common));
         let most = common.min(prompt.len().saturating_sub(1));
         if most > 0 && most == self.tokens.len() {
             return Start::Live;
@@ -145,6 +152,13 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::{History, Point, Start};
+    use crate::vision::PromptImages;
+
+    /// Where a prompt without images can start.
+    fn start((history, prompt): (&History, &[u32])) -> Start {
+        let none = PromptImages::default();
+        history.start((prompt, (&none, &none)))
+    }
 
     /// A history of tokens 0, 1, 2 and so on, with snapshots at these positions and no free slots.
     fn history((length, positions): (u32, &[usize])) -> History {
@@ -175,7 +189,7 @@ mod tests {
 
     /// How many tokens a prompt reuses, and whether from the live state.
     fn reused((history, prompt): (&History, &[u32])) -> (usize, bool) {
-        match history.start(prompt) {
+        match start((history, prompt)) {
             Start::Cold => (0, false),
             Start::Live => (history.tokens.len(), true),
             Start::Point(point) => (point.position, false),
@@ -221,11 +235,45 @@ mod tests {
             assert_eq!(reused((&history, &leaving((0, 90)))), (0, false));
         }
 
+        /// Two prompts that differ only in an image have the same tokens. They share what is before it and nothing after.
+        #[test]
+        fn does_not_take_one_image_for_another() {
+            // 10 tokens of text, 4 of an image, and text.
+            let tokens: Vec<u32> = (0..10)
+                .chain([gravel_tokenizer::ids::IMAGE_PAD; 4])
+                .chain(20..40)
+                .collect();
+            let mut history = History::new((4, 100));
+            for piece in [&tokens[..8], &tokens[8..12], &tokens[12..20], &tokens[20..]] {
+                take(&mut history);
+                history.commit(piece);
+            }
+
+            assert_eq!(positions(&history), [8, 12, 20]);
+            let images = |level| PromptImages::flat((&tokens, &[level]));
+            let longer = [&tokens[..], &[99]].concat();
+            let with = |prompt: &[u32], theirs: &PromptImages| match history
+                .start((prompt, (&images(1), theirs)))
+            {
+                Start::Cold => 0,
+                Start::Live => usize::MAX,
+                Start::Point(point) => point.position,
+            };
+            assert_eq!(with(&longer, &images(1)), usize::MAX);
+            assert_eq!(with(&tokens, &images(1)), 20);
+            assert_eq!(with(&longer, &images(2)), 8);
+            assert_eq!(with(&longer, &PromptImages::default()), 8);
+            // A snapshot inside the image serves a prompt that leaves the tokens right after it.
+            let leaves = [&tokens[..14], &[99, 98]].concat();
+            assert_eq!(with(&leaves, &images(1)), 12);
+            assert_eq!(with(&leaves, &images(2)), 8);
+        }
+
         #[test]
         fn is_cold_without_tokens() {
             let mut history = history((100, &[40]));
             history.clear();
-            assert_eq!(history.start(&[0, 1, 2]), Start::Cold);
+            assert_eq!(start((&history, &[0, 1, 2])), Start::Cold);
             assert_eq!(history.points.len(), 0);
         }
     }
@@ -242,7 +290,7 @@ mod tests {
             assert_eq!(positions(&history), [20, 40]);
             // The same snapshot serves again, after other tokens.
             history.commit(&[7; 50]);
-            assert_eq!(history.start(&leaving((90, 95))), Start::Point(point));
+            assert_eq!(start((&history, &leaving((90, 95)))), Start::Point(point));
         }
     }
 
@@ -325,7 +373,7 @@ mod tests {
                 let mut prompt = history.tokens[..kept].to_vec();
                 prompt.extend((0..=turn % 600).map(|_| u32::try_from(turn).unwrap()));
                 prompt.truncate(CONTEXT);
-                let reused = match history.start(&prompt) {
+                let reused = match start((&history, &prompt)) {
                     Start::Cold => {
                         history.clear();
                         0

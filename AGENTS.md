@@ -55,6 +55,9 @@ Talk to the owner in English.
   explicitly.
 - Commits use Conventional Commits, in English, **title line only, no body and no `Co-Authored-By` trailer**. Small and
   frequent.
+- **The version is in one place,** `[workspace.package]` of `Cargo.toml`, and a release has the tag `v<version>`. They are always the same: change the
+  version only with `tools/release/version.sh set X.Y.Z`, and GitHub refuses a tag that differs (`.github/workflows/release.yml`). The kernels of a release are
+  compiled with the CUDA version pinned there, which has to be the one that the GPU tests ran with. Making a release is the owner's decision.
 - Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
 
 ### Kernels (`kernels/*.cu`)

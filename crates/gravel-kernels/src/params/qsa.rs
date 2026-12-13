@@ -52,6 +52,16 @@ param_structs! {
         reserved: u32 => "unsigned",
     }
 
+    /// The rotations of rows whose positions are given.
+    struct QsaPlaceParams {
+        /// The positions in time, rows and columns, `[rows + 3, 3]`, starting 3 rows before the window.
+        places: u64 => "const unsigned *",
+        /// FP32 inverse frequencies, `[32]`.
+        frequencies: u64 => "const float *",
+        /// BF16 cosines and sines, `[rows + 3, 64]`.
+        rotations: u64 => "unsigned short *",
+    }
+
     /// One sequence's state of one layer.
     struct QsaSlotMemory {
         /// Key cells.

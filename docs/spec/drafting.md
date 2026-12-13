@@ -159,7 +159,7 @@ position `i + 1` depends on `d[i]`.
 | Several slots | **Refused at startup** (`EngineConfig::check_drafter`). A batch would need a `DraftSequence` per slot, taps and reported distributions for 16 rows, a `Rounds` that drafts and verifies in separate steps, and a rule for dividing the rows |
 | A second card | Built. The drafter is on the main card, and only the target's experts are on two |
 | The prompt path, prefix reuse, forced and replaced tokens | Built |
-| Images | Not known to the drafters. See below |
+| Images | A request that has one runs without drafts. See below |
 | Block verification | Not built |
 
 **The window policy** (`draft::policy`) is described in "The window policy" below.
@@ -276,13 +276,19 @@ for MTP. `cargo run --release -p gravel-core --example draft_acceptance`.
 - **With the window policy** DFlash 2 gives 3.62 instead of 3.76 (greedy, 5060 Ti): it verifies fewer drafts where they seldom hold. Whether that is faster
   was not measured.
 
-## Images, for whoever merges them
+## Images
 
-Output stays right whatever the drafter sees, because the target verifies every token with its own positions. The drafts suffer:
+**A request with an image anywhere in its conversation runs without drafts,** from its first token on (`Generation::begin`). The help of `--drafter` says so, the
+log says it once at start if a drafter is on, and once for each such request. The next request without images drafts again.
 
-- **MTP and DFlash 2 rotate by token index.** After an image the target's rotary positions jump, and an image's rows have three different ones. The
-  cells need `ImagePositions`, and MTP's one-position-difference argument above does not hold across an image.
+- **Beginning such a request still brings the drafter to where `Engine::resume` left the engine,** and the drafter follows nothing after that. So the next request
+  either goes back to tokens that the drafter followed, or starts beyond them, and then the drafter starts anew. It never keeps cells of a text
+  that the request with the image replaced. `draft_model` checks this, with prefix reuse between text, image and text.
+- **Nothing compares tokens but `History::start`,** which tells images apart. `Waiting` compares positions only, and that is enough.
+
+What drafting after images would need (not built):
+
+- **MTP and DFlash 2 rotate by token index.** After an image the target's rotary positions are behind the token count, and an image's rows have three different
+  ones. The cells need `ImagePositions`, and MTP's argument about differences of positions does not hold across an image.
 - **MTP's `follow` embeds the token after each row.** For an image that is the pad token, and not the image's row.
-- **Until that is built, refuse a request with images when a drafter is on,** by name, or accept bad drafts knowingly and say so.
-- `Waiting` compares positions only. That is safe as long as `History::start` tells images apart, as it does on that branch.
-- The tower borrows the prompt path's ring. A pass's streams must survive until `complete_follow`, so it may not use that buffer.
+- The target is ready for it: a window has the right positions for every row, drafts included, and one with rows of an image queues the taps too.

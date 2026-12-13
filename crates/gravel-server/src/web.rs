@@ -1,7 +1,8 @@
 //! The web page at `/`: static files, embedded in the binary.
 //!
-//! The files are in `web/`, as they are served: there is no build step. `docs/spec/web-ui.md` describes them. The page is
-//! public, like `/healthz`, and holds nothing private. What it shows comes from the API.
+//! The files are in `web/`. Its scripts are built from `web/src` into `web/dist`, and both are committed, so that nothing is
+//! built here. `docs/spec/web-ui.md` describes them. The page is public, like `/healthz`, and holds nothing private. What it
+//! shows comes from the API.
 
 use std::sync::OnceLock;
 
@@ -56,18 +57,12 @@ macro_rules! asset {
 }
 
 /// All files.
-static ASSETS: [Asset; 14] = [
+static ASSETS: [Asset; 9] = [
     asset!("/", HTML, "../web/index.html"),
     asset!("/web/style.css", STYLE, "../web/style.css"),
     asset!("/web/mark.svg", "image/svg+xml", "../web/mark.svg"),
-    asset!("/web/theme.js", SCRIPT, "../web/theme.js"),
-    asset!("/web/app.js", SCRIPT, "../web/app.js"),
-    asset!("/web/history.js", SCRIPT, "../web/history.js"),
-    asset!("/web/store.js", SCRIPT, "../web/store.js"),
-    asset!("/web/stream.js", SCRIPT, "../web/stream.js"),
-    asset!("/web/markdown.js", SCRIPT, "../web/markdown.js"),
-    asset!("/web/math.js", SCRIPT, "../web/math.js"),
-    asset!("/web/ime.js", SCRIPT, "../web/ime.js"),
+    asset!("/web/theme.js", SCRIPT, "../web/dist/theme.js"),
+    asset!("/web/app.js", SCRIPT, "../web/dist/app.js"),
     asset!(
         "/web/vendor/katex-0.19.0.min.js",
         SCRIPT,
@@ -82,6 +77,11 @@ static ASSETS: [Asset; 14] = [
         "/web/licenses/katex.txt",
         TEXT,
         "../../../notices/KaTeX-MIT.txt"
+    ),
+    asset!(
+        "/web/licenses/react.txt",
+        TEXT,
+        "../../../notices/React-MIT.txt"
     ),
 ];
 
@@ -131,6 +131,8 @@ impl Asset {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     /// The text of a file.
@@ -138,38 +140,73 @@ mod tests {
         std::str::from_utf8(find(path).unwrap().body).unwrap()
     }
 
-    /// The files of this page, without the vendored one and the licences.
-    fn sources() -> impl Iterator<Item = (&'static str, &'static str)> {
-        ASSETS
-            .iter()
-            .map(|asset| asset.path)
-            .filter(|path| !path.contains("/vendor/") && !path.contains("/licenses/"))
-            .map(|path| (path, text(path)))
+    /// The directory of the page.
+    fn directory() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("web")
     }
 
-    /// Those of them that are scripts.
-    fn scripts() -> impl Iterator<Item = (&'static str, &'static str)> {
-        sources().filter(|(path, _)| find(path).unwrap().content_type == SCRIPT)
+    /// The sources of the scripts: their names and contents, sorted. The built ones hold React, whose own code has words that
+    /// ours must not have.
+    fn scripts() -> Vec<(String, String)> {
+        let mut scripts: Vec<_> = std::fs::read_dir(directory().join("src"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                (name, std::fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        scripts.sort();
+        assert!(scripts.len() > 10);
+        scripts
     }
 
     mod assets {
         use super::*;
 
         #[test]
+        fn are_built_from_the_sources_that_are_there() {
+            // The same as in `web/build.mjs`.
+            let mut names: Vec<_> = scripts()
+                .into_iter()
+                .map(|(name, _)| format!("src/{name}"))
+                .chain(["build.mjs".to_owned(), "package-lock.json".to_owned()])
+                .collect();
+            names.sort();
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for name in names {
+                let bytes = std::fs::read(directory().join(&name)).unwrap();
+                for byte in name.bytes().chain(*b"\n").chain(bytes) {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+
+            let expected = format!("sources {hash:016x}\n");
+            assert!(
+                text("/web/app.js").contains(&expected),
+                "run `npm run build` in crates/gravel-server/web, which makes {expected}"
+            );
+        }
+
+        #[test]
         fn never_turn_text_into_html_or_code() {
-            for (path, source) in scripts() {
+            for (name, source) in scripts() {
                 for sink in [
                     "innerHTML",
+                    "InnerHTML",
                     "outerHTML",
                     "insertAdjacentHTML",
                     "document.write",
                     "createContextualFragment",
                     "DOMParser",
                     "srcdoc",
+                    "srcDoc",
                     "eval(",
                     "new Function",
+                    "<script",
+                    "<iframe",
                 ] {
-                    assert!(!source.contains(sink), "{path} uses {sink}");
+                    assert!(!source.contains(sink), "{name} uses {sink}");
                 }
             }
         }
@@ -191,65 +228,99 @@ mod tests {
 
         #[test]
         fn name_no_other_server() {
-            for (path, source) in sources() {
+            let pages = ["/", "/web/style.css", "/web/mark.svg"]
+                .map(|path| (path.to_owned(), text(path).to_owned()));
+            for (name, source) in pages.into_iter().chain(scripts()) {
                 for (at, _) in source.match_indices("://") {
                     let rest = &source[at + 3..];
                     // Links for people, names of formats, and the prefixes that the link parser looks for.
                     let allowed = [
                         "github.com/Niko1221/Strata",
                         "katex.org",
+                        "react.dev",
                         "www.w3.org/2000/svg",
                         "www.w3.org/1998/Math/MathML",
                         "\"",
                     ];
                     let end = rest.char_indices().nth(40).map_or(rest.len(), |(at, _)| at);
                     let fine = allowed.iter().any(|start| rest.starts_with(start));
-                    assert!(fine, "{path}: ://{}", &rest[..end]);
+                    assert!(fine, "{name}: ://{}", &rest[..end]);
                 }
             }
         }
 
         #[test]
         fn are_all_there_that_the_page_names() {
-            let names = |text: &'static str, start: &'static str| {
+            let scripts = scripts();
+            let names = |text: &str, start: &str| -> Vec<String> {
                 text.split(start)
                     .skip(1)
-                    .map(|rest| rest.split('"').next().unwrap())
+                    .map(|rest| rest.split('"').next().unwrap().to_owned())
+                    .collect()
             };
-            let in_page = names(text("/"), "\"web/");
-            let in_scripts = scripts().flat_map(|(_, source)| {
-                names(source, "from \"./").chain(names(source, "import(\"./"))
-            });
-            let used: Vec<_> = in_page.chain(in_scripts).collect();
+            let mut used = names(text("/"), "\"web/");
+            for (_, source) in &scripts {
+                used.extend(names(source, "\"web/"));
+                used.extend(
+                    names(source, "\"./vendor/")
+                        .iter()
+                        .map(|name| format!("vendor/{name}")),
+                );
+            }
+
+            // The routes beside the files.
+            used.retain(|name| !["config", "search"].contains(&name.as_str()));
             for name in &used {
                 assert!(find(&format!("/web/{name}")).is_some(), "{name}");
             }
 
             for asset in ASSETS.iter().skip(1) {
                 let name = asset.path.strip_prefix("/web/").unwrap();
-                assert!(used.contains(&name), "nothing uses {name}");
+                assert!(used.iter().any(|used| used == name), "nothing uses {name}");
             }
         }
 
         #[test]
         fn keep_the_notices_of_their_authors() {
             let strata = "Copyright (c) 2026 Niko1221 and the Strata contributors";
+            let react = "Copyright (c) Meta Platforms, Inc. and affiliates";
+            let scripts = scripts();
             for name in [
-                "app", "history", "store", "markdown", "math", "ime", "stream",
+                "app.tsx",
+                "session.ts",
+                "conversation.tsx",
+                "sidebar.tsx",
+                "history.ts",
+                "store.ts",
+                "markdown.ts",
+                "math.ts",
+                "ime.ts",
+                "stream.ts",
             ] {
-                assert!(text(&format!("/web/{name}.js")).contains(strata), "{name}");
+                let (_, source) = scripts.iter().find(|(found, _)| found == name).unwrap();
+                assert!(source.contains(strata), "{name}");
             }
 
-            assert!(text("/").contains("Based on the web UI of"));
+            let (_, about) = scripts
+                .iter()
+                .find(|(name, _)| name == "dialogs.tsx")
+                .unwrap();
+            assert!(about.contains("Based on the web UI of"));
+            assert!(about.contains(strata));
+            for notice in [strata, react] {
+                assert!(text("/web/app.js").contains(notice));
+            }
+
             assert!(text("/").contains(strata));
             assert!(text("/web/licenses/strata.txt").contains(strata));
+            assert!(text("/web/licenses/react.txt").contains(react));
             assert!(text("/web/licenses/katex.txt").contains("Khan Academy"));
         }
 
         #[test]
         fn stay_small() {
             let total: usize = ASSETS.iter().map(|asset| asset.body.len()).sum();
-            assert!(total < 400 * 1024, "{total} bytes");
+            assert!(total < 700 * 1024, "{total} bytes");
         }
     }
 

@@ -23,6 +23,7 @@ use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::PeerConfig;
 use crate::experts::placement::Shares;
 use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
+use crate::vision::PromptImages;
 
 /// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
 /// with 1 GiB here the development machine swapped. Not measured further.
@@ -110,6 +111,7 @@ pub(crate) fn engine_config(
         format,
         sequences: slots,
         prompt: Some(PROMPT),
+        vision: true,
         snapshots: snapshots_of(slots),
         ..EngineConfig::new(context)
     }
@@ -172,6 +174,12 @@ impl CardRunner {
         };
         // Before 18 GB are read.
         config.check_drafter()?;
+        if config.drafter.is_some() {
+            tracing::info!(
+                "drafting is on, except for requests with an image in their conversation"
+            );
+        }
+
         let drafter_host = config.drafter_bytes().host;
         let snapshots = snapshots_of(options.slots);
         let host = Arc::new(HostWeights::load(&HostRequest {
@@ -317,7 +325,7 @@ impl Runner for CardRunner {
         self.generations.len()
     }
 
-    fn reusable(&self, start: (usize, &[u32])) -> usize {
+    fn reusable(&self, start: (usize, &[u32], &PromptImages)) -> usize {
         self.engine.reusable(start)
     }
 
@@ -327,6 +335,13 @@ impl Runner for CardRunner {
     ) -> Result<usize, DecodeError> {
         self.generations[slot] = None;
         self.engine.select(slot)?;
+        if self.engine.drafter().is_some() && !options.images.is_empty() {
+            tracing::info!(
+                "this request runs without drafts, because its conversation has images: {}",
+                options.images.images().len()
+            );
+        }
+
         let generation = Generation::begin((&mut self.engine, prompt, options))?;
         Ok(self.generations[slot].insert(generation).reused())
     }
@@ -383,6 +398,7 @@ impl Runner for CardRunner {
 
     fn end(&mut self, slot: usize) {
         self.generations[slot] = None;
+        self.engine.release_images(slot);
     }
 
     fn publish(&mut self, metrics: &Registry) {

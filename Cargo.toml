@@ -21,6 +21,7 @@ gravel-server = { path = "crates/gravel-server" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 httparse = "1"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }

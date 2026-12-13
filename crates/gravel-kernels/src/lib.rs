@@ -19,6 +19,7 @@ pub mod params;
 pub mod ple;
 pub mod qsa;
 pub mod soak;
+pub mod vision;
 
 use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
 use params::{

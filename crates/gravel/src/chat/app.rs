@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use gravel_server::{BackendEvent, CancelToken, ChatRequest, FinishReason, ImageSource, ModelInfo};
+use gravel_server::{
+    BackendError, BackendEvent, CancelToken, ChatRequest, FinishReason, ImageSource, ModelInfo,
+};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::command::{Change, HELP, Input, SlashCommand, parse};
@@ -362,6 +364,12 @@ impl App {
             Some(BackendEvent::TextDelta(text)) => answer.text.push(&text),
             Some(BackendEvent::Usage(_)) => {}
             Some(BackendEvent::Finish(reason)) => outcome = Some(Outcome::Finished(reason)),
+            Some(BackendEvent::Error(
+                error @ (BackendError::InvalidRequest { .. }
+                | BackendError::ContextLengthExceeded(_)),
+            )) if answer.text.is_empty() && answer.reasoning.is_empty() => {
+                outcome = Some(Outcome::Refused(sanitize_line(&error.to_string())));
+            }
             Some(BackendEvent::Error(error)) => {
                 outcome = failed(&sanitize_line(&error.to_string()));
             }
@@ -398,6 +406,7 @@ impl App {
             _ => match answer.map(|answer| &answer.outcome) {
                 Some(Outcome::Cancelled) => "stopped".to_owned(),
                 Some(Outcome::Failed(_)) => "failed".to_owned(),
+                Some(Outcome::Refused(_)) => "refused".to_owned(),
                 Some(Outcome::Finished(FinishReason::Length)) => "token limit".to_owned(),
                 _ => "ready".to_owned(),
             },

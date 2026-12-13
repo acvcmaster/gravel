@@ -1,0 +1,160 @@
+# Builds and tests every push to main, and publishes a release for every tag v<version>.
+#
+# The tag has to be the version in Cargo.toml and its commit has to be on main, or nothing is built. No machine here has a GPU: the tests that
+# need one are ignored, and the rest links against NVIDIA's stubs of the driver libraries.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push to main makes the older one pointless. A release is never interrupted.
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Check, test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      # An older system, so that the binary runs with glibc 2.35 and later.
+      image: ubuntu:22.04
+      # The tests use io_uring, which the default profile forbids, and lock memory for it.
+      options: --security-opt seccomp=unconfined --ulimit memlock=-1
+    env:
+      # The compiler that the kernels are tested with on real cards. Change it only together with such a test.
+      CUDA_SERIES: "13.5"
+      CUDA_PACKAGE: 13.5.37-1
+      CARGO_TERM_COLOR: always
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install the tools
+        run: |
+          apt-get update -q
+          apt-get install -qy --no-install-recommends ca-certificates curl g++ git python3 xz-utils
+          repository=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
+          curl -fsSL --retry 5 -o /tmp/keyring.deb "$repository/cuda-keyring_1.1-1_all.deb"
+          echo "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  /tmp/keyring.deb" | sha256sum -c -
+          dpkg -i /tmp/keyring.deb
+          apt-get update -q
+          # Every part by its version: apt would take the newest of those that a package only names.
+          packages=()
+          for name in cuda-nvcc cuda-crt cuda-cudart cuda-cudart-dev libnvvm libnvptxcompiler cuda-driver-dev cuda-nvml-dev; do
+            packages+=("$name-${CUDA_SERIES/./-}=$CUDA_PACKAGE")
+          done
+          apt-get install -qy --no-install-recommends "${packages[@]}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare the tag with the version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tools/release/version.sh check "$GITHUB_REF_NAME"
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          else
+            tools/release/version.sh check
+          fi
+
+      - name: Install Rust and the stubs of the driver
+        run: |
+          curl -fsSL --retry 5 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+          cuda=/usr/local/cuda-$CUDA_SERIES
+          echo "$cuda/bin" >> "$GITHUB_PATH"
+          # The linker looks for libcuda.so and the programs for libcuda.so.1.
+          mkdir -p /opt/stubs
+          for library in cuda nvidia-ml; do
+            cp "$cuda/targets/x86_64-linux/lib/stubs/lib$library.so" "/opt/stubs/lib$library.so"
+            ln -s "lib$library.so" "/opt/stubs/lib$library.so.1"
+          done
+          echo "LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: |
+          # Two groups of tests read from the disk as the engine does, which refuses a rotational one. Some virtual disks say that they are.
+          skip=()
+          # Some file systems have device numbers of their own. The name of the device then says which one it is.
+          number=$(python3 -c 'import os; d = os.stat(".").st_dev; print(f"{os.major(d)}:{os.minor(d)}")')
+          source=$(findmnt -no SOURCE -T . | sed 's/\[.*//')
+          rotational=""
+          for device in "/sys/dev/block/$number" "/sys/class/block/${source##*/}"; do
+            for file in "$device/queue/rotational" "$device/../queue/rotational"; do
+              if [ -z "$rotational" ] && [ -r "$file" ]; then rotational=$(cat "$file"); fi
+            done
+          done
+          if [ "$rotational" != 0 ]; then
+            echo "::notice::The disk is rotational or unknown, so the tests that read from it are left out"
+            skip=(-- --skip direct_io:: --skip ngram::)
+          fi
+          # The log can only be read by those who are signed in, so what failed goes into the summary of the run.
+          if ! cargo test --locked --no-fail-fast "${skip[@]}" 2>&1 | tee /tmp/test.log; then
+            failed=$(sed 's/\x1b\[[0-9;]*m//g' /tmp/test.log | grep -aE -A4 '^test .* FAILED$|panicked at|^error' | head -60 | cut -c1-300)
+            failed=${failed//'%'/'%25'}
+            echo "::error title=Failed tests::${failed//$'\n'/'%0A'}"
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --locked --release -p gravel
+
+      - name: Pack
+        run: tools/release/package.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c ./*.sha256)
+          tools/release/notes.sh "$GITHUB_REF_NAME" > notes.md
+          kind=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then kind=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Gravel ${GITHUB_REF_NAME#v}" --notes-file notes.md "${kind[@]}" dist/*
