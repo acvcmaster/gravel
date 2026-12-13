@@ -246,6 +246,25 @@ const checks = {
     await tab.run(() => document.getElementById("new-button").click());
   },
 
+  async "does not take a text that gets shorter and longer again for a reader who scrolls up"({tab}) {
+    await tab.run(() => document.getElementById("new-button").click());
+    await ask(tab, `__echo__ ${PARAGRAPHS}`);
+    await settle(tab);
+    // Both between two frames, as when the reasoning closes and the rest of the answer comes with it. The browser tells of the scrolling only afterwards.
+    await tab.run(async () => {
+      const area = document.getElementById("scroll"), messages = document.getElementById("messages"), box = document.createElement("div");
+      messages.lastElementChild.style.display = "none";
+      void area.scrollHeight;
+      messages.lastElementChild.style.display = "";
+      box.style.height = "300px";
+      messages.prepend(box);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      box.remove();
+    });
+    await settle(tab);
+    assert.deepEqual(await tab.run(figures), {seen: true, away: false});
+  },
+
   async "leaves finished blocks alone while a long answer is written"({tab, proxy}) {
     await tab.run(() => document.getElementById("new-button").click());
     await ask(tab, "__echo__ An earlier **answer**.");

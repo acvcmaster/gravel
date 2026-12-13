@@ -191,13 +191,15 @@ interface Follow {
 
 // Follows the end of the conversation until the reader scrolls up, and again once they are back there.
 function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
-  const state = useRef({following: true, lastTop: 0, readAt: 0});
+  const state = useRef({following: true, lastTop: 0, readAt: 0, height: 0, view: 0});
   const scrollDown = useCallback((force = false) => {
-    const area = areaRef.current!;
-    if (force) state.current.following = true;
-    if (!state.current.following) return;
+    const area = areaRef.current!, at = state.current;
+    if (force) at.following = true;
+    at.height = area.scrollHeight;
+    at.view = area.clientHeight;
+    if (!at.following) return;
     area.scrollTop = area.scrollHeight;
-    state.current.lastTop = area.scrollTop;
+    at.lastTop = area.scrollTop;
   }, [areaRef]);
 
   useEffect(() => {
@@ -209,8 +211,11 @@ function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
       const top = area.scrollTop, distance = area.scrollHeight - top - area.clientHeight;
       at.readAt = top;
       const up = at.lastTop - top;
-      // Text that gets shorter also moves the view up, but leaves it at the end. Positions are rounded, hence the 2.
-      if (at.following && up > 2 && distance > 2) at.following = false;
+      // Text that gets shorter also moves the view up, and by the time this is told, it can be longer again. So this is the reader only if
+      // the sizes are still those of the last time that the page went to the end. Otherwise the observer below is about to go there again.
+      // Positions are rounded, hence the 2.
+      const isSettled = area.scrollHeight === at.height && area.clientHeight === at.view;
+      if (at.following && isSettled && up > 2 && distance > 2) at.following = false;
       // An event without a movement can still come from before the reader turned the wheel.
       if (!at.following && up < 0 && distance <= 24) at.following = true;
       if (!at.following || distance <= 2) at.lastTop = top;
