@@ -313,7 +313,8 @@ mod commands {
         bench.send("/system -");
         bench.send("/effort default");
         bench.send("again");
-        assert_eq!(bench.roles(), [Role::User]);
+        // The first answer had nothing, and its question stays. The system message is gone.
+        assert_eq!(bench.roles(), [Role::User, Role::User]);
         assert_eq!(bench.started.as_ref().unwrap().1.reasoning, None);
     }
 
@@ -590,7 +591,7 @@ mod pump {
         let (sender, updates) = channel();
         for (question, want) in [
             ("hi", "Hello from the mock backend."),
-            ("__reject__", "[failed: the mock rejects this request]"),
+            ("__reject__", "[refused: the mock rejects this request]"),
             (
                 "__stream_error__",
                 "partial\n[failed: the mock failed in mid-stream]",

@@ -97,8 +97,8 @@ Japanese and emoji, LaTeX) at each of three efforts:
 - **Asking the same 11,562 tokens again** ran 8 tokens.
 - **A client that drops the reasoning** leaves the old tokens right after the last prompt, and so starts from the snapshot before
   its last window. It ran its answer again, 488 tokens instead of 512 in a conversation that had only one short turn before.
-- **An answer without text,** such as one that reached its token limit while reasoning, is left out by the chat together with its
-  question, so the next prompt starts from an earlier snapshot.
+- **An answer without text,** such as one that reached its token limit while reasoning, goes back as its reasoning with an empty text. The format renders that as
+  what the model generated, up to where it was cut. Until 2026-12-13 the chats left it out together with its question, which lost what the user had asked.
 
 **Times to the first token, single requests and not a benchmark** (same run, 32K context, LTO off): the second turn of the
 11,562-token conversation took 154 ms with 94 tokens to run, and 3,850 ms cold. The same prompt again took 31 ms, which includes

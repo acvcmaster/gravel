@@ -121,6 +121,10 @@ pub struct GpuMetrics {
     pub utilization: Family<GpuId, FloatGauge>,
     /// Power draw in watts.
     pub power: Family<GpuId, FloatGauge>,
+    /// The power limit in force, in watts.
+    pub power_limit: Family<GpuId, FloatGauge>,
+    /// When the card was read, in seconds since 1970. It stands still if the readings fail.
+    pub sampled: Family<GpuId, FloatGauge>,
     /// Graphics clock in MHz.
     pub graphics_clock: Family<GpuId, FloatGauge>,
     /// Memory clock in MHz.
@@ -144,6 +148,10 @@ pub struct GpuSnapshot {
     pub utilization_percent: f64,
     /// Power draw in watts.
     pub power_watts: f64,
+    /// The power limit in force, in watts.
+    pub power_limit_watts: f64,
+    /// When this was read, in seconds since 1970.
+    pub sampled_seconds: f64,
     /// Graphics clock in MHz.
     pub graphics_clock_mhz: f64,
     /// Memory clock in MHz.
@@ -263,6 +271,8 @@ impl Registry {
         let gpu = &self.gpu;
         gpu.utilization.get(id).set(snapshot.utilization_percent);
         gpu.power.get(id).set(snapshot.power_watts);
+        gpu.power_limit.get(id).set(snapshot.power_limit_watts);
+        gpu.sampled.get(id).set(snapshot.sampled_seconds);
         gpu.graphics_clock.get(id).set(snapshot.graphics_clock_mhz);
         gpu.memory_clock.get(id).set(snapshot.memory_clock_mhz);
         gpu.temperature.get(id).set(snapshot.temperature_celsius);
@@ -303,6 +313,8 @@ mod tests {
             registry.record_gpu(&GpuSnapshot {
                 gpu: 1,
                 power_watts: 180.0,
+                power_limit_watts: 250.0,
+                sampled_seconds: 1_797_000_000.5,
                 memory_used_bytes: 42,
                 pcie_tx_bytes_per_second: 7.0,
                 ..GpuSnapshot::default()
@@ -311,6 +323,8 @@ mod tests {
             assert!(!registry.gpu_seen(0));
             let id = GpuId::new(1);
             assert!((registry.gpu.power.get(id).get() - 180.0).abs() < f64::EPSILON);
+            assert!((registry.gpu.power_limit.get(id).get() - 250.0).abs() < f64::EPSILON);
+            assert!((registry.gpu.sampled.get(id).get() - 1_797_000_000.5).abs() < f64::EPSILON);
             assert_eq!(registry.gpu.memory_used.get(id).get(), 42);
             let tx = registry.gpu.pcie.get((id, Direction::Tx)).get();
             assert!((tx - 7.0).abs() < f64::EPSILON);

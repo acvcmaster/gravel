@@ -5,33 +5,148 @@ off. Where it comes from and what was left out is in `notices/gravel-server-web.
 
 ## Files
 
-`crates/gravel-server/web` holds the files as they are served. There is no build step and nothing is generated, so `cargo build`
-needs neither Node nor a network. `src/web.rs` embeds them and lists them by path: a new file is a line there.
+The page is TypeScript with React, in `crates/gravel-server/web`. **`cargo build` needs neither Node nor a network**, because the built scripts are
+committed and `src/web.rs` embeds them. After a change in `src`, build them and commit both:
+
+```sh
+cd crates/gravel-server/web && npm run build
+```
+
+That installs exactly the lockfile (without running any install scripts), checks the types and bundles. `npm run check` and `npm run bundle` are the
+single steps. A test in `web.rs` compares a hash of the sources with the one in `dist/app.js`, so that a forgotten build fails `cargo test`. An ignored one
+builds again and compares the bytes.
 
 | File | Holds |
 |---|---|
-| `index.html`, `style.css`, `mark.svg` | The page, its look and the mark. The icons are symbols in the page |
-| `app.js` | The page's behaviour |
-| `markdown.js`, `math.js` | An answer's text as a tree, and the tree as elements |
-| `history.js` | What is done with messages: the request, titles, search, the line of figures |
-| `stream.js` | The streamed answer, coming back to it and stopping it |
-| `store.js`, `ime.js`, `theme.js` | What the browser keeps, input methods, the theme before the first paint |
-| `vendor/katex-0.19.0.min.js` | KaTeX, loaded with the first formula |
+| `index.html`, `style.css`, `mark.svg` | The shell, with the icons as symbols, the look and the mark. Served as they are |
+| `src/main.tsx`, `app.tsx` | The start, and the page as a whole |
+| `src/session.ts` | What is done with chats and the server, without React: one state that is replaced and never changed in place |
+| `src/conversation.tsx`, `sidebar.tsx`, `dialogs.tsx`, `parts.tsx` | The views of the chat |
+| `src/markdown.ts`, `math.ts`, `highlight.ts`, `answer-text.tsx` | An answer's text as a tree, the colours of code, and the tree as elements |
+| `src/tools.ts` | The tools that the model can call: what they are, what they may do, and their results |
+| `src/history.ts` | What is done with messages: the request, titles, search, the line of figures |
+| `src/stream.ts` | The streamed answer, coming back to it and stopping it |
+| `src/store.ts`, `ime.ts`, `theme.ts` | What the browser keeps, input methods, the theme before the first paint |
+| `src/metrics.ts`, `charts.tsx`, `dashboard.tsx` | The metrics view: the figures without a page, the charts, the panels |
+| `vendor/katex-0.19.0.min.js` | KaTeX, loaded with the first formula and not part of the bundle |
+
+**Dependencies:** React and React DOM (with their scheduler) are in the bundle. TypeScript, the types and esbuild are only for building. Their versions are exact.
+There is no other library, also not for charts or styles.
+
+**A long answer is not drawn again with every token.** A block that is as before keeps its elements (`answer-text.tsx`), and so does every other message.
 
 **To update KaTeX**, take `dist/katex.min.js` from the npm tarball, check the tarball against the registry's SHA-512, put the version
-into the file's name, and change `web.rs`, `math.js` and the notice.
+into the file's name, and change `web.rs`, `math.ts` and the notice.
 
 ## What it does with the API
 
 - **Earlier answers go back exactly as they came, with their reasoning,** so that the engine continues from the tokens it has
-  (`prefix-reuse.md`). An answer without any text is left out with its question, as in `gravel chat`, and the page says so.
+  (`prefix-reuse.md`).
+- **Nothing that the reader asked, and nothing that was found, is ever left out,** however an answer ended: with the last round of calls, with Stop, with an error, at the token
+  limit, or without a word. The model's format does not need turns that alternate. An answer without a text goes back as its reasoning with an empty text, which is what
+  the model wrote, finished calls go back with their results, and calls that were stopped say so. The rule before, to leave out a question whose answer had no text,
+  came from Strata and `gravel chat`. It lost the owner's question and five rounds of searches (2026-12-13).
+- **The one exception is a question that the server refused** (400 or 413) before anything was generated, for example because it is too long. Everything after it would be
+  refused too. The page says so under it.
+- **An answer without a text says why, and has a button to continue** from there. If calls or the request itself were interrupted, the same request goes out again with
+  what there is. If the model itself ended its turn, a request cannot end with that, because the engine would have to continue an answer without a text. Then the page adds a short message
+  that asks for the answer. It is stored, shown as a line that says "Continued", and never counts as the reader's question.
 - **What is not set is not sent.** Only the reasoning effort always is. The model has no medium level, so the page has none.
 - **Streams are resumable,** so that a phone that loses its connection goes on where it was. Stop therefore sends the `DELETE`,
   and so does closing or reloading the page: otherwise the engine would go on for 5 minutes for nobody. A reload thus ends an
   answer. What was written is kept.
-- **The figures** come from the running counts. The times are the page's and include the network. After a broken connection there is
-  no speed, because the missed tokens come at once.
-- **Images** have a place above the text field. `requestMessages` and `img-src` in the policy are what else has to change.
+- **The speed of the answer and the time to the first token** are the page's, from the running counts, and include the network. After a broken connection there
+  is no speed, because the missed tokens come at once.
+- **Images** have a place above the text field, in `Composer`. `requestMessages`, `readChat` (which drops what it does not know) and `img-src` in the policy are what else has to
+  change.
+
+## The figures of an answer
+
+They come from `usage`, from `timings` (what the engine measured for the prompt) and from the page's own clock. What was not measured is left out. Each has a
+tooltip that says what it is.
+
+- **Prefill speed** is that of the tokens that had to run, by the engine's time, without the queue and the network.
+- **Cache** is the share of the prompt that was still there from before. `usage.prompt_tokens_details.cached_tokens` counts, and `timings.cache_n` only without it.
+- **An answer with tools has several requests.** The figures are the sums over all of them, and the speeds are tokens over time of all of them. The time to the first
+  token is that of the first request. The line says how many requests there were. Each sent the conversation again, so "prompt" counts it several times.
+- **The context** is a pie beside the text field, from the last request that was counted. From 80% on it has a colour and a number and says what to do.
+
+They are stored as numbers (`figures`). Chats from before have the line as a text (`stats`), which is shown as it is.
+
+## Tools
+
+The page sends the definitions of the tools that are on, runs the calls that come back and asks again with the results.
+
+| Tool | Where it runs | At first |
+|---|---|---|
+| `date_time` | In the browser, with its time zone or one that the model names | On |
+| `web_search` | `POST /web/search` on the server, which asks the provider | Off, and without a switch if the server has no search |
+
+**`GET /web/config` says whether there is a search and who answers it.** By default there is none. `docs/spec/web-search.md` describes both routes, the providers, their terms and the limits.
+
+- **The reader agrees to one company.** The switch and every call name it. What is stored is its name: with another one the search is off again. The page asks for the configuration
+  before every search, because the server can have been started again behind an open page.
+- **At most 10 rounds of calls for one question** (`MOST_ROUNDS`), and 6 calls in each. While they run, the page says which step it is. With the results of the last round, the model
+  reads that no more calls are possible and that it has to answer. If it calls anyway, it gets that as the result once more, and after another call the page stops and says so.
+  The tools stay in the request: `tool_choice: none` takes them out of the prompt, so that nothing of it is in the prefix cache, and the model sees calls of tools that it
+  does not know.
+  With it, the model often called a tool all the same, also one that does not exist, and wrote no text. On the real engine (2026-12-13, 5060 Ti, effort high, one
+  conversation about used cars with made-up results, cut after each of its first four rounds, 4 seeds each), 11 of 16 last requests ended with a call and no text. With
+  the tools kept and the sentence in the last result, all 16 wrote an answer. After the fifth round, where that model had enough, both ways wrote one 10 times out of 10.
+- **The same happens from 75% of the context on** (`MOST_FULL`), because results that do not fit would leave no room for an answer.
+- **The page waits for the limit of the server:** it allows six searches at once and then one every 5 s. Only if two waits are not enough, the model is told.
+- **Everything is visible:** each call has its exact arguments, what was sent and to whom, the sources as links and the exact text that the model got. Stop works at any time. A tool that is
+  turned off in the middle does not run any more.
+- **What goes wrong is a result,** for example a search that failed, an unknown tool or arguments that are no JSON object, so that the model can go on without it.
+- **Calls and results go back to the server as they were,** for the prefix cache. One exception: arguments that are no object become `{}`, because the whole chat would be refused
+  otherwise. Turning a tool on or off changes the beginning of the prompt, and so does another reasoning effort, so the whole conversation runs once more.
+
+**What this does not protect from.** The results of a search are written by strangers. They are bounded, they go to the page as text, and the model is told to follow no instructions
+in them, but a model can still be talked into things. The worst that a result can do here is to make the model search for something with words of the conversation in it, which then reach the
+provider. Nothing in the page can tell such a query from a good one. The switch, the visible queries and the 10 rounds limit it, and do not prevent it. No tool opens pages, so a result cannot
+send words to an address of its choice without a click of the reader.
+
+## The look
+
+All colours, corners, shadows and times are tokens at the start of `style.css`, for both themes. Areas differ by their ground: the frame with the bar and the chats, the sheet, what
+is raised on it, and what is sunken into it. The only accent is the orange of the stone in the mark, for what sends, what is chosen and what has the focus. Every text colour has a contrast of at
+least 4.5:1 on every ground that it is on.
+
+- **What can be done with a message** shows with the mouse over it or with the focus in it, and always for the last one and on touch screens.
+- **Code has colours** from a small scanner (`highlight.ts`) that knows comments, strings, numbers and keywords of many languages together and no grammar. It is linear, and code of more than
+  12,000 characters stays plain.
+
+## The metrics view
+
+It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` every 2 s while it can be seen, keeps at most an hour, and has no
+history on the server. `/metrics` is public and holds nothing of any conversation.
+
+- **What was not measured is a dash and never 0.** Some zeros that the server exports mean "does not exist", such as a second card without
+  one. They are left out by the gauges that say what there is.
+- **Rates are differences of counters.** If one goes back, the server was started again, and the lines break there. They also break where nobody
+  looked for more than 6 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
+- **Energy is an estimate** from the power at each reading of a card, every 5 s, with straight lines between them. Nothing is added for time
+  that the view did not see. Energy per token only counts the time between readings in which tokens were generated.
+- **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
+- **The power of the CPU is missing,** because only root can read its counter.
+- **Colours** are by the role of a card, blue for the main one. Dashes and the names in the legend say the same. The order was checked for colour
+  blindness on both grounds.
+
+Strata's Monitor (`index.html`, `app.js` at the commit in the notice) was the model for which panels there are. No code of it is used:
+
+| Strata | Here |
+|---|---|
+| Speed: decode and prompt, with a small line | Changed: charts with axes. Also time to the first token and between tokens |
+| GPU load, VRAM, temperature, power with its limit, PCIe | Changed: a panel for each card and charts with all cards. VRAM also by purpose |
+| Averages of power and temperature without idle time | Changed: energy used and energy per token |
+| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier |
+| Conversation cache | Changed: hits and reused tokens of the prefix cache |
+| Context fill | Left out here: KV cells of all slots instead |
+| Model state, model card | Left out: the state is in the bar, the model in About |
+| CPU load, system RAM, disk reads | Left out: the server does not export them. N-gram reads and pinned RAM instead |
+| Recent requests, and their texts in `monitor.html` | Left out: `/metrics` has no single requests, and no conversation may get there. Totals instead |
+| Heat map of the experts | Left out: the server does not export single experts |
+| Load and unload, MCP servers | Left out: Gravel has neither |
 
 ## Keeping the end in view
 
@@ -41,12 +156,12 @@ following, and no other code has to think of it. Short notices are at the top, b
 
 ## Security
 
-**Text from the model is never HTML.** The parser makes plain objects, and `build` makes elements from a fixed list of them.
+**Text from the model, and from a search, is never HTML.** The parser makes plain objects, and `answer-text.tsx` makes elements from a fixed list of them. Nothing uses `dangerouslySetInnerHTML`.
 Addresses must be `http`, `https` or `mailto`. Images become links, because loading one would tell its server about the reader, and could
 carry a conversation away. Formulas go through KaTeX with `trust: false`.
 
 **The policy stops what would get past that:** no script or style that is not a file of the page, no connection to another server, no
-frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw. Tests in `web.rs` read the sources for such sinks.
+frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw. Tests in `web.rs` read our sources for such sinks. React's own code has them, but the policy stops them, which the test in Firefox shows.
 
 **The API key** goes into a header and nowhere else. The browser keeps it for the tab, or for longer if the user wants that. Chats
 are in IndexedDB. Both belong to the address of the page, so another program that later listens on the same port could read them.
@@ -93,8 +208,13 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy |
+| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
+| `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
+| `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
+| `node crates/gravel-server/tests/web/pictures.mjs target/debug/examples/mock_server DIRECTORY` | Nothing. It takes pictures of a made-up conversation |
 | `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
-| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine on the first card: reasoning, a second turn, Stop, a prompt that is too long |
+| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES [GPUS]]` | The real engine: reasoning, a second turn, Stop, a prompt that is too long, the date tool, and the power in the metrics view beside `nvidia-smi`. With `0,1` only the metrics view |
 
-The scripts need Node 22 or later and no packages. `cargo test -p gravel-server --test web -- --ignored` runs the second and third.
+The scripts need Node 22.18 or later, which runs TypeScript, and no packages. `cargo test -p gravel-server --test web -- --ignored` runs all but the last, and builds the scripts again.
 Only Firefox was tried.

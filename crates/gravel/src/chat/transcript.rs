@@ -40,6 +40,9 @@ pub enum Outcome {
     Cancelled,
     /// It failed; holds the reason, already filtered.
     Failed(String),
+    /// The engine did not take the request as it was, for example because it is too long; holds the reason, already
+    /// filtered.
+    Refused(String),
 }
 
 /// A user's message.
@@ -214,11 +217,19 @@ fn answer_rows(answer: &Answer, (sink, show_reasoning): (&mut RowSink, bool)) {
 
     sink.add_model((&answer.text, Tone::Plain, Part::Text));
     let no_answer = if answer.text.is_empty() {
-        " There is no answer to keep: later messages leave this exchange out, and /retry asks again."
+        " There is no answer yet: the next message goes on from here, and /retry asks again."
     } else {
         ""
     };
     let footer = match &answer.outcome {
+        Outcome::Finished(FinishReason::Stop | FinishReason::StopSequence(_))
+            if answer.text.is_empty() =>
+        {
+            (
+                format!("[the model stopped without an answer]{no_answer}"),
+                Tone::Notice,
+            )
+        }
         Outcome::Running
         | Outcome::Finished(FinishReason::Stop | FinishReason::StopSequence(_)) => {
             return;
@@ -233,6 +244,12 @@ fn answer_rows(answer: &Answer, (sink, show_reasoning): (&mut RowSink, bool)) {
         ),
         Outcome::Cancelled => (format!("[stopped by you]{no_answer}"), Tone::Notice),
         Outcome::Failed(why) => (format!("[failed: {why}]{no_answer}"), Tone::Problem),
+        Outcome::Refused(why) => (
+            format!(
+                "[refused: {why}] Later messages leave this question out, because with it they would be refused too."
+            ),
+            Tone::Problem,
+        ),
     };
     sink.add((&footer.0, footer.1, Part::Footer));
 }
@@ -343,23 +360,30 @@ impl Transcript {
         })
     }
 
-    /// The conversation for the server. Questions whose answer ended without any text are left out
-    /// with it, except for the one that is being answered, so that the turns keep alternating.
+    /// The conversation for the server. Nothing that the user asked is left out, however its answer ended: the model's
+    /// format does not need turns that alternate, and an answer without a text goes back as the reasoning that the
+    /// model wrote. Only a question that was refused is left out, because everything after it would be refused too.
     pub fn messages(&self) -> Vec<Message> {
         let mut messages = Vec::new();
         for entry in &self.entries {
             match entry {
                 Entry::Question(question) => messages.push(question_message(question)),
-                Entry::Answer(answer) if !answer.text.is_empty() => {
-                    let text = ContentPart::Text(answer.text.raw.clone());
+                Entry::Answer(answer) if matches!(answer.outcome, Outcome::Refused(_)) => {
+                    messages.pop();
+                }
+                Entry::Answer(answer)
+                    if answer.outcome != Outcome::Running
+                        && !(answer.text.is_empty() && answer.reasoning.is_empty()) =>
+                {
+                    let text = Some(answer.text.raw.clone()).filter(|text| !text.is_empty());
                     let reasoning = answer.reasoning.raw.clone();
                     messages.push(Message {
                         reasoning: Some(reasoning).filter(|text| !text.is_empty()),
-                        ..Message::new(Role::Assistant, vec![text])
+                        ..Message::new(
+                            Role::Assistant,
+                            text.map(ContentPart::Text).into_iter().collect(),
+                        )
                     });
-                }
-                Entry::Answer(answer) if answer.outcome != Outcome::Running => {
-                    messages.pop();
                 }
                 Entry::Answer(_) | Entry::Notice(_) | Entry::Problem(_) => {}
             }
@@ -647,10 +671,39 @@ mod tests {
         }
 
         #[test]
-        fn leaves_out_exchanges_without_an_answer() {
+        fn keeps_the_question_however_its_answer_ended() {
+            for outcome in [
+                Outcome::Finished(FinishReason::Stop),
+                Outcome::Finished(FinishReason::Length),
+                Outcome::Cancelled,
+                Outcome::Failed("x".to_owned()),
+            ] {
+                let mut transcript = Transcript::default();
+                transcript.ask(question("a"));
+                transcript.update_answer(|answer| answer.reasoning.push("r"));
+                end(&mut transcript, outcome.clone());
+                transcript.ask(question("b"));
+                let messages = transcript.messages();
+                let roles: Vec<_> = messages.iter().map(|message| message.role).collect();
+                assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
+                assert_eq!(messages[1].reasoning.as_deref(), Some("r"));
+                assert_eq!(messages[1].content, []);
+
+                // Without anything at all, the questions follow each other.
+                let mut transcript = Transcript::default();
+                transcript.ask(question("a"));
+                end(&mut transcript, outcome);
+                transcript.ask(question("b"));
+                let want = ["a", "b"].map(|text| (Role::User, text.to_owned()));
+                assert_eq!(said(&transcript), want);
+            }
+        }
+
+        #[test]
+        fn leaves_out_a_refused_question_so_that_the_chat_can_go_on() {
             let mut transcript = Transcript::default();
-            transcript.ask(question("a"));
-            end(&mut transcript, Outcome::Failed("x".to_owned()));
+            transcript.ask(question("too long"));
+            end(&mut transcript, Outcome::Refused("x".to_owned()));
             transcript.ask(question("b"));
             assert_eq!(said(&transcript), [(Role::User, "b".to_owned())]);
             end(&mut transcript, Outcome::Cancelled);
