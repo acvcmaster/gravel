@@ -194,7 +194,7 @@ cargo fmt --check
 cargo test --release -- --ignored           # needs the cards and the pack
 ```
 
-Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
+GitHub runs the first three for every push, and publishes a release for every version tag. Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
 
 ## Credits
 
