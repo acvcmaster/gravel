@@ -23,6 +23,7 @@ builds again and compares the bytes.
 | `src/session.ts` | What is done with chats and the server, without React: one state that is replaced and never changed in place |
 | `src/conversation.tsx`, `sidebar.tsx`, `dialogs.tsx`, `parts.tsx` | The views of the chat |
 | `src/markdown.ts`, `math.ts`, `highlight.ts`, `answer-text.tsx` | An answer's text as a tree, the colours of code, and the tree as elements |
+| `src/images.ts`, `prepare.ts`, `pictures.tsx` | Images: what a file is and how large it is sent, making the image that is sent, and showing them |
 | `src/tools.ts` | The tools that the model can call: what they are, what they may do, and their results |
 | `src/history.ts` | What is done with messages: the request, titles, search, the line of figures |
 | `src/stream.ts` | The streamed answer, coming back to it and stopping it |
@@ -57,8 +58,6 @@ into the file's name, and change `web.rs`, `math.ts` and the notice.
   answer. What was written is kept.
 - **The speed of the answer and the time to the first token** are the page's, from the running counts, and include the network. After a broken connection there
   is no speed, because the missed tokens come at once.
-- **Images** have a place above the text field, in `Composer`. `requestMessages`, `readChat` (which drops what it does not know) and `img-src` in the policy are what else has to
-  change.
 
 ## The figures of an answer
 
@@ -105,6 +104,28 @@ The page sends the definitions of the tools that are on, runs the calls that com
 in them, but a model can still be talked into things. The worst that a result can do here is to make the model search for something with words of the conversation in it, which then reach the
 provider. Nothing in the page can tell such a query from a good one. The switch, the visible queries and the 10 rounds limit it, and do not prevent it. No tool opens pages, so a result cannot
 send words to an address of its choice without a click of the reader.
+
+## Images
+
+The reader chooses files with the button, which has the camera on a phone, pastes them or drops them anywhere on the page. At most 8 go with one question. Text is not needed.
+
+- **PNG, JPEG, WebP and GIF, by their content** and not by name or media type. The size is read from the header, and what is over 64 MiB, 50 million pixels or 20,000 pixels on a side is refused
+  before it is decoded. A file that was cut off is refused too, because a browser would draw half of it and the engine would never know. SVG is a document with scripts and never
+  taken. Everything that is refused says why, and nothing that was typed or attached is lost.
+- **Every image is drawn and written anew, also in its original size.** So it is upright, only the first picture of a GIF is left, and so is nothing of what cameras write into files, such as
+  the place where a photo was taken. JPEGs stay JPEGs (quality 0.92). The others become PNGs, or JPEGs on white above 4 MiB.
+- **Photos are shrunk to 1,536 tokens,** about 1.5 million pixels. The largest image, 16,384 tokens, takes the engine about 25 s, in which nobody else gets a token, and the time grows with the
+  square of the pixels (`vision-engine.md`). A third of a 4K context or 5% of 32K is left for each. This is a choice and was not tuned. The page says from what it shrunk an image, and
+  "Original size" takes it as it is, for small text, up to what the engine takes. The new size is the one that the engine would work with, so that it is resized only once.
+- **The tokens of an image** are computed by the engine's rule (`vision.md`) and shown before sending, also in the pie.
+- **They go before the text,** as `image_url` parts with `data:` addresses, like those of `gravel chat`. Every question sends all earlier images again, byte for byte the same, so that the engine
+  continues from what it has. At most 100 images and 45 MiB go in a request, which is 60 MiB as base64, and the server takes 64.
+- **In the browser** they are files in a database of their own (`gravel-images`), and the chat only has their sizes and ids. A new version of the chats' database would be blocked by
+  every open tab with an older page. Images that no chat has any more are deleted at the start and after a chat or a question is gone for good, once Undo is over. If the browser keeps
+  none, they stay in memory, and the conversation does not suffer. If one is gone, the page shows that, and the model reads it in its place.
+- **HEIC:** Safari makes a JPEG of it when a file field asks for JPEG, which this one does. **That was not tested,** because it needs an iPhone or a Mac. A HEIC file that arrives as it is is
+  refused with advice.
+- **Browsers that protect against tracking** can give a page noise instead of what it drew. The page tries that first and refuses with advice, because the model would see the noise.
 
 ## The look
 
@@ -166,6 +187,9 @@ frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw.
 **The API key** goes into a header and nowhere else. The browser keeps it for the tab, or for longer if the user wants that. Chats
 are in IndexedDB. Both belong to the address of the page, so another program that later listens on the same port could read them.
 
+**`img-src` allows `blob:` for the images of the reader,** which come from memory. Their addresses end when they are not shown any more. Images that the model writes stay links, and an
+address on another server or a `data:` one is stopped by the policy.
+
 **Names in links are not looked up** before someone clicks them (`X-DNS-Prefetch-Control: off`). Browsers do that on pages without HTTPS, and
 a name such as `SECRET.evil.example` would carry text out without a click. A click on a link still goes where the link says.
 
@@ -212,6 +236,9 @@ break clients that reach the server through a name. An API key closes `/v1/model
 | `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
+| `node --test crates/gravel-server/tests/web/images.test.mjs` | Headers of all kinds, hostile ones too, sizes and tokens, and the conversation with images |
+| `node crates/gravel-server/tests/web/images.mjs target/debug/examples/mock_server [PICTURES]` | Images in Firefox: EXIF, sizes, refusals, paste, drop, a reload, a full store, Undo |
+| `node crates/gravel-server/tests/web/real-images.mjs PATH_OF_GRAVEL PACK [PICTURES]` | Images with the real engine, and the page's count of tokens against the engine's |
 | `node crates/gravel-server/tests/web/pictures.mjs target/debug/examples/mock_server DIRECTORY` | Nothing. It takes pictures of a made-up conversation |
 | `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
 | `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES [GPUS]]` | The real engine: reasoning, a second turn, Stop, a prompt that is too long, the date tool, and the power in the metrics view beside `nvidia-smi`. With `0,1` only the metrics view |
