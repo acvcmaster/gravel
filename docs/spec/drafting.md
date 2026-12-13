@@ -162,9 +162,70 @@ position `i + 1` depends on `d[i]`.
 | Images | Not known to the drafters. See below |
 | Block verification | Not built |
 
-**The window policy** (`draft::policy`) is the plan's table: the share of drafts kept by position and class of margin, fading over about 400 rounds, and the mean time
-of a round by its number of rows. It takes drafts while that raises the expected tokens per second, and every 64th round runs the longest window so
-that all sizes keep being measured. Its constants were not tuned. `DraftConfig::drafts` turns it off.
+**The window policy** (`draft::policy`) is described in "The window policy" below.
+
+## The window policy
+
+It verifies drafts while that raises the expected tokens per second, and skips the drafter in rounds where drafting does not pay, trying again every 32nd.
+It needs two things:
+
+- **How often a draft is kept,** by position and class of margin, over about 400 judged drafts. A margin means the same in every text (below), so what
+  was learned from one text holds for the next.
+- **What a round takes.** A round of `n` rows takes `drafter + card(n) + n * misses`. The three parts are learned on their own. The drafter's part is constant,
+  the card's is a line that changes slowly, and the CPU's experts cost a time per row that changes fast.
+
+Before 44a5458 the policy kept one time for each size. A size that had been tried while the engine was cold kept a slow time, because only the size in
+use and the longest one were measured again.
+
+### What was measured
+
+5070 with int8 and a limit of 250 W, or both cards (5060 Ti with 180 W), memory 16,801 MHz (overclocked), core at stock, context 32,768, DFlash 2, LTO off, T=1, top-p 0.95, top-k 20,
+2026-12-13. `cargo run --release -p gravel-core --example draft_speed`.
+
+**Margins of 2,588 rounds of 8 rows** in two stories or essays, JSON and code: the share kept of the judged drafts, by the margin in logits.
+
+| | below 0.5 | to 1 | to 2 | to 4 | to 8 | above |
+|---|---|---|---|---|---|---|
+| Story | 0.21 | 0.20 | 0.40 | 0.49 | 0.86 | 1.00 |
+| Essay | 0.24 | 0.30 | 0.39 | 0.62 | 0.86 | 1.00 |
+| JSON | 0.22 | 0.26 | 0.38 | 0.68 | 0.97 | 1.00 |
+| Code | 0.36 | 0.47 | 0.59 | 0.79 | 0.96 | 1.00 |
+
+**Parts of a round, in ms, by the number of drafts** (two runs of 400 tokens for each text and size):
+
+| | 0 | 2 | 4 | 7 |
+|---|---|---|---|---|
+| Drafter | 1.5 | 1.5 | 1.5 | 1.5 |
+| Card, 5070 alone | 4.9 to 5.3 | 5.1 to 5.8 | 5.1 to 6.0 | 5.3 to 6.3 |
+| Card, both cards | 6.0 to 6.8 | 7.3 to 9.1 | 7.9 to 9.5 | 9.0 to 10.4 |
+| CPU experts, 5070 alone | 0.6 to 2.5 | 1.7 to 8.4 | 3.3 to 14.7 | 4.0 to 25.8 |
+
+**Tokens per second,** mean of two runs in the order before, after, after, before, each started below 75 °C, with four changing texts of up to 800 tokens in a row. "Before" is the
+policy of ce82b57:
+
+| | Story | Essay | JSON | Code |
+|---|---|---|---|---|
+| Two cards, before and after | 169 and 182 | 183 and 202 | 429 and 432 | 558 and 558 |
+| Two cards, without a drafter | 159 | 169 | 160 | 142 |
+| 5070, before and after | 156 and 168 | 165 and 189 | 254 and 293 | 262 and 279 |
+| 5070, without a drafter | 153 | 166 | 153 | 134 |
+
+- **A bench that keeps its topic shows little:** `gravel bench`, 512 tokens and three runs of each order, gave medians of +1.8% (prose), +7.1% (code) and -1.9%
+  (structured) on two cards, and +7.4%, +5.4% and -0.9% on the 5070. The ranges of the single runs overlap in every case.
+- **Replaying the margins offline** with a cold start and changing texts, 12 changes and 8 seeds each, gave 94% of the best fixed size before and 103% after on two
+  cards, 97% and 114% on the 5070. The best fixed size is picked for each text and round, so over 100% is what the margins are worth. A shorter memory of the
+  acceptance was worse (100% and 107%).
+
+**Where a window of 2 drafts goes on two cards** (host's view, story): 8.9 ms are 1.55 ms of drafting, 0.2 ms of waiting for n-gram rows and 7.1 ms for the cards. Of the
+last, 0.8 ms are the main card's wait for the second card. The host cannot see how the rest divides into dense kernels and the experts on the main card; the separate
+kernel measurements (`decode-contract.md`) are the only figures for that.
+
+### Swaps on two cards (not changed)
+
+With the default limit of 32 copied experts per window and card, windows took 0.8 to 3.4 ms longer than with a limit of 8, and their tokens per second were 8 to 29% lower in
+all eight cases (two texts of each kind, 2 and 7 drafts). The limit of 2 was 7 to 29% faster than 32 and about equal to 8. The copies compete with the
+cards for their memory. **This is from two runs at each limit with warm texts,** and a lower limit adapts more slowly to a new topic, so the 5070 alone, where more
+experts are in RAM, may want another one. It is for the next work on swaps.
 
 ## Why greedy output does not change
 
