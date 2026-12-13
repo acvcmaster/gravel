@@ -73,6 +73,11 @@ export async function startFirefox() {
         }
         throw new Error(`timed out: ${what}. The page says: ${await tab.run(() => document.body.innerText.slice(0, 1500))}`);
       },
+      // Chooses files in a file field, as the system's dialog does.
+      async choose(selector, ...files) {
+        const {result} = await call("script.evaluate", {expression: `document.querySelector(${JSON.stringify(selector)})`, target: {context}, awaitPromise: false});
+        await call("input.setFiles", {context, element: {sharedId: result.sharedId}, files});
+      },
       async press(...keys) {
         const actions = keys.flatMap((value) => [{type: "keyDown", value}, {type: "keyUp", value}]);
         await call("input.performActions", {context, actions: [{type: "key", id: "keyboard", actions}]});

@@ -35,7 +35,7 @@ export async function startScripted(binary, {answer = () => null, args = [], env
   if (!env.GRAVEL_API_KEY) delete variables.GRAVEL_API_KEY;
   const mock = spawn(binary, ["0", ...args], {stdio: ["ignore", "pipe", "inherit"], env: variables});
   const [, port] = await lineOf(mock.stdout, /listening on .*:(\d+)/);
-  const server = {requests: [], searches: [], answer, pause: 0, model: null, config: null};
+  const server = {requests: [], searches: [], answer, pause: 0, model: null, config: null, refuse: null};
   const front = createServer(async (incoming, outgoing) => {
     const parts = [];
     for await (const part of incoming) parts.push(part);
@@ -52,6 +52,11 @@ export async function startScripted(binary, {answer = () => null, args = [], env
     if (incoming.url === "/v1/chat/completions") {
       const asked = JSON.parse(body);
       server.requests.push(asked);
+      if (server.refuse) {
+        const [status, code, message] = server.refuse;
+        outgoing.writeHead(status, {"Content-Type": "application/json"}).end(JSON.stringify({error: {message, type: "error", code}}));
+        return;
+      }
       const said = await server.answer(asked, server.requests.length - 1);
       if (said) {
         outgoing.writeHead(200, {"Content-Type": "text/event-stream"});
