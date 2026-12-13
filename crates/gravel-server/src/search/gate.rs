@@ -18,7 +18,7 @@ struct Limits {
     /// How long the client waits for one. The searching side has a shorter limit of its own for the connection, but
     /// looking up a name has none.
     wait: Duration,
-    /// How long nobody is asked after a refusal.
+    /// How long nobody is asked after a refusal, and the longest that a search engine can ask for.
     pause: Duration,
 }
 
@@ -38,8 +38,8 @@ struct State {
     running: usize,
     /// The time by which all searches so far are paid for, if each costs one `refill`.
     paid: Instant,
-    /// The last refusal.
-    blocked: Option<Instant>,
+    /// Until when nobody is asked, and what to say until then.
+    paused: Option<(Instant, SearchError)>,
 }
 
 /// Lets searches through within the limits.
@@ -64,7 +64,10 @@ impl Drop for Permit {
 
 /// The error for a search over a limit.
 fn limited(message: &str) -> SearchError {
-    SearchError::RateLimited(message.to_owned())
+    SearchError::RateLimited {
+        message: message.to_owned(),
+        wait: Duration::ZERO,
+    }
 }
 
 impl Gate {
@@ -81,7 +84,7 @@ impl Gate {
             state: Mutex::new(State {
                 running: 0,
                 paid: Instant::now(),
-                blocked: None,
+                paused: None,
             }),
         })
     }
@@ -102,18 +105,13 @@ impl Gate {
             running,
             burst,
             refill,
-            pause,
             ..
         } = self.limits;
         let mut state = self.state();
-        let is_paused = state
-            .blocked
-            .is_some_and(|blocked| now.saturating_duration_since(blocked) < pause);
-        if is_paused {
-            return Err(SearchError::Blocked(format!(
-                "the search engine refused this server less than {} s ago, so it is not asked again yet",
-                pause.as_secs()
-            )));
+        if let Some((until, error)) = &state.paused
+            && now < *until
+        {
+            return Err(error.clone());
         }
 
         if state.running >= running {
@@ -131,6 +129,28 @@ impl Gate {
         Ok(Permit(Arc::clone(self)))
     }
 
+    /// Leaves the search engine alone for a while, if an error asks for it.
+    fn heed(&self, error: &SearchError) {
+        let name = self.provider().name();
+        tracing::warn!("a web search failed: {error}");
+        let (wait, error) = match error {
+            SearchError::Failed(_) => return,
+            SearchError::Blocked(_) => {
+                let pause = self.limits.pause;
+                let message = format!(
+                    "{name} refused this server less than {} s ago, so it is not asked again yet",
+                    pause.as_secs()
+                );
+                (pause, SearchError::Blocked(message))
+            }
+            SearchError::RateLimited { wait, .. } => {
+                let message = format!("{name} wants to be left alone for a while, try again soon");
+                ((*wait).min(self.limits.pause), limited(&message))
+            }
+        };
+        self.state().paused = Some((Instant::now() + wait, error));
+    }
+
     /// Searches on a thread of its own, so that the client gets an answer in time whatever the search does.
     pub fn search(self: &Arc<Self>, query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
         let permit = self.enter(Instant::now())?;
@@ -141,8 +161,8 @@ impl Gate {
             .spawn(move || {
                 let gate = &permit.0;
                 let found = gate.provider.search(&query);
-                if matches!(found, Err(SearchError::Blocked(_))) {
-                    gate.state().blocked = Some(Instant::now());
+                if let Err(error) = &found {
+                    gate.heed(error);
                 }
 
                 drop(permit);
@@ -177,8 +197,8 @@ mod tests {
     struct Fake {
         /// How long a search takes.
         time: Duration,
-        /// Whether it is refused.
-        refused: bool,
+        /// The error, if it fails.
+        error: Option<SearchError>,
         /// The searches so far.
         asked: AtomicUsize,
     }
@@ -191,17 +211,13 @@ mod tests {
         fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
             self.asked.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(self.time);
-            if self.refused {
-                return Err(SearchError::Blocked("no".to_owned()));
-            }
-
-            Ok(Vec::new())
+            self.error.clone().map_or_else(|| Ok(Vec::new()), Err)
         }
     }
 
     /// Whether the error is about a limit.
     fn is_limited<T>(outcome: &Result<T, SearchError>) -> bool {
-        matches!(outcome, Err(SearchError::RateLimited(_)))
+        matches!(outcome, Err(SearchError::RateLimited { .. }))
     }
 
     /// Some query.
@@ -254,7 +270,7 @@ mod tests {
         #[test]
         fn pauses_after_a_refusal() {
             let fake = Arc::new(Fake {
-                refused: true,
+                error: Some(SearchError::Blocked("no".to_owned())),
                 ..Fake::default()
             });
             let gate = Gate::new(Arc::<Fake>::clone(&fake));
@@ -266,6 +282,25 @@ mod tests {
             assert_eq!(fake.asked.load(Ordering::Relaxed), 1);
             let later = Instant::now() + LIMITS.pause;
             assert!(gate.enter(later).is_ok());
+        }
+
+        #[test]
+        fn waits_as_long_as_the_search_engine_asks_but_not_longer_than_a_refusal() {
+            for (asked, waited) in [(60, 60), (1_000_000, LIMITS.pause.as_secs())] {
+                let gate = Gate::new(Arc::new(Fake {
+                    error: Some(SearchError::RateLimited {
+                        message: "no".to_owned(),
+                        wait: Duration::from_secs(asked),
+                    }),
+                    ..Fake::default()
+                }));
+                assert!(is_limited(&gate.search(&query())));
+                let end = Instant::now() + Duration::from_secs(waited);
+                assert!(is_limited(
+                    &gate.enter(end.checked_sub(Duration::from_secs(5)).unwrap())
+                ));
+                assert!(gate.enter(end).is_ok());
+            }
         }
 
         #[test]

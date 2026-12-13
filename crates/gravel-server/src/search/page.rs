@@ -4,15 +4,7 @@
 //! what is not understood is left out.
 
 use super::SearchResult;
-
-/// The most bytes of an address.
-const MAX_URL: usize = 2048;
-
-/// The most characters of a title.
-const MAX_TITLE: usize = 300;
-
-/// The most characters of a snippet.
-const MAX_SNIPPET: usize = 1000;
+use super::text::{self, split_url};
 
 /// The most bytes read for one text, before markup and entities are gone.
 const MAX_RAW: usize = 64 * 1024;
@@ -211,27 +203,6 @@ fn decode(text: &str) -> String {
     out
 }
 
-/// Whether a character shows nothing, and can hide text or change the order in which it is shown.
-fn is_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-}
-
-/// Makes plain text on one line of a decoded one, with at most so many characters.
-fn clean(text: &str, limit: usize) -> String {
-    let visible: String = text
-        .chars()
-        .filter(|c| !is_invisible(*c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", line[..end].trim_end()),
-        None => line,
-    }
-}
-
 /// Decodes `%41` and `+` in a query.
 fn percent_decode(text: &str) -> Option<String> {
     let mut bytes = text.bytes();
@@ -251,21 +222,13 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The scheme, the host with any user and port, and the rest of an `http` or `https` address.
-fn split_url(url: &str) -> Option<(&str, &str, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let is_web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    (is_web && end > 0).then(|| (scheme, &rest[..end], &rest[end..]))
-}
-
 /// Whether a host is `DuckDuckGo`'s.
 fn is_duckduckgo(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     host == "duckduckgo.com" || host.ends_with(".duckduckgo.com")
 }
 
-/// The address that a link of the page leads to. `None` if it is an advertisement, or not an address to show.
+/// The address that a link of the page leads to. `None` if it is an advertisement, or not a web address.
 fn target(href: &str) -> Option<String> {
     let mut url = decode(href.trim());
     if url.starts_with("//") {
@@ -294,15 +257,7 @@ fn target(href: &str) -> Option<String> {
 
     let (_, host, rest) = split_url(&url)?;
     let is_advertisement = is_duckduckgo(host) && rest.starts_with("/y.js");
-    // A user in front of the host only serves to mislead.
-    let is_fine = !is_advertisement
-        && url.len() <= MAX_URL
-        && !host.contains('@')
-        && !url.contains(['\\', '"', '<', '>', '`'])
-        && !url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || is_invisible(c));
-    is_fine.then_some(url)
+    (!is_advertisement).then_some(url)
 }
 
 /// What is known of one result so far.
@@ -326,12 +281,7 @@ impl Draft {
         }
 
         let url = target(&self.href)?;
-        let title = clean(&decode(&self.title), MAX_TITLE);
-        (!title.is_empty()).then(|| SearchResult {
-            title,
-            url,
-            snippet: clean(&decode(&self.snippet), MAX_SNIPPET),
-        })
+        text::result((&decode(&self.title), url, &decode(&self.snippet)))
     }
 }
 
@@ -367,10 +317,9 @@ impl<'a> Reader<'a> {
         let draft = std::mem::take(&mut self.draft);
         self.field = None;
         self.has_any |= !draft.href.is_empty();
-        let result = draft.finish();
-        // The same page twice only takes up room.
-        self.results
-            .extend(result.filter(|new| self.results.iter().all(|old| old.url != new.url)));
+        if let Some(result) = draft.finish() {
+            text::add(&mut self.results, result);
+        }
     }
 
     /// Takes in a start tag.
@@ -575,7 +524,6 @@ mod tests {
         #[test]
         fn refuses_everything_but_plain_web_addresses() {
             for href in [
-                "",
                 "javascript:alert(1)",
                 "data:text/html,a",
                 "ftp://a.example/",
@@ -595,11 +543,11 @@ mod tests {
                 "//duckduckgo.com/y.js?ad_domain=a.example",
                 "//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fy.js%3Fad_domain%3Da",
             ] {
-                assert_eq!(target(href), None, "{href}");
+                assert_eq!(results(&result((href, "t", "s"))), [], "{href}");
             }
 
-            let long = format!("https://a.example/{}", "a".repeat(MAX_URL));
-            assert_eq!(target(&long), None);
+            let long = format!("https://a.example/{}", "a".repeat(5000));
+            assert_eq!(results(&result((&long, "t", "s"))), []);
         }
     }
 
@@ -622,7 +570,7 @@ mod tests {
         fn cuts_long_texts_between_characters() {
             let html = result(("https://a.example/", &"東".repeat(5000), "s"));
             let title = &results(&html)[0].title;
-            assert_eq!(title.chars().count(), MAX_TITLE + 1);
+            assert_eq!(title.chars().count(), 301);
             assert!(title.ends_with("東…"));
         }
     }

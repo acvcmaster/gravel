@@ -264,12 +264,26 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_web_ui: bool,
 
-    /// Do not let the web page search the web.
+    /// Let the web page search the web, through this server.
     ///
-    /// Without this option the page can search through this server, once its reader turns that on. The words of a
-    /// search then go to `DuckDuckGo`, from this machine's address. Nothing else does, and nothing is sent before that.
-    #[arg(long)]
-    pub no_web_search: bool,
+    /// Without this option there is no search and nothing is sent anywhere. With it, the reader of the page still has to
+    /// turn it on. The model then writes queries with words from the conversation, and they go to the provider from this
+    /// machine's address.
+    #[arg(long, value_name = "PROVIDER")]
+    pub web_search: Option<SearchChoice>,
+}
+
+/// Who searches the web for the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchChoice {
+    /// `DuckDuckGo`, without a key. It has no official interface for this, so the server reads a page made for browsers,
+    /// which can change or refuse at any time. Its acceptable use policy forbids to "frame, inline link, or similarly
+    /// display any portion of the services within another service", which may cover this: decide for yourself.
+    /// See <https://duckduckgo.com/acceptable-use>
+    Ddg,
+    /// Exa, through its official API. It needs a key in `GRAVEL_EXA_API_KEY`, and each search costs the owner of the key
+    /// money. Exa may keep the queries and train models with them
+    Exa,
 }
 
 /// The arguments of `gravel bench`.
