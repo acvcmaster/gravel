@@ -48,8 +48,12 @@ jobs:
           echo "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  /tmp/keyring.deb" | sha256sum -c -
           dpkg -i /tmp/keyring.deb
           apt-get update -q
-          series=${CUDA_SERIES/./-}
-          apt-get install -qy --no-install-recommends "cuda-nvcc-$series=$CUDA_PACKAGE" "cuda-driver-dev-$series=$CUDA_PACKAGE" "cuda-nvml-dev-$series=$CUDA_PACKAGE"
+          # Every part by its version: apt would take the newest of those that a package only names.
+          packages=()
+          for name in cuda-nvcc cuda-crt cuda-cudart cuda-cudart-dev libnvvm libnvptxcompiler cuda-driver-dev cuda-nvml-dev; do
+            packages+=("$name-${CUDA_SERIES/./-}=$CUDA_PACKAGE")
+          done
+          apt-get install -qy --no-install-recommends "${packages[@]}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
