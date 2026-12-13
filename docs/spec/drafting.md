@@ -150,3 +150,62 @@ position `i + 1` depends on `d[i]`.
 - **Forced tokens:** the caller may replace the next token at any time, so a window stays uncommitted until its tokens have been taken, and is then
   committed up to the last one taken.
 - **The context limit** counts drafts, because they write cells. Near it the window gets shorter.
+
+## Built and not built
+
+| | |
+|---|---|
+| `--drafter dflash2` or `mtp`, one slot | Built, off by default |
+| Several slots | **Refused at startup** (`EngineConfig::check_drafter`). A batch would need a `DraftSequence` per slot, taps and reported distributions for 16 rows, a `Rounds` that drafts and verifies in separate steps, and a rule for dividing the rows |
+| A second card | Built. The drafter is on the main card, and only the target's experts are on two |
+| The prompt path, prefix reuse, forced and replaced tokens | Built |
+| Images | Not known to the drafters. See below |
+| Block verification | Not built |
+
+**The window policy** (`draft::policy`) is the plan's table: the share of drafts kept by position and class of margin, fading over about 400 rounds, and the mean time
+of a round by its number of rows. It takes drafts while that raises the expected tokens per second, and every 64th round runs the longest window so
+that all sizes keep being measured. Its constants were not tuned. `DraftConfig::drafts` turns it off.
+
+## Why greedy output does not change
+
+A row's bits do not depend on the other rows of its window, up to 8 (`batching.md`, "When bits are equal"), and a rejected row is never committed. So
+with the **same placement of the experts** the tokens and the committed state are the same with and without drafts. Without a frozen placement two runs
+can differ with or without drafting, because an expert that moved to the CPU has other bits. A drafter also takes expert slots away, so more of them run on
+the CPU. Tests therefore give both engines the same slots.
+
+## Acceptance measured (2026-12-13)
+
+Tokens per window, int8 dense weights, thinking on, adaptive placement. The prompts have the wording and token limits of SpecForge's benchmark at
+`9d585d67`, which the model card names: 16 from each of five of its six datasets, spread over the first 80 rows (MT-Bench: 16
+conversations of two turns). AIME is left out, because its answers reach 32,768 tokens. Windows of fixed size, so up to 7 drafts for DFlash 2 and 3
+for MTP. `cargo run --release -p gravel-core --example draft_acceptance`.
+
+| | DFlash 2 greedy (5070) | published | DFlash 2 T=1 (5060 Ti) | published | MTP greedy (5060 Ti) | MTP T=1 (5070) |
+|---|---|---|---|---|---|---|
+| GSM8K | 5.94 | 5.80 | 5.64 | 5.54 | 3.50 | 3.50 |
+| MATH-500 | 5.47 | 5.39 | 5.10 | 5.02 | 3.47 | 3.50 |
+| HumanEval | 5.03 | 4.93 | 4.46 | 4.52 | 3.28 | 3.30 |
+| MBPP | 4.78 | 4.82 | 4.28 | 4.52 | 3.28 | 3.21 |
+| MT-Bench | 3.00 | 3.01 | 2.75 | 2.79 | 2.69 | 2.59 |
+| These prompts together | 3.76 | | 3.41 | | 2.97 | 2.90 |
+| Tokens generated | 77,962 | | 81,377 | | 81,176 | 81,431 |
+| Weighted by the published numbers of calls | 4.72 (4.48 to 4.96) | 4.67 | 4.34 (4.11 to 4.59) | 4.37 | 3.25 | 3.22 |
+
+- **The published pooled figures, 4.66 and 4.35, include AIME** and have other shares of each dataset than these prompts, so "together" is not comparable with
+  them. The last row gives both sides the same weights, without AIME. Its range is the 95% interval of a bootstrap over prompts.
+- **Every published DFlash 2 figure is within the sampling error.** So the hidden states are the right ones, which nothing else had checked. At T=1 the
+  published figures use block verification and Gravel does not. The difference that should make is too small to see with this many prompts.
+- **MTP has no published figure to compare with.** Its most is 4 tokens per window.
+- **With the window policy** DFlash 2 gives 3.62 instead of 3.76 (greedy, 5060 Ti): it verifies fewer drafts where they seldom hold. Whether that is faster
+  was not measured.
+
+## Images, for whoever merges them
+
+Output stays right whatever the drafter sees, because the target verifies every token with its own positions. The drafts suffer:
+
+- **MTP and DFlash 2 rotate by token index.** After an image the target's rotary positions jump, and an image's rows have three different ones. The
+  cells need `ImagePositions`, and MTP's one-position-difference argument above does not hold across an image.
+- **MTP's `follow` embeds the token after each row.** For an image that is the pad token, and not the image's row.
+- **Until that is built, refuse a request with images when a drafter is on,** by name, or accept bad drafts knowingly and say so.
+- `Waiting` compares positions only. That is safe as long as `History::start` tells images apart, as it does on that branch.
+- The tower borrows the prompt path's ring. A pass's streams must survive until `complete_follow`, so it may not use that buffer.
