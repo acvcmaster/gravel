@@ -1,5 +1,7 @@
 //! Turns requests into the `OpenAI` API's JSON, and its responses into events.
 
+use std::time::Duration;
+
 use gravel_server::{
     BackendError, BackendEvent, ChatRequest, CompletionRequest, ContentPart, FinishReason,
     ImageSource, Message, ModelInfo, ReasoningEffort, ResponseFormat, Role, Sampling, ToolChoice,
@@ -208,14 +210,20 @@ fn inline_error(error: &Value, key: Option<&Key>) -> BackendError {
     BackendError::Internal(message)
 }
 
-/// Reads a `usage` object.
-fn usage(value: &Value) -> Option<Usage> {
+/// Reads the `usage` of a chunk, and the time of the prompt from the `timings` that some servers send beside it.
+fn usage(chunk: &Value) -> Option<Usage> {
+    let value = &chunk["usage"];
     let count = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
+    let prompt_time = chunk
+        .pointer("/timings/prompt_ms")
+        .and_then(Value::as_f64)
+        .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok());
     Some(Usage {
         prompt_tokens: count("/prompt_tokens")?,
         cached_prompt_tokens: count("/prompt_tokens_details/cached_tokens").unwrap_or(0),
         completion_tokens: count("/completion_tokens")?,
         reasoning_tokens: count("/completion_tokens_details/reasoning_tokens").unwrap_or(0),
+        prompt_time,
     })
 }
 
@@ -297,7 +305,7 @@ impl Translator {
             self.finish = Some(finish_reason(name)?);
         }
 
-        let counts = usage(&value["usage"]).filter(|counts| self.usage.as_ref() != Some(counts));
+        let counts = usage(&value).filter(|counts| self.usage.as_ref() != Some(counts));
         self.usage = counts.or(self.usage);
         let events = [
             reasoning.map(BackendEvent::ReasoningDelta),
@@ -360,6 +368,29 @@ mod tests {
                     })
                 ]
             ));
+        }
+
+        #[test]
+        fn takes_the_time_of_the_prompt_if_the_server_tells_it() {
+            let time = |timings: Value| {
+                let usage = json!({"prompt_tokens": 3, "completion_tokens": 2});
+                let chunk = json!({"choices": [], "usage": usage, "timings": timings});
+                match of(&chunk).unwrap()[..] {
+                    [BackendEvent::Usage(usage)] => usage.prompt_time,
+                    ref other => panic!("{other:?}"),
+                }
+            };
+            let known = time(json!({"prompt_n": 3, "prompt_ms": 1.5}));
+            assert_eq!(known, Some(Duration::from_micros(1500)));
+            for unknown in [
+                Value::Null,
+                json!({}),
+                json!({"prompt_ms": -1}),
+                json!({"prompt_ms": 1e300}),
+                json!({"prompt_ms": "1"}),
+            ] {
+                assert_eq!(time(unknown), None);
+            }
         }
 
         #[test]
