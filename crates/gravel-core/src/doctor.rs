@@ -186,7 +186,7 @@ fn ram((plan, available): (&RamPlan, u64)) -> Result<String, String> {
 fn table((ngram, available): (NgramConfig, u64)) -> Finding {
     let size = gib(TABLE_BYTES as u64);
     let detail = match ngram.table {
-        TablePlace::Ram => format!("in RAM, {size}, so the drive is only read at the start"),
+        TablePlace::Ram => format!("in RAM, {size}, so no rows are read from the drive"),
         TablePlace::Ssd => {
             let in_ram = plan(NgramConfig {
                 table: TablePlace::Ram,
@@ -346,7 +346,7 @@ fn fits((facts, wish): (&CardFacts, &Wish)) -> Result<String, String> {
     ))
 }
 
-/// Judges the drive of the pack. While the model runs, only n-gram rows are read from it, so with the table in RAM any
+/// Judges the drive of the pack. While text is generated, only n-gram rows are read from it, so with the table in RAM any
 /// drive will do.
 fn drive((checked, table): (Result<(), DirectIoError>, TablePlace)) -> Finding {
     let mut finding = judge((
@@ -356,7 +356,7 @@ fn drive((checked, table): (Result<(), DirectIoError>, TablePlace)) -> Finding {
     if finding.verdict == Verdict::Bad && table == TablePlace::Ram {
         finding.verdict = Verdict::Note;
         finding.detail = format!(
-            "{}. It is in RAM here, so the drive only makes the start slow",
+            "{}. The table would be in RAM here, so the drive will do, but the start is slow",
             finding.detail
         );
     }
