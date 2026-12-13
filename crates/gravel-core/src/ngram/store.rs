@@ -61,7 +61,7 @@ pub enum NgramError {
     /// The reads could not be set up, most often because their buffers may not be locked.
     #[error(
         "cannot set up {depth} reads of the n-gram table at the same time (--ngram-queue-depth). Their buffers take {bytes} B \
-         of locked memory, and the limit for all programs of this user together is {limit} B (`ulimit -l`): {source}"
+         of locked memory, and the limit for all programs of this user together is {limit} B (`ulimit -l`)"
     )]
     Reader {
         /// The queue depth.
