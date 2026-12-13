@@ -170,7 +170,6 @@ try {
     if (pictures) await tab.screenshot(join(pictures, "real-reasoning.png"));
     const first = await finish();
     assert.ok(first.thought);
-    await effort("low");
     console.log("first:", first);
     assert.equal(first.problem, "");
     assert.match(first.answer, /fn /);
@@ -186,6 +185,8 @@ try {
     console.log(`the second prompt ran ${run} tokens`);
     // The question and the marks of the turns. The answer before it must not run again.
     assert.ok(run < 40, `${run} tokens ran, so the first answer did not go back as it was`);
+    // Not before, because the effort is at the start of the prompt, so that nothing of it would be in the cache.
+    await effort("low");
     if (pictures) {
       await tab.run(() => new Promise((resolve) => { setTimeout(resolve, 300); }));
       for (const theme of ["light", "dark"]) {

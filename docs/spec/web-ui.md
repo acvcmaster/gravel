@@ -96,7 +96,7 @@ The page sends the definitions of the tools that are on, runs the calls that com
   turned off in the middle does not run any more.
 - **What goes wrong is a result,** for example a search that failed, an unknown tool or arguments that are no JSON object, so that the model can go on without it.
 - **Calls and results go back to the server as they were,** for the prefix cache. One exception: arguments that are no object become `{}`, because the whole chat would be refused
-  otherwise. Turning a tool on or off changes the beginning of the prompt, so the whole conversation runs once more.
+  otherwise. Turning a tool on or off changes the beginning of the prompt, and so does another reasoning effort, so the whole conversation runs once more.
 
 **What this does not protect from.** The results of a search are written by strangers. They are bounded, they go to the page as text, and the model is told to follow no instructions
 in them, but a model can still be talked into things. The worst that a result can do here is to make the model search for something with words of the conversation in it, which then reach the
