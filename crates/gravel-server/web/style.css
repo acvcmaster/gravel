@@ -440,6 +440,7 @@ dialog .check { display: flex; gap: 10px; align-items: baseline; font-weight: 40
   .tile { padding: 12px 14px; }
   .tile-value { font-size: 22px; }
 }
+.switching *, .switching *::before, .switching *::after { transition: none !important; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

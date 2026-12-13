@@ -1,4 +1,5 @@
 // The web page in a real browser against the mock server: `node browser.mjs PATH_OF_MOCK_SERVER [DIRECTORY_FOR_SCREENSHOTS]`.
+// With `ONLY=words`, only the checks whose names have these words run.
 //
 // The page reaches the server through a small proxy in this script, which can cut the connection and records the requests. It
 // passes every byte on as it is.
@@ -192,7 +193,7 @@ const checks = {
         await tab.size(width, 800);
         for (const [kind, text] of Object.entries({long: PARAGRAPHS, formulas: FORMULAS})) {
           await tab.run(() => document.getElementById("new-button").click());
-          proxy.pace.pause = 15;
+          proxy.pace.pause = kind === "formulas" ? 60 : 15;
           await ask(tab, `__echo__ ${text}`, false);
           // Looks after every layout, behind the page's own observer.
           await tab.run(() => {
@@ -213,11 +214,19 @@ const checks = {
           assert.ok(worst <= 2, `${name}, ${kind}: ${worst} px behind`);
 
           await tab.wheel(width - 60, 300, -200);
-          await sleep(500);
-          const top = await tab.run(() => document.getElementById("scroll").scrollTop);
+          // The browser scrolls smoothly, which takes longer on a busy machine.
+          await tab.run(async () => {
+            const area = document.getElementById("scroll");
+            for (let last = null, same = 0; same < 10; last = area.scrollTop) { same = area.scrollTop === last ? same + 1 : 0; await new Promise((resolve) => { setTimeout(resolve, 50); }); }
+          });
           assert.ok(await tab.run(away) > 50, "the wheel did nothing");
+          // The text that the reader sees has to stay where it is. The number of the scroll position can change, when a formula above is drawn late.
+          const place = () => { window.seen ??= [...document.querySelectorAll(".answer > *, .answer li")].find((element) => element.getBoundingClientRect().top > 150); return window.seen.getBoundingClientRect().top; };
+          await tab.run(() => { window.seen = null; });
+          const before = await tab.run(place);
           await sleep(500);
-          assert.equal(await tab.run(() => document.getElementById("scroll").scrollTop), top, "the page took the reader away");
+          const after = await tab.run(place);
+          assert.ok(Math.abs(after - before) <= 2 && await tab.run(() => window.seen.isConnected), `the page took the reader away: ${before} and ${after}, ${kind}, ${name}, ${await tab.run(away)} from the end`);
           await tab.wheel(width - 60, 300, 100000);
           await sleep(500);
           assert.ok(await tab.run(away) <= 2, "it does not follow again");
@@ -502,6 +511,23 @@ const checks = {
     await tab.close();
   },
 
+  async "changes the theme of everything at once"({tab}) {
+    const colours = () => Object.fromEntries(["body", "#new-button", "#chat-list", "#search", ".select select", "#send-button", "#theme-button", ".switch", "#composer"].map((name) => {
+      const style = getComputedStyle(document.querySelector(name));
+      return [name, `${style.backgroundColor} ${style.color} ${style.boxShadow}`];
+    }));
+    for (let turn = 0; turn < 2; turn++) {
+      // In the next moment after the click, while a transition would be at its start.
+      const at = await tab.run(`async () => { const colours = ${colours}; const before = colours(); document.getElementById("theme-button").click();
+        await new Promise((resolve) => { setTimeout(resolve); }); return [before, colours()]; }`);
+      await sleep(500);
+      const after = await tab.run(colours);
+      assert.deepEqual(at[1], after);
+      assert.notDeepEqual(at[0], after);
+    }
+    await tab.run(() => localStorage.removeItem("gravel.theme"));
+  },
+
   async "names those it is based on"({tab}) {
     await tab.run(() => document.getElementById("about-button").click());
     assert.match(await tab.run(() => document.getElementById("credit").innerText), /^Based on the web UI of Strata, MIT licence/);
@@ -611,7 +637,7 @@ try {
   await tab.until("the model", () => document.getElementById("status-text").textContent === "mock-qwen4");
   // The mock would call a tool for every question. `tools.mjs` is about them.
   await tab.run(() => { document.getElementById("tool-date_time").click(); });
-  for (const [name, check] of Object.entries(checks)) {
+  for (const [name, check] of Object.entries(checks).filter(([name]) => name.includes(process.env.ONLY ?? ""))) {
     const before = firefox.logs.length;
     try {
       await check({tab, proxy, firefox});

@@ -81,6 +81,9 @@ export async function startFirefox() {
       wheel: (x, y, deltaY) => call("input.performActions", {context, actions: [{type: "wheel", id: "wheel",
         actions: [{type: "scroll", x, y, deltaX: 0, deltaY}]}]}),
       async screenshot(path) {
+        // What fades or moves gets to its end first. What pulses forever has none.
+        await tab.run(() => Promise.allSettled(document.getAnimations().filter((animation) => animation.effect.getComputedTiming().iterations !== Infinity)
+          .map((animation) => animation.finished)).then(() => null));
         const {data} = await call("browsingContext.captureScreenshot", {context});
         await writeFile(path, Buffer.from(data, "base64"));
       },

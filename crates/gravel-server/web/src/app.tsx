@@ -31,7 +31,16 @@ function ThemeButton() {
   const [dark, setDark] = useState(readTheme), system = useMedia("(prefers-color-scheme: dark)");
   // The system decides until the reader does.
   useEffect(() => { if (!values.get<string | null>("theme", null)) setDark(system); }, [system]);
-  useLayoutEffect(() => { document.documentElement.dataset.theme = dark ? "dark" : "light"; }, [dark]);
+  useLayoutEffect(() => {
+    const root = document.documentElement, theme = dark ? "dark" : "light";
+    if (root.dataset.theme === theme) return;
+    // Everything changes at once. Otherwise the new text would be on the old ground for the time of a transition.
+    root.classList.add("switching");
+    root.dataset.theme = theme;
+    // Asking for a style applies it to the page, so that nothing is left to fade once transitions are back.
+    void getComputedStyle(document.body).backgroundColor;
+    root.classList.remove("switching");
+  }, [dark]);
   return <IconButton id="theme-button" icon={dark ? "sun" : "moon"} title="Light or dark" onClick={() => { values.set("theme", dark ? "light" : "dark"); setDark(!dark); }}/>;
 }
 
