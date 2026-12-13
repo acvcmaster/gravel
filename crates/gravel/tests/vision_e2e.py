@@ -264,8 +264,10 @@ def check_turns(base):
         for kind in ("triangle", "square", "circle"):
             answer, cached = ask(later(kind, said))
             names(f"{api} the same turns with a {kind} in the picture", answer, COLOURS[kind], kind)
-            check(f"{api} the {kind} is not taken from another image", cached < tokens, f"{cached}")
-            if kind == "circle":
+            if kind != "circle":
+                check(f"{api} the {kind} is not taken from another image", cached < tokens, f"{cached}")
+            else:
+                # With several slots, the circle's first conversation may still be in one, so its image may be reused here.
                 again, cached = ask(later(kind, said))
                 check(f"{api} the same request again reuses the image", cached >= tokens, f"{cached}")
                 names(f"{api} the same request again", again, COLOURS[kind], kind)
