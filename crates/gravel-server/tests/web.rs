@@ -331,9 +331,13 @@ fn the_built_scripts_are_those_that_the_lockfile_gives() {
 #[test]
 #[ignore = "needs Node and Firefox, and the example mock_server to be built"]
 fn the_page_works_in_a_browser() {
-    let server = std::env::current_exe().unwrap();
-    let directory = server.parent().and_then(Path::parent).unwrap();
-    let server = directory.join("examples/mock_server");
+    let test = std::env::current_exe().unwrap();
+    // Where cargo puts this test within the profile's directory depends on its version.
+    let server = test
+        .ancestors()
+        .map(|directory| directory.join("examples/mock_server"))
+        .find(|server| server.exists())
+        .unwrap_or_else(|| panic!("build the example mock_server first"));
     let server = server.to_str().unwrap();
     node(&["browser.mjs", server]);
     node(&["dashboard.mjs", server]);

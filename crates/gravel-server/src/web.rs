@@ -268,6 +268,8 @@ mod tests {
                 );
             }
 
+            // The routes beside the files.
+            used.retain(|name| !["config", "search"].contains(&name.as_str()));
             for name in &used {
                 assert!(find(&format!("/web/{name}")).is_some(), "{name}");
             }
