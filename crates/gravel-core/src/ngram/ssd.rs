@@ -7,6 +7,7 @@ use gravel_model::pack::NGRAM_ROW_BYTES;
 use gravel_sys::direct_io::{
     Completion, DirectFile, PAGE_SIZE, PageRead, PageReader, ReadStatus, UringMode,
 };
+use gravel_sys::pinned::locked_limit;
 
 use super::cache::{EntryState, GramCache};
 use super::hash::{GRAM_ROWS, Gram, TOKEN_GRAMS};
@@ -49,6 +50,15 @@ struct Pending {
     place: usize,
 }
 
+/// The error for a cache that cannot hold anything.
+fn too_small(config: NgramConfig) -> NgramError {
+    NgramError::Config(format!(
+        "a cache of {} B is below the smallest, {} B",
+        config.cache_bytes,
+        GramCache::MIN_BYTES
+    ))
+}
+
 /// The n-gram table behind its cache. One thread drives it.
 pub(super) struct SsdStore {
     /// The reader.
@@ -76,6 +86,42 @@ pub(super) struct SsdStore {
 }
 
 impl SsdStore {
+    /// Opens the file and sets up the reads, after checking the configuration.
+    fn reader(
+        (location, config): (TableLocation<'_>, NgramConfig),
+    ) -> Result<PageReader, NgramError> {
+        let depth = config.queue_depth;
+        if depth == 0 || !depth.is_multiple_of(GRAM_ROWS) {
+            return Err(NgramError::Config(format!(
+                "a queue depth of {depth} is not a positive multiple of {GRAM_ROWS}"
+            )));
+        }
+
+        if config.cache_bytes < GramCache::MIN_BYTES {
+            return Err(too_small(config));
+        }
+
+        let file = DirectFile::open(location.path)?;
+        location.check(file.pages())?;
+        PageReader::new((vec![file], depth, UringMode::DeferTaskrun)).map_err(|source| {
+            NgramError::Reader {
+                depth,
+                bytes: depth * PAGE_SIZE,
+                limit: locked_limit(),
+                source,
+            }
+        })
+    }
+
+    /// Checks that a table can be read like this.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_at`].
+    pub fn probe(request: (TableLocation<'_>, NgramConfig)) -> Result<(), NgramError> {
+        Self::reader(request).map(drop)
+    }
+
     /// Opens a table at a page of any file.
     ///
     /// # Errors
@@ -85,23 +131,8 @@ impl SsdStore {
     pub fn open_at(
         (location, config): (TableLocation<'_>, NgramConfig),
     ) -> Result<Self, NgramError> {
-        let depth = config.queue_depth;
-        if depth == 0 || !depth.is_multiple_of(GRAM_ROWS) {
-            return Err(NgramError::Config(format!(
-                "a queue depth of {depth} is not a positive multiple of {GRAM_ROWS}"
-            )));
-        }
-
-        let cache = GramCache::new(config.cache_bytes).ok_or_else(|| {
-            NgramError::Config(format!(
-                "a cache of {} B is below the smallest, {} B",
-                config.cache_bytes,
-                GramCache::MIN_BYTES
-            ))
-        })?;
-        let file = DirectFile::open(location.path)?;
-        location.check(file.pages())?;
-
+        let reader = Self::reader((location, config))?;
+        let cache = GramCache::new(config.cache_bytes).ok_or_else(|| too_small(config))?;
         let idle = Flight {
             entry: 0,
             rows: [0; GRAM_ROWS],
@@ -109,9 +140,10 @@ impl SsdStore {
             failure: None,
             submitted: Instant::now(),
         };
+        let depth = config.queue_depth;
         let flights = depth / GRAM_ROWS;
         Ok(Self {
-            reader: PageReader::new((vec![file], depth, UringMode::DeferTaskrun))?,
+            reader,
             first_page: location.first_page,
             cache,
             flights: vec![idle; flights],
@@ -415,7 +447,7 @@ fn row_range(row: u64) -> std::ops::Range<usize> {
 pub(super) mod tests {
     use super::{
         GRAM_ROWS, NGRAM_ROW_BYTES, NgramConfig, NgramError, NgramWindow, PAGE_SIZE, ReadStatus,
-        TableLocation,
+        SsdStore, TableLocation,
     };
     use crate::ngram::cache::GramCache;
     use crate::ngram::hash::NgramContext;
@@ -615,6 +647,48 @@ pub(super) mod tests {
             let requested = store.request(window(&tokens)).unwrap();
             assert_eq!((requested.started, requested.deferred), (2, 4));
             assert!(collect(&mut store, window(&tokens)).unwrap() == expected);
+        }
+    }
+
+    mod probe {
+        use super::{NgramConfig, NgramError, QUEUE, SsdStore, Table, TableLocation};
+
+        #[test]
+        fn finds_what_opening_would_find() {
+            let table = Table::new("probe");
+            let config = NgramConfig {
+                queue_depth: QUEUE,
+                ..NgramConfig::DEFAULT
+            };
+            SsdStore::probe((table.location(), config)).unwrap();
+            let bad = NgramConfig {
+                queue_depth: 20,
+                ..config
+            };
+            let refused = SsdStore::probe((table.location(), bad));
+            assert!(matches!(refused, Err(NgramError::Config(_))));
+            let short = TableLocation {
+                first_page: super::FIRST_PAGE + 1,
+                ..table.location()
+            };
+            let refused = SsdStore::probe((short, config));
+            assert!(matches!(refused, Err(NgramError::TableTruncated { .. })));
+        }
+
+        #[test]
+        fn names_the_option_if_the_reads_cannot_be_set_up() {
+            let table = Table::new("probe-depth");
+            // More than `io_uring` takes, whatever the limit on locked memory.
+            let config = NgramConfig {
+                queue_depth: 65_536,
+                ..NgramConfig::DEFAULT
+            };
+            let error = SsdStore::probe((table.location(), config)).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains("cannot set up 65536 reads") && text.contains("--ngram-queue-depth"),
+                "{text}"
+            );
         }
     }
 

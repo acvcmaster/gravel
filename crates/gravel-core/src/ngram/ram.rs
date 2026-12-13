@@ -42,6 +42,11 @@ fn open(location: TableLocation<'_>) -> Result<File, NgramError> {
     Ok(file)
 }
 
+/// Checks that the table can be read from a file.
+pub(super) fn probe(location: TableLocation<'_>) -> Result<(), NgramError> {
+    open(location).map(drop)
+}
+
 /// Refuses a table that does not fit into what is available.
 fn check_ram((needed, available): (u64, u64)) -> Result<(), NgramError> {
     if needed > available {

@@ -58,6 +58,21 @@ pub enum NgramError {
         /// The most that fit.
         limit: usize,
     },
+    /// The reads could not be set up, most often because their buffers may not be locked.
+    #[error(
+        "cannot set up {depth} reads of the n-gram table at the same time (--ngram-queue-depth). Their buffers take {bytes} B \
+         of locked memory, and the limit for all programs of this user together is {limit} B (`ulimit -l`): {source}"
+    )]
+    Reader {
+        /// The queue depth.
+        depth: usize,
+        /// Bytes of the buffers.
+        bytes: usize,
+        /// `RLIMIT_MEMLOCK`.
+        limit: u64,
+        /// The cause.
+        source: DirectIoError,
+    },
     /// The table does not fit into the RAM. Nothing was read.
     #[error(
         "the n-gram table takes {needed} B of RAM with --ngram-table ram, but only {available} B are available"
@@ -164,7 +179,15 @@ pub struct TableLocation<'a> {
     pub first_page: u64,
 }
 
-impl TableLocation<'_> {
+impl<'a> TableLocation<'a> {
+    /// Where it is in a pack.
+    fn of(pack: &'a Pack) -> Self {
+        Self {
+            path: pack.path(),
+            first_page: pack.ngram().offset / PAGE_SIZE as u64,
+        }
+    }
+
     /// Refuses a file that ends before the table does, from its complete pages.
     pub(super) fn check(&self, pages: u64) -> Result<(), NgramError> {
         let needed = self.first_page + TABLE_PAGES;
@@ -298,12 +321,7 @@ impl NgramStore {
     /// With the table on the SSD, fails if the pack is on a rotational disk or an unknown device, or the configuration
     /// cannot work. With the table in RAM, fails if that does not suffice, with the numbers, or the pack cannot be read.
     pub fn open((pack, config): (&Pack, NgramConfig)) -> Result<Self, NgramError> {
-        let page = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
-        let location = TableLocation {
-            path: pack.path(),
-            first_page: pack.ngram().offset / page,
-        };
-        Self::open_at((location, config))
+        Self::open_at((TableLocation::of(pack), config))
     }
 
     /// Opens a table at a page of any file.
@@ -319,6 +337,20 @@ impl NgramStore {
             TablePlace::Ram => Rows::Ram(RamStore::load(location)?),
         };
         Ok(Self { rows })
+    }
+
+    /// Checks that [`Self::open`] can read from the pack like this, without taking the memory for the rows. Whether a table
+    /// in RAM fits is for [`crate::ram::RamPlan`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn probe((pack, config): (&Pack, NgramConfig)) -> Result<(), NgramError> {
+        let location = TableLocation::of(pack);
+        match config.table {
+            TablePlace::Ssd => SsdStore::probe((location, config)),
+            TablePlace::Ram => super::ram::probe(location),
+        }
     }
 
     /// The counters, which any thread can read while the store runs.
