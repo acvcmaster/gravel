@@ -90,6 +90,9 @@ The page sends the definitions of the tools that are on, runs the calls that com
   reads that no more calls are possible and that it has to answer. If it calls anyway, it gets that as the result once more, and after another call the page stops and says so.
   The tools stay in the request: `tool_choice: none` takes them out of the prompt, so that nothing of it is in the prefix cache, and the model sees calls of tools that it
   does not know.
+  With it, the model often called a tool all the same, also one that does not exist, and wrote no text. On the real engine (2026-12-13, 5060 Ti, effort high, one
+  conversation about used cars with made-up results, cut after each of its first four rounds, 4 seeds each), 11 of 16 last requests ended with a call and no text. With
+  the tools kept and the sentence in the last result, all 16 wrote an answer. After the fifth round, where that model had enough, both ways wrote one 10 times out of 10.
 - **The same happens from 75% of the context on** (`MOST_FULL`), because results that do not fit would leave no room for an answer.
 - **The page waits for the limit of the server:** it allows six searches at once and then one every 5 s. Only if two waits are not enough, the model is told.
 - **Everything is visible:** each call has its exact arguments, what was sent and to whom, the sources as links and the exact text that the model got. Stop works at any time. A tool that is
