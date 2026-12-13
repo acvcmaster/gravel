@@ -137,7 +137,7 @@ fn the_whole_model_gives_the_same_bits_from_either_place() {
             sampling: Sampling::GREEDY,
             seed: 1,
             stop: Vec::new(),
-            images: gravel_core::vision::PromptImages::default(),
+            images: Arc::default(),
         };
         let mut generation = Generation::start((&mut engine, &prompt, options)).unwrap();
         let mut tokens = Vec::new();
