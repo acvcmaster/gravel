@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 pub mod dense;
+pub mod dflash;
 pub mod expert;
 pub mod fixture;
 pub mod gdn;
 pub mod head;
 pub mod hyper;
 pub mod moe;
+pub mod mtp;
 pub mod params;
 pub mod ple;
 pub mod qsa;

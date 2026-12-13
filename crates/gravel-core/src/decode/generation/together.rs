@@ -11,7 +11,7 @@ use crate::decode::error::{DecodeError, Result};
 /// What a generation got from a piece of work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Step {
-    /// Rows that ran for it. A window may have had no room for its prompt.
+    /// Rows that ran for it. A window may have had no room for its prompt, and a drafted token comes with the one before it.
     pub rows: usize,
     /// How many of them were tokens of its prompt.
     pub fed: usize,

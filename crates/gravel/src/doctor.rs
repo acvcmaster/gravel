@@ -126,6 +126,7 @@ fn wish(args: &DoctorArgs) -> Result<Wish, Failure> {
             peer_alloc: None,
             context: args.context,
             dense: args.dense,
+            drafter: None,
         },
     ))?;
     Ok(Wish {

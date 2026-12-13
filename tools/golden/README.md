@@ -38,6 +38,11 @@ the Rust reference on the real checkpoint: `{prompt}.tokens`, `{prompt}.top_ids`
 run writes all logits to `models/reference-logits/qwen4-35b-a3b-nvfp4/model.safetensors` (57 MB, gitignored), as
 `{prompt}.tokens` and `{prompt}.logits` `[T, 248320]`. No Hugging Face run backs these: they pin the reference for later kernels.
 
+`dflash/model.safetensors` and `mtp/model.safetensors` check the drafters of `gravel_model::drafting`. `dflash.py` and `mtp.py`
+write them from SpecForge's and Transformers' own code, with the real weights and made-up inputs, and their headers have the
+commands. SpecForge is not in the environment: `dflash.py` takes the path of a checkout, at the commit it names. Each file has the
+inputs and the outputs in fp32 and in BF16.
+
 ## Choices that matter
 
 - **Loaded through `from_pretrained`.** `model.to(bfloat16)` also rounds the `inv_freq` buffer, and

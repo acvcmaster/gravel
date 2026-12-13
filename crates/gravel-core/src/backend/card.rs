@@ -7,8 +7,8 @@ use gravel_cpu::{ExpertError, KernelVariant, Topology};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_metrics::{
-    CacheResult, GpuId, HistogramSnapshot, Registry, Tier, TierPlacement, VramPurpose,
-    format_placement,
+    CacheResult, DraftPosition, Drafter, GpuId, HistogramSnapshot, Registry, Tier, TierPlacement,
+    VramPurpose, format_placement,
 };
 use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
 use gravel_model::pack::Pack;
@@ -18,6 +18,7 @@ use crate::decode::{
     DecodeError, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest,
     HostWeights, PromptSize, Step, open_card,
 };
+use crate::draft::{DraftConfig, DraftCounters, DrafterKind};
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::PeerConfig;
 use crate::experts::placement::Shares;
@@ -68,6 +69,8 @@ pub struct CardOptions {
     pub slots: usize,
     /// How dense weights are stored.
     pub format: WeightFormat,
+    /// The drafter, or none.
+    pub drafter: Option<DrafterKind>,
 }
 
 /// How to use a second card.
@@ -93,6 +96,10 @@ pub struct CardRunner {
     experts: ExpertSnapshot,
     /// The n-gram counters published last.
     ngram: NgramSnapshot,
+    /// The draft counters published last.
+    drafts: DraftCounters,
+    /// RAM that the drafter pinned.
+    drafter_host: usize,
 }
 
 /// How the engine runs with a format, a context and a number of slots. `gravel doctor` plans with it too.
@@ -158,19 +165,23 @@ impl CardRunner {
                 })
             })
             .transpose()?;
+        let config = EngineConfig {
+            peer,
+            drafter: options.drafter.map(DraftConfig::new),
+            ..engine_config((options.format, options.context, options.slots))
+        };
+        // Before 18 GB are read.
+        config.check_drafter()?;
+        let drafter_host = config.drafter_bytes().host;
         let snapshots = snapshots_of(options.slots);
         let host = Arc::new(HostWeights::load(&HostRequest {
             pack,
             context: &context,
-            keep_free: KEEP_FREE,
+            keep_free: KEEP_FREE + drafter_host as u64,
             threads: READERS,
             layers: LAYERS,
             snapshots: snapshots * options.slots,
         })?);
-        let config = EngineConfig {
-            peer,
-            ..engine_config((options.format, options.context, options.slots))
-        };
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         tracing::info!(
@@ -183,6 +194,8 @@ impl CardRunner {
             generations: (0..engine.slots()).map(|_| None).collect(),
             experts: engine.expert_counters(),
             ngram: engine.ngram_counters().snapshot(),
+            drafts: engine.draft_counters(),
+            drafter_host,
             engine,
             card: options.card,
             peer: options.peer.map(|peer| peer.card),
@@ -230,6 +243,7 @@ impl CardRunner {
             (VramPurpose::Experts, plan.slots * SLOT_STRIDE),
             (VramPurpose::Scratch, plan.state + plan.window + plan.prompt),
             (VramPurpose::Kv, plan.kv),
+            (VramPurpose::Drafter, plan.drafter),
         ] {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
@@ -241,13 +255,37 @@ impl CardRunner {
 
         let slots = self.generations.len();
         let snapshots = slots * HostWeights::snapshot_bytes((snapshots_of(slots), LAYERS));
-        let pinned = HostWeights::bytes(LAYERS) + snapshots;
+        let pinned = HostWeights::bytes(LAYERS) + snapshots + self.drafter_host;
         metrics.memory.pinned_ram.set(gauge(pinned));
         metrics
             .memory
             .kv_cells_total
             .set(gauge(plan.context * plan.sequences));
         metrics.pipeline.slots_total.set(gauge(plan.sequences));
+    }
+
+    /// Publishes what drafts did since the last time.
+    fn publish_drafts(&mut self, metrics: &Registry) {
+        let label = match self.engine.drafter() {
+            None => return,
+            Some(DrafterKind::Dflash2) => Drafter::Dflash2,
+            Some(DrafterKind::Mtp) => Drafter::Mtp,
+        };
+        let now = self.engine.draft_counters();
+        let before = std::mem::replace(&mut self.drafts, now);
+        let drafting = &metrics.drafting;
+        for position in 0..now.proposed.len() {
+            let at = (label, DraftPosition::new(position));
+            let proposed = now.proposed[position] - before.proposed[position];
+            drafting.proposed.get(at).add(proposed);
+            let kept = now.kept[position] - before.kept[position];
+            drafting.accepted.get(at).add(kept);
+        }
+
+        drafting
+            .windows
+            .get(label)
+            .add(now.windows - before.windows);
     }
 
     /// Runs the next part of a slot's prompt, or its next token if there is none, with nothing else in the window.
@@ -268,11 +306,9 @@ impl CardRunner {
             0 => generation.next_token(engine)?,
             _ => None,
         };
-        Ok(Step {
-            rows: fed.max(1),
-            fed,
-            token,
-        })
+        // A drafted token may have come with the one before it, without a window.
+        let rows = if fed > 0 { fed } else { generation.last_rows() };
+        Ok(Step { rows, fed, token })
     }
 }
 
@@ -407,6 +443,7 @@ impl Runner for CardRunner {
             .cache_lookups
             .get(CacheResult::Miss)
             .add(now.row_misses - before.row_misses);
+        self.publish_drafts(metrics);
         metrics
             .memory
             .kv_cells_used

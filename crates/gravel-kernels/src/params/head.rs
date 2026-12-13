@@ -27,6 +27,8 @@ param_structs! {
         candidates: u64 => "const unsigned *",
         /// Receives the candidates' FP32 probabilities, the same shape.
         probabilities: u64 => "float *",
+        /// Receives what each row samples from, `[rows, 196]`, or 0. See `head::SupportLayout`.
+        support: u64 => "unsigned *",
         /// Candidates of each row, at most 256, or 0.
         candidates_per_row: u32 => "unsigned",
         /// Ranks that can be sampled, 1 to 64.
