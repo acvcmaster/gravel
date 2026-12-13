@@ -33,6 +33,12 @@ into the file's name, and change `web.rs`, `math.js` and the notice.
   no speed, because the missed tokens come at once.
 - **Images** have a place above the text field. `requestMessages` and `img-src` in the policy are what else has to change.
 
+## Keeping the end in view
+
+The page follows the end of the conversation until the reader scrolls up. New text is not the only thing that moves the end: formulas are
+drawn later, the text field grows, and a phone shows its keyboard. So a `ResizeObserver` on the messages and on their area does the
+following, and no other code has to think of it. Short notices are at the top, because the figures and the button to send are at the bottom.
+
 ## Security
 
 **Text from the model is never HTML.** The parser makes plain objects, and `build` makes elements from a fixed list of them.
@@ -44,6 +50,16 @@ frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw.
 
 **The API key** goes into a header and nowhere else. The browser keeps it for the tab, or for longer if the user wants that. Chats
 are in IndexedDB. Both belong to the address of the page, so another program that later listens on the same port could read them.
+
+**Names in links are not looked up** before someone clicks them (`X-DNS-Prefetch-Control: off`). Browsers do that on pages without HTTPS, and
+a name such as `SECRET.evil.example` would carry text out without a click. A click on a link still goes where the link says.
+
+**No text may freeze the page.** The parser reads the whole answer again with every repaint, so a pattern that takes the square of a line's
+length stops the tab. A new pattern needs a line in the "long lines" tests.
+
+**Stored chats are checked** by `readChat`: what is not a chat is left out, and parts of the wrong type are dropped.
+
+**Every response of the server has `nosniff`,** also those of the APIs.
 
 ### Other websites
 
@@ -77,8 +93,8 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
-| `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock |
-| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine |
+| `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
+| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine on the first card: reasoning, a second turn, Stop, a prompt that is too long |
 
 The scripts need Node 22 or later and no packages. `cargo test -p gravel-server --test web -- --ignored` runs the second and third.
 Only Firefox was tried.
