@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import {describe, it} from "node:test";
 
-import {chatTitle, filterChats, groupName, newChat, requestBody, requestMessages, retry, statsLine} from "../../web/history.js";
+import {chatTitle, filterChats, groupName, newChat, readChat, requestBody, requestMessages, retry, statsLine} from "../../web/history.js";
 import {createGuard} from "../../web/ime.js";
 import {parse, safeUrl} from "../../web/markdown.js";
 import {split} from "../../web/math.js";
@@ -148,6 +148,58 @@ describe("injection", () => {
       const spent = performance.now() - start;
       assert.ok(spent < 2000, `${JSON.stringify(text)} took ${spent} ms`);
     }
+  });
+});
+
+describe("long lines", () => {
+  const space = " ".repeat(100000), word = "a".repeat(100000);
+  const lines = {
+    "a divider of a table": `| a |\n---${space}x`,
+    "a heading": `# a${space}b`,
+    "a heading with marks": `# a ${"#".repeat(100000)}x`,
+    "a code span": `\` ${word}\``,
+    "a code span of words": `\` ${"a ".repeat(50000)}b\``,
+    "a fence": `\`\`\`${space}\``,
+    "a fence of tildes": `${"~".repeat(100000)}\``,
+    "addresses": `https://a.example/${")".repeat(1900)} `.repeat(50),
+  };
+  for (const [name, line] of Object.entries(lines)) {
+    it(`takes no time to speak of for ${name}`, () => {
+      const start = performance.now();
+      parse(line);
+      const spent = performance.now() - start;
+      assert.ok(spent < 1000, `${spent} ms`);
+    });
+  }
+  it("still reads the short ones", () => {
+    assert.equal(md("## a b ##"), 'h3("a b")');
+    assert.equal(md("# a#"), 'h3("a#")');
+    assert.equal(md("# C # #"), 'h3("C #")');
+    assert.equal(md("`` `a` `` and ` `"), 'p(codespan("`a`") " and " codespan(" "))');
+    assert.equal(md("| a |\n:-: \n| b |"), 'table(thead(tr(th("a"))) tbody(tr(td("b"))))');
+    assert.equal(md("~~~ rust x\na\n~~~"), 'code[rust x]("a")');
+    assert.equal(md("(https://x.example/b_(c))."), 'p("(" a[https://x.example/b_(c)]("https://x.example/b_(c)") ").")');
+  });
+});
+
+describe("stored chats", () => {
+  it("are read as they were written", () => {
+    const chat = {id: "c1", title: "t", time: 5, messages: [
+      {role: "user", text: "a", time: 1, reasoning: ""},
+      {role: "assistant", text: "b", reasoning: "r", time: 2, seconds: 1.5, stats: "s", error: "e", stopped: true, limited: true},
+    ]};
+    assert.deepEqual(readChat(structuredClone(chat)), chat);
+  });
+  it("are left out if they are not chats", () => {
+    const message = {role: "user", text: "a"};
+    for (const bad of [null, 1, "x", {}, {id: 1, messages: []}, {id: "a"}, {id: "a", messages: "b"}, {id: "a", messages: [null]},
+      {id: "a", messages: [message, {role: "system", text: "a"}]}, {id: "a", messages: [{role: "user", text: {}}]}]) {
+      assert.equal(readChat(bad), null, JSON.stringify(bad));
+    }
+  });
+  it("lose the parts that have another type", () => {
+    const bad = {id: "a", title: {}, time: "x", messages: [{role: "assistant", text: "b", reasoning: 1, seconds: "9", stats: {}, onclick: "x"}]};
+    assert.deepEqual(readChat(bad), {id: "a", title: "", time: 0, messages: [{role: "assistant", text: "b", reasoning: ""}]});
   });
 });
 

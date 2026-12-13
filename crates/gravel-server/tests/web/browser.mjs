@@ -36,14 +36,29 @@ function requestReader(onRequest) {
   };
 }
 
-// Passes connections on to a port. `cut` breaks those that are open.
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+// Passes connections on to a port. `cut` breaks those that are open. With `pace.pause`, answers arrive in pieces of
+// `pace.bytes` with so many milliseconds between them, as from an engine.
 async function startProxy(port) {
-  const open = new Set(), requests = [];
+  const open = new Set(), requests = [], pace = {pause: 0, bytes: 2000};
+  async function slowly(far, near) {
+    for await (const data of far) {
+      for (let at = 0; at < data.length && !near.destroyed;) {
+        const end = pace.pause ? at + pace.bytes : data.length;
+        near.write(data.subarray(at, end));
+        at = end;
+        if (pace.pause) await sleep(pace.pause);
+      }
+    }
+    near.end();
+  }
   const proxy = createServer((near) => {
     const far = connect(port, "127.0.0.1");
     open.add(near);
     near.on("data", requestReader((request) => requests.push(request)));
-    near.pipe(far).pipe(near);
+    near.pipe(far);
+    slowly(far, near).catch(() => near.destroy());
     for (const socket of [near, far]) {
       socket.on("error", () => {});
       socket.on("close", () => { open.delete(near); near.destroy(); far.destroy(); });
@@ -53,6 +68,7 @@ async function startProxy(port) {
   return {
     origin: `http://127.0.0.1:${proxy.address().port}`,
     requests,
+    pace,
     sent: (start) => requests.filter(({head}) => head.startsWith(start)),
     cut() { for (const socket of open) socket.resetAndDestroy(); },
     stop() { proxy.close(); for (const socket of open) socket.destroy(); },
@@ -86,7 +102,7 @@ const answerText = () => [...document.querySelectorAll(".answer")].at(-1).innerT
 const ATTACK = [
   "<script>window.hacked = 1</script> <img src=x onerror='window.hacked = 2'>",
   "",
-  "[click](javascript:window.hacked=3) [fine](https://fine.example/\"onmouseover=\"window.hacked=4) ![i](https://evil.example/leak)",
+  "[click](javascript:window.hacked=3) [data](data:text/html,<script>opener.hacked=10</script>) [fine](https://fine.example/\"onmouseover=\"window.hacked=4) ![i](https://evil.example/leak)",
   "",
   "| <svg onload=window.hacked=5> | b |",
   "|---|---|",
@@ -120,7 +136,107 @@ fn sum(n: u64) -> u64 {
 
 See [triangular numbers](https://en.wikipedia.org/wiki/Triangular_number).`;
 
+const FORMULAS = Array.from({length: 30}, (_, i) => `Step ${i}:\n\n$$\\sum_{k=1}^{n} k = \\frac{\\frac{a}{b}}{\\frac{c}{${i}}}$$`).join("\n\n");
+const PARAGRAPHS = Array.from({length: 40}, (_, i) => `${i}. Some words that go on for long enough to need a second line on a phone.`).join("\n\n");
+const CODE = `\`\`\`rust\n${"let x = 1;\n".repeat(60)}\`\`\``;
+
+// Whether the figures under the last answer are whole and above the composer, and how far the end of the chat is away.
+const figures = () => {
+  const area = document.getElementById("scroll"), box = [...document.querySelectorAll(".stats")].at(-1).getBoundingClientRect();
+  const middle = document.elementFromPoint(box.left + 10, box.bottom - 4);
+  return {
+    seen: box.height > 10 && box.top >= area.getBoundingClientRect().top && box.bottom <= document.getElementById("composer").getBoundingClientRect().top
+      && !!middle?.closest(".stats"),
+    away: Math.abs(area.scrollHeight - area.scrollTop - area.clientHeight) > 2,
+  };
+};
+const settle = (tab) => tab.run(() => new Promise((resolve) => { setTimeout(resolve, 400); }));
+const draft = (tab, text) => tab.run((value) => {
+  document.getElementById("input").value = value;
+  document.getElementById("input").dispatchEvent(new Event("input"));
+}, text);
+
 const checks = {
+  async "shows the figures under the last answer whole"({tab, proxy}) {
+    const whole = {seen: true, away: false};
+    for (const [name, width, height] of [["desktop", 1200, 900], ["phone", 390, 800]]) {
+      await tab.size(width, height);
+      for (const [kind, text] of Object.entries({short: "Yes.", long: PARAGRAPHS, formulas: FORMULAS, code: CODE})) {
+        await tab.run(() => document.getElementById("new-button").click());
+        await ask(tab, `__echo__ ${text}`);
+        await settle(tab);
+        assert.deepEqual(await tab.run(figures), whole, `${name}, ${kind}`);
+        if (pictures) await tab.screenshot(join(pictures, `figures-${name}-${kind}.png`));
+        await draft(tab, "a\nb\nc\nd\ne\nf");
+        await settle(tab);
+        assert.deepEqual(await tab.run(figures), whole, `${name}, ${kind}, with a long draft`);
+        await draft(tab, "");
+      }
+      // A chat that is opened again, and a window that gets lower, as with the keyboard of a phone.
+      await tab.open(`${proxy.origin}/`);
+      await tab.until("the chat", () => document.querySelectorAll(".message").length >= 2);
+      await tab.size(width, height / 2);
+      await settle(tab);
+      assert.deepEqual(await tab.run(figures), whole, `${name}, lower`);
+    }
+    await tab.size(1200, 900);
+  },
+
+  async "follows an answer while it is written, until the reader scrolls up"({tab, proxy}) {
+    const away = () => {
+      const area = document.getElementById("scroll");
+      return Math.round(area.scrollHeight - area.scrollTop - area.clientHeight);
+    };
+    try {
+      for (const [name, width] of [["desktop", 1200], ["phone", 390]]) {
+        await tab.size(width, 800);
+        for (const [kind, text] of Object.entries({long: PARAGRAPHS, formulas: FORMULAS})) {
+          await tab.run(() => document.getElementById("new-button").click());
+          proxy.pace.pause = 15;
+          await ask(tab, `__echo__ ${text}`, false);
+          // Looks after every layout, behind the page's own observer.
+          await tab.run(() => {
+            const area = document.getElementById("scroll");
+            window.worst = 0;
+            window.looks = 0;
+            window.looking = new ResizeObserver(() => {
+              window.looks++;
+              window.worst = Math.max(window.worst, area.scrollHeight - area.scrollTop - area.clientHeight);
+            });
+            window.looking.observe(document.getElementById("messages"));
+          });
+          await sleep(1500);
+          assert.equal(await tab.run(idle), false, "too fast to see anything");
+          if (pictures) await tab.screenshot(join(pictures, `writing-${name}-${kind}.png`));
+          const {worst, looks} = await tab.run(() => { window.looking.disconnect(); return {worst: window.worst, looks: window.looks}; });
+          assert.ok(looks > 5, `${looks} looks`);
+          assert.ok(worst <= 2, `${name}, ${kind}: ${worst} px behind`);
+
+          await tab.wheel(width - 60, 300, -200);
+          await sleep(500);
+          const top = await tab.run(() => document.getElementById("scroll").scrollTop);
+          assert.ok(await tab.run(away) > 50, "the wheel did nothing");
+          await sleep(500);
+          assert.equal(await tab.run(() => document.getElementById("scroll").scrollTop), top, "the page took the reader away");
+          await tab.wheel(width - 60, 300, 100000);
+          await sleep(500);
+          assert.ok(await tab.run(away) <= 2, "it does not follow again");
+          proxy.pace.pause = 0;
+          await tab.until("the answer", idle);
+          await settle(tab);
+          assert.deepEqual(await tab.run(figures), {seen: true, away: false});
+        }
+      }
+    } finally { proxy.pace.pause = 0; }
+    await tab.run(() => [...document.querySelectorAll(".reasoning summary")].at(-1).click());
+    const place = () => [...document.querySelectorAll(".reasoning summary")].at(-1).getBoundingClientRect().top;
+    const before = await tab.run(place);
+    await settle(tab);
+    assert.equal(await tab.run(place), before, "opening the reasoning moved it away");
+    await tab.size(1200, 900);
+    await tab.run(() => document.getElementById("new-button").click());
+  },
+
   async "answers with reasoning and sends both back exactly"({tab, proxy}) {
     await ask(tab, "__echo__ One  **two**\n\n- three");
     assert.equal(await tab.run(() => document.querySelector(".answer strong").textContent), "two");
@@ -163,6 +279,55 @@ const checks = {
       .filter((url) => !/^(?:about|data):/.test(url));
     assert.ok(urls.length > 10);
     assert.deepEqual(urls.filter((url) => !url.startsWith("http://127.0.0.1:")), []);
+  },
+
+  async "shows stored chats as text, and starts in spite of broken ones"({firefox, proxy}) {
+    const tab = await firefox.openTab();
+    await tab.open(`${proxy.origin}/`);
+    await tab.run(async (attack) => {
+      const open = indexedDB.open("gravel", 1);
+      await new Promise((resolve) => { open.onsuccess = resolve; });
+      const chats = open.result.transaction("chats", "readwrite").objectStore("chats");
+      const html = "<img src=x onerror='window.hacked = 1'>";
+      const answer = {role: "assistant", text: attack, reasoning: html, error: html, stats: html, time: 1, seconds: 1};
+      chats.put({id: "hostile", title: html, time: Date.now(), messages: [{role: "user", text: html, time: 1}, answer]});
+      chats.put({id: "broken", title: 5, time: {}, messages: [{role: "assistant", text: "a", seconds: "x", stats: {}}]});
+      chats.put({id: "worse", messages: [{role: "user", text: null}]});
+      await new Promise((resolve) => { chats.transaction.oncomplete = resolve; });
+      localStorage.setItem("gravel.chat", '"hostile"');
+      localStorage.setItem("gravel.settings", JSON.stringify({effort: html, temperature: html, show_reasoning: html}));
+      localStorage.setItem("gravel.theme", JSON.stringify(html));
+    }, ATTACK);
+    await tab.open(`${proxy.origin}/`);
+    await tab.until("the chat", () => document.querySelectorAll(".message").length === 2);
+    await tab.run(() => document.querySelector(".reasoning summary").click());
+    await settle(tab);
+    const found = await tab.run(() => ({
+      hacked: window.hacked ?? null,
+      foreign: document.querySelectorAll("main :is(script, img:not([src='web/mark.svg']), iframe, object, embed, style)").length,
+      stats: document.querySelector(".stats").textContent,
+      titles: [...document.querySelectorAll(".chat-title")].filter((title) => title.textContent.startsWith("<img")).length,
+      effort: document.getElementById("effort").value,
+      theme: document.documentElement.dataset.theme,
+    }));
+    const html = "<img src=x onerror='window.hacked = 1'>";
+    assert.deepEqual(found, {hacked: null, foreign: 0, stats: html, titles: 1, effort: "high", theme: "light"});
+    await tab.run(async () => {
+      const open = indexedDB.open("gravel", 1);
+      await new Promise((resolve) => { open.onsuccess = resolve; });
+      const chats = open.result.transaction("chats", "readwrite").objectStore("chats");
+      for (const id of ["hostile", "broken", "worse"]) chats.delete(id);
+      await new Promise((resolve) => { chats.transaction.oncomplete = resolve; });
+      localStorage.clear();
+    });
+    await tab.close();
+  },
+
+  async "survives formulas that are made to break it"({tab}) {
+    await ask(tab, `__echo__ $${"\\sqrt{".repeat(1500)}x${"}".repeat(1500)}$\n\n$\\kern-20em\\kern-20em\\rule{20em}{20em} a$`);
+    await settle(tab);
+    await ask(tab, "__echo__ still here");
+    assert.equal((await tab.run(answerText)).trim(), "still here");
   },
 
   async "is protected even if a script of the page made a mistake"({tab}) {
@@ -418,7 +583,6 @@ async function takePictures({tab, proxy}) {
     await tab.run(() => {
       document.querySelector(".message.user .text").textContent = "Why is the sum of the first n numbers n(n+1)/2?";
       document.querySelector(".chat.open .chat-title").textContent = "Why is the sum of the first n numbers n(n+1)/2?";
-      document.getElementById("scroll").scrollTop = 0;
     });
     await tab.run(() => new Promise((resolve) => { setTimeout(resolve, 200); }));
     await tab.screenshot(join(pictures, `${theme}.png`));

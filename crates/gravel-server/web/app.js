@@ -5,7 +5,7 @@
 // The page, after `terminal/serve/web/app.js` and `chats-ui.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583).
 // Changed for Gravel: modules, elements instead of HTML text, this server's endpoints, and only what it can do.
 
-import {chatTitle, filterChats, groupName, isKept, newChat, requestBody, retry, statsLine} from "./history.js";
+import {chatTitle, filterChats, groupName, isKept, newChat, readChat, requestBody, retry, statsLine} from "./history.js";
 import {watch} from "./ime.js";
 import {show} from "./markdown.js";
 import {draw} from "./math.js";
@@ -137,6 +137,7 @@ $("key-close").onclick = () => { $("key").value = ""; $("key-dialog").close(); }
 const DEFAULTS = {effort: "high", temperature: null, top_p: null, top_k: null, max_tokens: null, show_reasoning: true};
 const NUMBERS = ["temperature", "top_p", "top_k", "max_tokens"];
 let settings = {...DEFAULTS, ...values.get("settings", {})};
+if (![...$("effort").options].some((option) => option.value === settings.effort)) settings.effort = DEFAULTS.effort;
 
 function showSettings() {
   $("effort").value = settings.effort;
@@ -286,7 +287,11 @@ function answerElement(message, index) {
   const stats = make("span", {className: "stats"});
   const actions = make("div", {className: "actions"}, [copyButton, retryButton, stats]);
   let touched = false, ours = null;
-  details.querySelector("summary").addEventListener("click", () => { touched = true; });
+  details.querySelector("summary").addEventListener("click", () => {
+    touched = true;
+    // What the reader opens stays where it is.
+    if (!details.open) following = false;
+  });
   // A long reasoning is only put on the page while it is open.
   const fill = () => {
     if (!details.open) { if (thoughts.firstChild) thoughts.textContent = ""; return; }
@@ -333,27 +338,31 @@ function renderMessages() {
   scrollDown(true);
 }
 
-// Follows the answer until the reader scrolls up, and again once they are back at the end.
-let following = true, lastInput = 0;
+// Follows the end of the conversation until the reader scrolls up, and again once they are back there.
+let following = true, lastTop = 0;
 function scrollDown(force = false) {
   if (force) following = true;
-  if (following) $("scroll").scrollTop = $("scroll").scrollHeight;
+  if (!following) return;
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+  lastTop = $("scroll").scrollTop;
 }
 {
   const area = $("scroll");
-  const touch = () => { lastInput = Date.now(); };
-  area.addEventListener("wheel", (event) => { touch(); if (event.deltaY < 0) following = false; }, {passive: true});
-  area.addEventListener("touchmove", touch, {passive: true});
-  area.addEventListener("pointerdown", touch, {passive: true});
-  area.addEventListener("keydown", (event) => {
-    touch();
-    if (["PageUp", "ArrowUp", "Home"].includes(event.key)) following = false;
-  });
+  area.addEventListener("wheel", (event) => { if (event.deltaY < 0) following = false; }, {passive: true});
+  area.addEventListener("keydown", (event) => { if (["PageUp", "ArrowUp", "Home"].includes(event.key)) following = false; });
   area.addEventListener("scroll", () => {
-    const distance = area.scrollHeight - area.scrollTop - area.clientHeight;
-    if (distance <= 24) following = true;
-    else if (Date.now() - lastInput < 400 || distance > 400) following = false;
+    const top = area.scrollTop, distance = area.scrollHeight - top - area.clientHeight;
+    const up = lastTop - top;
+    // Text that gets shorter also moves the view up, but leaves it at the end. Positions are rounded, hence the 2.
+    if (following && up > 2 && distance > 2) following = false;
+    // An event without a movement can still come from before the reader turned the wheel.
+    if (!following && up < 0 && distance <= 24) following = true;
+    if (!following || distance <= 2) lastTop = top;
   }, {passive: true});
+  // The end also moves without new text: formulas are drawn later, the text field grows, and a phone shows its keyboard.
+  const observer = new ResizeObserver(() => scrollDown());
+  observer.observe(area);
+  observer.observe($("messages"));
 }
 
 // ---------------------------------------------------------------- answers
@@ -490,9 +499,11 @@ window.addEventListener("pagehide", () => {
 // ---------------------------------------------------------------- composer
 
 function fitInput() {
-  const input = $("input");
+  const input = $("input"), area = $("scroll"), top = area.scrollTop;
   input.style.height = "auto";
   input.style.height = `${input.scrollHeight}px`;
+  // To measure it, the field was low for a moment, which can move the conversation.
+  area.scrollTop = top;
   $("send-button").disabled = !input.value.trim();
 }
 $("input").addEventListener("input", fitInput);
@@ -515,7 +526,7 @@ renderList();
 renderMessages();
 connect();
 await store.start();
-chats = [...await store.all(), ...chats];
+chats = [...(await store.all()).map(readChat).filter(Boolean), ...chats];
 const last = chats.find((item) => item.id === values.get("chat", ""));
 if (last && !busy && !chat.messages.length) chat = last;
 renderList();

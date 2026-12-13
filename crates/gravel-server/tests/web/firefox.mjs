@@ -77,6 +77,9 @@ export async function startFirefox() {
         const actions = keys.flatMap((value) => [{type: "keyDown", value}, {type: "keyUp", value}]);
         await call("input.performActions", {context, actions: [{type: "key", id: "keyboard", actions}]});
       },
+      // Turns the wheel over a point, down for a positive distance.
+      wheel: (x, y, deltaY) => call("input.performActions", {context, actions: [{type: "wheel", id: "wheel",
+        actions: [{type: "scroll", x, y, deltaX: 0, deltaY}]}]}),
       async screenshot(path) {
         const {data} = await call("browsingContext.captureScreenshot", {context});
         await writeFile(path, Buffer.from(data, "base64"));

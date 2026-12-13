@@ -18,13 +18,14 @@ const MAX_DEPTH = 12;
 const ELEMENTS = new Set(["p", "br", "hr", "h3", "h4", "h5", "ul", "ol", "li", "blockquote", "table", "thead", "tbody", "tr",
   "th", "td", "strong", "em", "del", "codespan"]);
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\n]*)$/;
-const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*)$/;
+// No pattern may try two ways to share the same characters: a long line would then take the square of its length.
+const FENCE = /^ {0,3}(`{3,}(?!`)|~{3,}(?!~))([^`\n]*)$/;
+const HEADING = /^ {0,3}(#{1,6})[ \t]+([^\n]*)$/;
 const RULE = /^ {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)])( +)(?=\S)/;
 const EMPTY_ITEM = /^( *)([-*+]|\d{1,9}[.)]) *$/;
 const ROW = /^ {0,3}\|.*\| *$/;
-const DIVIDER = /^ {0,3}\|?(?: *:?-+:? *\|)* *:?-+:? *\|? *$/;
+const DIVIDER_CELL = /^ *:?-+:? *$/;
 
 // The address of a link, or null if the page must not link to it.
 export function safeUrl(text) {
@@ -41,6 +42,21 @@ export function parse(text) {
 
 const indentOf = (line) => line.length - line.trimStart().length;
 const expand = (line) => line.replace(/^[ \t]+/, (space) => space.replaceAll("\t", "    "));
+
+const count = (text, c) => text.split(c).length - 1;
+
+// Whether a line is the one between the head and the body of a table.
+function isDivider(line) {
+  return indentOf(line) <= 3 && line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").every((cell) => DIVIDER_CELL.test(cell));
+}
+
+// The text of a heading without the marks that may end it.
+function headingText(text) {
+  const whole = text.trimEnd();
+  let end = whole.length;
+  while (whole[end - 1] === "#") end--;
+  return end > 0 && end < whole.length && /[ \t]/.test(whole[end - 1]) ? whole.slice(0, end).trimEnd() : whole;
+}
 
 function startsBlock(line) {
   return FENCE.test(line) || HEADING.test(line) || RULE.test(line) || ITEM.test(line) || /^ {0,3}>/.test(line);
@@ -66,7 +82,7 @@ function blocks(lines, context) {
     if ((m = HEADING.exec(line))) {
       flush();
       const level = m[1].length;
-      const children = inline(m[2].replace(/[ \t]+#+[ \t]*$/, ""), context);
+      const children = inline(headingText(m[2]), context);
       out.push({tag: level < 3 ? "h3" : level === 3 ? "h4" : "h5", children});
       i++;
       continue;
@@ -79,7 +95,7 @@ function blocks(lines, context) {
       out.push({tag: "blockquote", children: blocks(quoted, {...context, depth: context.depth + 1})});
       continue;
     }
-    if (ROW.test(line) && i + 1 < lines.length && lines[i + 1].includes("-") && DIVIDER.test(lines[i + 1])) {
+    if (ROW.test(line) && i + 1 < lines.length && isDivider(lines[i + 1])) {
       flush();
       i = table(lines, i, {out, context});
       continue;
@@ -190,7 +206,7 @@ function inline(text, context) {
       const end = lost.has(ticks) ? -1 : closingTicks(text, i + ticks.length, ticks);
       if (end < 0) { lost.add(ticks); plain += ticks; i += ticks.length; continue; }
       let code = text.slice(i + ticks.length, end).replaceAll("\n", " ");
-      if (/^ .*[^ ].* $/.test(code)) code = code.slice(1, -1);
+      if (code.startsWith(" ") && code.endsWith(" ") && code.trim()) code = code.slice(1, -1);
       add({tag: "codespan", children: [restore(code, context.formulas)]});
       i = end + ticks.length;
       continue;
@@ -251,10 +267,12 @@ function readLink(text, open, context) {
   if (!m) return null;
   // An address may hold pairs of parentheses, as those of Wikipedia do.
   let address = m[2], length = m[0].length;
-  while (address.split("(").length > address.split(")").length && /^[^\s()]{0,200}\)/.test(ahead.slice(length))) {
+  let unclosed = count(address, "(") - count(address, ")");
+  while (unclosed > 0 && /^[^\s()]{0,200}\)/.test(ahead.slice(length))) {
     const more = ahead.slice(length).indexOf(")") + 1;
     address += `)${ahead.slice(length, length + more - 1)}`;
     length += more;
+    unclosed--;
   }
   const href = safeUrl(address);
   if (!href) return null;
@@ -263,11 +281,12 @@ function readLink(text, open, context) {
 
 // An address in running text ends before the punctuation of the sentence.
 function bareUrl(url) {
-  let end = url.length;
+  let end = url.length, unopened = count(url, ")") - count(url, "(");
   for (;;) {
     const c = url[end - 1];
-    const unpaired = c === ")" && url.slice(0, end).split("(").length < url.slice(0, end).split(")").length;
+    const unpaired = c === ")" && unopened > 0;
     if (!unpaired && !/[.,;:!?'*_~\]]/.test(c)) return url.slice(0, end);
+    if (unpaired) unopened--;
     end--;
   }
 }

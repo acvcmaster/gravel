@@ -15,6 +15,21 @@ export function newChat(now = Date.now(), random = Math.random()) {
   return {id: `c${now.toString(36)}${Math.floor(random * 1e6).toString(36)}`, title: "", time: now, messages: []};
 }
 
+// A chat as the browser kept it, or null if it is not one. Whatever else used this address before could have left anything
+// there, and one bad record must not keep the page from starting.
+export function readChat(value) {
+  const isMessage = (message) => ["user", "assistant"].includes(message?.role) && typeof message.text === "string";
+  if (typeof value?.id !== "string" || !Array.isArray(value.messages) || !value.messages.every(isMessage)) return null;
+  const pick = (from, type, names) => Object.fromEntries(names.filter((name) => typeof from[name] === type).map((name) => [name, from[name]]));
+  const messages = value.messages.map((message) => ({
+    reasoning: "",
+    ...pick(message, "string", ["role", "text", "reasoning", "error", "stats"]),
+    ...pick(message, "number", ["time", "seconds"]),
+    ...pick(message, "boolean", ["stopped", "limited"]),
+  }));
+  return {title: "", time: 0, ...pick(value, "string", ["id", "title"]), ...pick(value, "number", ["time"]), messages};
+}
+
 // What the list calls a chat: the name that it was given, or the first line of the first question.
 export function chatTitle(chat) {
   if (chat.title) return chat.title;
