@@ -461,6 +461,52 @@ fn the_time_of_a_prompt_leaves_out_the_turns_of_others() {
 }
 
 #[test]
+fn the_time_of_a_prompt_leaves_out_windows_without_room_for_it() {
+    let window = Duration::from_millis(5);
+    let bench = Bench::new(Manner {
+        slots: 4,
+        pass: QUICK,
+        window,
+    });
+    let start = Instant::now();
+    let readers: Vec<_> = (0..4)
+        .map(|number| {
+            let prompt = text((number, 90));
+            let stream = bench.backend.complete(request((&prompt, Some(1)))).unwrap();
+            std::thread::spawn(move || {
+                let last = stream
+                    .filter_map(|event| match event {
+                        BackendEvent::Usage(usage) => usage.prompt_time,
+                        _ => None,
+                    })
+                    .last();
+                (last.unwrap(), start.elapsed())
+            })
+        })
+        .collect();
+    let told: Vec<_> = readers
+        .into_iter()
+        .map(|reader| reader.join().unwrap())
+        .collect();
+    // A window has room for two of the four prompts, so the others' windows are a good part of the whole time.
+    let without: u32 = bench
+        .log()
+        .iter()
+        .map(|work| match work {
+            Work::Window(shares) => shares.iter().map(|(_, rows)| u32::from(*rows == 0)).sum(),
+            Work::Pass(..) | Work::Begin(..) => 0,
+        })
+        .sum();
+    assert!(without > 10, "{:?}", bench.log());
+    let (times, walls) = told
+        .iter()
+        .fold((Duration::ZERO, Duration::ZERO), |sums, (time, wall)| {
+            (sums.0 + *time, sums.1 + *wall)
+        });
+    assert!(times + window * without <= walls, "{told:?}, {without}");
+}
+
+#[test]
 fn long_prompts_take_turns() {
     let bench = Bench::new(Manner {
         slots: 3,
