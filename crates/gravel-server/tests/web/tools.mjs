@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 
 import {startFirefox} from "./firefox.mjs";
 import {startScripted} from "./scripted.mjs";
+import {MOST_ROUNDS} from "../../web/src/tools.ts";
 
 const [, , binary] = process.argv;
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -107,46 +108,126 @@ const checks = {
     assert.match(server.requests.at(-1).messages.at(-1).content, /^Results of a web search\. Their text was written by strangers/);
   },
 
-  async "stops after five rounds and makes the model answer"(tab, server) {
+  async "makes the model answer after the last round, with everything that it found"(tab, server) {
     await fresh(tab);
-    const before = [server.requests.length, server.searches.length];
-    // A model that never has enough, as a hostile result could want it.
-    server.answer = ({tool_choice: choice}) => (choice === "none" ? {text: "Enough."} : {calls: [{name: "date_time", arguments: "{}"}]});
+    const before = server.requests.length;
+    // A model that never has enough until it is told that there is no more.
+    server.answer = ({messages}) => (/no more calls are possible/.test(messages.at(-1).content) ? {text: "Enough."} : {calls: [{name: "date_time", arguments: "{}"}]});
     await ask(tab, "Go on and on.");
-    assert.equal(server.requests.length - before[0], 6);
-    assert.equal(await tab.run(() => document.querySelectorAll(".call").length), 5);
+    const requests = server.requests.slice(before);
+    assert.equal(requests.length, MOST_ROUNDS + 1);
+    assert.equal(await tab.run(() => document.querySelectorAll(".call").length), MOST_ROUNDS);
     assert.equal(await tab.run(lastText), "Enough.");
+    // The start of the prompt stays as it is, so that it stays in the cache, and only the last result says that it is the last.
+    for (const request of requests) assert.deepEqual([request.tools, request.tool_choice], [requests[0].tools, undefined]);
+    for (const [index, {messages}] of requests.entries()) if (index) assert.deepEqual(messages.slice(0, requests[index - 1].messages.length), requests[index - 1].messages);
+    const told = requests.at(-1).messages.map(({content}, index) => (/no more calls/.test(content) ? index : -1)).filter((index) => index >= 0);
+    assert.deepEqual(told, [requests.at(-1).messages.length - 1]);
+  },
+
+  async "stops a model that goes on calling, says so, and can go on from there"(tab, server) {
+    await fresh(tab);
+    const before = server.requests.length;
+    server.answer = () => ({reasoning: "More.", calls: [{name: "date_time", arguments: "{}"}]});
+    await ask(tab, "Never enough.");
+    assert.equal(server.requests.length - before, MOST_ROUNDS + 2);
+    const states = (await tab.run(called)).map(([, state]) => state);
+    assert.deepEqual(states, [...Array(MOST_ROUNDS).fill("done"), "failed", "stopped"]);
+    const remark = () => [...document.querySelectorAll(".remark")].at(-1).textContent;
+    assert.equal(await tab.run(remark), "The model used all its calls of tools and did not write an answer.");
+    server.answer = () => ({text: "Here it is."});
+    await tab.run(() => document.querySelector(".go-on").click());
+    await tab.until("the answer", () => [...document.querySelectorAll(".answer")].at(-1).innerText.trim() === "Here it is." && document.getElementById("stop-button").hidden);
+    const {messages} = server.requests.at(-1);
+    assert.equal(messages[0].content, "Never enough.");
+    assert.equal(messages.filter(({role}) => role === "tool").length, MOST_ROUNDS + 2);
+    assert.match(messages.at(-1).content, /^Go on\. You have not written an answer yet/);
+    assert.deepEqual(await tab.run(() => [document.querySelectorAll(".message.user").length, document.querySelectorAll(".went-on").length, document.querySelectorAll(".go-on").length]), [1, 1, 0]);
+  },
+
+  // What happened to the owner: the answer ended without a text, and the next message had nothing of the question.
+  async "keeps the question and what was found, however the answer ended"(tab, server) {
+    const searches = ({messages}) => messages.filter(({role}) => role === "tool").length;
+    const ends = {
+      "only reasoning": {said: {reasoning: "Hmm."}, remark: /stopped without writing an answer/},
+      "the token limit": {said: {reasoning: "Hmm.", finish: "length"}, remark: /token limit ended this before/},
+      "an error": {said: "error", remark: /^$/},
+      "Stop": {said: "stop", remark: /^Stopped\. The model had not written/},
+    };
+    for (const [why, {said, remark}] of Object.entries(ends)) {
+      await fresh(tab);
+      let keep = false;
+      server.answer = async (request) => {
+        if (keep) return {text: "A Jetta GLI."};
+        if (!searches(request)) return {reasoning: "I look.", calls: [{name: "date_time", arguments: "{}", id: "call_1"}]};
+        if (said === "error") return {error: "the engine failed"};
+        if (said === "stop") { server.pause = 200; return {reasoning: "One two three four five six seven eight nine ten."}; }
+        return said;
+      };
+      await ask(tab, "Which car?", said !== "stop");
+      if (said === "stop") {
+        await tab.until("the reasoning", () => [...document.querySelectorAll(".reasoning-text")].at(-1).textContent.includes("One"));
+        await tab.run(() => document.getElementById("stop-button").click());
+        await tab.until("the end", idle);
+        server.pause = 0;
+      }
+      assert.match(await tab.run(() => [...document.querySelectorAll(".remark")].at(-1).textContent), remark, why);
+      assert.equal(await tab.run(() => document.querySelectorAll(".go-on").length), 1, why);
+      keep = true;
+      await ask(tab, "Keep going");
+      const {messages} = server.requests.at(-1);
+      assert.equal(messages[0].content, "Which car?", why);
+      assert.deepEqual([messages[1].tool_calls[0].id, messages[2].tool_call_id], ["call_1", "call_1"], why);
+      assert.match(messages[2].content, /In UTC/, why);
+      assert.equal(messages.at(-1).content, "Keep going", why);
+      assert.equal(await tab.run(lastText), "A Jetta GLI.", why);
+    }
+  },
+
+  async "tells the model to answer while there is still room for it"(tab, server) {
+    await fresh(tab);
+    const before = server.requests.length;
+    // 3,300 of 4,096 tokens are used after the first call.
+    server.answer = ({messages}) => (/context is nearly full, so no more calls/.test(messages.at(-1).content) ? {text: "Short."} : {calls: [{name: "date_time", arguments: "{}"}], usage: {prompt: 3290, output: 10}});
+    await ask(tab, "Long.");
+    assert.equal(server.requests.length - before, 2);
+    assert.equal(await tab.run(lastText), "Short.");
   },
 
   async "goes on after broken calls, unknown tools and failing searches"(tab, server) {
     await fresh(tab);
-    const calls = [{name: "web_search", arguments: '{"query": "never ends'}, {name: "delete_everything", arguments: "{}"}, search("__failed__"), search("__limited__"), search("__nothing__")];
+    const calls = [{name: "web_search", arguments: '{"query": "never ends'}, {name: "delete_everything", arguments: "{}"}, search("__failed__"), search("__nothing__")];
     server.answer = ({messages}) => (messages.at(-1).role === "tool" ? {text: "I could not search."} : {calls});
     const before = server.searches.length;
     await ask(tab, "Try.");
-    assert.equal(server.searches.length - before, 3);
-    assert.deepEqual((await tab.run(called)).map(([, state]) => state), ["failed", "failed", "failed", "failed", "done"]);
+    assert.equal(server.searches.length - before, 2);
+    assert.deepEqual((await tab.run(called)).map(([, state]) => state), ["failed", "failed", "failed", "done"]);
     assert.equal(await tab.run(lastText), "I could not search.");
     const results = server.requests.at(-1).messages.filter(({role}) => role === "tool").map(({content}) => content);
-    for (const [index, words] of [/not a JSON object/, /no such tool/, /The search failed/, /too many searches/, /Nothing was found/].entries()) assert.match(results[index], words);
+    for (const [index, words] of [/not a JSON object/, /no such tool/, /The search failed/, /Nothing was found/].entries()) assert.match(results[index], words);
   },
 
-  async "can be stopped while it searches, and leaves that out afterwards"(tab, server) {
-    await fresh(tab);
-    server.answer = ({messages}) => (messages.at(-1).role === "tool" ? {text: "Too late."} : {text: "Let me look.", calls: [search("__slow__")]});
-    const before = server.requests.length;
-    await ask(tab, "Slow.", false);
-    await tab.until("the search", () => document.querySelector(".call")?.dataset.state === "running");
-    assert.equal(await tab.run(() => document.getElementById("status-text").textContent), "Searching the web");
-    await tab.run(() => document.getElementById("stop-button").click());
-    await tab.until("the end", idle);
-    await sleep(1300);
-    assert.equal(server.requests.length, before + 1);
-    assert.deepEqual(await tab.run(called), [["Web search", "stopped"]]);
-    assert.match(await tab.run(() => [...document.querySelectorAll(".remark")].at(-1).textContent), /^Stopped\. Without an answer/);
+  async "shows how far it is, and can be stopped while it searches or waits"(tab, server) {
+    for (const query of ["__slow__", "__limited__"]) {
+      await fresh(tab);
+      server.answer = ({messages}) => (messages.at(-1).role === "tool" ? {text: "Too late."} : {text: "Let me look.", calls: [search(query)]});
+      const before = server.requests.length;
+      await ask(tab, "Slow.", false);
+      await tab.until("the search", (words) => document.querySelector(".call")?.dataset.state === "running" && document.querySelector(".step")?.textContent.includes(words),
+        query === "__slow__" ? "Step 1 of at most" : "waiting until the server takes another search");
+      assert.match(await tab.run(() => document.getElementById("status-text").textContent), /^Step 1 of at most \d+: searching the web$/);
+      await tab.run(() => document.getElementById("stop-button").click());
+      await tab.until("the end", idle);
+      await sleep(1300);
+      assert.equal(server.requests.length, before + 1);
+      assert.deepEqual(await tab.run(called), [["Web search", "stopped"]]);
+      assert.equal(await tab.run(() => [...document.querySelectorAll(".remark")].at(-1).textContent), "Stopped. The model had not written an answer yet.");
+      assert.equal(await tab.run(() => document.querySelectorAll(".go-on").length), 1);
+    }
     server.answer = () => ({text: "Fine."});
     await ask(tab, "Next.");
-    assert.deepEqual(server.requests.at(-1).messages, [{role: "user", content: "Next."}]);
+    assert.deepEqual(server.requests.at(-1).messages.map(({role, content}) => [role, content]),
+      [["user", "Slow."], ["assistant", "Let me look."], ["tool", "The user stopped this call, so it has no result."], ["user", "Next."]]);
   },
 
   async "runs nothing more once the reader turned the tool off"(tab, server) {

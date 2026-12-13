@@ -8,6 +8,8 @@ export interface Question {
   role: "user";
   text: string;
   time?: number;
+  /** Whether the page wrote it for the reader, who pressed Continue. */
+  auto?: boolean;
 }
 
 export type ToolName = "date_time" | "web_search";
@@ -72,6 +74,10 @@ export interface Answer {
   stopped?: boolean;
   /** Whether the token limit ended it. */
   limited?: boolean;
+  /** Whether the server did not take the request as it was, so that nothing was generated. */
+  refused?: boolean;
+  /** Why the model could call no more tools, if it was told so: all rounds were used, or there was no room for results. */
+  noCalls?: "rounds" | "room";
 }
 
 export type Message = Question | Answer;

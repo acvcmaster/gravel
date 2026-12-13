@@ -8,10 +8,12 @@
 // still talk the model into searching for words of the conversation. Against that there are the switch, the list of everything
 // that was sent, and the limits here.
 
-import type {Source, ToolCall, ToolName, Tools} from "./types.ts";
+import type {Answer, Source, ToolCall, ToolName, Tools} from "./types.ts";
 
-/** How many times the model may call tools for one question. After them it has to answer without any. */
-export const MOST_ROUNDS = 5;
+/** How many times the model may call tools for one question. After them it is told to answer. */
+export const MOST_ROUNDS = 10;
+/** How full the context may be for another round. Results that do not fit would leave no answer at all. */
+export const MOST_FULL = 0.75;
 /** How many calls of one answer are run. */
 const MOST_CALLS = 6;
 /** The limits of the server for a search. */
@@ -77,11 +79,20 @@ export function dateTime(zone: unknown, now = new Date()): Outcome {
     + `In UTC: ${now.toISOString().slice(0, 19)}Z.`};
 }
 
+/** What the model reads with the last results, and in place of them if it calls once more. */
+export const noMoreCalls = (why: NonNullable<Answer["noCalls"]>) => `${why === "rounds" ? "All calls of tools for this question are used" : "The context is nearly full"}, `
+  + "so no more calls are possible. Write the answer now, with what you have.";
+
+// The server allows a few searches at once and then one every 5 s. The page waits for the next one, so that the model does not have to.
+const WAIT_MS = 5500, MOST_WAITS = 2;
+
 const FAILURES: Record<string, string> = {
-  search_disabled: "This server has no web search.",
-  search_blocked: "The search engine refuses to answer at the moment. Do not try again.",
-  search_rate_limited: "There were too many searches in a short time. Do not try again now.",
+  search_disabled: "This server has no web search. Answer without it, and say that you could not search.",
+  search_blocked: "The search engine refuses to answer at the moment. Do not try again. Answer without it, and say that you could not search.",
+  search_rate_limited: "There were too many searches in a short time, also after waiting. The next one is possible in some seconds. Go on with what you have, or search again later.",
 };
+// With these, the words did not leave the server.
+const NOT_SENT = ["search_disabled", "search_rate_limited"];
 
 const cut = (value: unknown, most: number) => {
   const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
@@ -94,10 +105,18 @@ export interface Surroundings {
   provider: string | null;
   headers: () => Record<string, string>;
   signal: AbortSignal;
+  /** Called before a wait for the server's limit. */
+  onWait?: () => void;
   fetch?: typeof globalThis.fetch;
+  waitMs?: number;
 }
 
-async function webSearch(given: Record<string, unknown>, {provider: known, headers, signal, fetch = globalThis.fetch}: Surroundings): Promise<Outcome> {
+const pause = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(resolve, ms);
+  signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, {once: true});
+});
+
+async function webSearch(given: Record<string, unknown>, {provider: known, headers, signal, onWait, fetch = globalThis.fetch, waitMs = WAIT_MS}: Surroundings): Promise<Outcome> {
   const {query, max_results: most} = given;
   if (typeof query !== "string" || !query.trim()) return failed("The query is missing.");
   if ([...query].length > MOST_QUERY) return failed(`The query is longer than ${MOST_QUERY} characters.`);
@@ -105,14 +124,21 @@ async function webSearch(given: Record<string, unknown>, {provider: known, heade
   const provider = known ?? "";
   let answer: {query?: unknown; results?: unknown; error?: {code?: unknown; message?: unknown}};
   try {
-    const response = await fetch("web/search", {method: "POST", headers: {...headers(), "Content-Type": "application/json"},
-      body: JSON.stringify({query, max_results: results}), signal});
-    answer = await response.json();
+    let response: Response;
+    for (let waits = 0;; waits++) {
+      response = await fetch("web/search", {method: "POST", headers: {...headers(), "Content-Type": "application/json"},
+        body: JSON.stringify({query, max_results: results}), signal});
+      answer = await response.json();
+      if (response.ok || answer.error?.code !== "search_rate_limited" || waits >= MOST_WAITS) break;
+      onWait?.();
+      await pause(waitMs, signal);
+    }
     if (!response.ok) {
-      const {code, message} = answer.error ?? {};
-      const why = FAILURES[String(code)] ?? `The search failed: ${cut(message, 300) || `HTTP ${response.status}`}.`;
-      // Whether the words went out is not known then, so they are shown as sent.
-      return {...failed(`${why} Answer without it, and say that you could not search.`), sent: query, provider};
+      const {message} = answer.error ?? {}, code = String(answer.error?.code);
+      const why = Object.hasOwn(FAILURES, code) ? FAILURES[code]
+        : `The search failed: ${cut(message, 300) || `HTTP ${response.status}`}. Answer without it, and say that you could not search.`;
+      // Otherwise it is not known whether the words went out, so they are shown as sent.
+      return {...failed(why), ...(NOT_SENT.includes(code) ? {} : {sent: query, provider})};
     }
   } catch (error) {
     if (signal.aborted) throw error;

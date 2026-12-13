@@ -7,8 +7,9 @@ import {lineOf} from "./firefox.mjs";
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-// Makes the events of one answer: {reasoning, text, calls: [{name, arguments}], usage, timings, finish}.
-export function events({reasoning = "", text = "", calls = [], usage = {}, timings, finish}) {
+// Makes the events of one answer: {reasoning, text, calls: [{name, arguments}], usage, timings, finish}, or {error} for one that fails.
+export function events({reasoning = "", text = "", calls = [], usage = {}, timings, finish, error}) {
+  if (error) return [JSON.stringify({error: {message: error}})];
   const words = (value) => value.match(/\s*\S+\s*/g) ?? [];
   const deltas = [
     ...words(reasoning).map((word) => ({reasoning_content: word})),

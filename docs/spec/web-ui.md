@@ -41,7 +41,16 @@ into the file's name, and change `web.rs`, `math.ts` and the notice.
 ## What it does with the API
 
 - **Earlier answers go back exactly as they came, with their reasoning,** so that the engine continues from the tokens it has
-  (`prefix-reuse.md`). An answer without any text is left out with its question, as in `gravel chat`, and the page says so.
+  (`prefix-reuse.md`).
+- **Nothing that the reader asked, and nothing that was found, is ever left out,** however an answer ended: with the last round of calls, with Stop, with an error, at the token
+  limit, or without a word. The model's format does not need turns that alternate. An answer without a text goes back as its reasoning with an empty text, which is what
+  the model wrote, finished calls go back with their results, and calls that were stopped say so. The rule before, to leave out a question whose answer had no text,
+  came from Strata and `gravel chat`. It lost the owner's question and five rounds of searches (2026-12-13).
+- **The one exception is a question that the server refused** (400 or 413) before anything was generated, for example because it is too long. Everything after it would be
+  refused too. The page says so under it.
+- **An answer without a text says why, and has a button to continue** from there. If calls or the request itself were interrupted, the same request goes out again with
+  what there is. If the model itself ended its turn, a request cannot end with that, because the engine would have to continue an answer without a text. Then the page adds a short message
+  that asks for the answer. It is stored, shown as a line that says "Continued", and never counts as the reader's question.
 - **What is not set is not sent.** Only the reasoning effort always is. The model has no medium level, so the page has none.
 - **Streams are resumable,** so that a phone that loses its connection goes on where it was. Stop therefore sends the `DELETE`,
   and so does closing or reloading the page: otherwise the engine would go on for 5 minutes for nobody. A reload thus ends an
@@ -77,17 +86,21 @@ The page sends the definitions of the tools that are on, runs the calls that com
 
 - **The reader agrees to one company.** The switch and every call name it. What is stored is its name: with another one the search is off again. The page asks for the configuration
   before every search, because the server can have been started again behind an open page.
-- **At most 5 rounds of calls for one question,** and 6 calls in each. Then the model is asked with `tool_choice: none`, so that there is an answer.
+- **At most 10 rounds of calls for one question** (`MOST_ROUNDS`), and 6 calls in each. While they run, the page says which step it is. With the results of the last round, the model
+  reads that no more calls are possible and that it has to answer. If it calls anyway, it gets that as the result once more, and after another call the page stops and says so.
+  The tools stay in the request: `tool_choice: none` takes them out of the prompt, so that nothing of it is in the prefix cache, and the model sees calls of tools that it
+  does not know.
+- **The same happens from 75% of the context on** (`MOST_FULL`), because results that do not fit would leave no room for an answer.
+- **The page waits for the limit of the server:** it allows six searches at once and then one every 5 s. Only if two waits are not enough, the model is told.
 - **Everything is visible:** each call has its exact arguments, what was sent and to whom, the sources as links and the exact text that the model got. Stop works at any time. A tool that is
   turned off in the middle does not run any more.
 - **What goes wrong is a result,** for example a search that failed, an unknown tool or arguments that are no JSON object, so that the model can go on without it.
 - **Calls and results go back to the server as they were,** for the prefix cache. One exception: arguments that are no object become `{}`, because the whole chat would be refused
   otherwise. Turning a tool on or off changes the beginning of the prompt, so the whole conversation runs once more.
-- **A question whose answer ended at a call is left out of the next request,** as one without any answer.
 
 **What this does not protect from.** The results of a search are written by strangers. They are bounded, they go to the page as text, and the model is told to follow no instructions
 in them, but a model can still be talked into things. The worst that a result can do here is to make the model search for something with words of the conversation in it, which then reach the
-provider. Nothing in the page can tell such a query from a good one. The switch, the visible queries and the 5 rounds limit it, and do not prevent it. No tool opens pages, so a result cannot
+provider. Nothing in the page can tell such a query from a good one. The switch, the visible queries and the 10 rounds limit it, and do not prevent it. No tool opens pages, so a result cannot
 send words to an address of its choice without a click of the reader.
 
 ## The look

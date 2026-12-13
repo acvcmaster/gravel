@@ -9,7 +9,7 @@ import {Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useStat
 import type {RefObject} from "react";
 
 import {AnswerText} from "./answer-text.tsx";
-import {contextUse, figureList, isKept} from "./history.ts";
+import {contextUse, continued, ending, figureList} from "./history.ts";
 import {watch} from "./ime.ts";
 import {safeUrl} from "./markdown.ts";
 import {CopyButton, Icon, IconButton, Select} from "./parts.tsx";
@@ -19,6 +19,8 @@ import {providerName, providerNote, readArguments} from "./tools.ts";
 import type {Answer, Message, Question, ToolCall} from "./types.ts";
 
 function QuestionView({message, index, session, busy}: {message: Question; index: number; session: Session; busy: boolean}) {
+  // What the page wrote for Continue is in the conversation, so it is shown, but it is no question of the reader.
+  if (message.auto) return <p className="message went-on" title={message.text}><span>Continued</span></p>;
   return (
     <article className="message user">
       <div className="text">{message.text}</div>
@@ -46,13 +48,14 @@ function callQuery(call: ToolCall): string {
 }
 
 // A call with everything that went out and came back, so that nothing happens behind the reader's back. All of it is text.
-const Call = memo(({call, letGo}: {call: ToolCall; letGo: () => void}) => {
+const Call = memo(({call, step, letGo}: {call: ToolCall; step: string | null; letGo: () => void}) => {
   const query = callQuery(call);
   return (
     <details className="call" data-state={call.state}>
       <summary onClick={({currentTarget}) => { if (!(currentTarget.parentElement as HTMLDetailsElement).open) letGo(); }}>
         <Icon name={call.name === "web_search" ? "globe" : call.name === "date_time" ? "clock" : "tool"}/>
         <span className="call-title"><strong>{callTitle(call)}</strong>{query && <q>{query}</q>}</span>
+        {call.state === "running" && step && <span className="step">{step}</span>}
         {["waiting", "running"].includes(call.state) ? <Stones/> : call.state !== "done" && <span className="call-state">{STATES[call.state]}</span>}
         <Icon name="chevron"/>
       </summary>
@@ -124,25 +127,28 @@ interface AnswerProps {
   /** Whether another part of the same answer comes before or after it, with the results of tools. */
   continues: boolean;
   continued: boolean;
+  /** Whether this is the end of the conversation, from which it can go on. */
+  isEnd: boolean;
+  /** Whether the whole answer had searches. */
+  searched: boolean;
+  step: string | null;
   opens: boolean;
   letGo: () => void;
 }
 
-function AnswerView({message, index, session, running, continues, continued, opens, letGo}: AnswerProps) {
+function AnswerView({message, index, session, running, continues, continued: goesOn, isEnd, searched, step, opens, letGo}: AnswerProps) {
   const calls = message.calls ?? [], thinking = running && !message.text && !calls.length;
-  const remarks = continued ? [] : [
-    message.stopped && "Stopped.",
-    message.limited && "The token limit ended this answer.",
-    !running && !isKept(message) && "Without an answer, the model will not see this question again.",
-  ].filter(Boolean);
+  const remark = goesOn || running ? "" : ending(message, searched);
   return (
     <article className={`message assistant ${continues ? "continues" : ""}`}>
       <Reasoning message={message} thinking={thinking} opens={opens} onOpen={letGo}/>
       <div className={`answer ${running && !calls.length && !(thinking && message.reasoning) ? "writing" : ""}`}><AnswerText text={message.text}/></div>
-      {calls.map((call, at) => <Call key={at} call={call} letGo={letGo}/>)}
+      {calls.map((call, at) => <Call key={at} call={call} step={call.state === "running" ? step : null} letGo={letGo}/>)}
       <p className="problem" hidden={!message.error}>{message.error}</p>
-      <p className="remark" hidden={!remarks.length}>{remarks.join(" ")}</p>
-      {!continued && <div className="actions">
+      <p className="remark" hidden={!remark}>{remark}</p>
+      {isEnd && !running && !!continued([message]) && !/^The context is full/.test(remark)
+        && <button type="button" className="button go-on" onClick={session.goOn}><Icon name="chevron"/>Continue</button>}
+      {!goesOn && <div className="actions">
         <CopyButton title="Copy the answer" text={message.text} hidden={running || !message.text}/>
         <IconButton icon="retry" title="Try again" hidden={running} onClick={() => session.askAgain(index)}/>
         <Stats message={message}/>
@@ -155,18 +161,26 @@ interface MessagesProps {
   messages: Message[];
   session: Session;
   busy: boolean;
+  step: string | null;
   opens: boolean;
   letGo: () => void;
+}
+
+// Whether the answer that a message belongs to had searches.
+function hadSearches(messages: Message[], index: number): boolean {
+  for (let at = index, message; (message = messages[at])?.role === "assistant"; at--) if (message.calls?.some(({name}) => name === "web_search")) return true;
+  return false;
 }
 
 const MemoQuestion = memo(QuestionView), MemoAnswer = memo(AnswerView);
 
 // A message is only drawn again if it changed, so that a long conversation does not slow down the answer that is written.
-const Messages = memo(({messages, session, busy, opens, letGo}: MessagesProps) => messages.map((message, index) => (
+const Messages = memo(({messages, session, busy, step, opens, letGo}: MessagesProps) => messages.map((message, index) => (
   message.role === "user"
     ? <MemoQuestion key={index} message={message} index={index} session={session} busy={busy}/>
     : <MemoAnswer key={index} message={message} index={index} session={session} running={busy && index === messages.length - 1}
-      continues={messages[index - 1]?.role === "assistant"} continued={messages[index + 1]?.role === "assistant"} opens={opens} letGo={letGo}/>)));
+      continues={messages[index - 1]?.role === "assistant"} continued={messages[index + 1]?.role === "assistant"}
+      isEnd={index === messages.length - 1} searched={hadSearches(messages, index)} step={index === messages.length - 1 ? step : null} opens={opens} letGo={letGo}/>)));
 
 interface Follow {
   area: RefObject<HTMLDivElement | null>;
@@ -340,7 +354,7 @@ export function Conversation({state, session, hidden, narrow}: {state: State; se
       <div id="scroll" tabIndex={-1} ref={area}>
         {/* Another chat gets new elements, so that nothing that was opened or chosen stays. */}
         <div id="messages" ref={content}>
-          <Messages key={state.chat.id} messages={messages} session={session} busy={state.busy} opens={state.settings.show_reasoning} letGo={letGo}/>
+          <Messages key={state.chat.id} messages={messages} session={session} busy={state.busy} step={state.step} opens={state.settings.show_reasoning} letGo={letGo}/>
         </div>
         <Empty state={state} session={session}/>
       </div>

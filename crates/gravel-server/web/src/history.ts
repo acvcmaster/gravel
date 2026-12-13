@@ -41,7 +41,8 @@ export function readChat(stored: unknown): Chat | null {
       reasoning: "",
       ...pick(message, "string", ["role", "text", "reasoning", "error", "stats"]),
       ...pick(message, "number", ["time", "seconds"]),
-      ...pick(message, "boolean", ["stopped", "limited"]),
+      ...pick(message, "boolean", ["stopped", "limited", "refused", "auto"]),
+      ...(["rounds", "room"].includes(message.noCalls as string) ? {noCalls: message.noCalls} : {}),
       ...(calls.length ? {calls} : {}),
       // Some of them without the others would show nonsense.
       ...(FIGURES.every((name) => Number.isFinite(figures[name])) ? {figures} : {}),
@@ -77,16 +78,23 @@ export function filterChats(chats: Chat[], query: string): Chat[] {
 // The messages up to the question that the answer at `index` belongs to, to ask it again. Null if there is none.
 export function retry(messages: Message[], index: number): Message[] | null {
   let at = index;
-  while (at >= 0 && messages[at]?.role !== "user") at--;
+  for (let message; at >= 0 && ((message = messages[at])?.role !== "user" || message.auto); at--);
   return at < 0 ? null : messages.slice(0, at + 1);
 }
 
-// Whether the last part of an answer makes the whole of it something that the model sees next. One without any text is left
-// out, together with its question, so that the turns keep alternating. `gravel chat` does the same.
-export const isKept = (answer: Answer) => answer.text !== "" && !answer.calls?.length;
+// Whether there is nothing at all of an answer.
+export const isEmpty = (answer: Answer) => !answer.text && !answer.reasoning && !answer.calls?.length;
 
-// The conversation for the server. Every answer goes back exactly as it came, with its reasoning and its calls: the engine continues
-// from the tokens that it still has, as far as they are the same (docs/spec/prefix-reuse.md).
+// Whether an answer has its text. What the model says before it calls a tool is not the answer.
+const isWritten = (answer: Answer) => answer.text !== "" && !answer.calls?.length;
+
+// The conversation for the server. Nothing that the reader asked and nothing that was found is ever left out, however an answer
+// ended. The model's format allows that: turns do not have to alternate, and an answer can be reasoning without a text, which is what the
+// model wrote in that case. Every answer goes back exactly as it came, with its reasoning and its calls, so that the engine continues from
+// the tokens that it still has (docs/spec/prefix-reuse.md).
+//
+// The one exception is a question that the server refused before anything was generated, such as one that is too long. With it, the
+// server would refuse everything that comes after it too.
 interface RequestMessage {
   role: string;
   content: string | null;
@@ -96,42 +104,60 @@ interface RequestMessage {
 }
 
 function answerParts(answer: Answer): RequestMessage[] {
+  if (isEmpty(answer)) return [];
   const {calls = []} = answer, message: RequestMessage = {role: "assistant", content: answer.text || (calls.length ? null : "")};
   if (answer.reasoning) message.reasoning_content = answer.reasoning;
   if (!calls.length) return [message];
   // The server would refuse the whole conversation for arguments that are no object.
   message.tool_calls = calls.map((call) => (
     {id: call.id, type: "function", function: {name: call.name, arguments: readArguments(call.arguments) ? call.arguments : "{}"}}));
-  return [message, ...calls.map((call) => ({role: "tool", tool_call_id: call.id, content: call.result ?? "This call was stopped."}))];
+  return [message, ...calls.map((call) => ({role: "tool", tool_call_id: call.id, content: call.result ?? "The user stopped this call, so it has no result."}))];
 }
 
 export function requestMessages(messages: Message[]): RequestMessage[] {
-  const out: RequestMessage[] = [];
-  for (let at = 0; at < messages.length;) {
-    const question = messages[at];
-    const answers: Answer[] = [];
-    let next = question.role === "user" ? at + 1 : at;
-    for (let message; (message = messages[next])?.role === "assistant"; next++) answers.push(message);
-    at = next;
-    const last = answers.at(-1), isOpen = at === messages.length && (!last || !!last.calls?.length);
-    if (last && !isOpen && !isKept(last)) continue;
-    // A question without an answer can only be the one that is asked.
-    if (!last && !isOpen) continue;
-    if (question.role === "user") out.push({role: "user", content: question.text});
-    out.push(...answers.flatMap(answerParts));
-  }
-  return out;
+  return messages.flatMap((message, index): RequestMessage[] => {
+    if (message.role === "assistant") return answerParts(message);
+    const next = messages[index + 1];
+    return next?.role === "assistant" && next.refused && isEmpty(next) ? [] : [{role: "user", content: message.text}];
+  });
 }
 
-// The request for the next answer. What is not set is the server's default.
+// What the page writes for a reader who presses Continue after an answer without a text.
+export const GO_ON = "Go on. You have not written an answer yet: write it with what you have, or look for what is still missing.";
+
+// The messages to go on from after an answer without a text. Null if there is no such answer.
+export function continued(messages: Message[]): Message[] | null {
+  const last = messages.at(-1);
+  if (last?.role !== "assistant" || isWritten(last) || last.refused) return null;
+  // Nothing came: the same is asked again.
+  if (isEmpty(last)) return messages.slice(0, -1);
+  // Calls that were stopped have their place in the conversation, and the model goes on after them by itself.
+  if (last.calls?.length && !last.noCalls) return messages;
+  return [...messages, {role: "user", text: GO_ON, auto: true, time: Date.now()}];
+}
+
+// Whether the context is full, so that the model cannot go on.
+const isFull = ({figures}: Answer) => !!figures?.contextLength && figures.context >= figures.contextLength;
+
+// How an answer ended, if there is something to say about it. `searched` is whether it had searches.
+export function ending(answer: Answer, searched: boolean): string {
+  const {stopped, limited, refused, noCalls, error} = answer, text = isWritten(answer);
+  if (refused) return "The server did not take this question, so the model will not see it. Change it and send it again.";
+  if (stopped) return text ? "Stopped." : "Stopped. The model had not written an answer yet.";
+  if (limited && isFull(answer)) return `The context is full, so this answer ${text ? "is not complete" : "was not written"}. Start a new chat to go on.`;
+  if (limited) return text ? "The token limit ended this answer." : "The token limit ended this before the model wrote an answer.";
+  if (text || error) return "";
+  if (noCalls === "rounds") return `The model used all its ${searched ? "searches" : "calls of tools"} and did not write an answer.`;
+  if (noCalls === "room") return "There was no more room for results, and the model did not write an answer.";
+  return "The model stopped without writing an answer.";
+}
+
 interface RequestOptions {
   model: string;
   settings: Settings;
   tools?: Tools;
-  /** Whether the model may not call anything any more, although there are tools. */
-  mustAnswer?: boolean;
 }
-export function requestBody(messages: Message[], {model, settings, tools, mustAnswer}: RequestOptions) {
+export function requestBody(messages: Message[], {model, settings, tools}: RequestOptions) {
   const body: Record<string, unknown> = {
     model,
     messages: requestMessages(messages),
@@ -144,7 +170,6 @@ export function requestBody(messages: Message[], {model, settings, tools, mustAn
   }
   const offered = tools ? definitions(tools) : [];
   if (offered.length) body.tools = offered;
-  if (offered.length && mustAnswer) body.tool_choice = "none";
   return body;
 }
 

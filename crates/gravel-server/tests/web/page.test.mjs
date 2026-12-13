@@ -223,9 +223,17 @@ describe("history", () => {
       {role: "user", content: "c"},
     ]);
   });
-  it("leaves out a question without an answer, as gravel chat does", () => {
-    const messages = [user("a"), answer("", "thinking"), user("b")];
-    assert.deepEqual(requestMessages(messages), [{role: "user", content: "b"}]);
+  it("never leaves out a question, however its answer ended", () => {
+    assert.deepEqual(requestMessages([user("a"), answer("", "thinking"), user("b")]),
+      [{role: "user", content: "a"}, {role: "assistant", content: "", reasoning_content: "thinking"}, {role: "user", content: "b"}]);
+    // Stopped before anything came, or the server could not be reached.
+    for (const end of [{stopped: true}, {error: "The server cannot be reached."}]) {
+      assert.deepEqual(requestMessages([user("a"), {...answer(""), ...end}, user("b")]), [{role: "user", content: "a"}, {role: "user", content: "b"}]);
+    }
+  });
+  it("leaves out only what the server refused before it generated anything", () => {
+    const refused = {...answer(""), error: "too long", refused: true};
+    assert.deepEqual(requestMessages([user("a"), answer("b"), user("long"), refused, user("c")]).map(({content}) => content), ["a", "b", "c"]);
   });
   it("sends only what was set", () => {
     const settings = {effort: "low", temperature: 0, top_p: null, top_k: null, max_tokens: 9};

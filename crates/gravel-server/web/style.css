@@ -205,6 +205,12 @@ main { position: relative; display: flex; flex: 1; min-height: 0; }
 .problem { margin: 10px 0 0; padding: 10px 14px; border-radius: var(--r-control); background: var(--bad-wash); color: var(--bad); overflow-wrap: anywhere; }
 .remark { margin: 10px 0 0; color: var(--soft); font-size: 14px; }
 
+.go-on { margin-top: 12px; padding-left: 10px; background: var(--wash); color: var(--accent); }
+.go-on:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.went-on { display: flex; align-items: center; gap: 12px; margin-bottom: 0; color: var(--soft); font-size: 13px; }
+.went-on::before, .went-on::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.step { flex: none; color: var(--soft); font-size: 13px; }
+
 /* What can be opened: the reasoning and the calls of tools */
 .reasoning { margin-bottom: 12px; }
 .reasoning summary, .call summary { display: flex; align-items: center; gap: 8px; list-style: none; user-select: none; }

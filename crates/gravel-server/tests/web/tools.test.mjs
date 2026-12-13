@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import {describe, it} from "node:test";
 
 import {highlight} from "../../web/src/highlight.ts";
-import {contextUse, figureList, figuresOf, readChat, requestBody, requestMessages} from "../../web/src/history.ts";
-import {dateTime, definitions, providerName, providerNote, runCall} from "../../web/src/tools.ts";
+import {GO_ON, contextUse, continued, ending, figureList, figuresOf, readChat, requestBody, requestMessages, retry} from "../../web/src/history.ts";
+import {MOST_ROUNDS, dateTime, definitions, noMoreCalls, providerName, providerNote, runCall} from "../../web/src/tools.ts";
 
 const call = (name, given, rest = {}) => ({id: "c1", name, arguments: typeof given === "string" ? given : JSON.stringify(given), state: "waiting", ...rest});
 const around = (fetch, rest = {}) => ({tools: {date_time: true, web_search: true}, provider: "ddg", headers: () => ({Authorization: "Bearer k"}), signal: new AbortController().signal, fetch, ...rest});
@@ -22,7 +22,8 @@ describe("the definitions", () => {
     assert.deepEqual(names({date_time: false, web_search: false}), []);
     const body = requestBody([], {model: "m", settings: {}, tools: {date_time: false, web_search: false}});
     assert.ok(!("tools" in body) && !("tool_choice" in body));
-    assert.equal(requestBody([], {model: "m", settings: {}, tools: {date_time: true, web_search: false}, mustAnswer: true}).tool_choice, "none");
+    // It takes the tools out of the prompt, and with them everything that was cached.
+    assert.ok(!("tool_choice" in requestBody([], {model: "m", settings: {}, tools: {date_time: true, web_search: true}})));
   });
 });
 
@@ -68,13 +69,24 @@ describe("a call", () => {
     }
   });
   it("gives the model a result when the search fails", async () => {
-    for (const [code, words] of [["search_blocked", /refuses/], ["search_rate_limited", /too many/], ["search_disabled", /no web search/], ["search_failed", /The search failed: why/]]) {
-      const done = await runCall(call("web_search", {query: "q"}), 0, around(answering({error: {code, message: "why"}}, 502).fetch));
-      assert.deepEqual([done.state, done.sent], ["failed", "q"]);
+    for (const [code, words, sent] of [["search_blocked", /refuses.*Answer without it/, "q"], ["search_rate_limited", /search again later/, undefined], ["search_disabled", /no web search.*Answer without it/, undefined],
+      ["search_failed", /The search failed: why.*Answer without it/, "q"], ["constructor", /The search failed: why/, "q"]]) {
+      const done = await runCall(call("web_search", {query: "q"}), 0, around(answering({error: {code, message: "why"}}, 502).fetch, {waitMs: 1}));
+      assert.deepEqual([done.state, done.sent], ["failed", sent], code);
       assert.match(done.result, words);
-      assert.match(done.result, /Answer without it/);
     }
     assert.equal((await runCall(call("web_search", {query: "q"}), 0, around(async () => { throw new TypeError("gone"); }))).state, "failed");
+  });
+  it("waits for the limit of the server, and can be stopped while it does", async () => {
+    let asked = 0, waits = 0;
+    const fetch = async () => (++asked < 3 ? new Response(JSON.stringify({error: {code: "search_rate_limited"}}), {status: 429})
+      : new Response(JSON.stringify({query: "q", results: [{title: "T", url: "https://x.example/", snippet: ""}]})));
+    const done = await runCall(call("web_search", {query: "q"}), 0, around(fetch, {waitMs: 1, onWait: () => { waits++; }}));
+    assert.deepEqual([done.state, asked, waits], ["done", 3, 2]);
+    const control = new AbortController();
+    const stopped = await runCall(call("web_search", {query: "q"}), 0, around(async () => new Response(JSON.stringify({error: {code: "search_rate_limited"}}), {status: 429}),
+      {signal: control.signal, onWait: () => setTimeout(() => control.abort(), 5)}));
+    assert.equal(stopped.state, "stopped");
   });
   it("sends nothing for what must not run", async () => {
     const off = {tools: {date_time: true, web_search: false}};
@@ -116,11 +128,51 @@ describe("a conversation with tools", () => {
     const messages = [user("a"), answer("Let me look.", {calls: [searched]})];
     assert.deepEqual(requestMessages(messages).map(({role}) => role), ["user", "assistant", "tool"]);
   });
-  it("leaves out a question whose answer was stopped at a call", () => {
-    const stopped = {...searched, state: "stopped", result: undefined};
-    for (const parts of [[answer("Let me look.", {calls: [stopped]})], [answer("", {calls: [searched]}), answer("")]]) {
-      assert.deepEqual(requestMessages([user("a"), ...parts, user("b")]), [{role: "user", content: "b"}]);
+  it("keeps the question and all results, whatever ended the answer", () => {
+    const stopped = {...searched, id: "c2", state: "stopped", result: undefined}, found = answer("", {reasoning: "r1", calls: [searched]});
+    const start = ["user a", "assistant null r1", "tool R"];
+    const ends = {
+      "the round limit": [[answer("", {reasoning: "r2", noCalls: "rounds"})], ["assistant  r2"]],
+      "Stop while it reasoned": [[answer("", {reasoning: "r2", stopped: true})], ["assistant  r2"]],
+      "Stop before anything came": [[answer("", {stopped: true})], []],
+      "Stop in a call": [[answer("", {calls: [stopped], stopped: true})], ["assistant null ", "tool The user stopped this call, so it has no result."]],
+      "an error": [[answer("", {reasoning: "r2", error: "The server failed."})], ["assistant  r2"]],
+      "the token limit": [[answer("", {reasoning: "r2", limited: true})], ["assistant  r2"]],
+      "results that did not fit": [[answer("", {error: "the prompt has too many tokens"})], []],
+    };
+    for (const [why, [parts, middle]] of Object.entries(ends)) {
+      const said = requestMessages([user("a"), found, ...parts, user("Keep going")]).map(({role, content, reasoning_content: reasoning}) => `${role} ${content}${role === "assistant" ? ` ${reasoning ?? ""}` : ""}`);
+      assert.deepEqual(said, [...start, ...middle, "user Keep going"], why);
     }
+  });
+  it("can go on without a new question", () => {
+    const found = answer("", {calls: [searched]}), asked = user("a");
+    assert.deepEqual(continued([asked, found, answer("", {stopped: true})]), [asked, found]);
+    assert.deepEqual(continued([asked, answer("", {error: "gone"})]), [asked]);
+    assert.deepEqual(continued([asked, found]), [asked, found]);
+    for (const end of [answer("", {reasoning: "r"}), answer("", {reasoning: "r", noCalls: "rounds"}), {...found, noCalls: "rounds"}]) {
+      const next = continued([asked, end]);
+      assert.deepEqual([next.slice(0, -1), next.at(-1).text, next.at(-1).auto], [[asked, end], GO_ON, true]);
+      // An engine cannot continue an answer without a text, so something has to come after it.
+      assert.equal(requestMessages(next).at(-1).role, "user");
+      // Trying again goes to the question of the reader and not to this.
+      assert.deepEqual(retry([...next, answer("b")], next.length), [asked]);
+    }
+    const cut = answer("Let me look.", {calls: [{...searched, state: "stopped"}], stopped: true});
+    assert.deepEqual(continued([asked, cut]), [asked, cut]);
+    for (const messages of [[], [asked], [asked, answer("b")], [asked, answer("", {refused: true, error: "x"})]]) assert.equal(continued(messages), null);
+  });
+  it("says why there is no answer", () => {
+    const figures = {context: 100, contextLength: 100}, say = (rest, searches = true) => ending(answer("", rest), searches);
+    assert.equal(say({noCalls: "rounds"}), "The model used all its searches and did not write an answer.");
+    assert.equal(say({noCalls: "rounds"}, false), "The model used all its calls of tools and did not write an answer.");
+    assert.match(say({noCalls: "room"}), /no more room/);
+    assert.equal(say({reasoning: "r"}), "The model stopped without writing an answer.");
+    assert.match(say({stopped: true}), /^Stopped\. The model had not written/);
+    assert.match(say({limited: true}), /token limit/);
+    assert.match(say({limited: true, figures}), /context is full/);
+    assert.match(say({refused: true, error: "x"}), /did not take this question/);
+    assert.deepEqual([ending(answer("b"), true), ending(answer("b", {stopped: true}), true), ending(answer("b", {noCalls: "rounds"}), true)], ["", "Stopped.", ""]);
   });
   it("does not break over arguments that are no object", () => {
     const [, message] = requestMessages([user("a"), answer("", {calls: [{...searched, arguments: '{"que'}]})]);
@@ -130,6 +182,9 @@ describe("a conversation with tools", () => {
     const figures = figuresOf({usage: {prompt_tokens: 1, completion_tokens: 2}, startedAt: 0, firstAt: 1, countedAt: 2, resumed: false}, 10);
     const chat = {id: "a", title: "", time: 1, messages: [user("a"), {role: "assistant", text: "", reasoning: "", calls: [searched], figures}]};
     assert.deepEqual(readChat(structuredClone(chat)).messages[1], chat.messages[1]);
+    const ended = {...chat, messages: [{...user("a"), auto: true}, {role: "assistant", text: "", reasoning: "", noCalls: "rounds", refused: true}]};
+    assert.deepEqual(readChat({...ended, messages: ended.messages.map((message) => ({...message}))}).messages.map(({auto, noCalls, refused}) => [auto, noCalls, refused]), [[true, undefined, undefined], [undefined, "rounds", true]]);
+    assert.equal(readChat({...chat, messages: [{role: "assistant", text: "", noCalls: "<b>"}]}).messages[0].noCalls, undefined);
     const bad = {...chat, messages: [{role: "assistant", text: "b", calls: [null, 5, {id: 1}, {...searched, state: "running"}, {...searched, sources: [null, {url: 5}], evil: 1}], figures: {...figures, output: "x"}}]};
     const [message] = readChat(bad).messages;
     assert.equal(message.figures, undefined);

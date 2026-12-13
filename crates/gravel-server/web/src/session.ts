@@ -6,11 +6,11 @@
 // `chats-ui.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel: one state that is replaced and
 // never changed in place, so that React sees what is new, and only what this server can do.
 
-import {figuresOf, newChat, readChat, requestBody, retry} from "./history.ts";
+import {continued, figuresOf, newChat, readChat, requestBody, retry} from "./history.ts";
 import type {Timing} from "./history.ts";
 import {createChatStore, key, values} from "./store.ts";
 import {ServerError, startAnswer} from "./stream.ts";
-import {MOST_ROUNDS, runCall} from "./tools.ts";
+import {MOST_FULL, MOST_ROUNDS, noMoreCalls, runCall} from "./tools.ts";
 import type {Answer, Chat, Delta, Figures, Message, Model, Settings, ToolCall, ToolName, Tools} from "./types.ts";
 
 export const EFFORTS = [["none", "Off"], ["low", "Low"], ["high", "High"], ["xhigh", "Extra high"]] as const;
@@ -34,6 +34,8 @@ export interface State {
   chat: Chat;
   /** Whether an answer is being written, which is then the last message of the open chat. */
   busy: boolean;
+  /** Where the answer is, while a call of a tool runs. */
+  step: string | null;
   draft: string;
   model: Model | null;
   status: {state: "waiting" | "ready" | "busy" | "problem"; text: string};
@@ -85,7 +87,7 @@ interface Running {
 
 export class Session {
   private state: State = {
-    chats: [], chat: newChat(), busy: false, draft: "", model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
+    chats: [], chat: newChat(), busy: false, step: null, draft: "", model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
     tools: firstTools(), provider: null, keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false},
   };
   private listeners = new Set<() => void>();
@@ -262,6 +264,15 @@ export class Session {
     void this.answer();
   };
 
+  /** Goes on after an answer without a text, from what there is. */
+  goOn = () => {
+    if (this.isWriting()) return;
+    const messages = continued(this.state.chat.messages);
+    if (!messages) return;
+    this.replace({...this.state.chat, messages});
+    void this.answer();
+  };
+
   /** Puts a question back into the text field, without it and what came after it in the chat. */
   editQuestion = (index: number) => {
     if (this.isWriting()) return;
@@ -302,23 +313,32 @@ export class Session {
       parts.push(part);
       return part;
     };
-    let part = start(), refused: number | null = null, figures: Figures | null = null;
+    let part = start(), refused: number | null = null, figures: Figures | null = null, noCalls: Answer["noCalls"];
     write();
     this.set({busy: true, jump: this.state.jump + 1});
-    for (let round = 0;; round++) {
-      const around = {part, tools, write, save, figures, mustAnswer: round >= MOST_ROUNDS};
+    // How often the model was told that no more calls are possible.
+    let told = 0;
+    for (let round = 1;; round++) {
+      const around = {part, tools, write, save, figures};
       ({refused, figures} = await this.ask([...messages, ...parts.slice(0, -1)], around));
-      if (part.error || part.stopped || part.limited || !part.calls?.length || round >= MOST_ROUNDS) break;
-      await this.runCalls(around);
+      if (part.error || part.stopped || part.limited || !part.calls?.length || told > 1) break;
+      const isFull = !!figures?.contextLength && figures.context >= MOST_FULL * figures.contextLength;
+      const runs = told === 0;
+      noCalls ??= round >= MOST_ROUNDS ? "rounds" : isFull ? "room" : undefined;
+      if (noCalls) told++;
+      await this.runCalls({...around, round, runs, noCalls});
       save();
       if (part.stopped) break;
       part = start();
       write();
     }
+    if (noCalls) part.noCalls = noCalls;
+    // It may be too long or not allowed, and will be every time. What was found before it stays.
+    if (refused === 400 || refused === 413) part.refused = parts.length === 1;
     // What was not run any more never will be.
     if (part.calls) part.calls = part.calls.map((call) => (["waiting", "running"].includes(call.state) ? {...call, state: "stopped"} : call));
     this.running = null;
-    this.set({busy: false});
+    this.set({busy: false, step: null});
     write();
     save();
     this.showReady();
@@ -327,7 +347,7 @@ export class Session {
   }
 
   // Sends one request and reads its answer into a part.
-  private async ask(messages: Message[], {part, tools, write, save, figures: before, mustAnswer}: Around): Promise<{refused: number | null; figures: Figures | null}> {
+  private async ask(messages: Message[], {part, tools, write, save, figures: before}: Around): Promise<{refused: number | null; figures: Figures | null}> {
     const {model, settings} = this.state;
     const timing: Timing = {startedAt: performance.now(), firstAt: 0, countedAt: 0, usage: null, timings: null, resumed: false};
     const measure = () => {
@@ -345,7 +365,7 @@ export class Session {
     };
     const repaint = () => { frame ||= requestAnimationFrame(paint); };
     const request = startAnswer({
-      body: requestBody(messages, {model: model?.id ?? "gravel", settings, tools, mustAnswer}),
+      body: requestBody(messages, {model: model?.id ?? "gravel", settings, tools}),
       headers: this.headers,
       onConnection(is) { connected = is; timing.resumed = true; repaint(); },
       onChunk(chunk) {
@@ -383,21 +403,29 @@ export class Session {
   }
 
   // Runs the calls of a part, one after the other. Each step is shown, so that the reader sees what goes out before it does.
-  private async runCalls({part, tools: offered, write}: Around) {
+  private async runCalls({part, tools: offered, write, round, runs, noCalls}: Around & {round: number; runs: boolean; noCalls: Answer["noCalls"]}) {
     const control = new AbortController(), halt = () => { part.stopped = true; control.abort(); };
     this.running = {stop: halt, abandon: halt};
     const set = (index: number, call: ToolCall) => { part.calls = part.calls!.map((item, at) => (at === index ? call : item)); write(); };
+    const step = `Step ${Math.min(round, MOST_ROUNDS)} of at most ${MOST_ROUNDS}`;
     for (const [index, call] of part.calls!.entries()) {
       if (control.signal.aborted) return;
-      this.set({status: {state: "busy", text: call.name === "web_search" ? "Searching the web" : "Using a tool"}});
+      if (!runs) { set(index, {...call, state: "failed", result: noMoreCalls(noCalls ?? "rounds")}); continue; }
+      const show = (what: string) => this.set({step, status: {state: "busy", text: `${step}: ${what}`}});
+      show(call.name === "web_search" ? "searching the web" : "using a tool");
       set(index, {...call, state: "running"});
       // The server can have been started again with another provider since the page last asked.
       if (call.name === "web_search") await this.readConfig();
       // A tool that the reader turned off meanwhile does not run any more.
       const now = activeTools(this.state);
       const tools = {date_time: offered.date_time && now.date_time, web_search: offered.web_search && now.web_search};
-      set(index, await runCall(call, index, {tools, provider: this.state.provider, headers: this.headers, signal: control.signal}));
+      const done = await runCall(call, index, {tools, provider: this.state.provider, headers: this.headers, signal: control.signal,
+        onWait: () => this.set({step: `${step}, waiting until the server takes another search`})});
+      // The last result also says that it is the last.
+      const isLast = noCalls && index === part.calls!.length - 1 && done.result !== undefined;
+      set(index, isLast ? {...done, result: `${done.result}\n\n${noMoreCalls(noCalls)}`} : done);
     }
+    this.set({step: null});
   }
 
   stop = () => { this.running?.stop(); };
@@ -417,5 +445,4 @@ interface Around {
   save: () => void;
   /** Those of the requests before. */
   figures: Figures | null;
-  mustAnswer: boolean;
 }
