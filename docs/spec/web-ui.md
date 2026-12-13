@@ -115,7 +115,7 @@ The reader chooses files with the button, which has the camera on a phone, paste
 - **Every image is drawn and written anew, also in its original size.** So it is upright, only the first picture of a GIF is left, and so is nothing of what cameras write into files, such as
   the place where a photo was taken. JPEGs stay JPEGs (quality 0.92). The others become PNGs, or JPEGs on white above 4 MiB.
 - **Photos are shrunk to 1,536 tokens,** about 1.5 million pixels. The largest image, 16,384 tokens, takes the engine about 25 s, in which nobody else gets a token, and the time grows with the
-  square of the pixels (`vision-engine.md`). A third of a 4K context or 5% of 32K is left for each. This is a choice and was not tuned. The page says from what it shrunk an image, and
+  square of the pixels (`vision-engine.md`). Each takes about 5% of a context of 32K. This is a choice and was not tuned. The page says from what it shrunk an image, and
   "Original size" takes it as it is, for small text, up to what the engine takes. The new size is the one that the engine would work with, so that it is resized only once.
 - **The tokens of an image** are computed by the engine's rule (`vision.md`) and shown before sending, also in the pie.
 - **They go before the text,** as `image_url` parts with `data:` addresses, like those of `gravel chat`. Every question sends all earlier images again, byte for byte the same, so that the engine
