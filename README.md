@@ -34,7 +34,7 @@ risk.
 - **Two different cards work together.** `--gpu 0,1` lets a second card run the experts that the first has no room for, in either order, without
   NVLink or peer-to-peer access.
 - **Experts are kept byte for byte.** Their NVFP4 codes and scales come from the checkpoint unchanged, with no second rounding.
-- **Both APIs.** OpenAI and Anthropic endpoints with streaming, reasoning and tool calls, tested with both official SDKs.
+- **Both APIs.** OpenAI and Anthropic endpoints with streaming, reasoning, tool calls and images, tested with both official SDKs.
 - **Follow-up questions are cheap.** The engine continues from the tokens it already has, so a second turn only runs what is new.
 - **It tells you before it fails.** `gravel doctor` checks the machine and prints commands that fit it. A setting that cannot be
   honoured is refused at startup with the numbers, and never adjusted behind your back.
@@ -159,9 +159,9 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 
 | | |
 |---|---|
-| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, metrics, terminal chat, web chat with a metrics view, tools for the time and web search |
+| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with a metrics view, tools for the time and web search |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
-| 🚧 In progress | Images, also in the web page, more settings and a config file |
+| 🚧 In progress | Images in the web page, more settings and a config file |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works
