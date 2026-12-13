@@ -1,0 +1,1 @@
+"use strict";(()=>{(()=>{let e=null;try{e=JSON.parse(localStorage.getItem("gravel.theme")??"null")}catch{}let t=e?e==="dark":matchMedia("(prefers-color-scheme: dark)").matches;document.documentElement.dataset.theme=t?"dark":"light"})();})();

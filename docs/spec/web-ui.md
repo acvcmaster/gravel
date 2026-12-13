@@ -5,21 +5,37 @@ off. Where it comes from and what was left out is in `notices/gravel-server-web.
 
 ## Files
 
-`crates/gravel-server/web` holds the files as they are served. There is no build step and nothing is generated, so `cargo build`
-needs neither Node nor a network. `src/web.rs` embeds them and lists them by path: a new file is a line there.
+The page is TypeScript with React, in `crates/gravel-server/web`. **`cargo build` needs neither Node nor a network**, because the built scripts are
+committed and `src/web.rs` embeds them. After a change in `src`, build them and commit both:
+
+```sh
+cd crates/gravel-server/web && npm run build
+```
+
+That installs exactly the lockfile (without running any install scripts), checks the types and bundles. `npm run check` and `npm run bundle` are the
+single steps. A test in `web.rs` compares a hash of the sources with the one in `dist/app.js`, so that a forgotten build fails `cargo test`. An ignored one
+builds again and compares the bytes.
 
 | File | Holds |
 |---|---|
-| `index.html`, `style.css`, `mark.svg` | The page, its look and the mark. The icons are symbols in the page |
-| `app.js` | The page's behaviour |
-| `markdown.js`, `math.js` | An answer's text as a tree, and the tree as elements |
-| `history.js` | What is done with messages: the request, titles, search, the line of figures |
-| `stream.js` | The streamed answer, coming back to it and stopping it |
-| `store.js`, `ime.js`, `theme.js` | What the browser keeps, input methods, the theme before the first paint |
-| `vendor/katex-0.19.0.min.js` | KaTeX, loaded with the first formula |
+| `index.html`, `style.css`, `mark.svg` | The shell, with the icons as symbols, the look and the mark. Served as they are |
+| `src/main.tsx`, `app.tsx` | The start, and the page as a whole |
+| `src/session.ts` | What is done with chats and the server, without React: one state that is replaced and never changed in place |
+| `src/conversation.tsx`, `sidebar.tsx`, `dialogs.tsx`, `parts.tsx` | The views of the chat |
+| `src/markdown.ts`, `math.ts`, `answer-text.tsx` | An answer's text as a tree, and the tree as elements |
+| `src/history.ts` | What is done with messages: the request, titles, search, the line of figures |
+| `src/stream.ts` | The streamed answer, coming back to it and stopping it |
+| `src/store.ts`, `ime.ts`, `theme.ts` | What the browser keeps, input methods, the theme before the first paint |
+| `src/metrics.ts`, `charts.tsx`, `dashboard.tsx` | The metrics view: the figures without a page, the charts, the panels |
+| `vendor/katex-0.19.0.min.js` | KaTeX, loaded with the first formula and not part of the bundle |
+
+**Dependencies:** React and React DOM (with their scheduler) are in the bundle. TypeScript, the types and esbuild are only for building. Their versions are exact.
+There is no other library, also not for charts or styles.
+
+**A long answer is not drawn again with every token.** A block that is as before keeps its elements (`answer-text.tsx`), and so does every other message.
 
 **To update KaTeX**, take `dist/katex.min.js` from the npm tarball, check the tarball against the registry's SHA-512, put the version
-into the file's name, and change `web.rs`, `math.js` and the notice.
+into the file's name, and change `web.rs`, `math.ts` and the notice.
 
 ## What it does with the API
 
@@ -73,12 +89,12 @@ following, and no other code has to think of it. Short notices are at the top, b
 
 ## Security
 
-**Text from the model is never HTML.** The parser makes plain objects, and `build` makes elements from a fixed list of them.
+**Text from the model is never HTML.** The parser makes plain objects, and `answer-text.tsx` makes elements from a fixed list of them. Nothing uses `dangerouslySetInnerHTML`.
 Addresses must be `http`, `https` or `mailto`. Images become links, because loading one would tell its server about the reader, and could
 carry a conversation away. Formulas go through KaTeX with `trust: false`.
 
 **The policy stops what would get past that:** no script or style that is not a file of the page, no connection to another server, no
-frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw. Tests in `web.rs` read the sources for such sinks.
+frames, and Trusted Types with no policy allowed, which makes `innerHTML` throw. Tests in `web.rs` read our sources for such sinks. React's own code has them, but the policy stops them, which the test in Firefox shows.
 
 **The API key** goes into a header and nowhere else. The browser keeps it for the tab, or for longer if the user wants that. Chats
 are in IndexedDB. Both belong to the address of the page, so another program that later listens on the same port could read them.
@@ -130,5 +146,5 @@ break clients that reach the server through a name. An API key closes `/v1/model
 | `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
 | `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine on the first card: reasoning, a second turn, Stop, a prompt that is too long |
 
-The scripts need Node 22 or later and no packages. `cargo test -p gravel-server --test web -- --ignored` runs the second and third.
+The scripts need Node 22.18 or later, which runs TypeScript, and no packages. `cargo test -p gravel-server --test web -- --ignored` runs all but the last, and builds the scripts again.
 Only Firefox was tried.

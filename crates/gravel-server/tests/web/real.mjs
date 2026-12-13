@@ -35,9 +35,10 @@ try {
   await tab.until("the model", () => document.getElementById("status").dataset.state === "ready");
   const idle = () => document.getElementById("stop-button").hidden;
   const ask = async (text) => {
-    await tab.run((value) => {
+    await tab.run(async (value) => {
       document.getElementById("input").value = value;
-      document.getElementById("input").dispatchEvent(new Event("input"));
+      document.getElementById("input").dispatchEvent(new Event("input", {bubbles: true}));
+      await new Promise((resolve) => { setTimeout(resolve); });
       document.getElementById("send-button").click();
     }, text);
   };
@@ -62,7 +63,7 @@ try {
   };
   await tab.run(() => {
     document.getElementById("effort").value = "low";
-    document.getElementById("effort").dispatchEvent(new Event("change"));
+    document.getElementById("effort").dispatchEvent(new Event("change", {bubbles: true}));
   });
 
   await ask("Write a Rust function that adds two numbers, then give the quadratic formula in LaTeX. Be brief.");

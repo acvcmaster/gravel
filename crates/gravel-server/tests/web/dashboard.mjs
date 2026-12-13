@@ -79,17 +79,17 @@ const checks = {
 
   async "reads values by mouse, touch and keyboard"(tab) {
     const index = await tab.run(chartIndex, "Power");
-    const readout = (at) => { const element = document.querySelectorAll(".chart")[at].querySelector(".readout"); return element.hidden ? "" : element.innerText; };
+    const readout = (at) => { const element = document.querySelectorAll(".chart")[at].querySelector(".readout"); return element ? element.innerText : ""; };
     const point = (at, type, pointerType) => {
       const plot = document.querySelectorAll(".chart")[at].querySelector(".plot"), box = plot.getBoundingClientRect();
       plot.dispatchEvent(new PointerEvent(type, {clientX: box.right - 14, clientY: box.top + 40, pointerType, bubbles: true}));
     };
     await tab.run(point, index, "pointermove", "mouse");
     assert.match(await tab.run(readout, index), /\d\d:\d\d:\d\d\s+\d+ W\s+Card 0, main\s+\d+ W\s+Card 1, second/);
-    await tab.run(point, index, "pointerleave", "mouse");
+    await tab.run(point, index, "pointerout", "mouse");
     assert.equal(await tab.run(readout, index), "");
     await tab.run(point, index, "pointerdown", "touch");
-    await tab.run(point, index, "pointerleave", "touch");
+    await tab.run(point, index, "pointerout", "touch");
     assert.match(await tab.run(readout, index), /Card 0/);
     await tab.run((at) => { const plot = document.querySelectorAll(".chart")[at].querySelector(".plot"); plot.focus(); plot.blur(); plot.focus(); }, index);
     await tab.press("\uE012");
@@ -109,9 +109,10 @@ const checks = {
     await tab.until("the chat", () => !document.getElementById("chat").hidden && document.getElementById("status").dataset.state === "ready");
     const words = Array.from({length: 1500}, (_, i) => `secret${i}`).join(" ");
     proxy.slow = true;
-    await tab.run((text) => {
+    await tab.run(async (text) => {
       document.getElementById("input").value = `__echo__ ${text}`;
-      document.getElementById("input").dispatchEvent(new Event("input"));
+      document.getElementById("input").dispatchEvent(new Event("input", {bubbles: true}));
+      await new Promise((resolve) => { setTimeout(resolve); });
       document.getElementById("send-button").click();
     }, words);
     await tab.until("the start", () => document.querySelector(".answer")?.textContent.includes("secret1"));
@@ -241,7 +242,8 @@ const checks = {
   },
 };
 
-proxy.port = await startServer({GRAVEL_MOCK_LOAD: "2"});
+const main = await startServer({GRAVEL_MOCK_LOAD: "2"});
+proxy.port = main;
 const firefox = await startFirefox();
 let failures = 0;
 try {
@@ -259,7 +261,7 @@ try {
       console.log(`FAILED  ${name}\n${error.stack.slice(0, 1500)}`);
       if (pictures) await tab.screenshot(join(pictures, `failure-${failures}.png`)).catch(() => {});
     }
-    Object.assign(proxy, {metrics: null, slow: false});
+    Object.assign(proxy, {metrics: null, slow: false, port: main});
   }
 } finally {
   await firefox.stop();

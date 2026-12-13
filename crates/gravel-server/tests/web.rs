@@ -70,7 +70,7 @@ fn the_page_and_its_files_answer_beside_the_apis() {
         ("/", "text/html; charset=utf-8", "<!doctype html>"),
         ("/?q=1", "text/html; charset=utf-8", "<!doctype html>"),
         ("/web/style.css", "text/css; charset=utf-8", "/*"),
-        ("/web/app.js", "text/javascript; charset=utf-8", "//"),
+        ("/web/app.js", "text/javascript; charset=utf-8", "/*!"),
         ("/web/mark.svg", "image/svg+xml", "<svg"),
         (
             "/web/licenses/strata.txt",
@@ -282,6 +282,45 @@ fn node(arguments: &[&str]) {
 #[ignore = "needs Node"]
 fn the_scripts_of_the_page_pass_their_tests() {
     node(&["--test", "page.test.mjs", "metrics.test.mjs"]);
+}
+
+/// Copies a directory without what npm puts there.
+fn copy((from, to): (&Path, &Path)) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_name() == "node_modules" {
+            continue;
+        }
+
+        if entry.file_type().unwrap().is_dir() {
+            copy((&source, &target));
+            continue;
+        }
+
+        std::fs::copy(&source, &target).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs Node and npm, and a network or npm's cache"]
+fn the_built_scripts_are_those_that_the_lockfile_gives() {
+    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-build");
+    let _ = std::fs::remove_dir_all(&fresh);
+    copy((&web, &fresh));
+    std::fs::remove_dir_all(fresh.join("dist")).unwrap();
+    let status = Command::new("npm")
+        .args(["run", "build"])
+        .current_dir(&fresh)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for name in ["app.js", "theme.js"] {
+        let read = |root: &Path| std::fs::read(root.join("dist").join(name)).unwrap();
+        assert!(read(&web) == read(&fresh), "{name} is another one");
+    }
 }
 
 #[test]

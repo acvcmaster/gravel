@@ -50,7 +50,8 @@
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
-body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; background: var(--ground); color: var(--ink);
+#root { display: flex; flex-direction: column; height: 100dvh; }
+body { height: 100dvh; overflow: hidden; background: var(--ground); color: var(--ink);
     font: 16px/1.6 var(--font); }
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); text-underline-offset: 2px; }

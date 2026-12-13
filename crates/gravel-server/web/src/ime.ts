@@ -14,12 +14,18 @@
 
 const WINDOW_MS = 50;
 
+interface Key {
+  key: string;
+  keyCode: number;
+  isComposing: boolean;
+}
+
 export function createGuard(windowMs = WINDOW_MS) {
-  let armedAt = null;
+  let armedAt: number | null = null;
   return {
     compositionStart() { armedAt = null; },
-    compositionEnd(now) { armedAt = now; },
-    keyDown(event, now) {
+    compositionEnd(now: number) { armedAt = now; },
+    keyDown(event: Key, now: number): boolean {
       const armed = armedAt;
       armedAt = null;                       // the next key of any kind uses it up
       if (event.isComposing || event.keyCode === 229) return true;
@@ -30,7 +36,7 @@ export function createGuard(windowMs = WINDOW_MS) {
 }
 
 // Watches a field. The returned function says whether a keydown on it is for the input method.
-export function watch(field) {
+export function watch(field: HTMLElement): (event: KeyboardEvent) => boolean {
   const guard = createGuard();
   field.addEventListener("compositionstart", () => guard.compositionStart());
   field.addEventListener("compositionend", (event) => guard.compositionEnd(event.timeStamp));

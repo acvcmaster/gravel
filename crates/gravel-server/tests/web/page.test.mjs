@@ -3,11 +3,11 @@
 import assert from "node:assert/strict";
 import {describe, it} from "node:test";
 
-import {chatTitle, filterChats, groupName, newChat, readChat, requestBody, requestMessages, retry, statsLine} from "../../web/history.js";
-import {createGuard} from "../../web/ime.js";
-import {parse, safeUrl} from "../../web/markdown.js";
-import {split} from "../../web/math.js";
-import {ServerError, eventParser, startAnswer} from "../../web/stream.js";
+import {chatTitle, filterChats, groupName, newChat, readChat, requestBody, requestMessages, retry, statsLine} from "../../web/src/history.ts";
+import {createGuard} from "../../web/src/ime.ts";
+import {parse, safeUrl} from "../../web/src/markdown.ts";
+import {split} from "../../web/src/math.ts";
+import {ServerError, eventParser, startAnswer} from "../../web/src/stream.ts";
 
 // A short form of the tree: tag(children), with texts in quotes.
 function brief(node) {

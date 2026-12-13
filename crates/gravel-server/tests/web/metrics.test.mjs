@@ -6,8 +6,8 @@ import {describe, it} from "node:test";
 import {
   INTERVAL, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, observed, parseMetrics, summary, ticks, tiersOf,
   wasRestarted,
-} from "../../web/metrics.js";
-import {runs} from "../../web/charts.js";
+} from "../../web/src/metrics.ts";
+import {runs} from "../../web/src/metrics.ts";
 
 const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
 const counter = (name, ...lines) => `# TYPE ${name} counter\n${lines.map((line) => `${name}${line}\n`).join("")}`;

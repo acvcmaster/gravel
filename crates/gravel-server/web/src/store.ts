@@ -10,31 +10,33 @@
 // several megabytes and localStorage holds about 5 for the whole page. Where the browser keeps nothing (a private window, a
 // full disk), the list lives until the page closes, and `onProblem` is told once.
 
+import type {Chat} from "./types.ts";
+
 // Small values: the theme, the settings, which chat is open.
 export const values = {
-  get(name, fallback) {
+  get<T>(name: string, fallback: T): T {
     try {
       const value = localStorage.getItem(`gravel.${name}`);
       return value === null ? fallback : JSON.parse(value);
     } catch { return fallback; }
   },
-  set(name, value) {
+  set(name: string, value: unknown): boolean {
     try { localStorage.setItem(`gravel.${name}`, JSON.stringify(value)); return true; } catch { return false; }
   },
 };
 
 // The API key: for this tab, or on request for this browser. It only ever goes into a request header.
-let apiKey = null;
+let apiKey: string | null = null;
 const places = () => [() => sessionStorage, () => localStorage];
 export const key = {
-  get() {
+  get(): string {
     if (apiKey !== null) return apiKey;
     for (const place of places()) {
       try { apiKey ||= place().getItem("gravel.key"); } catch { /* no storage */ }
     }
     return (apiKey ||= "");
   },
-  set(value, remember) {
+  set(value: string, remember: boolean) {
     apiKey = value;
     for (const place of places()) {
       try { place().removeItem("gravel.key"); } catch { /* no storage */ }
@@ -43,13 +45,20 @@ export const key = {
   },
 };
 
-export function createChatStore({indexedDB: idb = globalThis.indexedDB, onProblem = () => {}} = {}) {
-  let db = null, told = false;
-  const problem = (kind) => { if (!told) { told = true; onProblem(kind); } };
+export type StoreProblem = "memory" | "full" | "failed";
+interface StoreOptions {
+  indexedDB?: IDBFactory;
+  onProblem?: (kind: StoreProblem) => void;
+}
+export type ChatStore = ReturnType<typeof createChatStore>;
 
-  function open() {
+export function createChatStore({indexedDB: idb = globalThis.indexedDB, onProblem = () => {}}: StoreOptions = {}) {
+  let db: IDBDatabase | null = null, told = false;
+  const problem = (kind: StoreProblem) => { if (!told) { told = true; onProblem(kind); } };
+
+  function open(): Promise<IDBDatabase | null> {
     return new Promise((resolve) => {
-      let request;
+      let request: IDBOpenDBRequest;
       try { request = idb.open("gravel", 1); } catch { resolve(null); return; }
       request.onupgradeneeded = () => request.result.createObjectStore("chats", {keyPath: "id"});
       request.onsuccess = () => resolve(request.result);
@@ -58,7 +67,7 @@ export function createChatStore({indexedDB: idb = globalThis.indexedDB, onProble
     });
   }
   // A request that fails because the storage is full aborts its transaction, so that it fires abort and not error.
-  function write(run) {
+  function write(run: (chats: IDBObjectStore) => void) {
     if (!db) return;
     const transaction = db.transaction("chats", "readwrite");
     run(transaction.objectStore("chats"));
@@ -71,16 +80,17 @@ export function createChatStore({indexedDB: idb = globalThis.indexedDB, onProble
       db = await open();
       if (!db) problem("memory");
     },
-    all() {
+    // Whatever is there. `readChat` looks at it.
+    all(): Promise<unknown[]> {
       return new Promise((resolve) => {
         if (!db) { resolve([]); return; }
         const request = db.transaction("chats", "readonly").objectStore("chats").getAll();
         request.onsuccess = () => resolve(request.result || []);
         request.onerror = () => resolve([]);
-        request.transaction.onabort = () => resolve([]);
+        request.transaction!.onabort = () => resolve([]);
       });
     },
-    put(chat) { write((chats) => chats.put(chat)); },
-    remove(id) { write((chats) => chats.delete(id)); },
+    put(chat: Chat) { write((chats) => chats.put(chat)); },
+    remove(id: string) { write((chats) => chats.delete(id)); },
   };
 }

@@ -5,7 +5,7 @@
   MIT licence, see licenses/strata.txt.
 
   After `terminal/serve/web/index.html` of Strata (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel:
-  only what this server has, with its own name, mark, icons and colours.
+  only what this server has, with its own name, mark, icons and colours. The rest is in `src/app.tsx`.
 -->
 <html lang="en" data-theme="light">
 <head>
@@ -39,114 +39,7 @@
   <symbol id="i-chevron" viewBox="0 0 20 20"><path d="m7.5 4.5 5.5 5.5-5.5 5.5"/></symbol>
 </svg>
 
-<header>
-  <button class="icon-button" id="sidebar-button" title="Chats" aria-label="Chats" aria-controls="sidebar"><svg class="icon"><use href="#i-menu"/></svg></button>
-  <img class="brand-mark" src="web/mark.svg" alt="" width="26" height="26">
-  <h1 class="brand">Gravel</h1>
-  <span class="spacer"></span>
-  <span class="status" id="status" data-state="waiting" role="status"><span class="status-dot"></span><span id="status-text">Connecting</span></span>
-  <button class="icon-button" id="view-button" title="Metrics" aria-label="Metrics"><svg class="icon"><use id="view-icon" href="#i-metrics"/></svg></button>
-  <button class="icon-button" id="settings-button" title="Settings" aria-label="Settings"><svg class="icon"><use href="#i-settings"/></svg></button>
-  <button class="icon-button" id="theme-button" title="Light or dark" aria-label="Light or dark"><svg class="icon"><use id="theme-icon" href="#i-moon"/></svg></button>
-  <button class="icon-button" id="about-button" title="About" aria-label="About"><svg class="icon"><use href="#i-about"/></svg></button>
-</header>
-
-<main id="metrics" aria-label="Metrics" hidden></main>
-<main id="chat">
-  <aside id="sidebar" aria-label="Chats">
-    <button class="button" id="new-button"><svg class="icon"><use href="#i-new"/></svg>New chat</button>
-    <input class="field" id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
-    <div id="chat-list"></div>
-    <p class="note">Chats are kept in this browser only.</p>
-  </aside>
-  <div class="scrim" id="scrim"></div>
-
-  <section class="conversation" aria-label="Conversation">
-    <div id="scroll" tabindex="-1">
-      <div id="messages"></div>
-      <div id="empty">
-        <img src="web/mark.svg" alt="" width="72" height="72">
-        <h2>What is on your mind?</h2>
-        <p id="empty-note">The model runs on this server. Nothing goes anywhere else.</p>
-      </div>
-    </div>
-    <form id="composer">
-      <!-- Attachments go above the text, once the server takes images. -->
-      <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
-      <div class="composer-bar">
-        <label class="effort">Reasoning
-          <select id="effort">
-            <option value="none">Off</option>
-            <option value="low">Low</option>
-            <option value="high">High</option>
-            <option value="xhigh">Extra high</option>
-          </select></label>
-        <span class="spacer"></span>
-        <span class="note" id="composer-note">Shift+Enter for a new line</span>
-        <button class="round-button" id="stop-button" type="button" title="Stop" aria-label="Stop" hidden><svg class="icon"><use href="#i-stop"/></svg></button>
-        <button class="round-button" id="send-button" type="submit" title="Send" aria-label="Send"><svg class="icon"><use href="#i-send"/></svg></button>
-      </div>
-    </form>
-  </section>
-</main>
-
-<dialog id="settings" aria-labelledby="settings-title">
-  <form method="dialog">
-    <div class="dialog-head"><h2 id="settings-title">Settings</h2>
-      <button class="icon-button" value="cancel" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <p class="note">An empty field leaves the choice to the server.</p>
-    <label>Temperature <span class="note">0 to 2, where 0 always takes the most likely token</span>
-      <input class="field" id="temperature" type="number" min="0" max="2" step="any" placeholder="Default" inputmode="decimal"></label>
-    <label>Token limit <span class="note">reasoning and answer together</span>
-      <input class="field" id="max_tokens" type="number" min="1" step="1" placeholder="Until it is done" inputmode="numeric"></label>
-    <div class="columns">
-      <label>Top-p
-        <input class="field" id="top_p" type="number" min="0" max="1" step="any" placeholder="Default" inputmode="decimal"></label>
-      <label>Top-k
-        <input class="field" id="top_k" type="number" min="1" max="64" step="1" placeholder="Default" inputmode="numeric"></label>
-    </div>
-    <label class="check"><input id="show_reasoning" type="checkbox"> Open the reasoning while it is written</label>
-    <div class="dialog-actions">
-      <button class="button" id="key-button" type="button">API key</button>
-      <span class="spacer"></span>
-      <button class="button" id="reset-button" type="button">Reset</button>
-      <button class="button primary" value="done">Done</button></div>
-  </form>
-</dialog>
-
-<dialog id="key-dialog" aria-labelledby="key-title">
-  <form method="dialog" id="key-form">
-    <div class="dialog-head"><h2 id="key-title">API key</h2>
-      <button class="icon-button" id="key-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <p id="key-note">This server asks for a key. It is the GRAVEL_API_KEY that the server was started with.</p>
-    <label>Key <input class="field" id="key" type="password" autocomplete="off" spellcheck="false"></label>
-    <label class="check"><input id="key-remember" type="checkbox"> Remember it in this browser. Otherwise this tab forgets it when it closes.</label>
-    <div class="dialog-actions"><span class="spacer"></span>
-      <button class="button" id="key-forget" type="button">Forget the key</button>
-      <button class="button primary">Use this key</button></div>
-  </form>
-</dialog>
-
-<dialog id="about" aria-labelledby="about-title">
-  <form method="dialog">
-    <div class="dialog-head"><h2 id="about-title">About</h2>
-      <button class="icon-button" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <dl>
-      <dt>Model</dt><dd id="about-model">Not known yet</dd>
-      <dt>Context</dt><dd id="about-context">Not known yet</dd>
-      <dt>OpenAI API</dt><dd><code id="about-openai"></code></dd>
-      <dt>Anthropic API</dt><dd><code id="about-anthropic"></code></dd>
-    </dl>
-    <p>Gravel is an inference engine for one model on NVIDIA Blackwell. MIT licence, Copyright (c) 2026 The Gravel Engine contributors.</p>
-    <p id="credit">Based on the web UI of <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata</a>,
-      <a href="web/licenses/strata.txt" target="_blank">MIT licence</a>, Copyright (c) 2026 Niko1221 and the Strata contributors. Gravel changed it, and
-      is a separate project that they do not endorse. Formulas are drawn with
-      <a href="https://katex.org" target="_blank" rel="noopener noreferrer">KaTeX</a>,
-      <a href="web/licenses/katex.txt" target="_blank">MIT licence</a>, Copyright (c) 2013-2020 Khan Academy and other contributors.</p>
-  </form>
-</dialog>
-
-<div id="toasts" aria-live="polite"></div>
+<div id="root"></div>
 <noscript><p class="noscript">This page needs JavaScript. The APIs do not.</p></noscript>
 </body>
 </html>

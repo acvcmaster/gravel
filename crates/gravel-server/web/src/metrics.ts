@@ -26,21 +26,43 @@ const MOST_VALUE = 2 ** 64;
 const LABEL = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|\\.){0,200})",?/y;
 const VALUE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
-const keyOf = (name, labels) => `${name}|${JSON.stringify(Object.entries(labels).sort(([a], [b]) => (a < b ? -1 : 1)))}`;
+export type Labels = Record<string, string>;
+export interface Series {
+  name: string;
+  labels: Labels;
+  value: number;
+}
+export type Value = number | null;
+/** What one reading of /metrics says. */
+export interface Sample {
+  counters: Set<string>;
+  values: Map<string, number>;
+  all(name: string): Series[];
+  get(name: string, labels?: Labels): Value;
+  sum(name: string, labels?: Labels): Value;
+}
+/** The values of the charts at one time, by the key of their series. */
+export type Values = Record<string, Value>;
+export interface Point {
+  time: number;
+  values: Values;
+}
+
+const keyOf = (name: string, labels: Labels) => `${name}|${JSON.stringify(Object.entries(labels).sort(([a], [b]) => (a < b ? -1 : 1)))}`;
 
 // Reads one line of a sample. Null if it is not one.
-function readLine(line) {
+function readLine(line: string): Series | null {
   const brace = line.indexOf("{"), space = line.indexOf(" ");
   const named = brace >= 0 && (space < 0 || brace < space);
   const name = line.slice(0, named ? brace : Math.max(space, 0));
   if (!/^gravel_[a-zA-Z0-9_]{1,100}$/.test(name)) return null;
-  const labels = Object.create(null);
+  const labels: Labels = Object.create(null);
   let at = name.length;
   if (named) {
     LABEL.lastIndex = brace + 1;
     at = brace + 1;
-    for (let m, n = 0; n < 10 && (m = LABEL.exec(line)); n++) {
-      labels[m[1]] = m[2].replace(/\\(.)/g, (_, c) => (c === "n" ? "\n" : c));
+    for (let m: RegExpExecArray | null, n = 0; n < 10 && (m = LABEL.exec(line)); n++) {
+      labels[m[1]] = m[2].replace(/\\(.)/g, (_, c: string) => (c === "n" ? "\n" : c));
       at = LABEL.lastIndex;
     }
     if (line[at++] !== "}") return null;
@@ -50,9 +72,9 @@ function readLine(line) {
 }
 
 // Parses the text into something that can be asked for values.
-export function parseMetrics(text) {
+export function parseMetrics(text: string): Sample {
   if (text.length > MOST_TEXT) throw new Error("The server's metrics are too long.");
-  const values = new Map(), families = new Map(), counters = new Set();
+  const values = new Map<string, number>(), families = new Map<string, Series[]>(), counters = new Set<string>();
   for (const line of text.split("\n")) {
     if (line.startsWith("#")) {
       const [, what, name, kind] = line.split(" ", 4);
@@ -65,10 +87,10 @@ export function parseMetrics(text) {
     if (values.size >= MOST_SERIES) throw new Error("The server has too many metrics.");
     values.set(keyOf(sample.name, sample.labels), sample.value);
     if (!families.has(sample.name)) families.set(sample.name, []);
-    families.get(sample.name).push(sample);
+    families.get(sample.name)!.push(sample);
   }
   if (!families.size) throw new Error("The server sent no metrics of Gravel.");
-  const all = (name) => families.get(name) || [];
+  const all = (name: string) => families.get(name) || [];
   return {
     counters,
     values,
@@ -83,21 +105,26 @@ export function parseMetrics(text) {
 }
 
 // Whether the server was started again between two samples: then a counter went back.
-export function wasRestarted(before, now) {
+export function wasRestarted(before: Sample, now: Sample): boolean {
   for (const [key, value] of before.values) {
-    if (before.counters.has(key.slice(0, key.indexOf("|"))) && now.values.get(key) < value) return true;
+    if (before.counters.has(key.slice(0, key.indexOf("|"))) && (now.values.get(key) ?? Infinity) < value) return true;
   }
   return false;
 }
 
 // How much a counter grew.
-export function growth(before, now, name, labels = {}) {
+export function growth(before: Sample | null, now: Sample, name: string, labels: Labels = {}): Value {
   const from = before?.sum(name, labels) ?? null, to = now.sum(name, labels);
   return from === null || to === null || to < from ? null : to - from;
 }
 
 // The observations of a histogram between two samples: how many, their average, and an estimate of a quantile from the buckets.
-export function observed(before, now, name) {
+export interface Observed {
+  count: Value;
+  average: Value;
+  quantile(q: number): Value;
+}
+export function observed(before: Sample | null, now: Sample, name: string): Observed {
   const count = growth(before, now, `${name}_count`), sum = growth(before, now, `${name}_sum`);
   if (!count || sum === null) return {count, average: null, quantile: () => null};
   const buckets = now.all(`${name}_bucket`).map(({labels}) => ({
@@ -117,30 +144,43 @@ export function observed(before, now, name) {
   };
 }
 
-const share = (part, whole) => (part === null || !whole ? null : (100 * part) / whole);
-const per = (amount, seconds) => (amount === null || !(seconds > 0) ? null : amount / seconds);
+export const isPositive = (value: Value): value is number => value !== null && value > 0;
+const share = (part: Value, whole: Value) => (part === null || !whole ? null : (100 * part) / whole);
+const per = (amount: Value, seconds: number) => (amount === null || !(seconds > 0) ? null : amount / seconds);
 
 // The cards that the server reads, the main one first. The main card holds the dense weights.
-export function cardsOf(now) {
+export interface Card {
+  gpu: string;
+  main: boolean;
+}
+export function cardsOf(now: Sample): Card[] {
   const ids = [...new Set(now.all("gravel_gpu_power_watts").map(({labels}) => labels.gpu))].slice(0, 8);
-  const isMain = (gpu) => now.get("gravel_vram_bytes", {gpu, purpose: "dense"}) > 0;
+  const isMain = (gpu: string) => isPositive(now.get("gravel_vram_bytes", {gpu, purpose: "dense"}));
   const cards = ids.map((gpu) => ({gpu, main: isMain(gpu)}));
   return [...cards.filter((card) => card.main), ...cards.filter((card) => !card.main)];
 }
 
 // The places where experts are.
-export function tiersOf(now) {
-  return ["main", "peer", "ram"].filter((tier) => now.get("gravel_tier_allocation_experts", {tier}) > 0);
+export type Tier = "main" | "peer" | "ram";
+export function tiersOf(now: Sample): Tier[] {
+  return (["main", "peer", "ram"] as const).filter((tier) => isPositive(now.get("gravel_tier_allocation_experts", {tier})));
 }
 
 // The values of one sample for the charts. `before` is the sample before it and `wide` one from further back. Both can be null.
-export function derive({now, before, seconds, wide, wideSeconds}) {
-  const grew = (name, labels) => growth(before, now, name, labels);
-  const grewWide = (name, labels) => growth(wide, now, name, labels);
+interface Step {
+  now: Sample;
+  before: Sample | null;
+  seconds: number;
+  wide: Sample | null;
+  wideSeconds: number;
+}
+export function derive({now, before, seconds, wide, wideSeconds}: Step): Values {
+  const grew = (name: string, labels?: Labels) => growth(before, now, name, labels);
+  const grewWide = (name: string, labels?: Labels) => growth(wide, now, name, labels);
   const ttft = observed(before, now, "gravel_time_to_first_token_seconds");
   const reads = observed(wide, now, "gravel_ngram_read_seconds");
   const lookups = grewWide("gravel_ngram_cache_lookups_total");
-  const out = {
+  const out: Values = {
     decode: per(grew("gravel_decode_tokens_total"), seconds),
     prefill: per(grew("gravel_prefill_tokens_total"), seconds),
     ttft: ttft.average,
@@ -172,26 +212,39 @@ export function derive({now, before, seconds, wide, wideSeconds}) {
 }
 
 // The drafters that have proposed anything.
-export function draftersOf(now) {
-  return ["dflash2", "mtp"].filter((drafter) => now.sum("gravel_draft_proposed_tokens_total", {drafter}) > 0);
+export type Drafter = "dflash2" | "mtp";
+export function draftersOf(now: Sample): Drafter[] {
+  return (["dflash2", "mtp"] as const).filter((drafter) => isPositive(now.sum("gravel_draft_proposed_tokens_total", {drafter})));
 }
 
 // What the cards used, from readings of their power. An estimate: between two readings the power is taken to change evenly.
+export interface Energy {
+  joules: Value;
+  seconds: number;
+  perToken: Value;
+}
+interface CardEnergy {
+  joules: number;
+  seconds: number;
+  workJoules: number;
+  tokens: number;
+  last: {read: number; power: number; tokens: number} | null;
+}
 function energyMeter() {
-  const cards = new Map();
-  const total = (field) => [...cards.values()].reduce((sum, card) => sum + card[field], 0);
+  const cards = new Map<string, CardEnergy>();
+  const total = (field: "joules" | "workJoules") => [...cards.values()].reduce((sum, card) => sum + card[field], 0);
   return {
-    add(now) {
-      const tokens = now.get("gravel_decode_tokens_total");
+    add(now: Sample) {
+      const tokens = now.get("gravel_decode_tokens_total") ?? 0;
       for (const {gpu} of cardsOf(now)) {
         const power = now.get("gravel_gpu_power_watts", {gpu});
         const read = now.get("gravel_gpu_sampled_timestamp_seconds", {gpu});
         if (power === null || read === null) continue;
         if (!cards.has(gpu)) cards.set(gpu, {joules: 0, seconds: 0, workJoules: 0, tokens: 0, last: null});
-        const card = cards.get(gpu), {last} = card;
+        const card = cards.get(gpu)!, {last} = card;
         if (last && read === last.read) continue;
         const seconds = last ? read - last.read : 0;
-        if (seconds > 0 && seconds <= LONGEST_READING) {
+        if (last && seconds > 0 && seconds <= LONGEST_READING) {
           const joules = ((power + last.power) / 2) * seconds, made = tokens - last.tokens;
           card.joules += joules;
           card.seconds += seconds;
@@ -202,7 +255,7 @@ function energyMeter() {
     },
     // Forgets the last reading, so that nothing is added for the time up to the next one.
     pause() { for (const card of cards.values()) card.last = null; },
-    result() {
+    result(): Energy {
       const seconds = Math.max(0, ...[...cards.values()].map((card) => card.seconds));
       const tokens = Math.max(0, ...[...cards.values()].map((card) => card.tokens));
       return {
@@ -216,12 +269,14 @@ function energyMeter() {
 }
 
 // Collects samples. Times are in seconds, of a clock that only goes forward.
+export type History = ReturnType<typeof createHistory>;
+
 export function createHistory() {
-  let recent = [], points = [];
+  let recent: {sample: Sample; time: number}[] = [], points: Point[] = [];
   let stamp = "", stampAt = 0;
   const energy = energyMeter();
   return {
-    add(now, time) {
+    add(now: Sample, time: number) {
       const last = recent.at(-1);
       if (last && (time - last.time > LONGEST_GAP || wasRestarted(last.sample, now))) {
         // A point without values ends the lines.
@@ -240,17 +295,30 @@ export function createHistory() {
       energy.add(now);
     },
     // The points of the last so many seconds.
-    since: (time) => points.filter((point) => point.time >= time),
-    latest: () => points.at(-1)?.values ?? {},
+    since: (time: number) => points.filter((point) => point.time >= time),
+    latest: (): Values => points.at(-1)?.values ?? {},
     sample: () => recent.at(-1)?.sample ?? null,
     // For how long the cards were not read again.
-    readingAge: (time) => time - stampAt,
+    readingAge: (time: number) => time - stampAt,
     energy: energy.result,
   };
 }
 
+// The parts of a line: from one point without a value to the next.
+export function runs(points: Point[], key: string): [number, number][][] {
+  const out: [number, number][][] = [];
+  let run: [number, number][] | null = null;
+  for (const {time, values} of points) {
+    const value = values[key];
+    if (typeof value !== "number") { run = null; continue; }
+    if (!run) out.push(run = []);
+    run.push([time, value]);
+  }
+  return out;
+}
+
 // The lowest, the highest and the average of one series.
-export function summary(points, key) {
+export function summary(points: Point[], key: string): {low: number; high: number; average: number} | null {
   const values = points.map((point) => point.values[key]).filter((value) => typeof value === "number");
   if (!values.length) return null;
   return {low: Math.min(...values), high: Math.max(...values), average: values.reduce((a, b) => a + b, 0) / values.length};
@@ -258,26 +326,26 @@ export function summary(points, key) {
 
 // ---------------------------------------------------------------- numbers as text
 
-const digits = (value) => (value < 10 ? 1 : 0);
-const number = (value, places) => value.toLocaleString("en", {minimumFractionDigits: 0, maximumFractionDigits: places});
-const scaled = (value, base, units) => {
+const digits = (value: number) => (value < 10 ? 1 : 0);
+const number = (value: number, places: number) => value.toLocaleString("en", {minimumFractionDigits: 0, maximumFractionDigits: places});
+const scaled = (value: number, base: number, units: string[]) => {
   let at = 0;
   while (Math.abs(value) >= base && at < units.length - 1) { value /= base; at++; }
   return `${number(value, at ? digits(value) : 0)} ${units[at]}`;
 };
 
 const formats = {
-  count: (value) => number(value, value < 10 && value % 1 ? 1 : 0),
-  speed: (value) => `${number(value, value < 100 ? 1 : 0)} tok/s`,
-  percent: (value) => `${number(value, value < 10 || value > 99 ? 1 : 0)}%`,
-  watts: (value) => `${number(value, digits(value))} W`,
-  celsius: (value) => `${number(value, 0)} °C`,
-  megahertz: (value) => `${number(value, 0)} MHz`,
-  gigahertz: (value) => `${number(value / 1000, 2)} GHz`,
-  bytes: (value) => scaled(value, 1024, ["B", "KiB", "MiB", "GiB", "TiB"]),
-  bytesPerSecond: (value) => scaled(value, 1000, ["B/s", "kB/s", "MB/s", "GB/s"]),
-  energy: (joules) => (joules < 3600 ? `${number(joules, digits(joules))} J` : `${number(joules / 3600, joules < 36000 ? 2 : 1)} Wh`),
-  duration(seconds) {
+  count: (value: number) => number(value, value < 10 && value % 1 ? 1 : 0),
+  speed: (value: number) => `${number(value, value < 100 ? 1 : 0)} tok/s`,
+  percent: (value: number) => `${number(value, value < 10 || value > 99 ? 1 : 0)}%`,
+  watts: (value: number) => `${number(value, digits(value))} W`,
+  celsius: (value: number) => `${number(value, 0)} °C`,
+  megahertz: (value: number) => `${number(value, 0)} MHz`,
+  gigahertz: (value: number) => `${number(value / 1000, 2)} GHz`,
+  bytes: (value: number) => scaled(value, 1024, ["B", "KiB", "MiB", "GiB", "TiB"]),
+  bytesPerSecond: (value: number) => scaled(value, 1000, ["B/s", "kB/s", "MB/s", "GB/s"]),
+  energy: (joules: number) => (joules < 3600 ? `${number(joules, digits(joules))} J` : `${number(joules / 3600, joules < 36000 ? 2 : 1)} Wh`),
+  duration(seconds: number) {
     if (seconds === 0) return "0 s";
     if (seconds < 0.001) return `${number(seconds * 1e6, 0)} µs`;
     if (seconds < 1) return `${number(seconds * 1000, seconds < 0.1 ? 1 : 0)} ms`;
@@ -287,15 +355,16 @@ const formats = {
 };
 
 // Each of them shows what was not measured as a dash, so that nobody has to think of it.
+export type Format = (value: number | null | undefined) => string;
 export const format = Object.fromEntries(Object.entries(formats).map(([name, how]) => (
-  [name, (value) => (Number.isFinite(value) ? how(value) : "–")])));
+  [name, (value: unknown) => (Number.isFinite(value) ? how(value as number) : "–")]))) as Record<keyof typeof formats, Format>;
 
 // Round values for an axis from 0 to at least `top`.
-export function ticks(top, {most = 4, whole = false} = {}) {
+export function ticks(top: number, {most = 4, whole = false} = {}): number[] {
   const rough = (top > 0 ? top : 1) / most, power = 10 ** Math.floor(Math.log10(rough));
-  let step = [1, 2, 2.5, 5, 10].map((factor) => factor * power).find((value) => value >= rough * 0.9999);
+  let step = [1, 2, 2.5, 5, 10].map((factor) => factor * power).find((value) => value >= rough * 0.9999) ?? 10 * power;
   if (whole) step = Math.max(1, Math.ceil(step));
   const out = [0];
-  while (out.at(-1) < top * 0.9999 && out.length < 12) out.push(Number((out.length * step).toPrecision(6)));
+  while (out.at(-1)! < top * 0.9999 && out.length < 12) out.push(Number((out.length * step).toPrecision(6)));
   return out.length > 1 ? out : [0, step];
 }

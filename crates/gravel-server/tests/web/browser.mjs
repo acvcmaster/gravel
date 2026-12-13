@@ -82,7 +82,7 @@ async function ask(tab, text, wait = true) {
   await tab.run((value) => {
     const input = document.getElementById("input");
     input.value = value;
-    input.dispatchEvent(new Event("input"));
+    input.dispatchEvent(new Event("input", {bubbles: true}));
     input.focus();
   }, text);
   await tab.press(ENTER);
@@ -153,7 +153,7 @@ const figures = () => {
 const settle = (tab) => tab.run(() => new Promise((resolve) => { setTimeout(resolve, 400); }));
 const draft = (tab, text) => tab.run((value) => {
   document.getElementById("input").value = value;
-  document.getElementById("input").dispatchEvent(new Event("input"));
+  document.getElementById("input").dispatchEvent(new Event("input", {bubbles: true}));
 }, text);
 
 const checks = {
@@ -234,6 +234,33 @@ const checks = {
     await settle(tab);
     assert.equal(await tab.run(place), before, "opening the reasoning moved it away");
     await tab.size(1200, 900);
+    await tab.run(() => document.getElementById("new-button").click());
+  },
+
+  async "leaves finished blocks alone while a long answer is written"({tab, proxy}) {
+    await tab.run(() => document.getElementById("new-button").click());
+    await ask(tab, "__echo__ An earlier **answer**.");
+    try {
+      proxy.pace.pause = 15;
+      await ask(tab, `__echo__ ${PARAGRAPHS}\n\n${CODE}\n\n${PARAGRAPHS.replaceAll(".", "!")}`, false);
+      await tab.until("some blocks", () => [...document.querySelectorAll(".answer")].at(-1).children.length > 0
+        && [...document.querySelectorAll(".answer")].at(-1).innerText.length > 400);
+      await tab.run(() => {
+        const answers = [...document.querySelectorAll(".answer")], first = answers.at(-1).querySelector("li");
+        getSelection().selectAllChildren(first);
+        window.kept = {first, text: first.textContent, earlier: answers.at(-2).firstChild, changes: 0};
+        // Everything before the last answer, which nothing may touch.
+        for (const message of [...document.querySelectorAll(".message")].slice(0, -1)) {
+          new MutationObserver((list) => { window.kept.changes += list.length; }).observe(message, {subtree: true, childList: true, characterData: true, attributes: true});
+        }
+      });
+      await sleep(1500);
+      assert.equal(await tab.run(idle), false, "too fast to see anything");
+      const found = await tab.run(() => ({there: window.kept.first.isConnected && window.kept.earlier.isConnected, changes: window.kept.changes,
+        selected: getSelection().toString().trim() === window.kept.text.trim()}));
+      assert.deepEqual(found, {there: true, changes: 0, selected: true});
+    } finally { proxy.pace.pause = 0; }
+    await tab.until("the end", idle);
     await tab.run(() => document.getElementById("new-button").click());
   },
 
@@ -411,17 +438,17 @@ const checks = {
     await tab.run(() => {
       for (const [id, value] of [["temperature", "0.3"], ["max_tokens", "2"], ["top_k", "999"]]) {
         document.getElementById(id).value = value;
-        document.getElementById(id).dispatchEvent(new Event("input"));
+        document.getElementById(id).dispatchEvent(new Event("input", {bubbles: true}));
       }
       document.querySelector('#settings [value="done"]').click();
     });
     assert.equal(await tab.run(() => document.getElementById("settings").open), true, "999 is over the limit of top-k");
     await tab.run(() => {
       document.getElementById("top_k").value = "";
-      document.getElementById("top_k").dispatchEvent(new Event("input"));
+      document.getElementById("top_k").dispatchEvent(new Event("input", {bubbles: true}));
       document.querySelector('#settings [value="done"]').click();
       document.getElementById("effort").value = "none";
-      document.getElementById("effort").dispatchEvent(new Event("change"));
+      document.getElementById("effort").dispatchEvent(new Event("change", {bubbles: true}));
     });
     assert.equal(await tab.run(() => document.getElementById("settings").open), false);
     await ask(tab, "__echo__ one two three");
@@ -440,8 +467,9 @@ const checks = {
     const titles = () => [...document.querySelectorAll(".chat-title")].map((element) => element.textContent);
     const count = (await tab.run(titles)).length;
     assert.ok(count >= 2);
-    await tab.run(() => {
+    await tab.run(async () => {
       document.querySelector('.chat.open [aria-label="Rename"]').click();
+      await new Promise((resolve) => { setTimeout(resolve); });
       const field = document.querySelector(".chat input");
       field.value = "<b>Named</b>";
       field.blur();
@@ -449,13 +477,13 @@ const checks = {
     assert.ok((await tab.run(titles)).includes("<b>Named</b>"));
     await tab.run(() => {
       document.getElementById("search").value = "named";
-      document.getElementById("search").dispatchEvent(new Event("input"));
+      document.getElementById("search").dispatchEvent(new Event("input", {bubbles: true}));
     });
     assert.deepEqual(await tab.run(titles), ["<b>Named</b>"]);
     await tab.run(() => document.querySelector('.chat [aria-label="Delete"]').click());
     await tab.run(() => {
       document.getElementById("search").value = "";
-      document.getElementById("search").dispatchEvent(new Event("input"));
+      document.getElementById("search").dispatchEvent(new Event("input", {bubbles: true}));
     });
     assert.equal((await tab.run(titles)).length, count - 1);
   },
