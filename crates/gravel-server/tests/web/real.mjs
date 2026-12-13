@@ -155,10 +155,12 @@ try {
   } else await chat();
 
   async function chat() {
-    await tab.run(() => {
-      document.getElementById("effort").value = "low";
+    const effort = (value) => tab.run((next) => {
+      document.getElementById("effort").value = next;
       document.getElementById("effort").dispatchEvent(new Event("change", {bubbles: true}));
-    });
+    }, value);
+    // With little effort, the reasoning can be over before this script looks.
+    await effort("high");
 
     await ask("Write a Rust function that adds two numbers, then give the quadratic formula in LaTeX. Be brief.");
     await wait("the reasoning", () => {
@@ -168,6 +170,7 @@ try {
     if (pictures) await tab.screenshot(join(pictures, "real-reasoning.png"));
     const first = await finish();
     assert.ok(first.thought);
+    await effort("low");
     console.log("first:", first);
     assert.equal(first.problem, "");
     assert.match(first.answer, /fn /);
