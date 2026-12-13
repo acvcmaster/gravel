@@ -58,6 +58,7 @@ fn assert_protected(response: &Response) {
     assert_eq!(header("x-content-type-options"), "nosniff");
     assert_eq!(header("x-frame-options"), "DENY");
     assert_eq!(header("referrer-policy"), "no-referrer");
+    assert_eq!(header("x-dns-prefetch-control"), "off");
     assert_eq!(header("cross-origin-resource-policy"), "same-origin");
     assert_eq!(header("access-control-allow-origin"), "");
 }
@@ -126,6 +127,16 @@ fn a_browser_asks_again_and_keeps_what_did_not_change() {
     let response = client.read_response();
     assert_eq!(response.head.status, 200);
     assert_eq!(response.body, first.body);
+}
+
+#[test]
+fn no_answer_of_the_api_can_pass_for_a_page_or_a_script() {
+    let server = TestServer::start();
+    for path in ["/v1/models", "/v1/models/<script>", "/<script>", "/metrics"] {
+        let head = request(&server, ("GET", path, "")).head;
+        assert_eq!(head.header("x-content-type-options"), Some("nosniff"));
+        assert!(!head.header("content-type").unwrap().contains("html"));
+    }
 }
 
 #[test]

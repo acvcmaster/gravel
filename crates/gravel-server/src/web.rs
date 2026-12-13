@@ -116,10 +116,13 @@ impl Asset {
     }
 
     /// The header lines of this file, beyond those of every response.
+    ///
+    /// Without the one about DNS, a browser looks up the names in links before anyone clicks them. A name could carry
+    /// part of the conversation.
     pub fn headers(&self) -> String {
         format!(
             "Cache-Control: no-cache\r\nETag: {}\r\nContent-Security-Policy: {POLICY}\r\n\
-             X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
+             X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nX-DNS-Prefetch-Control: off\r\n\
              Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n",
             self.tag()
         )

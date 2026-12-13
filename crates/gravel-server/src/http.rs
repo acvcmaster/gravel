@@ -522,7 +522,7 @@ impl ResponseHead<'_> {
             .stream_id
             .map_or_default(|id| format!("{STREAM_HEADER}: {id}\r\n"));
         format!(
-            "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: gravel\r\nContent-Type: {}\r\n{framing}\
+            "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: gravel\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\n{framing}\
              Connection: {connection}\r\nrequest-id: {}\r\nx-request-id: {}\r\n{allow}{stream_id}{}\r\n",
             self.status,
             reason(self.status),
