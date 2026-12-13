@@ -178,11 +178,13 @@ extern "C" __global__ void ple_gate(PleGateParams p) {
   }
 }
 
-/// One channel per thread; block `32 * token + channel / 256`.
-extern "C" __global__ void ple_conv(PleConvParams p) {
-  const unsigned blocks = PLE_WIDTH / CHANNEL_THREADS;
-  const int token = static_cast<int>(blockIdx.x / blocks);
-  const unsigned channel = blockIdx.x % blocks * CHANNEL_THREADS + threadIdx.x;
+/// Blocks of one token in `ple_conv`, and of one sequence in `ple_commit`.
+#define CHANNEL_BLOCKS (PLE_WIDTH / CHANNEL_THREADS)
+
+/// One token of one sequence's window, one channel per thread.
+__device__ __forceinline__ void convolve(const PleConvParams &p, unsigned block) {
+  const int token = static_cast<int>(block / CHANNEL_BLOCKS);
+  const unsigned channel = block % CHANNEL_BLOCKS * CHANNEL_THREADS + threadIdx.x;
   const unsigned long long at = static_cast<unsigned long long>(token) * PLE_WIDTH + channel;
 
   double total = 0.0;
@@ -199,10 +201,27 @@ extern "C" __global__ void ple_conv(PleConvParams p) {
   p.output[at] = narrow(widen(p.streams[at]) + addition);
 }
 
-/// One channel per thread; block `channel / 256`. A thread reads its whole channel before it writes any
-/// of it, so the update is safe in place.
-extern "C" __global__ void ple_commit(PleCommitParams p) {
-  const unsigned channel = blockIdx.x * CHANNEL_THREADS + threadIdx.x;
+/// One window of one sequence: block `32 * token + channel / 256`.
+extern "C" __global__ void ple_conv(PleConvParams p) { convolve(p, blockIdx.x); }
+
+/// A window of several sequences, each segment as a window of its own.
+extern "C" __global__ void ple_conv_batch(PleBatchConvParams p) {
+  const unsigned row = blockIdx.x / CHANNEL_BLOCKS;
+  const BatchSegment segment = p.batch->segments[p.batch->segment_of[row]];
+  const unsigned long long offset = static_cast<unsigned long long>(segment.first) * PLE_WIDTH;
+  PleConvParams window = p.window;
+  window.streams += offset;
+  window.output += offset;
+  window.gated += offset;
+  window.normed += offset;
+  window.history = p.histories[segment.slot];
+  convolve(window, blockIdx.x - segment.first * CHANNEL_BLOCKS);
+}
+
+/// Appends rows to one history, one channel per thread. A thread reads its whole channel before it writes
+/// any of it, so the update is safe in place.
+__device__ __forceinline__ void append(const PleCommitParams &p, unsigned block) {
+  const unsigned channel = block * CHANNEL_THREADS + threadIdx.x;
   unsigned short kept[PLE_HISTORY];
   for (unsigned i = 0; i < PLE_HISTORY; ++i) {
     const unsigned from = i + p.rows;
@@ -214,4 +233,15 @@ extern "C" __global__ void ple_commit(PleCommitParams p) {
   for (unsigned i = 0; i < PLE_HISTORY; ++i) {
     p.history[i * PLE_WIDTH + channel] = kept[i];
   }
+}
+
+/// The commit of a window of one sequence: block `channel / 256`.
+extern "C" __global__ void ple_commit(PleCommitParams p) { append(p, blockIdx.x); }
+
+/// The commit of a window of several sequences: block `32 * segment + channel / 256`.
+extern "C" __global__ void ple_commit_batch(PleBatchCommitParams p) {
+  const BatchSegment segment = p.batch->segments[blockIdx.x / CHANNEL_BLOCKS];
+  const unsigned long long offset = static_cast<unsigned long long>(segment.first) * PLE_WIDTH;
+  append(PleCommitParams{p.normed + offset, p.histories[segment.slot], segment.rows, 0},
+         blockIdx.x % CHANNEL_BLOCKS);
 }

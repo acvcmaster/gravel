@@ -171,15 +171,14 @@ __device__ __forceinline__ void convolve(const GdnDeltaParams &p, unsigned chann
   }
 }
 
-/// Runs one window for one value head. Writes the gated output and what the commit needs.
-extern "C" __global__ void gdn_delta(GdnDeltaParams p) {
+/// Runs one sequence's window for one value head. Writes the gated output and what the commit needs.
+__device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned head) {
   __shared__ __align__(16) float keys[GROUP][DIM];
   __shared__ __align__(16) float queries[GROUP][DIM];
   __shared__ __align__(16) float values[GROUP][DIM];
   __shared__ float scales[2][GROUP];
   __shared__ float betas[GROUP];
   __shared__ float decays[GROUP];
-  const unsigned head = blockIdx.x;
   const unsigned c = threadIdx.x;
   const unsigned key_head = head / 2;
   const unsigned channel = key_head * DIM + c;
@@ -281,12 +280,41 @@ extern "C" __global__ void gdn_delta(GdnDeltaParams p) {
   }
 }
 
+/// One window of one sequence.
+extern "C" __global__ void gdn_delta(GdnDeltaParams p) { delta_head(p, blockIdx.x); }
+
+/// Moves a layer's window buffers to the rows of a segment, and the state to its slot.
+__device__ __forceinline__ GdnLayerMemory segment_memory(GdnLayerMemory memory, const GdnSlotMemory &slot,
+                                                         unsigned first) {
+  memory.state = slot.state;
+  memory.history = slot.history;
+  memory.projected += first * PROJECTED;
+  memory.keys += first * (HEADS / 2) * DIM;
+  memory.changes += first * HEADS * DIM;
+  memory.decays += first * HEADS;
+  return memory;
+}
+
+/// A window of several sequences, each segment as a window of its own. Blocks past the last segment have
+/// nothing to do.
+extern "C" __global__ void gdn_delta_batch(GdnBatchParams p) {
+  const unsigned index = blockIdx.x / HEADS;
+  if (index >= p.batch->count) {
+    return;
+  }
+
+  const BatchSegment segment = p.batch->segments[index];
+  GdnDeltaParams window = p.window;
+  window.memory = segment_memory(window.memory, p.slots[segment.slot], segment.first);
+  window.gated += segment.first * HEADS * DIM;
+  window.tokens = segment.rows;
+  delta_head(window, blockIdx.x % HEADS);
+}
+
 /// Applies the first rows of the last window to one value head of one layer, and to the 256
-/// convolution channels with the same block index.
-extern "C" __global__ void gdn_commit(GdnCommitParams p) {
+/// convolution channels with the same index.
+__device__ __forceinline__ void commit_head(const GdnLayerMemory &memory, unsigned head, unsigned count) {
   __shared__ __align__(16) float keys[GROUP][DIM];
-  const GdnLayerMemory memory = p.layers[blockIdx.x / HEADS];
-  const unsigned head = blockIdx.x % HEADS;
   const unsigned c = threadIdx.x;
 
 #pragma unroll
@@ -295,7 +323,7 @@ extern "C" __global__ void gdn_commit(GdnCommitParams p) {
     unsigned short kept[CONV_PAST];
 #pragma unroll
     for (unsigned i = 0; i < CONV_PAST; ++i) {
-      const int from = static_cast<int>(p.rows + i) - static_cast<int>(CONV_PAST);
+      const int from = static_cast<int>(count + i) - static_cast<int>(CONV_PAST);
       kept[i] = from >= 0 ? memory.projected[from * PROJECTED + channel]
                           : memory.history[(from + CONV_PAST) * CHANNELS + channel];
     }
@@ -313,8 +341,8 @@ extern "C" __global__ void gdn_commit(GdnCommitParams p) {
     column[i] = cells[i * DIM];
   }
 
-  for (unsigned first = 0; first < p.rows; first += GROUP) {
-    const unsigned rows = min(GROUP, p.rows - first);
+  for (unsigned first = 0; first < count; first += GROUP) {
+    const unsigned rows = min(GROUP, count - first);
     for (unsigned t = 0; t < rows; ++t) {
       keys[t][c] = memory.keys[((first + t) * (HEADS / 2) + head / 2) * DIM + c];
     }
@@ -338,4 +366,20 @@ extern "C" __global__ void gdn_commit(GdnCommitParams p) {
   for (unsigned i = 0; i < DIM; ++i) {
     cells[i * DIM] = column[i];
   }
+}
+
+/// The commit of a window of one sequence.
+extern "C" __global__ void gdn_commit(GdnCommitParams p) {
+  const GdnLayerMemory memory = p.layers[blockIdx.x / HEADS];
+  commit_head(memory, blockIdx.x % HEADS, p.rows);
+}
+
+/// The commit of a window of several sequences: block `(segment * layers + layer) * 32 + head`.
+extern "C" __global__ void gdn_commit_batch(GdnBatchCommitParams p) {
+  const unsigned unit = blockIdx.x / HEADS;
+  const unsigned layer = unit % p.layer_count;
+  const BatchSegment segment = p.batch->segments[unit / p.layer_count];
+  const GdnLayerMemory memory =
+      segment_memory(p.layers[layer], p.slots[layer * p.slot_count + segment.slot], segment.first);
+  commit_head(memory, blockIdx.x % HEADS, segment.rows);
 }

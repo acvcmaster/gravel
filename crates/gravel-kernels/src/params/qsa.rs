@@ -51,4 +51,31 @@ param_structs! {
         /// Padding.
         reserved: u32 => "unsigned",
     }
+
+    /// One sequence's state of one layer.
+    struct QsaSlotMemory {
+        /// Key cells.
+        keys: u64 => "unsigned short *",
+        /// Value cells.
+        values: u64 => "unsigned short *",
+        /// Compressed indexer keys, tile-major.
+        compressed: u64 => "unsigned short *",
+        /// Raw indexer keys of recent positions, `[2048, 128]`.
+        raw_keys: u64 => "unsigned short *",
+    }
+
+    /// [`QsaParams`] for a mixed window. Every batch kernel of the family takes this struct.
+    struct QsaBatchParams {
+        /// The whole window. Its position, its state and its first and batch rows are not read. Its
+        /// rotations are `[segments, 11, 64]`.
+        window: QsaParams => "QsaParams",
+        /// The state of each slot, in device memory.
+        slots: u64 => "const QsaSlotMemory *",
+        /// The segments.
+        batch: u64 => "const BatchWindow *",
+        /// Segments the grid has room for.
+        segments: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
 }

@@ -88,7 +88,8 @@ pub enum Command {
     /// Serve the model over HTTP, with the OpenAI and Anthropic APIs and Prometheus metrics.
     ///
     /// It runs on one card, with the experts that don't fit there in RAM, which takes 18 GB of it. One
-    /// request runs at a time and the others wait. To require an API key, set `GRAVEL_API_KEY`.
+    /// request runs at a time and the others wait, unless --slots allows more. To require an API key, set
+    /// `GRAVEL_API_KEY`.
     ///
     /// A client that disconnects cancels its request. One that sends `x-gravel-resumable: true` with a
     /// streaming request can come back within 5 minutes instead: GET /v1/streams/ID, with the ID from the
@@ -239,6 +240,18 @@ pub struct ServeArgs {
     /// How to run the model.
     #[command(flatten)]
     pub card: CardArgs,
+
+    /// Requests that can run at the same time, 1 to 8.
+    ///
+    /// Each slot takes memory on the card for a whole --context, which is then missing for experts: about 0.76 GB at
+    /// the default of 32768 tokens. If they don't fit, the server doesn't start and says how much is missing.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u8).range(1..=8)
+    )]
+    pub slots: u8,
 
     /// The address to listen on.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
@@ -763,6 +776,22 @@ mod tests {
                 refusal(&["gravel", "complete", "--no-stream", "--resumable", "hi"]),
                 ErrorKind::ArgumentConflict
             );
+        }
+
+        #[test]
+        fn serves_one_request_at_a_time_unless_told_otherwise() {
+            let slots = |extra: &[&str]| {
+                let line = [&["gravel", "serve", "--pack", "p"][..], extra].concat();
+                Cli::try_parse_from(line).map(|cli| match cli.command {
+                    Command::Serve(args) => args.slots,
+                    _ => 0,
+                })
+            };
+            assert_eq!(slots(&[]).unwrap(), 1);
+            assert_eq!(slots(&["--slots", "8"]).unwrap(), 8);
+            for refused in ["0", "9", "-1", "many"] {
+                assert!(slots(&["--slots", refused]).is_err(), "{refused}");
+            }
         }
 
         #[test]

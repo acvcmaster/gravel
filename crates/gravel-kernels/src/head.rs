@@ -6,7 +6,9 @@
 //! rank by id, lowest first, so a result depends only on the logits and the random number.
 
 use crate::dense::{Activations, DenseKernels, Linear, LinearShape, MAX_TOKENS, Output, Product};
-use crate::params::head::{HeadEmbedParams, HeadSampleParams};
+use crate::params::head::{
+    HeadBatchSampleParams, HeadChoice, HeadEmbedParams, HeadGatherParams, HeadSampleParams,
+};
 use crate::{KernelError, Result};
 use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
 
@@ -113,6 +115,34 @@ pub struct Selection {
     pub rows: u32,
 }
 
+/// The rows of a mixed window that get a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choices {
+    /// Which rows and how, [`HeadChoice`] `[rows]` in device memory.
+    pub table: DevicePtr,
+    /// The final mixer's output of the whole window, BF16 `[tokens, 2048]`.
+    pub hidden: DevicePtr,
+    /// Receives the chosen rows, BF16 `[rows, 2048]`, for [`HeadKernels::logits`].
+    pub gathered: DevicePtr,
+    /// Chosen rows, 1 to [`MAX_TOKENS`].
+    pub rows: u32,
+}
+
+/// The choice of a row's token, for the table of [`Choices`].
+///
+/// # Errors
+///
+/// Fails if a setting is out of range.
+pub fn choice((row, sampling): (u32, Sampling)) -> Result<HeadChoice> {
+    sampling.check()?;
+    Ok(HeadChoice {
+        row,
+        top_k: sampling.top_k,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+    })
+}
+
 /// An embedding lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lookup {
@@ -151,6 +181,10 @@ pub struct HeadKernels {
     shortlist: Function,
     /// `head_sample`.
     sample: Function,
+    /// `head_sample_batch`.
+    sample_batch: Function,
+    /// `head_gather`.
+    gather: Function,
 }
 
 /// Builds an error of this family.
@@ -192,6 +226,8 @@ impl HeadKernels {
             embed: module.function("head_embed")?,
             shortlist: module.function("head_shortlist")?,
             sample: module.function("head_sample")?,
+            sample_batch: module.function("head_sample_batch")?,
+            gather: module.function("head_gather")?,
         })
     }
 
@@ -203,6 +239,8 @@ impl HeadKernels {
             (&self.embed, size_of::<HeadEmbedParams>()),
             (&self.shortlist, size_of::<HeadSampleParams>()),
             (&self.sample, size_of::<HeadSampleParams>()),
+            (&self.sample_batch, size_of::<HeadBatchSampleParams>()),
+            (&self.gather, size_of::<HeadGatherParams>()),
         ]
     }
 
@@ -248,6 +286,47 @@ impl HeadKernels {
     /// Fails if the row count, the sampling settings or the candidate count is out of range, or the
     /// driver refuses a launch.
     pub fn select(&self, (stream, selection): (&Stream, &Selection)) -> Result<()> {
+        let params = self.queue_shortlist((stream, selection))?;
+        Ok(stream.launch((&self.sample, dims(selection.rows), &params))?)
+    }
+
+    /// Queues the copy of the chosen rows of a mixed window to one place: one launch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the row count is out of range or the driver refuses the launch.
+    pub fn gather(&self, (stream, choices): (&Stream, &Choices)) -> Result<()> {
+        check_rows(choices.rows)?;
+        let params = HeadGatherParams {
+            hidden: choices.hidden.0,
+            choices: choices.table.0,
+            gathered: choices.gathered.0,
+        };
+        Ok(stream.launch((&self.gather, dims(choices.rows), &params))?)
+    }
+
+    /// As [`Self::select`], with the settings of each row from the table of [`Choices`] instead of the
+    /// selection's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::select`].
+    pub fn select_batch(
+        &self,
+        (stream, selection, table): (&Stream, &Selection, DevicePtr),
+    ) -> Result<()> {
+        let params = HeadBatchSampleParams {
+            selection: self.queue_shortlist((stream, selection))?,
+            choices: table.0,
+        };
+        Ok(stream.launch((&self.sample_batch, dims(selection.rows), &params))?)
+    }
+
+    /// Checks a selection and queues its first launch. Returns the parameters of the second.
+    fn queue_shortlist(
+        &self,
+        (stream, selection): (&Stream, &Selection),
+    ) -> Result<HeadSampleParams> {
         check_rows(selection.rows)?;
         selection.sampling.check()?;
         let candidates = selection.candidates;
@@ -273,7 +352,7 @@ impl HeadKernels {
         };
         let chunks = selection.rows * VOCAB.div_ceil(CHUNK);
         stream.launch((&self.shortlist, dims(chunks), &params))?;
-        Ok(stream.launch((&self.sample, dims(selection.rows), &params))?)
+        Ok(params)
     }
 }
 

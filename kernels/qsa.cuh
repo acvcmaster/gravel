@@ -46,6 +46,36 @@
 /// Values of one lane's partial result: 8 heads of 256, then 8 maxima and 8 sums.
 #define QSA_PARTIAL 2064u
 
+/// Rows of rotations that a segment of a mixed window has room for: its own, up to 8, and 3 before them.
+#define QSA_SEGMENT_ROTATIONS 11u
+
+/// The window of one segment: the whole window's parameters at the segment's rows and state.
+__device__ __forceinline__ QsaParams segment_window(const QsaBatchParams &p, unsigned index) {
+  const BatchSegment *at = &p.batch->segments[index];
+  const BatchSegment segment = *at;
+  const QsaSlotMemory state = p.slots[segment.slot];
+  const unsigned long long first = segment.first;
+  QsaParams window = p.window;
+  window.position = &at->position;
+  window.keys = state.keys;
+  window.values = state.values;
+  window.compressed = state.compressed;
+  window.raw_keys = state.raw_keys;
+  window.projected += first * QSA_PROJECTED;
+  window.rotations += index * QSA_SEGMENT_ROTATIONS * 64;
+  window.queries += first * QSA_HEADS * QSA_HEAD_DIM;
+  window.index_queries += first * QSA_INDEX_HEADS * QSA_INDEX_DIM;
+  window.scores += first * window.score_stride;
+  window.selected += first * QSA_BUDGET;
+  window.selected_count += first;
+  window.partial += first * QSA_KV_HEADS * window.lanes * QSA_PARTIAL;
+  window.gated += first * QSA_HEADS * QSA_HEAD_DIM;
+  window.rows = segment.rows;
+  window.first_row = 0;
+  window.batch_rows = segment.rows;
+  return window;
+}
+
 /// Rounds an FP32 value to the nearest BF16 value, kept in FP32.
 __device__ __forceinline__ float round_bf16(float value) { return bf16_to_f32(f32_to_bf16(value)); }
 

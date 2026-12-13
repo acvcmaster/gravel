@@ -7,9 +7,9 @@
 /// Cosines and sines of the window's positions, and of the 3 before it. The angle is FP32, as in the
 /// reference; its cosine is taken in FP64 so that the BF16 rounding sees what a correct FP32 cosine
 /// would give.
-extern "C" __global__ void qsa_rotations(QsaParams p) {
+__device__ __forceinline__ void rotation_row(const QsaParams &p, unsigned block) {
   const unsigned i = threadIdx.x;
-  const unsigned shifted = *p.position + blockIdx.x;
+  const unsigned shifted = *p.position + block;
   if (shifted < 3) {
     return;
   }
@@ -18,9 +18,21 @@ extern "C" __global__ void qsa_rotations(QsaParams p) {
   double sine;
   double cosine;
   sincos(static_cast<double>(angle), &sine, &cosine);
-  unsigned short *row = p.rotations + blockIdx.x * 64;
+  unsigned short *row = p.rotations + block * 64;
   row[i] = f32_to_bf16(static_cast<float>(cosine));
   row[32 + i] = f32_to_bf16(static_cast<float>(sine));
+}
+
+/// The rotations of one sequence's window.
+extern "C" __global__ void qsa_rotations(QsaParams p) { rotation_row(p, blockIdx.x); }
+
+/// The rotations of every segment: block `11 * segment + row`.
+extern "C" __global__ void qsa_rotations_batch(QsaBatchParams p) {
+  const unsigned index = blockIdx.x / QSA_SEGMENT_ROTATIONS;
+  const unsigned row = blockIdx.x % QSA_SEGMENT_ROTATIONS;
+  if (index < p.batch->count && row < p.batch->segments[index].rows + 3) {
+    rotation_row(segment_window(p, index), row);
+  }
 }
 
 /// RMS-normalizes one head of 32 * N dims, N per thread, and rounds each value to BF16. The sum is
@@ -160,9 +172,9 @@ __device__ __forceinline__ void index_key(const QsaParams &p, unsigned row, unsi
 }
 
 /// Writes one row's queries, key and value cells, indexer queries and indexer key. One warp per head.
-extern "C" __global__ void qsa_prepare(QsaParams p) {
-  const unsigned row = blockIdx.x / PREPARE_UNITS;
-  const unsigned unit = blockIdx.x % PREPARE_UNITS;
+__device__ __forceinline__ void prepare_unit(const QsaParams &p, unsigned block) {
+  const unsigned row = block / PREPARE_UNITS;
+  const unsigned unit = block % PREPARE_UNITS;
   const unsigned t = threadIdx.x;
   const unsigned position = *p.position + row;
   const unsigned short *projected = p.projected + row * QSA_PROJECTED;
@@ -205,4 +217,14 @@ extern "C" __global__ void qsa_prepare(QsaParams p) {
   unsigned short *to = p.queries + (row * QSA_HEADS + unit) * QSA_HEAD_DIM + t * 8;
   *reinterpret_cast<uint2 *>(to) = pack4(values);
   *reinterpret_cast<uint2 *>(to + 4) = pack4(values + 4);
+}
+
+/// One sequence's window.
+extern "C" __global__ void qsa_prepare(QsaParams p) { prepare_unit(p, blockIdx.x); }
+
+/// A mixed window, each segment as a window of its own.
+extern "C" __global__ void qsa_prepare_batch(QsaBatchParams p) {
+  const unsigned index = p.batch->segment_of[blockIdx.x / PREPARE_UNITS];
+  const unsigned first = p.batch->segments[index].first;
+  prepare_unit(segment_window(p, index), blockIdx.x - first * PREPARE_UNITS);
 }

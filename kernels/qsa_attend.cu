@@ -17,11 +17,11 @@ struct Lane {
   unsigned lane;
 };
 
-/// Finds this block's lane.
-__device__ __forceinline__ Lane this_lane(const QsaParams &p) {
-  const unsigned unit = blockIdx.x / p.lanes;
+/// Finds a block's lane.
+__device__ __forceinline__ Lane lane_of(const QsaParams &p, unsigned block) {
+  const unsigned unit = block / p.lanes;
   return Lane{p.first_row + unit / QSA_KV_HEADS, unit / QSA_KV_HEADS, unit % QSA_KV_HEADS,
-              blockIdx.x % p.lanes};
+              block % p.lanes};
 }
 
 /// The first value of a lane's partial result.
@@ -34,9 +34,9 @@ __device__ __forceinline__ float *lane_partial(const QsaParams &p, const Lane &a
 ///
 /// Weights are relative to the largest score so far, `exp(score - largest)`. When a tile raises that
 /// maximum, the sums so far are scaled down to match.
-extern "C" __global__ void qsa_flash(QsaParams p) {
+__device__ __forceinline__ void flash_lane(const QsaParams &p, unsigned block) {
   __shared__ float exchanged[16][8];
-  const Lane at = this_lane(p);
+  const Lane at = lane_of(p, block);
   const unsigned g = threadIdx.x / 4;
   const unsigned x = threadIdx.x % 4;
   const RowCells cells = row_cells(p, at.row);
@@ -111,6 +111,17 @@ extern "C" __global__ void qsa_flash(QsaParams p) {
   }
 }
 
+/// One sequence's window.
+extern "C" __global__ void qsa_flash(QsaParams p) { flash_lane(p, blockIdx.x); }
+
+/// A mixed window, each segment as a window of its own.
+extern "C" __global__ void qsa_flash_batch(QsaBatchParams p) {
+  const unsigned units = QSA_KV_HEADS * p.window.lanes;
+  const unsigned index = p.batch->segment_of[blockIdx.x / units];
+  const unsigned first = p.batch->segments[index].first;
+  flash_lane(segment_window(p, index), blockIdx.x - first * units);
+}
+
 /// Rounds an attention output and multiplies it by the rounded sigmoid of its BF16 gate.
 __device__ __forceinline__ float gated_value(float value, unsigned gate) {
   return round_bf16(value) * round_bf16(1.0f / (1.0f + expf(-bf16_to_f32(gate))));
@@ -150,9 +161,9 @@ __device__ __forceinline__ void add_lane(float values[8], const float *sums, flo
 }
 
 /// Merges the lanes of one head, then gates. One warp per head.
-extern "C" __global__ void qsa_merge(QsaParams p) {
-  const unsigned head = blockIdx.x % QSA_HEADS;
-  const unsigned batch_row = blockIdx.x / QSA_HEADS;
+__device__ __forceinline__ void merge_head(const QsaParams &p, unsigned block) {
+  const unsigned head = block % QSA_HEADS;
+  const unsigned batch_row = block / QSA_HEADS;
   const Lane at{p.first_row + batch_row, batch_row, head / QSA_HEADS_PER_KV, 0};
   const unsigned in_kv = head % QSA_HEADS_PER_KV;
   const unsigned offset = in_kv * QSA_HEAD_DIM + threadIdx.x * 8;
@@ -179,4 +190,14 @@ extern "C" __global__ void qsa_merge(QsaParams p) {
   }
 
   gate_and_store(p, at.row, head, values);
+}
+
+/// One sequence's window.
+extern "C" __global__ void qsa_merge(QsaParams p) { merge_head(p, blockIdx.x); }
+
+/// A mixed window, each segment as a window of its own.
+extern "C" __global__ void qsa_merge_batch(QsaBatchParams p) {
+  const unsigned index = p.batch->segment_of[blockIdx.x / QSA_HEADS];
+  const unsigned first = p.batch->segments[index].first;
+  merge_head(segment_window(p, index), blockIdx.x - first * QSA_HEADS);
 }

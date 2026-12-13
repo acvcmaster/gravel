@@ -55,6 +55,7 @@ pub fn card_options((pack, card): (&Path, &CardArgs)) -> Result<CardOptions, Fai
             shares: card.peer_alloc,
         }),
         context: usize::try_from(card.context.unwrap_or(DEFAULT_CONTEXT)).unwrap_or(usize::MAX),
+        slots: 1,
         format: match card.dense.unwrap_or(Dense::Bf16) {
             Dense::Bf16 => WeightFormat::Bf16,
             Dense::Int8 => WeightFormat::Int8Rows,
