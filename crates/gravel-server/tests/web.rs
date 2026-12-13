@@ -281,7 +281,7 @@ fn node(arguments: &[&str]) {
 #[test]
 #[ignore = "needs Node"]
 fn the_scripts_of_the_page_pass_their_tests() {
-    node(&["--test", "page.test.mjs"]);
+    node(&["--test", "page.test.mjs", "metrics.test.mjs"]);
 }
 
 #[test]
@@ -290,5 +290,7 @@ fn the_page_works_in_a_browser() {
     let server = std::env::current_exe().unwrap();
     let directory = server.parent().and_then(Path::parent).unwrap();
     let server = directory.join("examples/mock_server");
-    node(&["browser.mjs", server.to_str().unwrap()]);
+    let server = server.to_str().unwrap();
+    node(&["browser.mjs", server]);
+    node(&["dashboard.mjs", server]);
 }

@@ -311,6 +311,8 @@ const REQUIRED: &[&str] = &[
     "gravel_prefix_cache_lookups_total",
     "gravel_gpu_utilization_percent",
     "gravel_gpu_power_watts",
+    "gravel_gpu_power_limit_watts",
+    "gravel_gpu_sampled_timestamp_seconds",
     "gravel_gpu_graphics_clock_mhz",
     "gravel_gpu_memory_clock_mhz",
     "gravel_gpu_temperature_celsius",

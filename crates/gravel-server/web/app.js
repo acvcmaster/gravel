@@ -6,6 +6,7 @@
 // Changed for Gravel: modules, elements instead of HTML text, this server's endpoints, and only what it can do.
 
 import {chatTitle, filterChats, groupName, isKept, newChat, readChat, requestBody, retry, statsLine} from "./history.js";
+import {createDashboard} from "./dashboard.js";
 import {watch} from "./ime.js";
 import {show} from "./markdown.js";
 import {draw} from "./math.js";
@@ -116,6 +117,8 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && !b
 
 function needKey() {
   setStatus("problem", "API key needed");
+  // The metrics need none.
+  if (showsMetrics()) return;
   openKeyDialog(key.get() ? "The server does not take this key. It is the GRAVEL_API_KEY that the server was started with."
     : "This server asks for a key. It is the GRAVEL_API_KEY that the server was started with.");
 }
@@ -496,6 +499,34 @@ window.addEventListener("pagehide", () => {
   busy.request.abandon();
 });
 
+// ---------------------------------------------------------------- views
+
+// The metrics have an address of their own, so that a reload and the browser's back button work. An answer goes on meanwhile.
+const showsMetrics = () => location.hash === "#metrics";
+const dashboard = createDashboard($("metrics"));
+let readAt = 0;
+
+function showView() {
+  const metrics = showsMetrics();
+  // What is not shown forgets where it was scrolled to.
+  if (metrics && !$("chat").hidden) readAt = $("scroll").scrollTop;
+  $("chat").hidden = metrics;
+  $("metrics").hidden = !metrics;
+  $("sidebar-button").hidden = metrics;
+  const name = metrics ? "Back to the chat" : "Metrics";
+  $("view-button").title = name;
+  $("view-button").setAttribute("aria-label", name);
+  $("view-icon").setAttribute("href", metrics ? "#i-chat" : "#i-metrics");
+  document.title = metrics ? "Gravel metrics" : "Gravel";
+  if (metrics && !document.hidden) dashboard.start(); else dashboard.stop();
+  if (metrics) return;
+  if (following) scrollDown(); else { $("scroll").scrollTop = readAt; lastTop = readAt; }
+  fitInput();
+}
+$("view-button").onclick = () => { location.hash = showsMetrics() ? "chat" : "metrics"; };
+window.addEventListener("hashchange", () => { showView(); if (!showsMetrics() && !busy && !model) connect(); });
+document.addEventListener("visibilitychange", showView);
+
 // ---------------------------------------------------------------- composer
 
 function fitInput() {
@@ -520,6 +551,7 @@ $("input").addEventListener("keydown", (event) => {
 // ---------------------------------------------------------------- start
 
 setSidebar(!narrow.matches && values.get("sidebar", true));
+showView();
 showSettings();
 fitInput();
 renderList();

@@ -23,18 +23,20 @@
   <symbol id="i-menu" viewBox="0 0 20 20"><path d="M3 5.5h14M3 10h14M3 14.5h9"/></symbol>
   <symbol id="i-new" viewBox="0 0 20 20"><path d="M10 3.5v13M3.5 10h13"/></symbol>
   <symbol id="i-settings" viewBox="0 0 20 20"><path d="M3 6h7m4 0h3M3 14h3m4 0h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/></symbol>
-  <symbol id="i-moon" viewBox="0 0 20 20"><path d="M16.5 12A7 7 0 0 1 8 3.5a7 7 0 1 0 8.500 8.500Z"/></symbol>
-  <symbol id="i-sun" viewBox="0 0 20 20"><circle cx="10" cy="10" r="3.200"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4.500 4.500l1.300 1.300m8.400 8.400 1.300 1.300m0-11-1.300 1.300M5.800 14.200l-1.300 1.300"/></symbol>
-  <symbol id="i-about" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 9.200V14M10 6.200v.2"/></symbol>
-  <symbol id="i-send" viewBox="0 0 20 20"><path d="M10 16.500v-13M4.500 9 10 3.500 15.500 9"/></symbol>
-  <symbol id="i-stop" viewBox="0 0 20 20"><rect class="solid" x="5" y="5" width="10" height="10" rx="1.500"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9.500" height="9.500" rx="1.500"/><path d="M13 7V3.500H3.500V13H7"/></symbol>
-  <symbol id="i-check" viewBox="0 0 20 20"><path d="m4 10.500 4 4 8-9"/></symbol>
-  <symbol id="i-retry" viewBox="0 0 20 20"><path d="M15.700 12.500A6.200 6.200 0 1 1 15 6.300L16.500 8M16.500 3.500V8H12"/></symbol>
-  <symbol id="i-edit" viewBox="0 0 20 20"><path d="m4 16 .8-3.500L13.300 4 16 6.700 7.500 15.200 4 16Z"/></symbol>
-  <symbol id="i-delete" viewBox="0 0 20 20"><path d="M4 5.500h12M8 5.500V3.500h4v2M5.500 5.500l.8 11h7.400l.8-11"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 20 20"><path d="M16.5 12A7 7 0 0 1 8 3.5a7 7 0 1 0 8.5 8.5Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 20 20"><circle cx="10" cy="10" r="3.2"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4.5 4.5l1.3 1.3m8.4 8.4 1.3 1.3m0-11-1.3 1.3M5.8 14.2l-1.3 1.3"/></symbol>
+  <symbol id="i-about" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 9.2V14M10 6.2v.2"/></symbol>
+  <symbol id="i-send" viewBox="0 0 20 20"><path d="M10 16.5v-13M4.5 9 10 3.5 15.5 9"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 20 20"><rect class="solid" x="5" y="5" width="10" height="10" rx="1.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9.5" height="9.5" rx="1.5"/><path d="M13 7V3.5H3.5V13H7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 20 20"><path d="m4 10.5 4 4 8-9"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 20 20"><path d="M15.7 12.5A6.2 6.2 0 1 1 15 6.3L16.5 8M16.5 3.5V8H12"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 20 20"><path d="m4 16 .8-3.5L13.3 4 16 6.7 7.5 15.2 4 16Z"/></symbol>
+  <symbol id="i-delete" viewBox="0 0 20 20"><path d="M4 5.5h12M8 5.5V3.5h4v2M5.5 5.5l.8 11h7.4l.8-11"/></symbol>
   <symbol id="i-close" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></symbol>
-  <symbol id="i-chevron" viewBox="0 0 20 20"><path d="m7.500 4.500 5.500 5.500-5.500 5.500"/></symbol>
+  <symbol id="i-metrics" viewBox="0 0 20 20"><path d="M3 3.5v13h14M6.5 12.5l3-4 2.5 2.5 4-5.5"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 20 20"><path d="M3.5 4.5h13v9.5H9L5.5 17v-3h-2Z"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 20 20"><path d="m7.5 4.5 5.5 5.5-5.5 5.5"/></symbol>
 </svg>
 
 <header>
@@ -43,12 +45,14 @@
   <h1 class="brand">Gravel</h1>
   <span class="spacer"></span>
   <span class="status" id="status" data-state="waiting" role="status"><span class="status-dot"></span><span id="status-text">Connecting</span></span>
+  <button class="icon-button" id="view-button" title="Metrics" aria-label="Metrics"><svg class="icon"><use id="view-icon" href="#i-metrics"/></svg></button>
   <button class="icon-button" id="settings-button" title="Settings" aria-label="Settings"><svg class="icon"><use href="#i-settings"/></svg></button>
   <button class="icon-button" id="theme-button" title="Light or dark" aria-label="Light or dark"><svg class="icon"><use id="theme-icon" href="#i-moon"/></svg></button>
   <button class="icon-button" id="about-button" title="About" aria-label="About"><svg class="icon"><use href="#i-about"/></svg></button>
 </header>
 
-<main>
+<main id="metrics" aria-label="Metrics" hidden></main>
+<main id="chat">
   <aside id="sidebar" aria-label="Chats">
     <button class="button" id="new-button"><svg class="icon"><use href="#i-new"/></svg>New chat</button>
     <input class="field" id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">

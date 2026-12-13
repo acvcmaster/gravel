@@ -56,7 +56,7 @@ macro_rules! asset {
 }
 
 /// All files.
-static ASSETS: [Asset; 14] = [
+static ASSETS: [Asset; 17] = [
     asset!("/", HTML, "../web/index.html"),
     asset!("/web/style.css", STYLE, "../web/style.css"),
     asset!("/web/mark.svg", "image/svg+xml", "../web/mark.svg"),
@@ -68,6 +68,9 @@ static ASSETS: [Asset; 14] = [
     asset!("/web/markdown.js", SCRIPT, "../web/markdown.js"),
     asset!("/web/math.js", SCRIPT, "../web/math.js"),
     asset!("/web/ime.js", SCRIPT, "../web/ime.js"),
+    asset!("/web/dashboard.js", SCRIPT, "../web/dashboard.js"),
+    asset!("/web/charts.js", SCRIPT, "../web/charts.js"),
+    asset!("/web/metrics.js", SCRIPT, "../web/metrics.js"),
     asset!(
         "/web/vendor/katex-0.19.0.min.js",
         SCRIPT,
