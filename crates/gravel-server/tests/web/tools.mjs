@@ -298,13 +298,18 @@ const checks = {
   async "shows how full the context is, and warns"(tab, server) {
     await fresh(tab);
     assert.equal(await tab.run(() => !!document.getElementById("context")), false);
+    // A little is a slice too.
+    server.answer = () => ({text: "A.", usage: {prompt: 20, output: 1}});
+    await ask(tab, "Tiny.");
+    const slice = await tab.run(() => { const box = document.querySelector(".pie-part").getBoundingClientRect(), pie = document.querySelector("#context svg").getBoundingClientRect(); return [box.width / pie.width, box.height / pie.height]; });
+    assert.ok(slice[0] > 0.1 && slice[1] > 0.3, `${slice}`);
     server.answer = () => ({text: "A b c.", usage: {prompt: 1021, cached: 1000, output: 3}, timings: {prompt_n: 21, cache_n: 1000, prompt_ms: 10}});
     await ask(tab, "Small.");
     const pie = () => { const element = document.getElementById("context"); return [element.getAttribute("aria-label"), element.className, element.innerText.trim()]; };
     assert.deepEqual(await tab.run(pie), ["Context: 1,024 of 4,096 tokens used, 25%", "", ""]);
     // A quarter, by its shape.
     assert.equal(await tab.run(() => document.querySelector(".pie-part").getAttribute("d")), "M10 10V3A7 7 0 0 1 17.000 10.000Z");
-    assert.match(await tab.run(() => document.querySelector(".stats").textContent), /prefill 2,100 tok\/s.*cache 97%/);
+    assert.match(await tab.run(() => [...document.querySelectorAll(".stats")].at(-1).textContent), /prefill 2,100 tok\/s.*cache 97%/);
     await tab.run(() => document.getElementById("context").focus());
     assert.match(await tab.run(() => document.querySelector(".context-note").textContent), /^1,024 of 4,096 tokens/);
     await tab.run(() => document.getElementById("context").blur());

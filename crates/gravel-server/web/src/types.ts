@@ -3,10 +3,26 @@
 //
 // What the modules have in common.
 
+/** An image of a question. The file itself is in a store of its own, under the id. */
+export interface ImageInfo {
+  id: string;
+  type: string;
+  width: number;
+  height: number;
+  bytes: number;
+  /** How much of the context it takes. */
+  tokens: number;
+  /** Its size before it was shrunk. */
+  from?: [number, number];
+  /** Whether it was a GIF, of which only the first picture is used. */
+  firstFrame?: boolean;
+}
+
 /** A question. */
 export interface Question {
   role: "user";
   text: string;
+  images?: ImageInfo[];
   time?: number;
   /** Whether the page wrote it for the reader, who pressed Continue. */
   auto?: boolean;

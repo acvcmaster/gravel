@@ -8,8 +8,9 @@
 //
 // With tools, an answer is several messages in a row: each but the last ends with calls.
 
+import {MOST_PIXELS, MOST_SIDE} from "./images.ts";
 import {definitions, readArguments} from "./tools.ts";
-import type {Answer, Chat, Figures, Message, Settings, Timings, Tools, Usage} from "./types.ts";
+import type {Answer, Chat, Figures, ImageInfo, Message, Question, Settings, Timings, Tools, Usage} from "./types.ts";
 
 const TITLE_LENGTH = 60;
 const DAY = 86400000;
@@ -35,7 +36,15 @@ export function readChat(stored: unknown): Chat | null {
     state: ["done", "failed"].includes(call.state as string) && typeof call.result === "string" ? call.state : "stopped",
     ...(Array.isArray(call.sources) ? {sources: list(call.sources).map((source) => ({title: "", url: "", ...pick(source, "string", ["title", "url"])}))} : {}),
   }));
+  const isWhole = (number: unknown, most: number) => Number.isInteger(number) && (number as number) > 0 && (number as number) <= most;
+  const isSize = (width: unknown, height: unknown) => isWhole(width, MOST_SIDE) && isWhole(height, MOST_SIDE) && (width as number) * (height as number) <= MOST_PIXELS;
+  // An image whose description is broken is left out. Whether the file is still there shows when it is needed.
+  const readImages = (images: unknown) => list(images).filter(({id, type, width, height, bytes, tokens}) => (
+    typeof id === "string" && ["image/png", "image/jpeg"].includes(type as string) && isSize(width, height) && isWhole(bytes, 2 ** 30) && isWhole(tokens, 16384)))
+    .map((image) => ({...pick(image, "string", ["id", "type"]), ...pick(image, "number", ["width", "height", "bytes", "tokens"]), ...pick(image, "boolean", ["firstFrame"]),
+      ...(Array.isArray(image.from) && image.from.length === 2 && isSize(image.from[0], image.from[1]) ? {from: image.from} : {})}));
   const messages = value.messages.map((message: Unknown) => {
+    const images = message.role === "user" ? readImages(message.images) : [];
     const calls = readCalls(message.calls), figures = pick((message.figures ?? {}) as Unknown, "number", FIGURES);
     return {
       reasoning: "",
@@ -43,6 +52,7 @@ export function readChat(stored: unknown): Chat | null {
       ...pick(message, "number", ["time", "seconds"]),
       ...pick(message, "boolean", ["stopped", "limited", "refused", "auto"]),
       ...(["rounds", "room"].includes(message.noCalls as string) ? {noCalls: message.noCalls} : {}),
+      ...(images.length ? {images} : {}),
       ...(calls.length ? {calls} : {}),
       // Some of them without the others would show nonsense.
       ...(FIGURES.every((name) => Number.isFinite(figures[name])) ? {figures} : {}),
@@ -54,8 +64,8 @@ export function readChat(stored: unknown): Chat | null {
 // What the list calls a chat: the name that it was given, or the first line of the first question.
 export function chatTitle(chat: Chat): string {
   if (chat.title) return chat.title;
-  const first = chat.messages.find((message) => message.role === "user")?.text || "";
-  return first.trim().split("\n")[0].slice(0, TITLE_LENGTH) || "New chat";
+  const first = chat.messages.find((message) => message.role === "user");
+  return first?.text.trim().split("\n")[0].slice(0, TITLE_LENGTH) || (first?.images?.length ? "Image" : "New chat");
 }
 
 export function groupName(time: number, now = Date.now()): string {
@@ -95,9 +105,10 @@ const isWritten = (answer: Answer) => answer.text !== "" && !answer.calls?.lengt
 //
 // The one exception is a question that the server refused before anything was generated, such as one that is too long. With it, the
 // server would refuse everything that comes after it too.
+type RequestPart = {type: "text"; text: string} | {type: "image_url"; image_url: {url: string}};
 interface RequestMessage {
   role: string;
-  content: string | null;
+  content: string | RequestPart[] | null;
   reasoning_content?: string;
   tool_calls?: object[];
   tool_call_id?: string;
@@ -114,11 +125,32 @@ function answerParts(answer: Answer): RequestMessage[] {
   return [message, ...calls.map((call) => ({role: "tool", tool_call_id: call.id, content: call.result ?? "The user stopped this call, so it has no result."}))];
 }
 
-export function requestMessages(messages: Message[]): RequestMessage[] {
+/** The images of some messages that go to the server. */
+export const imagesOf = (messages: Message[]): ImageInfo[] => messages.flatMap((message, index) => (message.role === "user" && !isRefused(messages, index) ? message.images ?? [] : []));
+
+// Finds the address of an image. Null if its file is gone.
+export type ImageUrl = (image: ImageInfo) => string | null;
+
+// A question without images stays a plain text. Images come before the text, as in `gravel chat`.
+function questionContent({text, images = []}: Question, url: ImageUrl): string | RequestPart[] {
+  if (!images.length) return text;
+  const parts = images.map((image): RequestPart => {
+    const address = url(image);
+    return address ? {type: "image_url", image_url: {url: address}} : {type: "text", text: "[An image was here that is not available any more.]"};
+  });
+  return text ? [...parts, {type: "text", text}] : parts;
+}
+
+// Whether the server refused a question before anything was generated.
+function isRefused(messages: Message[], index: number): boolean {
+  const next = messages[index + 1];
+  return next?.role === "assistant" && !!next.refused && isEmpty(next);
+}
+
+export function requestMessages(messages: Message[], url: ImageUrl = () => null): RequestMessage[] {
   return messages.flatMap((message, index): RequestMessage[] => {
     if (message.role === "assistant") return answerParts(message);
-    const next = messages[index + 1];
-    return next?.role === "assistant" && next.refused && isEmpty(next) ? [] : [{role: "user", content: message.text}];
+    return isRefused(messages, index) ? [] : [{role: "user", content: questionContent(message, url)}];
   });
 }
 
@@ -156,11 +188,12 @@ interface RequestOptions {
   model: string;
   settings: Settings;
   tools?: Tools;
+  imageUrl?: ImageUrl;
 }
-export function requestBody(messages: Message[], {model, settings, tools}: RequestOptions) {
+export function requestBody(messages: Message[], {model, settings, tools, imageUrl}: RequestOptions) {
   const body: Record<string, unknown> = {
     model,
-    messages: requestMessages(messages),
+    messages: requestMessages(messages, imageUrl),
     stream: true,
     stream_options: {include_usage: true, continuous_usage_stats: true},
   };

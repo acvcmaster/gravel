@@ -11,9 +11,11 @@ import {Conversation} from "./conversation.tsx";
 import {Dashboard} from "./dashboard.tsx";
 import {AboutDialog, KeyDialog, SettingsDialog} from "./dialogs.tsx";
 import {IconButton, useMedia} from "./parts.tsx";
+import {Enlarge, Viewer} from "./pictures.tsx";
 import type {Session} from "./session.ts";
 import {Sidebar} from "./sidebar.tsx";
 import {values} from "./store.ts";
+import type {ImageInfo} from "./types.ts";
 
 // The metrics have an address of their own, so that a reload and the browser's back button work. An answer goes on meanwhile.
 export const showsMetrics = () => location.hash === "#metrics";
@@ -31,7 +33,16 @@ function ThemeButton() {
   const [dark, setDark] = useState(readTheme), system = useMedia("(prefers-color-scheme: dark)");
   // The system decides until the reader does.
   useEffect(() => { if (!values.get<string | null>("theme", null)) setDark(system); }, [system]);
-  useLayoutEffect(() => { document.documentElement.dataset.theme = dark ? "dark" : "light"; }, [dark]);
+  useLayoutEffect(() => {
+    const root = document.documentElement, theme = dark ? "dark" : "light";
+    if (root.dataset.theme === theme) return;
+    // Everything changes at once. Otherwise the new text would be on the old ground for the time of a transition.
+    root.classList.add("switching");
+    root.dataset.theme = theme;
+    // Asking for a style applies it to the page, so that nothing is left to fade once transitions are back.
+    void getComputedStyle(document.body).backgroundColor;
+    root.classList.remove("switching");
+  }, [dark]);
   return <IconButton id="theme-button" icon={dark ? "sun" : "moon"} title="Light or dark" onClick={() => { values.set("theme", dark ? "light" : "dark"); setDark(!dark); }}/>;
 }
 
@@ -41,6 +52,7 @@ export function App({session}: {session: Session}) {
   const narrow = useMedia("(max-width: 800px)");
   const [sidebar, setSidebar] = useState(() => !narrow && values.get("sidebar", true));
   const [dialog, setDialog] = useState<"settings" | "about" | null>(null);
+  const [enlarged, setEnlarged] = useState<ImageInfo | null>(null);
   const {model, status, toasts} = state;
 
   // The chats lie over the conversation on a phone and start closed.
@@ -72,10 +84,11 @@ export function App({session}: {session: Session}) {
       <main id="chat" hidden={metrics}>
         <Sidebar chats={state.chats} open={state.chat.id} session={session} onOpened={onOpened}/>
         <div className="scrim" id="scrim" onClick={() => setSidebar(false)}/>
-        <Conversation state={state} session={session} hidden={metrics} narrow={narrow}/>
+        <Enlarge value={setEnlarged}><Conversation state={state} session={session} hidden={metrics} narrow={narrow}/></Enlarge>
       </main>
       <SettingsDialog open={dialog === "settings"} onClose={closeDialog} settings={state.settings} session={session}/>
       <AboutDialog open={dialog === "about"} onClose={closeDialog} model={model}/>
+      <Viewer store={session.images} image={enlarged} onClose={() => setEnlarged(null)}/>
       <KeyDialog note={state.keyNote} session={session}/>
       <div id="toasts" aria-live="polite">
         {toasts.map(({id, text, action}) => (

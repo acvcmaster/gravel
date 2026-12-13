@@ -73,6 +73,11 @@ export async function startFirefox() {
         }
         throw new Error(`timed out: ${what}. The page says: ${await tab.run(() => document.body.innerText.slice(0, 1500))}`);
       },
+      // Chooses files in a file field, as the system's dialog does.
+      async choose(selector, ...files) {
+        const {result} = await call("script.evaluate", {expression: `document.querySelector(${JSON.stringify(selector)})`, target: {context}, awaitPromise: false});
+        await call("input.setFiles", {context, element: {sharedId: result.sharedId}, files});
+      },
       async press(...keys) {
         const actions = keys.flatMap((value) => [{type: "keyDown", value}, {type: "keyUp", value}]);
         await call("input.performActions", {context, actions: [{type: "key", id: "keyboard", actions}]});
@@ -81,6 +86,9 @@ export async function startFirefox() {
       wheel: (x, y, deltaY) => call("input.performActions", {context, actions: [{type: "wheel", id: "wheel",
         actions: [{type: "scroll", x, y, deltaX: 0, deltaY}]}]}),
       async screenshot(path) {
+        // What fades or moves gets to its end first. What pulses forever has none.
+        await tab.run(() => Promise.allSettled(document.getAnimations().filter((animation) => animation.effect.getComputedTiming().iterations !== Infinity)
+          .map((animation) => animation.finished)).then(() => null));
         const {data} = await call("browsingContext.captureScreenshot", {context});
         await writeFile(path, Buffer.from(data, "base64"));
       },
