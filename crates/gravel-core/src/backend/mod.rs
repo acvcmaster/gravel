@@ -1,7 +1,7 @@
 //! The engine as the server and the command line see it: a [`Backend`] in this process.
 //!
-//! One thread owns the engine and runs one request at a time. Requests are rendered and checked on the
-//! caller's thread, so that a refused one never waits, and then queue for the engine.
+//! One thread owns the engine and runs as many requests at a time as it has slots. Requests are rendered and checked
+//! on the caller's thread, so that a refused one never waits, and then queue for a slot.
 
 mod answer;
 mod card;
@@ -34,12 +34,13 @@ pub use probe::GpuProbe;
 pub use worker::Runner;
 
 use crate::decode::DecodeError;
+pub use crate::decode::Step;
 use prompt::Room;
 use worker::{Job, work};
 
 /// The model id that responses report.
 pub const MODEL_ID: &str = "qwen4-35b-a3b";
-/// Requests that may wait for the engine. Further ones are refused as overload.
+/// Requests that may wait for a slot. Further ones are refused as overload.
 const QUEUE: usize = 32;
 /// How often a waiting stream looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(50);

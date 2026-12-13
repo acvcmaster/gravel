@@ -15,19 +15,21 @@
 
 use gravel_kernels::dense::DenseKernels;
 use gravel_kernels::gdn::{
-    GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow, HISTORY_BYTES,
-    STATE_BYTES,
+    GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow,
 };
 use gravel_kernels::head::{
-    HeadKernels, Logits, Lookup, Sampling, Selection, SupportLayout, VOCAB, logits_bytes,
+    Choices, HeadKernels, Logits, Lookup, Sampling, Selection, SupportLayout, VOCAB, logits_bytes,
     scratch_bytes as head_scratch,
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::MailboxLayout;
 use gravel_kernels::moe::peer::PeerLink;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
+use gravel_kernels::params::batch::BatchWindow;
 use gravel_kernels::params::moe::MoeParams;
-use gravel_kernels::ple::{PleCommit, PleForward, PleKernels, PleState, PleWindow, RowMailbox};
+use gravel_kernels::ple::{
+    PleBatchCommit, PleCommit, PleForward, PleKernels, PleWindow, RowMailbox,
+};
 use gravel_kernels::qsa::{self, QsaKernels};
 use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
@@ -35,6 +37,10 @@ use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
 use super::error::{DecodeError, Result};
+use super::mixed::{self, Mixed, MixedWords};
+use super::plan::window_rows;
+pub(super) use super::sequence::AttentionMemory;
+use super::sequence::SequenceState;
 use super::weights::{Attention, DenseWeights, Hyper};
 use crate::draft::Taps;
 use crate::experts::card::{CardTier, RouteReport};
@@ -97,25 +103,25 @@ const TOKENS_AT: usize = std::mem::offset_of!(ControlWords, tokens);
 /// Offset of [`ControlWords::uniforms`].
 const UNIFORMS_AT: usize = std::mem::offset_of!(ControlWords, uniforms);
 
-/// Buffers that the blocks of a window share.
+/// Buffers that the blocks of a window share. `rows` is the most rows of a window.
 struct Buffers {
-    /// [`ControlWords`].
+    /// [`ControlWords`], or [`MixedWords`] with several sequences.
     control: DeviceBuffer,
-    /// BF16 `[8, 4, 2048]`.
+    /// BF16 `[rows, 4, 2048]`.
     streams: DeviceBuffer,
-    /// A block's input, or the mixer's output, BF16 `[8, 2048]`.
+    /// A block's input, or the mixer's output, BF16 `[rows, 2048]`.
     mixed: DeviceBuffer,
-    /// A block's injection weights, BF16 `[8, 4]`.
+    /// A block's injection weights, BF16 `[rows, 4]`.
     injection: DeviceBuffer,
-    /// A block's output, BF16 `[8, 2048]`.
+    /// A block's output, BF16 `[rows, 2048]`.
     output: DeviceBuffer,
-    /// BF16 `[8, 248320]`.
+    /// BF16 `[rows, 248320]`.
     logits: DeviceBuffer,
     /// Scratch of the hyper-connections.
     hyper: DeviceBuffer,
     /// Scratch of the selection.
     select: DeviceBuffer,
-    /// The chosen tokens, `u32 [8]`.
+    /// The chosen tokens, `u32 [rows]`.
     chosen: MappedHost,
     /// The miss mailboxes of every layer.
     mailboxes: MappedHost,
@@ -126,7 +132,7 @@ struct Buffers {
 impl Buffers {
     /// Allocates them.
     fn new((context, layout, route_bytes): (&Context, MailboxLayout, usize)) -> Result<Self> {
-        let rows = WINDOW_ROWS;
+        let rows = layout.rows();
         let count = small(rows);
         let zeroed = |bytes: usize| -> Result<MappedHost> {
             let memory = context.alloc_mapped_host(bytes)?;
@@ -134,7 +140,7 @@ impl Buffers {
             Ok(memory)
         };
         Ok(Self {
-            control: context.alloc(size_of::<ControlWords>())?,
+            control: context.alloc(size_of::<ControlWords>().max(size_of::<MixedWords>()))?,
             streams: context.alloc(rows * STREAM_WIDTH * 2)?,
             mixed: context.alloc(rows * HIDDEN * 2)?,
             injection: context.alloc(rows * 8)?,
@@ -147,22 +153,6 @@ impl Buffers {
             routes: zeroed(route_bytes)?,
         })
     }
-}
-
-/// One GDN layer's state and what its window leaves for the commit.
-pub(super) struct GdnMemory {
-    /// The committed state.
-    pub state: GdnState,
-    /// The window's.
-    window: GdnWindow,
-}
-
-/// A layer's attention state.
-pub(super) enum AttentionMemory {
-    /// Of a GDN layer.
-    Gdn(GdnMemory),
-    /// Of a QSA layer. Its cells after the committed position are whatever the last windows left there.
-    Qsa(qsa::State),
 }
 
 /// What the device side needs from the rest of the engine.
@@ -183,6 +173,8 @@ pub(super) struct WindowSetup<'a> {
     pub limit: Duration,
     /// Tokens of context.
     pub capacity: usize,
+    /// Sequences that can run at once.
+    pub sequences: usize,
 }
 
 /// Rows of logits to compute and choose tokens from.
@@ -212,8 +204,14 @@ pub(super) struct CardWindow {
     buffers: Buffers,
     /// The device's address of the chosen tokens.
     chosen_at: DevicePtr,
-    /// Each layer's attention state.
-    pub attention: Vec<AttentionMemory>,
+    /// The state of each sequence.
+    sequences: Vec<SequenceState>,
+    /// The sequence that everything for a single one works on.
+    current: usize,
+    /// What windows of several sequences need, if there is more than one. Every window is then such a one.
+    mixed: Option<Mixed>,
+    /// What each GDN layer's window leaves for the commit, and nothing for a QSA layer.
+    gdn_windows: Vec<Option<GdnWindow>>,
     /// Scratch of the QSA layers.
     qsa_workspace: qsa::Workspace,
     /// Tokens of context, also the bound the QSA kernels are launched with, so that graphs fit every
@@ -223,8 +221,6 @@ pub(super) struct CardWindow {
     gdn_scratch: GdnScratch,
     /// Every GDN layer, for the commit.
     gdn_commit: GdnCommitTable,
-    /// The n-gram block's state.
-    pub ple_state: PleState,
     /// The n-gram block's window.
     ple_window: PleWindow,
     /// Where the host delivers n-gram rows.
@@ -246,10 +242,20 @@ pub(super) struct CardWindow {
 /// A count far below the limit of `u32`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "windows have at most 8 rows"
+    reason = "windows have at most 16 rows"
 )]
 const fn small(value: usize) -> u32 {
     value as u32
+}
+
+/// A card window reads as the state of its current sequence, which is all that the prompt path needs of it beside the
+/// weights.
+impl std::ops::Deref for CardWindow {
+    type Target = SequenceState;
+
+    fn deref(&self) -> &SequenceState {
+        &self.sequences[self.current]
+    }
 }
 
 impl CardWindow {
@@ -259,29 +265,29 @@ impl CardWindow {
     ) -> Result<Self> {
         let context = setup.context;
         let buffers = Buffers::new((context, setup.layout, setup.report.bytes()))?;
-        let attention = weights
+        let most = window_rows(setup.sequences);
+        let sequences = (0..setup.sequences.max(1))
+            .map(|_| SequenceState::new((context, &weights.layers, setup.capacity)))
+            .collect::<Result<Vec<_>>>()?;
+        let gdn_windows = weights
             .layers
             .iter()
             .map(|layer| match layer.attention {
-                Attention::Gdn(_) => Ok(AttentionMemory::Gdn(GdnMemory {
-                    state: GdnState::new(context)?,
-                    window: GdnWindow::new((context, WINDOW_ROWS))?,
-                })),
-                Attention::Qsa(_) => Ok(AttentionMemory::Qsa(qsa::State::alloc((
-                    context,
-                    setup.capacity,
-                ))?)),
+                Attention::Gdn(_) => GdnWindow::new((context, most)).map(Some),
+                Attention::Qsa(_) => Ok(None),
             })
-            .collect::<Result<Vec<_>>>()?;
-        let table: Vec<(&GdnState, &GdnWindow)> = attention
+            .collect::<gravel_kernels::Result<Vec<_>>>()?;
+        let table: Vec<(&GdnState, &GdnWindow)> = sequences[0]
+            .attention
             .iter()
-            .filter_map(|memory| match memory {
-                AttentionMemory::Gdn(memory) => Some((&memory.state, &memory.window)),
-                AttentionMemory::Qsa(_) => None,
+            .zip(&gdn_windows)
+            .filter_map(|(memory, window)| match (memory, window) {
+                (AttentionMemory::Gdn(memory), Some(window)) => Some((&memory.state, window)),
+                _ => None,
             })
             .collect();
         let gdn_commit = GdnCommitTable::new((context, &table))?;
-        let moe_scratch = MoeScratch::new(context, WINDOW_ROWS)?;
+        let moe_scratch = MoeScratch::new(context, most)?;
         let tier = MoeTier {
             slots: setup.card.slots(),
             residency: setup.card.table(),
@@ -291,7 +297,7 @@ impl CardWindow {
             timeout_ns: u64::try_from(setup.limit.as_nanos()).unwrap_or(u64::MAX),
         };
         let routes = context.device_pointer(buffers.routes.view())?;
-        let moe = (1..=WINDOW_ROWS)
+        let moe = (1..=most)
             .map(|rows| {
                 weights
                     .layers
@@ -316,6 +322,17 @@ impl CardWindow {
                     .collect::<gravel_kernels::Result<Vec<_>>>()
             })
             .collect::<gravel_kernels::Result<Vec<_>>>()?;
+        let mixed = (sequences.len() > 1)
+            .then(|| Mixed::new((context, &sequences, &gdn_windows)))
+            .transpose()?;
+        let limits = qsa::Limits {
+            rows: most,
+            context: setup.capacity,
+        };
+        let qsa_workspace = match &mixed {
+            Some(_) => qsa::Workspace::alloc_batch((context, limits))?,
+            None => qsa::Workspace::alloc((context, limits))?,
+        };
         Ok(Self {
             context: context.clone(),
             stream,
@@ -324,20 +341,16 @@ impl CardWindow {
             embedding: context.device_pointer(setup.embedding)?,
             chosen_at: context.device_pointer(buffers.chosen.view())?,
             buffers,
-            attention,
-            qsa_workspace: qsa::Workspace::alloc((
-                context,
-                qsa::Limits {
-                    rows: WINDOW_ROWS,
-                    context: setup.capacity,
-                },
-            ))?,
+            sequences,
+            current: 0,
+            mixed,
+            gdn_windows,
+            qsa_workspace,
             capacity: setup.capacity,
-            gdn_scratch: GdnScratch::new((context, WINDOW_ROWS))?,
+            gdn_scratch: GdnScratch::new((context, most))?,
             gdn_commit,
-            ple_state: PleState::new(context)?,
-            ple_window: PleWindow::new((context, WINDOW_ROWS))?,
-            rows: RowMailbox::new((context, WINDOW_ROWS))?,
+            ple_window: PleWindow::new((context, most))?,
+            rows: RowMailbox::new((context, most))?,
             _moe_scratch: moe_scratch,
             moe,
             limit: setup.limit,
@@ -377,7 +390,32 @@ impl CardWindow {
         self.buffers.streams.ptr()
     }
 
-    /// Where the head reads its input, BF16 `[8, 2048]`.
+    /// The most rows of a window.
+    pub fn most_rows(&self) -> usize {
+        self.moe.len()
+    }
+
+    /// Whether windows are mixed ones, which take [`MixedWords`].
+    pub fn is_mixed(&self) -> bool {
+        self.mixed.is_some()
+    }
+
+    /// The state of every sequence.
+    pub fn sequences(&self) -> &[SequenceState] {
+        &self.sequences
+    }
+
+    /// The number of the current one.
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// Makes a sequence the current one.
+    pub fn select(&mut self, sequence: usize) {
+        self.current = sequence;
+    }
+
+    /// Where the head reads its input, BF16 `[rows, 2048]`.
     pub fn mixed(&self) -> DevicePtr {
         self.buffers.mixed.ptr()
     }
@@ -411,22 +449,20 @@ impl CardWindow {
         self.buffers.routes.view()
     }
 
-    /// Returns to the start of a sequence. The stream must be idle.
+    /// Returns the current sequence to its start. The stream must be idle.
     pub fn reset(&self) -> Result<()> {
-        let zeros = vec![0u8; STATE_BYTES];
-        for memory in &self.attention {
-            let AttentionMemory::Gdn(memory) = memory else {
-                continue;
-            };
-            memory.state.recurrent.write((0, zeros.as_slice()))?;
-            memory.state.history.write((0, &zeros[..HISTORY_BYTES]))?;
-        }
-
-        Ok(self.ple_state.reset()?)
+        self.sequences[self.current].reset()
     }
 
     /// Queues the control words.
     pub fn write_control(&self, words: &ControlWords) -> Result<()> {
+        Ok(self
+            .stream
+            .write((&self.buffers.control, 0, std::slice::from_ref(words)))?)
+    }
+
+    /// Queues the control words of a mixed window.
+    pub fn write_mixed(&self, words: &MixedWords) -> Result<()> {
         Ok(self
             .stream
             .write((&self.buffers.control, 0, std::slice::from_ref(words)))?)
@@ -485,19 +521,36 @@ impl CardWindow {
 
     /// Queues the embedding, and the rotations that every QSA layer of the window uses.
     pub fn embed(&self, rows: usize) -> Result<()> {
-        let mut layers = self.weights.layers.iter().zip(&self.attention);
-        let first = layers.find_map(|(layer, memory)| match (&layer.attention, memory) {
-            (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => Some((weights, state)),
-            _ => None,
-        });
-        if let Some((weights, state)) = first {
+        let control = self.buffers.control.ptr();
+        let mut layers = self.weights.layers.iter().zip(&self.attention).enumerate();
+        let first = layers.find_map(
+            |(index, (layer, memory))| match (&layer.attention, memory) {
+                (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
+                    Some((index, weights, state))
+                }
+                _ => None,
+            },
+        );
+        if let Some((index, weights, state)) = first {
             let window = self.sparse((weights, state, rows));
-            self.kernels.qsa.rotations((&self.stream, &window))?;
+            match &self.mixed {
+                None => self.kernels.qsa.rotations((&self.stream, &window))?,
+                Some(mixed) => {
+                    let batch = mixed.qsa_batch((control, index, rows))?;
+                    let request = (&self.stream, &window, &batch);
+                    self.kernels.qsa.rotations_batch(request)?;
+                }
+            }
         }
+
+        let tokens_at = match &self.mixed {
+            None => TOKENS_AT,
+            Some(_) => mixed::TOKENS_AT,
+        };
 
         let lookup = Lookup {
             table: self.embedding,
-            ids: self.buffers.control.ptr().offset(TOKENS_AT),
+            ids: control.offset(tokens_at),
             streams: self.buffers.streams.ptr(),
             tokens: small(rows),
         };
@@ -508,6 +561,7 @@ impl CardWindow {
     /// residual is always left for what follows.
     pub fn layer(&self, (index, rows, mut pending): (usize, usize, bool)) -> Result<()> {
         let layer = &self.weights.layers[index];
+        let control = self.buffers.control.ptr();
         if index == PLE_LAYER {
             if pending {
                 self.inject(rows)?;
@@ -524,7 +578,14 @@ impl CardWindow {
                 output: self.buffers.streams.ptr(),
                 tokens: rows,
             };
-            self.kernels.ple.forward((&self.stream, &forward))?;
+            match &self.mixed {
+                None => self.kernels.ple.forward((&self.stream, &forward))?,
+                Some(mixed) => {
+                    let batch = mixed.ple_batch(Mixed::table(control));
+                    let request = (&self.stream, &forward, &batch);
+                    self.kernels.ple.forward_batch(request)?;
+                }
+            }
         }
 
         self.read((&layer.attention_mix, rows, pending))?;
@@ -534,20 +595,37 @@ impl CardWindow {
 
         match (&layer.attention, &self.attention[index]) {
             (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
+                let Some(window) = &self.gdn_windows[index] else {
+                    return Err(DecodeError::Misuse("a GDN layer has no window"));
+                };
                 let forward = GdnForward {
                     layer: weights,
                     state: &memory.state,
-                    window: &memory.window,
+                    window,
                     scratch: &self.gdn_scratch,
                     input: self.buffers.mixed.ptr(),
                     output: self.buffers.output.ptr(),
                     tokens: small(rows),
                 };
-                self.kernels.gdn.forward((&self.stream, &forward))?;
+                match &self.mixed {
+                    None => self.kernels.gdn.forward((&self.stream, &forward))?,
+                    Some(mixed) => {
+                        let batch = mixed.gdn_batch((control, index, rows))?;
+                        let request = (&self.stream, &forward, &batch);
+                        self.kernels.gdn.forward_batch(request)?;
+                    }
+                }
             }
             (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
                 let window = self.sparse((weights, state, rows));
-                self.kernels.qsa.forward((&self.stream, &window))?;
+                match &self.mixed {
+                    None => self.kernels.qsa.forward((&self.stream, &window))?,
+                    Some(mixed) => {
+                        let batch = mixed.qsa_batch((control, index, rows))?;
+                        let request = (&self.stream, &window, &batch);
+                        self.kernels.qsa.forward_batch(request)?;
+                    }
+                }
             }
             _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),
         }
@@ -573,7 +651,7 @@ impl CardWindow {
 
     /// Captures the body for every number of rows.
     pub fn capture(&mut self) -> Result<()> {
-        self.graphs = (1..=WINDOW_ROWS)
+        self.graphs = (1..=self.most_rows())
             .map(|rows| {
                 let capture = self.stream.begin_capture()?;
                 self.body(rows)?;
@@ -623,6 +701,60 @@ impl CardWindow {
             .kernels
             .head
             .select_and_report((&self.stream, &selection, support))?)
+    }
+
+    /// Queues the head and the selection for the first `count` chosen rows of the [`MixedWords`].
+    pub fn choose_mixed(&self, count: usize) -> Result<()> {
+        let Some(mixed) = &self.mixed else {
+            return Err(DecodeError::Misuse("the engine has a single sequence"));
+        };
+        let control = self.buffers.control.ptr();
+        let rows = small(count);
+        let table = control.offset(mixed::CHOICES_AT);
+        let choices = Choices {
+            table,
+            hidden: self.buffers.mixed.ptr(),
+            gathered: mixed.gathered.ptr(),
+            rows,
+        };
+        let logits = Logits {
+            head: self.weights.head,
+            hidden: mixed.gathered.ptr(),
+            logits: self.buffers.logits.ptr(),
+            rows,
+        };
+        let selection = Selection {
+            logits: self.buffers.logits.ptr(),
+            sampling: Sampling::GREEDY,
+            uniforms: control.offset(mixed::UNIFORMS_AT),
+            tokens: self.chosen_at,
+            candidates: None,
+            scratch: self.buffers.select.ptr(),
+            rows,
+        };
+        let head = &self.kernels.head;
+        head.gather((&self.stream, &choices))?;
+        head.logits((&self.stream, &logits))?;
+        Ok(head.select_batch((&self.stream, &selection, table))?)
+    }
+
+    /// Queues the commit of a mixed window, with the rows that each segment keeps.
+    pub fn commit_mixed(&self, kept: &BatchWindow) -> Result<()> {
+        let Some(mixed) = &self.mixed else {
+            return Err(DecodeError::Misuse("the engine has a single sequence"));
+        };
+        let table = mixed.commit.ptr();
+        self.stream
+            .write((&mixed.commit, 0, std::slice::from_ref(kept)))?;
+        self.kernels
+            .gdn
+            .commit_batch((&self.stream, &mixed.gdn, table, kept.count))?;
+        let commit = PleBatchCommit {
+            batch: mixed.ple_batch(table),
+            window: &self.ple_window,
+            segments: kept.count,
+        };
+        Ok(self.kernels.ple.commit_batch((&self.stream, &commit))?)
     }
 
     /// Reads the chosen tokens. The stream must be idle.

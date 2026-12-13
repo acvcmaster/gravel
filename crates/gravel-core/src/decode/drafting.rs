@@ -97,6 +97,20 @@ impl EngineConfig {
     pub fn drafter_bytes(&self) -> DraftBytes {
         bytes(self)
     }
+
+    /// Refuses a drafter together with several sequences. [`Engine::load`] does it too, but only after the experts were read
+    /// into RAM.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the number of sequences.
+    pub fn check_drafter(&self) -> Result<()> {
+        if self.drafter.is_some() && self.sequences > 1 {
+            return Err(DecodeError::DraftSlots(self.sequences));
+        }
+
+        Ok(())
+    }
 }
 
 impl Drafting {
@@ -159,7 +173,7 @@ impl Engine {
     /// After an answer that goes on, the drafter knows everything. After a snapshot it knows what its state still holds of
     /// the tokens before, and otherwise nothing. What it lacks costs acceptance and never correctness.
     pub(crate) fn resume_drafting(&mut self, next: u32) -> Result<Option<DraftConfig>> {
-        let position = self.position;
+        let position = self.position();
         let window = self.window;
         let Some(drafting) = &mut self.drafting else {
             return Ok(None);
@@ -184,7 +198,7 @@ impl Engine {
             let waiting = Waiting {
                 fed,
                 next: next.to_vec(),
-                end: self.position,
+                end: self.position(),
                 window: self.window,
             };
             if let Some(drafting) = &mut self.drafting {
@@ -219,10 +233,11 @@ impl Engine {
 
     /// [`Self::follow`] without its bookkeeping.
     fn follow_rows(&mut self, (fed, next): (Fed, &[u32])) -> Result<()> {
+        let position = self.position();
         let Some(drafting) = &mut self.drafting else {
             return Ok(());
         };
-        if next.len() != fed.rows() || fed.rows() > self.position {
+        if next.len() != fed.rows() || fed.rows() > position {
             return Err(DecodeError::Misuse(
                 "the drafter follows committed rows, each with the token after it",
             ));
@@ -243,7 +258,7 @@ impl Engine {
             ),
         };
         let rows = CommittedRows {
-            position: self.position - fed.rows(),
+            position: position - fed.rows(),
             features,
             tapped,
             streams,
@@ -305,7 +320,34 @@ impl Engine {
         self.card.support((row, &mut words))?;
         Distribution::from_support(&words).ok_or(DecodeError::NotFinite {
             row,
-            position: self.position + row,
+            position: self.position() + row,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod check_drafter {
+        use super::super::{DraftConfig, DrafterKind, EngineConfig};
+
+        /// What the check says about a drafter and a number of sequences.
+        fn check((drafter, sequences): (Option<DrafterKind>, usize)) -> Option<String> {
+            let config = EngineConfig {
+                drafter: drafter.map(DraftConfig::new),
+                sequences,
+                ..EngineConfig::new(4096)
+            };
+            config.check_drafter().err().map(|error| error.to_string())
+        }
+
+        #[test]
+        fn refuses_a_drafter_with_several_sequences() {
+            assert_eq!(check((None, 8)), None);
+            for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+                assert_eq!(check((Some(kind), 1)), None);
+                let error = check((Some(kind), 2)).unwrap();
+                assert!(error.contains("one slot only, not with 2"), "{error}");
+            }
+        }
     }
 }

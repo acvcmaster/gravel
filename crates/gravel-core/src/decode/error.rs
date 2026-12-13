@@ -133,6 +133,9 @@ pub enum DecodeError {
         /// Tokens there is room for.
         context: usize,
     },
+    /// Several sequences and a drafter, which do not work together.
+    #[error("drafting works with one slot only, not with {0}: use 1 slot, or no drafter")]
+    DraftSlots(usize),
     /// A prompt without tokens.
     #[error("the prompt is empty")]
     EmptyPrompt,
@@ -142,6 +145,22 @@ pub enum DecodeError {
     /// An earlier failure left the engine's memory unknown.
     #[error("the engine failed earlier and has to be loaded again")]
     Broken,
+}
+
+impl DecodeError {
+    /// Whether the card and the host are in order after this failure of a window, so that at most the sequences in
+    /// it are lost.
+    #[must_use]
+    pub fn spares_the_engine(&self) -> bool {
+        matches!(
+            self,
+            Self::Ngram(_)
+                | Self::NgramFault
+                | Self::Experts { .. }
+                | Self::Mailbox { .. }
+                | Self::NotFinite { .. }
+        )
+    }
 }
 
 /// The result of an engine operation.

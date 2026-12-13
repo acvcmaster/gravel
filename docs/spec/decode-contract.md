@@ -38,7 +38,8 @@ window for prose, 3.9 for code and 7 for structured output), the three targets a
 
 ## Data between blocks
 
-Row-major, one row per token. Rows of a window are consecutive positions of one sequence.
+Row-major, one row per token. Rows of a window are consecutive positions of one sequence, or segments of such rows from several sequences
+(`batching.md`).
 
 | Value | Type | Shape |
 |---|---|---|
@@ -65,8 +66,8 @@ their checkpoint type. `Int8Rows` is a quality trade, so it needs KLD evidence b
 
 ## State
 
-The caller owns all state and passes its addresses in the parameter struct. Kernels hold none, so several sequences can be added in
-M7 without changing them.
+The caller owns all state and passes its addresses in the parameter struct. Kernels hold none. Windows of several sequences run the same kernel
+bodies with each sequence's addresses, and these rules hold for each of them.
 
 - **A window never changes committed state.** It reads the committed state, and writes what it needs to commit into window buffers.
 - **`commit(n)`** applies the first `n` rows, 0 to `T`. After it, the state is what `n` single steps would give, for every `n`.

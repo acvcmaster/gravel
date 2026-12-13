@@ -71,4 +71,24 @@ param_structs! {
         /// Padding.
         reserved: u32 => "unsigned",
     }
+
+    /// [`PleConvParams`] for a mixed window.
+    struct PleBatchConvParams {
+        /// The whole window. Its history is not read.
+        window: PleConvParams => "PleConvParams",
+        /// The history of each slot, a device table of addresses.
+        histories: u64 => "unsigned short *const *",
+        /// The segments.
+        batch: u64 => "const BatchWindow *",
+    }
+
+    /// [`PleCommitParams`] for a mixed window.
+    struct PleBatchCommitParams {
+        /// BF16 normalized `G` of the window, `[tokens, 8192]`.
+        normed: u64 => "const unsigned short *",
+        /// The history of each slot, a device table of addresses.
+        histories: u64 => "unsigned short *const *",
+        /// The segments that keep rows, with how many.
+        batch: u64 => "const BatchWindow *",
+    }
 }

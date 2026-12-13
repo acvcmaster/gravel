@@ -21,8 +21,8 @@
 
 /// Scores up to 64 groups against the 4 heads of 2 * PAIRS rows. One B operand holds 2 rows.
 template <unsigned PAIRS>
-__device__ __forceinline__ void score_groups(const QsaParams &p, unsigned first, unsigned row_count,
-                                             unsigned limit) {
+__device__ __forceinline__ void score_groups(const QsaParams &p, unsigned chunk, unsigned first,
+                                             unsigned row_count, unsigned limit) {
   const unsigned t = threadIdx.x;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
@@ -40,8 +40,6 @@ __device__ __forceinline__ void score_groups(const QsaParams &p, unsigned first,
     }
   }
 
-  const unsigned row_tiles = (p.batch_rows + 7) / 8;
-  const unsigned chunk = blockIdx.x / row_tiles;
   for (unsigned tile = 0; tile < SCORE_TILES; ++tile) {
     const unsigned group = (chunk * SCORE_TILES + tile) * GRAVEL_TILE_ROWS;
     if (group >= limit) {
@@ -81,9 +79,10 @@ __device__ __forceinline__ void score_groups(const QsaParams &p, unsigned first,
 
 /// Scores one chunk of groups for up to 8 rows. The spec's division by sqrt(128) is left out, because
 /// it cannot change the order.
-extern "C" __global__ void qsa_score(QsaParams p) {
+__device__ __forceinline__ void score_chunk(const QsaParams &p, unsigned block) {
   const unsigned row_tiles = (p.batch_rows + 7) / 8;
-  const unsigned offset = (blockIdx.x % row_tiles) * 8;
+  const unsigned chunk = block / row_tiles;
+  const unsigned offset = (block % row_tiles) * 8;
   const unsigned count = min(p.batch_rows - offset, 8u);
   const unsigned limit = (*p.position + p.first_row + p.batch_rows) / QSA_GROUP;
   if (limit <= QSA_BUDGET) {
@@ -91,11 +90,23 @@ extern "C" __global__ void qsa_score(QsaParams p) {
   }
 
   if (count <= 2) {
-    score_groups<1>(p, p.first_row + offset, count, limit);
+    score_groups<1>(p, chunk, p.first_row + offset, count, limit);
   } else if (count <= 4) {
-    score_groups<2>(p, p.first_row + offset, count, limit);
+    score_groups<2>(p, chunk, p.first_row + offset, count, limit);
   } else {
-    score_groups<4>(p, p.first_row + offset, count, limit);
+    score_groups<4>(p, chunk, p.first_row + offset, count, limit);
+  }
+}
+
+/// One sequence's window.
+extern "C" __global__ void qsa_score(QsaParams p) { score_chunk(p, blockIdx.x); }
+
+/// A mixed window: block `chunk * segments + segment`. A segment has at most 8 rows, so one block scores a
+/// chunk for all of them.
+extern "C" __global__ void qsa_score_batch(QsaBatchParams p) {
+  const unsigned index = blockIdx.x % p.segments;
+  if (index < p.batch->count) {
+    score_chunk(segment_window(p, index), blockIdx.x / p.segments);
   }
 }
 
@@ -284,7 +295,7 @@ __device__ __forceinline__ void collect(Candidates &from, unsigned *bins, unsign
 /// Each pass narrows the interval that holds the 512th score by 11 bits. If the interval becomes a
 /// single value held by more groups than fit, the same search runs over those groups' indices. The
 /// winners then go through a bitmap, so the list is in ascending order and does not depend on timing.
-extern "C" __global__ void qsa_select(QsaParams p) {
+__device__ __forceinline__ void select_row(const QsaParams &p, unsigned block) {
   // The sums of a histogram, the candidates, then the histogram. The bitmap, one word per 32 groups, takes
   // the histogram's place at the end.
   extern __shared__ unsigned shared[];
@@ -293,7 +304,7 @@ extern "C" __global__ void qsa_select(QsaParams p) {
   unsigned *bins = list + 2 * SELECT_LIST;
   unsigned *bitmap = bins;
   const unsigned t = threadIdx.x;
-  const unsigned row = p.first_row + blockIdx.x;
+  const unsigned row = p.first_row + block;
   const unsigned visible = (*p.position + row + 1) / QSA_GROUP;
   unsigned *selected = p.selected + row * QSA_BUDGET;
   if (visible <= QSA_BUDGET) {
@@ -310,7 +321,7 @@ extern "C" __global__ void qsa_select(QsaParams p) {
 
   const unsigned words = (visible + 31) / 32;
   Candidates candidates{reinterpret_cast<const unsigned *>(p.scores) +
-                            static_cast<unsigned long long>(blockIdx.x) * p.score_stride,
+                            static_cast<unsigned long long>(block) * p.score_stride,
                         visible, words, list, 0, false};
   collect(candidates, bins, sums);
 
@@ -424,4 +435,13 @@ extern "C" __global__ void qsa_select(QsaParams p) {
   if (t == 0) {
     p.selected_count[row] = QSA_BUDGET;
   }
+}
+
+/// One sequence's window.
+extern "C" __global__ void qsa_select(QsaParams p) { select_row(p, blockIdx.x); }
+
+/// A mixed window, each segment as a window of its own.
+extern "C" __global__ void qsa_select_batch(QsaBatchParams p) {
+  const unsigned index = p.batch->segment_of[blockIdx.x];
+  select_row(segment_window(p, index), blockIdx.x - p.batch->segments[index].first);
 }
