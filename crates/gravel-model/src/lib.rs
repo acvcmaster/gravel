@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub mod convert;
+pub mod drafting;
 pub mod geometry;
 pub mod nvfp4;
 pub mod pack;
 mod partial;
 pub mod reference;
 pub mod safetensors;
+pub mod vision;

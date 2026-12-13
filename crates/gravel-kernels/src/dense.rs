@@ -325,6 +325,63 @@ impl DenseKernels {
     }
 }
 
+/// Row-major BF16 rows in device memory to store in a BF16 weight.
+#[derive(Clone, Copy, Debug)]
+pub struct StagedRows {
+    /// The weight to write.
+    pub weight: Linear,
+    /// The first row to write, a multiple of 16.
+    pub first_row: u32,
+    /// How many rows. Only the weight's last ones may end inside a tile.
+    pub rows: u32,
+    /// The rows, `[rows, cols]`.
+    pub source: DevicePtr,
+}
+
+impl DenseKernels {
+    /// Queues the conversion of rows that are on the card already. [`Uploader`] is for rows in RAM and waits for each
+    /// part; this is for a caller that has its own staging memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the weight is not BF16, if the rows are not whole tiles of it, or if the driver refuses.
+    pub fn pack_bf16(&self, (stream, staged): (&Stream, &StagedRows)) -> Result<()> {
+        let StagedRows {
+            weight,
+            first_row,
+            rows,
+            source,
+        } = *staged;
+        let end = first_row.saturating_add(rows);
+        let is_whole = first_row.is_multiple_of(TILE_ROWS)
+            && (end == weight.shape.rows || end.is_multiple_of(TILE_ROWS))
+            && end <= weight.shape.rows;
+        if weight.format != WeightFormat::Bf16 || rows == 0 || !is_whole {
+            return Err(invalid(format!(
+                "{rows} rows at {first_row} are not whole tiles of a BF16 weight of {} rows",
+                weight.shape.rows
+            )));
+        }
+
+        let cols = weight.shape.cols;
+        let shape = LinearShape { rows, cols };
+        let units = count((shape.tile_bytes(weight.format) / UNIT_BYTES, "units"))?;
+        let params = DensePackParams {
+            source: source.0,
+            target: weight.base.offset(first_row as usize * cols as usize * 2).0,
+            scales: 0,
+            rows,
+            cols,
+        };
+        let dims = Dims {
+            blocks: units.div_ceil(PACK_THREADS),
+            threads: PACK_THREADS,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((&self.pack_bf16, dims, &params))?)
+    }
+}
+
 /// Stores checkpoint rows as tile-major weights, rounding them to int8 if the weight asks for it. The
 /// card does the work, from a staging buffer that this owns.
 #[derive(Debug)]

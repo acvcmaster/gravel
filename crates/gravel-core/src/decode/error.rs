@@ -6,6 +6,7 @@ use crate::experts::placement::PlacementError;
 use crate::experts::service::FailureStatus;
 use crate::experts::store::StoreError;
 use crate::ngram::NgramError;
+use crate::vision::TowerError;
 use gravel_cpu::{ExpertError, PoolError, TopologyError};
 use gravel_kernels::KernelError;
 use gravel_kernels::moe::mailbox::Fault;
@@ -67,6 +68,9 @@ pub enum DecodeError {
     /// The n-gram rows of a window did not arrive.
     #[error(transparent)]
     Ngram(#[from] NgramError),
+    /// The vision tower failed.
+    #[error(transparent)]
+    Vision(#[from] TowerError),
     /// The CPU layout is unknown.
     #[error(transparent)]
     Topology(#[from] TopologyError),
@@ -133,6 +137,9 @@ pub enum DecodeError {
         /// Tokens there is room for.
         context: usize,
     },
+    /// Several sequences and a drafter, which do not work together.
+    #[error("drafting works with one slot only, not with {0}: use 1 slot, or no drafter")]
+    DraftSlots(usize),
     /// A prompt without tokens.
     #[error("the prompt is empty")]
     EmptyPrompt,
@@ -156,6 +163,7 @@ impl DecodeError {
                 | Self::Experts { .. }
                 | Self::Mailbox { .. }
                 | Self::NotFinite { .. }
+                | Self::Vision(TowerError::Read(_) | TowerError::Tensor(..) | TowerError::Room(..))
         )
     }
 }

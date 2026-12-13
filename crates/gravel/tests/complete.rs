@@ -210,6 +210,7 @@ mod json {
             cached_prompt_tokens: 2,
             completion_tokens: 7,
             reasoning_tokens: 3,
+            prompt_time: None,
         };
         let want = json!({
             "model": MOCK_MODEL,

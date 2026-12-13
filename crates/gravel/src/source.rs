@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use gravel_core::backend::{CardOptions, EngineBackend, PeerOptions};
+use gravel_core::draft::DrafterKind;
 use gravel_kernels::dense::WeightFormat;
 use gravel_metrics::Registry;
 use gravel_server::Backend;
 
-use crate::cli::{CardArgs, Dense, ServerArgs};
+use crate::cli::{CardArgs, Dense, DrafterChoice, ServerArgs};
 use crate::failure::Failure;
 use crate::remote::{Endpoint, Key, Link, RemoteBackend, RemoteError};
 
@@ -60,6 +61,11 @@ pub fn card_options((pack, card): (&Path, &CardArgs)) -> Result<CardOptions, Fai
             Dense::Bf16 => WeightFormat::Bf16,
             Dense::Int8 => WeightFormat::Int8Rows,
         },
+        drafter: match card.drafter.unwrap_or(DrafterChoice::Off) {
+            DrafterChoice::Off => None,
+            DrafterChoice::Dflash2 => Some(DrafterKind::Dflash2),
+            DrafterChoice::Mtp => Some(DrafterKind::Mtp),
+        },
     })
 }
 
@@ -73,11 +79,17 @@ pub fn load_engine(
 
 /// The API key in the environment, if one is set.
 pub fn api_key() -> Result<Option<String>, Failure> {
-    match std::env::var(KEY_VARIABLE) {
+    secret(KEY_VARIABLE)
+}
+
+/// The value of an environment variable that holds a secret, if it is set. Without it there is no way to pass one, so
+/// that it is in no list of processes.
+pub fn secret(variable: &str) -> Result<Option<String>, Failure> {
+    match std::env::var(variable) {
         Ok(key) => Ok(Some(key).filter(|key| !key.is_empty())),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            Err(Failure::Usage(format!("{KEY_VARIABLE} is not valid text")))
+            Err(Failure::Usage(format!("{variable} is not valid text")))
         }
     }
 }
@@ -99,7 +111,7 @@ impl Selection {
         // clap waives what an option requires when that conflicts with another one that is there.
         if args.card.is_given() {
             return Err(Failure::Usage(
-                "--gpu, --peer-alloc, --context and --dense need --pack: a running server has its own settings"
+                "--gpu, --peer-alloc, --context, --dense and --drafter need --pack: a running server has its own settings"
                     .to_owned(),
             ));
         }
@@ -173,6 +185,7 @@ mod tests {
                     peer_alloc: None,
                     context: Some(4096),
                     dense: Some(Dense::Int8),
+                    drafter: Some(DrafterChoice::Mtp),
                 },
             };
             let failure = Selection::from_args(&args).unwrap_err();
@@ -189,6 +202,12 @@ mod tests {
             };
             assert_eq!((options.card, options.context), (1, 4096));
             assert_eq!(options.format, WeightFormat::Int8Rows);
+            assert_eq!(options.drafter, Some(DrafterKind::Mtp));
+            args.card.drafter = Some(DrafterChoice::Off);
+            let Ok(Selection::Local(options)) = Selection::from_args(&args) else {
+                panic!("not the engine in this process");
+            };
+            assert_eq!(options.drafter, None);
             assert_eq!(options.peer, None);
 
             args.card.peer_alloc = "35,65".parse().ok();

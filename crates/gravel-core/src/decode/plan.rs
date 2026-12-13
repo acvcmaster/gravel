@@ -15,6 +15,7 @@ use std::fmt;
 use super::WINDOW_ROWS;
 use super::prompt::PromptSize;
 use super::weights::{Hyper, is_qsa};
+use super::window::PLACES_BEFORE;
 
 /// Bytes of one QSA layer's cells and compressed keys, per token of context.
 const QSA_TOKEN_BYTES: usize = 2 * 1024 + 64;
@@ -44,6 +45,8 @@ pub struct PlanRequest {
     pub layers: usize,
     /// The prompt path, if there is one.
     pub prompt: Option<PromptSize>,
+    /// Bytes of the drafter, if there is one.
+    pub drafter: usize,
 }
 
 /// The sizes, in bytes.
@@ -61,6 +64,8 @@ pub struct MemoryPlan {
     pub window: usize,
     /// The prompt path's buffers and its ring of expert slots.
     pub prompt: usize,
+    /// The drafter's weights, state and buffers.
+    pub drafter: usize,
     /// Left free, for graphs, the rounding of allocations and other programs.
     pub reserve: usize,
     /// Expert slots, spares included.
@@ -76,7 +81,7 @@ pub struct MemoryPlan {
 #[error(
     "the card has {free} B free, but needs {needed} B: {dense} B of dense weights, {state} B of state, \
      {kv} B of KV for {sequences} x {context} tokens, {window} B of window buffers, {prompt} B for the prompt path, \
-     {reserve} B of reserve and \
+     {drafter} B for the drafter, {reserve} B of reserve and \
      {slots} expert slots of {SLOT_STRIDE} B"
 )]
 pub struct PlanError {
@@ -98,6 +103,8 @@ pub struct PlanError {
     pub window: usize,
     /// The prompt path.
     pub prompt: usize,
+    /// The drafter.
+    pub drafter: usize,
     /// Reserve.
     pub reserve: usize,
     /// The slots asked for, or the fewest that work.
@@ -139,6 +146,7 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
     let rows = size.chunk;
     let count = u32::try_from(rows).unwrap_or(u32::MAX);
     size.pass * (STREAM_WIDTH * 2 + 4)
+        + (size.pass + PLACES_BEFORE) * size_of::<[u32; 3]>()
         + rows * (2 * HIDDEN * 2 + 8 + gdn::GATED * 2 + GDN_ROW + PLE_ROW + MOE_ROW)
         + hyper_scratch(count)
         + qsa_bytes((rows, context))
@@ -202,7 +210,8 @@ impl MemoryPlan {
         let prompt = request
             .prompt
             .map_or(0, |size| prompt_bytes((size, request.context)));
-        let fixed = dense + state + kv + window + prompt + request.reserve;
+        let drafter = request.drafter;
+        let fixed = dense + state + kv + window + prompt + drafter + request.reserve;
         let wanted = request.slots.unwrap_or(request.spares + 1);
         let needed = fixed + wanted * SLOT_STRIDE;
         if needed > request.free || wanted <= request.spares {
@@ -216,6 +225,7 @@ impl MemoryPlan {
                 sequences,
                 window,
                 prompt,
+                drafter,
                 reserve: request.reserve,
                 slots: wanted.max(request.spares + 1),
             });
@@ -233,6 +243,7 @@ impl MemoryPlan {
             kv,
             window,
             prompt,
+            drafter,
             reserve: request.reserve,
             slots,
             context: request.context,
@@ -255,6 +266,7 @@ impl MemoryPlan {
                 + self.kv
                 + self.window
                 + self.prompt
+                + self.drafter
                 + self.reserve
                 + self.slot_bytes())
     }
@@ -301,6 +313,11 @@ impl fmt::Display for MemoryPlan {
         )?;
         writeln!(
             formatter,
+            "drafter              {:>9.1} MiB",
+            mib(self.drafter)
+        )?;
+        writeln!(
+            formatter,
             "reserve              {:>9.1} MiB",
             mib(self.reserve)
         )?;
@@ -335,6 +352,7 @@ mod tests {
         spares: 64,
         layers: 40,
         prompt: None,
+        drafter: 0,
     };
 
     mod new {
@@ -358,6 +376,16 @@ mod tests {
             let plan = MemoryPlan::new(&REQUEST).unwrap();
             assert!(plan.unused() < SLOT_STRIDE);
             assert!((5000..6500).contains(&plan.slots), "{}", plan.slots);
+        }
+
+        #[test]
+        fn a_drafter_takes_its_bytes_from_the_slots() {
+            let with = |drafter| MemoryPlan::new(&PlanRequest { drafter, ..REQUEST });
+            let (none, some) = (with(0).unwrap(), with(100 * SLOT_STRIDE).unwrap());
+            assert_eq!(none.slots - some.slots, 100);
+            assert_eq!(none.unused(), some.unused());
+            let error = with(16_000 << 20).unwrap_err();
+            assert!(error.to_string().contains("for the drafter"), "{error}");
         }
 
         #[test]

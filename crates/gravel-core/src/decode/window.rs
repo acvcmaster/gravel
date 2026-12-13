@@ -18,7 +18,7 @@ use gravel_kernels::gdn::{
     GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow,
 };
 use gravel_kernels::head::{
-    Choices, HeadKernels, Logits, Lookup, Sampling, Selection, VOCAB, logits_bytes,
+    Choices, HeadKernels, Logits, Lookup, Sampling, Selection, SupportLayout, VOCAB, logits_bytes,
     scratch_bytes as head_scratch,
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
@@ -42,6 +42,7 @@ use super::plan::window_rows;
 pub(super) use super::sequence::AttentionMemory;
 use super::sequence::SequenceState;
 use super::weights::{Attention, DenseWeights, Hyper};
+use crate::draft::Taps;
 use crate::experts::card::{CardTier, RouteReport};
 
 /// How often [`CardWindow::wait_idle`] looks at the stream.
@@ -93,7 +94,61 @@ pub(super) struct ControlWords {
     pub tokens: [u32; WINDOW_ROWS],
     /// A random number in `[0, 1)` for each chosen row.
     pub uniforms: [f32; WINDOW_ROWS],
+    /// The rotary positions of the rows, after those of the [`PLACES_BEFORE`] tokens before them.
+    pub places: [[u32; 3]; PLACES_BEFORE + WINDOW_ROWS],
 }
+
+impl ControlWords {
+    /// The words of a window: its number and the committed tokens, then its tokens and the rotary positions of those and of
+    /// the [`PLACES_BEFORE`] tokens before them. The random numbers are 0.
+    pub fn new((window, position, tokens, places): (u32, u32, &[u32], &[[u32; 3]])) -> Self {
+        let mut words = Self {
+            window,
+            position,
+            tokens: [0; WINDOW_ROWS],
+            uniforms: [0.0; WINDOW_ROWS],
+            places: [[qsa::NO_PLACE; 3]; PLACES_BEFORE + WINDOW_ROWS],
+        };
+        words.tokens[..tokens.len()].copy_from_slice(tokens);
+        words.places[..places.len()].copy_from_slice(places);
+        words
+    }
+}
+
+/// Consecutive rows of an image in a window or a pass.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageRun<'a> {
+    /// The first row of the window or the pass.
+    pub first: usize,
+    /// The rows, BF16 `[rows, 2048]`.
+    pub rows: &'a [u16],
+}
+
+/// Rows of an image that are copied to the streams at a time.
+const IMAGE_STEP: usize = 256;
+
+/// Queues the rows of images over the embeddings of their tokens, to all four streams of each like an embedding.
+pub(super) fn place_images(
+    (stream, streams, images): (&Stream, &DeviceBuffer, &[ImageRun<'_>]),
+) -> Result<()> {
+    for run in images {
+        for (index, rows) in run.rows.chunks(IMAGE_STEP * HIDDEN).enumerate() {
+            let values: Vec<u16> = rows
+                .chunks(HIDDEN)
+                .flat_map(|row| row.iter().cycle().take(STREAM_WIDTH))
+                .copied()
+                .collect();
+            let first = run.first + index * IMAGE_STEP;
+            stream.write((streams, first * STREAM_WIDTH * 2, values.as_slice()))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Tokens before a window whose rotary positions it needs: an indexer group that it completes is rotated by the position of
+/// its first token.
+pub(super) const PLACES_BEFORE: usize = 3;
 
 /// Offset of [`ControlWords::position`].
 const POSITION_AT: usize = std::mem::offset_of!(ControlWords, position);
@@ -101,6 +156,8 @@ const POSITION_AT: usize = std::mem::offset_of!(ControlWords, position);
 const TOKENS_AT: usize = std::mem::offset_of!(ControlWords, tokens);
 /// Offset of [`ControlWords::uniforms`].
 const UNIFORMS_AT: usize = std::mem::offset_of!(ControlWords, uniforms);
+/// Offset of [`ControlWords::places`].
+const PLACES_AT: usize = std::mem::offset_of!(ControlWords, places);
 
 /// Buffers that the blocks of a window share. `rows` is the most rows of a window.
 struct Buffers {
@@ -230,6 +287,10 @@ pub(super) struct CardWindow {
     moe: Vec<Vec<MoeParams>>,
     /// How long a kernel waits for the host.
     pub limit: Duration,
+    /// What a drafter reads of the hidden states, if there is one.
+    pub taps: Option<Taps>,
+    /// What each chosen row is sampled from, `u32 [8, 196]`, if a drafter verifies against it.
+    support: Option<MappedHost>,
     /// The captured body for each number of rows, or empty before [`Self::capture`].
     graphs: Vec<GraphExec>,
 }
@@ -349,6 +410,8 @@ impl CardWindow {
             _moe_scratch: moe_scratch,
             moe,
             limit: setup.limit,
+            taps: None,
+            support: None,
             graphs: Vec::new(),
         })
     }
@@ -356,6 +419,31 @@ impl CardWindow {
     /// The card.
     pub fn context(&self) -> &Context {
         &self.context
+    }
+
+    /// Makes every later window copy what a drafter reads, and report what its tokens are sampled from.
+    pub fn observe(&mut self, taps: Option<Taps>) -> Result<()> {
+        let bytes = WINDOW_ROWS * SupportLayout::WORDS * 4;
+        let support = self.context.alloc_mapped_host(bytes)?;
+        support.view().write((0, vec![0u8; bytes].as_slice()))?;
+        self.support = Some(support);
+        self.taps = taps;
+        Ok(())
+    }
+
+    /// Reads what a chosen row of the last window is sampled from. The stream must be idle.
+    pub fn support(&self, (row, words): (usize, &mut [u32; SupportLayout::WORDS])) -> Result<()> {
+        let support = self.support.as_ref().ok_or(DecodeError::Misuse(
+            "windows report no distributions without a drafter",
+        ))?;
+        Ok(support
+            .view()
+            .read((row * size_of_val(words), words.as_mut_slice()))?)
+    }
+
+    /// Where a window leaves the streams of its rows, BF16 `[8, 4, 2048]`.
+    pub fn streams_at(&self) -> DevicePtr {
+        self.buffers.streams.ptr()
     }
 
     /// The most rows of a window.
@@ -501,12 +589,13 @@ impl CardWindow {
         );
         if let Some((index, weights, state)) = first {
             let window = self.sparse((weights, state, rows));
+            let qsa = &self.kernels.qsa;
             match &self.mixed {
-                None => self.kernels.qsa.rotations((&self.stream, &window))?,
+                None => qsa.rotations_at((&self.stream, &window, control.offset(PLACES_AT)))?,
                 Some(mixed) => {
                     let batch = mixed.qsa_batch((control, index, rows))?;
-                    let request = (&self.stream, &window, &batch);
-                    self.kernels.qsa.rotations_batch(request)?;
+                    let places = control.offset(mixed::PLACES_AT);
+                    qsa.rotations_batch_at((&self.stream, &window, (&batch, places)))?;
                 }
             }
         }
@@ -557,6 +646,10 @@ impl CardWindow {
         }
 
         self.read((&layer.attention_mix, rows, pending))?;
+        if let Some(taps) = &self.taps {
+            taps.window((&self.stream, index, (self.buffers.mixed.ptr(), rows)))?;
+        }
+
         match (&layer.attention, &self.attention[index]) {
             (Attention::Gdn(weights), AttentionMemory::Gdn(memory)) => {
                 let Some(window) = &self.gdn_windows[index] else {
@@ -606,9 +699,15 @@ impl CardWindow {
         self.read((&self.weights.mixer, rows, pending))
     }
 
+    /// Queues the rows of images over the embeddings of a window.
+    pub fn place_images(&self, images: &[ImageRun<'_>]) -> Result<()> {
+        place_images((&self.stream, &self.buffers.streams, images))
+    }
+
     /// Queues everything from the embedding to the mixer, launch by launch.
-    fn body(&self, rows: usize) -> Result<()> {
+    fn body(&self, (rows, images): (usize, &[ImageRun<'_>])) -> Result<()> {
         self.embed(rows)?;
+        self.place_images(images)?;
         (0..self.layers()).try_for_each(|index| self.layer((index, rows, index > 0)))?;
         self.mix((rows, true))
     }
@@ -618,7 +717,7 @@ impl CardWindow {
         self.graphs = (1..=self.most_rows())
             .map(|rows| {
                 let capture = self.stream.begin_capture()?;
-                self.body(rows)?;
+                self.body((rows, &[]))?;
                 Ok(capture.end()?.instantiate()?)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -630,11 +729,12 @@ impl CardWindow {
         self.graphs.clear();
     }
 
-    /// Queues the body, as a graph if there is one.
-    pub fn launch(&self, rows: usize) -> Result<()> {
-        match self.graphs.get(rows - 1) {
+    /// Queues the body, as a graph if there is one. A window with rows of an image runs launch by launch, because they
+    /// have to come between the embedding and the first layer.
+    pub fn launch(&self, (rows, images): (usize, &[ImageRun<'_>])) -> Result<()> {
+        match self.graphs.get(rows - 1).filter(|_| images.is_empty()) {
             Some(graph) => Ok(self.stream.launch_graph(graph)?),
-            None => self.body(rows),
+            None => self.body((rows, images)),
         }
     }
 
@@ -657,7 +757,14 @@ impl CardWindow {
             scratch: self.buffers.select.ptr(),
             rows: count,
         };
-        Ok(self.kernels.head.select((&self.stream, &selection))?)
+        let support = match &self.support {
+            Some(support) => self.context.device_pointer(support.view())?,
+            None => DevicePtr::NULL,
+        };
+        Ok(self
+            .kernels
+            .head
+            .select_and_report((&self.stream, &selection, support))?)
     }
 
     /// Queues the head and the selection for the first `count` chosen rows of the [`MixedWords`].

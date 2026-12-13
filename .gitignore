@@ -5,3 +5,5 @@
 /tools/tokenizer-golden/.venv/
 /.worktrees/
 __pycache__/
+/MEMORY.md
+/.claude/

@@ -390,6 +390,7 @@ fn nothing_runs_past_the_context() {
             seed: 0,
             max_tokens: 100,
             stop: Vec::new(),
+            images: std::sync::Arc::default(),
         };
         let mut generation = Generation::start((&mut engine, &tokens[..10], options)).unwrap();
         let mut generated = 0;

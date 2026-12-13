@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gravel_core::backend::{EngineBackend, Runner, Step};
 use gravel_core::decode::{DecodeError, Finish, GenerationOptions};
+use gravel_core::vision::PromptImages;
 use gravel_metrics::Registry;
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, CompletionRequest, FinishReason, Sampling,
@@ -126,7 +127,7 @@ impl Runner for Echo {
         self.manner.slots
     }
 
-    fn reusable(&self, (slot, prompt): (usize, &[u32])) -> usize {
+    fn reusable(&self, (slot, prompt, _): (usize, &[u32], &PromptImages)) -> usize {
         let last = &self.last[slot];
         if prompt.len() > last.len() && prompt.starts_with(last) {
             return last.len();
@@ -140,7 +141,7 @@ impl Runner for Echo {
         (slot, prompt, options): (usize, &[u32], GenerationOptions),
     ) -> Result<usize, DecodeError> {
         assert!(self.lines[slot].is_none(), "slot {slot} is in use");
-        let reused = self.reusable((slot, prompt));
+        let reused = self.reusable((slot, prompt, &options.images));
         self.log.lock().unwrap().push(Work::Begin(slot, reused));
         self.last[slot] = prompt.to_vec();
         self.lines[slot] = Some(Line {
@@ -408,6 +409,102 @@ fn decoding_goes_on_between_the_passes_of_a_long_prompt() {
     );
     // Alone, the rest of the prompt runs in whole passes.
     assert!(works.contains(&Work::Pass(1, false)), "{works:?}");
+}
+
+#[test]
+fn the_time_of_a_prompt_leaves_out_the_turns_of_others() {
+    let (pass, window) = (Duration::from_millis(40), Duration::from_millis(2));
+    let bench = Bench::new(Manner {
+        slots: 2,
+        pass,
+        window,
+    });
+    let (short, long) = (text((0, 90)), text((1, 1000)));
+    let short_stream = bench.backend.complete(request((&short, None))).unwrap();
+    let mut short_stream = short_stream.peekable();
+    while !matches!(short_stream.peek(), Some(BackendEvent::TextDelta(_))) {
+        short_stream.next();
+    }
+
+    let start = Instant::now();
+    let long_stream = bench.backend.complete(request((&long, Some(1)))).unwrap();
+    let reader = std::thread::spawn(move || told(short_stream));
+    let times: Vec<_> = long_stream
+        .filter_map(|event| match event {
+            BackendEvent::Usage(usage) => Some(usage.prompt_time),
+            _ => None,
+        })
+        .collect();
+    let wall = start.elapsed();
+    reader.join().unwrap();
+    assert_eq!(times[0], None, "nothing has run yet");
+    let time = times.last().copied().flatten().unwrap();
+    let works = bench.log();
+    let begun = works.iter().position(|work| *work == Work::Begin(1, 0));
+    let ended = works.iter().rposition(|work| match work {
+        Work::Pass(slot, _) => *slot == 1,
+        Work::Window(shares) => shares.iter().any(|(slot, _)| *slot == 1),
+        Work::Begin(..) => false,
+    });
+    let (mut own, mut others) = (Duration::ZERO, Duration::ZERO);
+    for work in &works[begun.unwrap()..=ended.unwrap()] {
+        match work {
+            Work::Pass(..) => own += pass,
+            Work::Window(shares) if shares.iter().any(|(slot, _)| *slot == 1) => own += window,
+            Work::Window(_) => others += window,
+            Work::Begin(..) => {}
+        }
+    }
+
+    assert!(others > window * 10, "the other one hardly ran: {works:?}");
+    assert!(time >= own, "{time:?} for work of {own:?}");
+    assert!(time + others <= wall, "{time:?} and {others:?} in {wall:?}");
+}
+
+#[test]
+fn the_time_of_a_prompt_leaves_out_windows_without_room_for_it() {
+    let window = Duration::from_millis(5);
+    let bench = Bench::new(Manner {
+        slots: 4,
+        pass: QUICK,
+        window,
+    });
+    let start = Instant::now();
+    let readers: Vec<_> = (0..4)
+        .map(|number| {
+            let prompt = text((number, 90));
+            let stream = bench.backend.complete(request((&prompt, Some(1)))).unwrap();
+            std::thread::spawn(move || {
+                let last = stream
+                    .filter_map(|event| match event {
+                        BackendEvent::Usage(usage) => usage.prompt_time,
+                        _ => None,
+                    })
+                    .last();
+                (last.unwrap(), start.elapsed())
+            })
+        })
+        .collect();
+    let told: Vec<_> = readers
+        .into_iter()
+        .map(|reader| reader.join().unwrap())
+        .collect();
+    // A window has room for two of the four prompts, so the others' windows are a good part of the whole time.
+    let without: u32 = bench
+        .log()
+        .iter()
+        .map(|work| match work {
+            Work::Window(shares) => shares.iter().map(|(_, rows)| u32::from(*rows == 0)).sum(),
+            Work::Pass(..) | Work::Begin(..) => 0,
+        })
+        .sum();
+    assert!(without > 10, "{:?}", bench.log());
+    let (times, walls) = told
+        .iter()
+        .fold((Duration::ZERO, Duration::ZERO), |sums, (time, wall)| {
+            (sums.0 + *time, sums.1 + *wall)
+        });
+    assert!(times + window * without <= walls, "{told:?}, {without}");
 }
 
 #[test]

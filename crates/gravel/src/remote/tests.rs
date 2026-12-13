@@ -22,6 +22,7 @@ const USAGE: Usage = Usage {
     cached_prompt_tokens: 4,
     completion_tokens: 9,
     reasoning_tokens: 3,
+    prompt_time: None,
 };
 
 /// Starts a server over a mock.

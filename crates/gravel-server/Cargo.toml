@@ -10,9 +10,11 @@ publish.workspace = true
 [dependencies]
 gravel-metrics.workspace = true
 httparse.workspace = true
+rustls.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true
 
 [lints]
 workspace = true

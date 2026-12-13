@@ -41,7 +41,7 @@ pub use attention::{Gdn, GdnState, Qsa, QsaState};
 pub use error::Error;
 pub use hyper::{GatedResidual, Mixed};
 pub use math::{Precision, RmsNorm, Rope, Rotation, bf16_round};
-pub use model::{ReferenceModel, State, Trace};
+pub use model::{ReferenceModel, State, StepRow, Trace};
 pub use moe::{Moe, Routing};
 pub use ngram::NgramHash;
 pub use ple::{Ple, PleState};

@@ -21,6 +21,8 @@ pub(crate) enum ErrorKind {
     Invalid,
     /// A missing or wrong API key.
     Authentication,
+    /// A request that a website made.
+    Forbidden,
     /// An unknown path.
     NotFound,
     /// A known path with the wrong method.
@@ -35,6 +37,10 @@ pub(crate) enum ErrorKind {
     NotImplemented,
     /// No capacity now.
     Overloaded,
+    /// Too many requests in a short time.
+    RateLimited,
+    /// A server that this one asked gave no usable answer.
+    Upstream,
     /// A failure of the server or backend.
     Internal,
 }
@@ -92,13 +98,16 @@ impl ApiError {
         match (self.kind, dialect) {
             (ErrorKind::Invalid, _) => 400,
             (ErrorKind::Authentication, _) => 401,
+            (ErrorKind::Forbidden, _) => 403,
             (ErrorKind::NotFound, _) => 404,
             (ErrorKind::MethodNotAllowed, _) => 405,
             (ErrorKind::Timeout, _) => 408,
             (ErrorKind::TooLarge, _) => 413,
+            (ErrorKind::RateLimited, _) => 429,
             (ErrorKind::HeadTooLarge, _) => 431,
             (ErrorKind::Internal, _) => 500,
             (ErrorKind::NotImplemented, _) => 501,
+            (ErrorKind::Upstream, _) => 502,
             (ErrorKind::Overloaded, Dialect::OpenAi) => 503,
             (ErrorKind::Overloaded, Dialect::Anthropic) => 529,
         }
@@ -112,10 +121,10 @@ impl ApiError {
             | ErrorKind::MethodNotAllowed
             | ErrorKind::Timeout
             | ErrorKind::NotImplemented => Outcome::Invalid,
-            ErrorKind::Authentication => Outcome::Unauthorized,
+            ErrorKind::Authentication | ErrorKind::Forbidden => Outcome::Unauthorized,
             ErrorKind::TooLarge | ErrorKind::HeadTooLarge => Outcome::TooLarge,
-            ErrorKind::Overloaded => Outcome::Overloaded,
-            ErrorKind::Internal => Outcome::Error,
+            ErrorKind::Overloaded | ErrorKind::RateLimited => Outcome::Overloaded,
+            ErrorKind::Internal | ErrorKind::Upstream => Outcome::Error,
         }
     }
 
@@ -123,14 +132,22 @@ impl ApiError {
     fn type_name(&self, dialect: Dialect) -> &'static str {
         match (self.kind, dialect) {
             (ErrorKind::Authentication, _) => "authentication_error",
+            (ErrorKind::Forbidden, Dialect::Anthropic) => "permission_error",
             (ErrorKind::NotFound, Dialect::Anthropic) => "not_found_error",
             (ErrorKind::TooLarge | ErrorKind::HeadTooLarge, Dialect::Anthropic) => {
                 "request_too_large"
             }
             (ErrorKind::Timeout, Dialect::Anthropic) => "timeout_error",
             (ErrorKind::Overloaded, Dialect::Anthropic) => "overloaded_error",
-            (ErrorKind::Internal | ErrorKind::NotImplemented, Dialect::Anthropic) => "api_error",
-            (ErrorKind::Overloaded | ErrorKind::Internal, Dialect::OpenAi) => "server_error",
+            (ErrorKind::RateLimited, _) => "rate_limit_error",
+            (
+                ErrorKind::Internal | ErrorKind::NotImplemented | ErrorKind::Upstream,
+                Dialect::Anthropic,
+            ) => "api_error",
+            (
+                ErrorKind::Overloaded | ErrorKind::Internal | ErrorKind::Upstream,
+                Dialect::OpenAi,
+            ) => "server_error",
             _ => "invalid_request_error",
         }
     }

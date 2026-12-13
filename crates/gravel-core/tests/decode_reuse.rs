@@ -118,6 +118,7 @@ fn options(max_tokens: usize) -> GenerationOptions {
         seed: 7,
         max_tokens,
         stop: Vec::new(),
+        images: std::sync::Arc::default(),
     }
 }
 

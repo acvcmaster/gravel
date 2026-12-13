@@ -164,6 +164,11 @@ pub struct CardArgs {
     /// How to store the weights outside the experts. bf16 by default.
     #[arg(long, value_name = "FORMAT", requires = "pack")]
     pub dense: Option<Dense>,
+
+    /// How to draft tokens, so that one step of the model can check several. off by default. Works with one slot only.
+    /// A request with an image anywhere in its conversation runs without drafts.
+    #[arg(long, value_name = "DRAFTER", requires = "pack")]
+    pub drafter: Option<DrafterChoice>,
 }
 
 impl CardArgs {
@@ -173,6 +178,7 @@ impl CardArgs {
             || self.peer_alloc.is_some()
             || self.context.is_some()
             || self.dense.is_some()
+            || self.drafter.is_some()
     }
 }
 
@@ -230,6 +236,17 @@ pub enum Dense {
     Int8,
 }
 
+/// The drafters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DrafterChoice {
+    /// None: every step gives one token.
+    Off,
+    /// `DFlash` 2, up to 7 tokens at a time.
+    Dflash2,
+    /// The model's own MTP layer, up to 3 tokens at a time.
+    Mtp,
+}
+
 /// The arguments of `gravel serve`.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
@@ -256,6 +273,34 @@ pub struct ServeArgs {
     /// The address to listen on.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
+
+    /// Do not serve the web page.
+    ///
+    /// Without this option a page for chatting is at `/`, beside the APIs. If the server has an API key, the page is
+    /// public and asks for the key.
+    #[arg(long)]
+    pub no_web_ui: bool,
+
+    /// Let the web page search the web, through this server.
+    ///
+    /// Without this option there is no search and nothing is sent anywhere. With it, the reader of the page still has to
+    /// turn it on. The model then writes queries with words from the conversation, and they go to the provider from this
+    /// machine's address.
+    #[arg(long, value_name = "PROVIDER")]
+    pub web_search: Option<SearchChoice>,
+}
+
+/// Who searches the web for the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchChoice {
+    /// `DuckDuckGo`, without a key. It has no official interface for this, so the server reads a page made for browsers,
+    /// which can change or refuse at any time. Its acceptable use policy forbids to "frame, inline link, or similarly
+    /// display any portion of the services within another service", which may cover this: decide for yourself.
+    /// See <https://duckduckgo.com/acceptable-use>
+    Ddg,
+    /// Exa, through its official API. It needs a key in `GRAVEL_EXA_API_KEY`, and each search costs the owner of the key
+    /// money. Exa may keep the queries and train models with them
+    Exa,
 }
 
 /// The arguments of `gravel bench`.
@@ -434,8 +479,8 @@ pub struct CompleteArgs {
     #[command(flatten)]
     pub generation: GenerationArgs,
 
-    /// An image to send ahead of the prompt: a PNG, JPEG, GIF or WebP file, or an http(s) URL for
-    /// the server to fetch. Can be repeated.
+    /// An image to send ahead of the prompt: a PNG, JPEG, GIF or WebP file. Can be repeated. An http(s) URL is passed on
+    /// as it is, and the engine and `gravel serve` refuse it, because they fetch nothing.
     #[arg(long = "image", value_name = "FILE|URL")]
     pub images: Vec<String>,
 
@@ -708,6 +753,10 @@ mod tests {
         #[test]
         fn takes_the_model_from_one_place() {
             let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
+            assert_eq!(local.server.card.drafter, None);
+            let drafting = complete(&["--pack", "p", "--drafter", "dflash2", "hi"]);
+            let found = drafting.server.card.drafter;
+            assert_eq!(found, Some(super::DrafterChoice::Dflash2));
             assert_eq!(
                 (local.server.card.gpu, local.server.card.dense),
                 (
