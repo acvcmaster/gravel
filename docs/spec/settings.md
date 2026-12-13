@@ -180,6 +180,10 @@ They are in a section of their own at the end of the help. They need knowledge o
 
 - **The same bytes.** Both ways end in the same `[tokens, 16, 128]` rows in the same mailbox, so the card cannot tell them apart. `tests/ngram_place.rs` compares a
   million random rows, and the tokens, the last logits and the whole committed state of a run of the real model.
+- **One run of 2026-12-13 had other last logits, and it is not explained** (5070, memory clock 16,801 MHz when it was read later). The tokens were the same. It did not come back in
+  19 further comparisons on that card: 5 by the same program, and 7 more that also took as many expert slots as fit. That run took as many expert slots as fit and did not print how many. The number does change bits,
+  and two engines in one process found 4,456 and 4,446, but in the runs that printed it those two gave the same bits. So that is a possible cause and not a
+  proven one. A memory error is another. The test now fixes the number and prints it.
 - **The choice is made once for a window, not for each row.** `NgramStore` asks one of two stores for a whole window. The path from the SSD is the code from before.
 - **Nothing is cached and nothing is started ahead of time,** because there is nothing to wait for.
 - **Loading** uses `O_DIRECT` reads of 2 MiB on 6 threads, as for the experts. A second copy in the page cache would compete with the first. The memory is aligned to

@@ -118,7 +118,9 @@ fn the_whole_model_gives_the_same_bits_from_either_place() {
     let [ssd, ram] = [TablePlace::Ssd, TablePlace::Ram].map(|place| {
         let config = EngineConfig {
             format: WeightFormat::Int8Rows,
-            // Experts stay where they are, so that nothing but the table differs between the two.
+            // The same experts on the card in both runs, and they stay there. Where an expert runs changes bits, and without
+            // a number the second engine may find another amount of free memory than the first.
+            slots: Some(3000),
             copies_per_window: 0,
             ngram: config(place),
             prompt: Some(PromptSize {
@@ -143,7 +145,12 @@ fn the_whole_model_gives_the_same_bits_from_either_place() {
         }
 
         let reads = engine.ngram_counters().snapshot().reads;
-        println!("{place}: {reads} reads, {} tokens", tokens.len());
+        println!(
+            "{place}: {reads} reads, {} tokens, {} slots, {} experts run by the CPU",
+            tokens.len(),
+            engine.plan().slots,
+            engine.expert_counters().host.evaluations
+        );
         assert_eq!(reads == 0, place == TablePlace::Ram);
         Outcome {
             tokens,
