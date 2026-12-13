@@ -390,7 +390,7 @@ mod tests {
         /// The quick version of this is `survives_files_cut_off_or_changed_anywhere`. A release build ends the process on
         /// a panic, so this one looks at many more damaged files.
         #[test]
-        #[ignore = "takes minutes in a release build"]
+        #[ignore = "slow in a debug build"]
         fn survives_random_damage() {
             let mut random = 0x9e37_79b9_7f4a_7c15u64;
             let mut below = |limit: usize| {
@@ -409,7 +409,7 @@ mod tests {
                 "lossless.webp",
             ] {
                 let whole = crate::vision::golden::file(name);
-                for _ in 0..4000 {
+                for _ in 0..40_000 {
                     let mut bytes = whole.clone();
                     for _ in 0..=below(6) {
                         // Mostly near the start, where the headers and tables are.
