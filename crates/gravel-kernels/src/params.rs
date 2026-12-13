@@ -100,6 +100,8 @@ pub mod mtp;
 pub mod ple;
 #[path = "params/qsa.rs"]
 pub mod qsa;
+#[path = "params/soak.rs"]
+pub mod soak;
 
 /// The layouts of every kernel family, in header order.
 pub const FAMILIES: &[&[StructLayout]] = &[
@@ -114,6 +116,7 @@ pub const FAMILIES: &[&[StructLayout]] = &[
     mtp::STRUCTS,
     ple::STRUCTS,
     qsa::STRUCTS,
+    soak::STRUCTS,
 ];
 
 param_structs! {
