@@ -17,6 +17,7 @@ pub mod mock;
 mod openai;
 mod origin;
 mod replay;
+mod search;
 mod server;
 mod web;
 
@@ -25,4 +26,5 @@ pub use backend::{
     EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, ResponseFormat,
     Role, Sampling, ToolCall, ToolCallAbortReason, ToolChoice, ToolDefinition, Usage,
 };
+pub use search::{SearchError, SearchQuery, SearchResult, WebSearch};
 pub use server::{ApiKey, Server, ServerConfig, ServerError, ServerHandle, ServerParts};

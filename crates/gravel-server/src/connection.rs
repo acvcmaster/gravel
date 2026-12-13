@@ -15,6 +15,7 @@ use crate::generation;
 use crate::http::{Conn, Head, ReadError, ReadLimits, ResponseHead, linger_close};
 use crate::openai;
 use crate::origin;
+use crate::search;
 use crate::server::Shared;
 use crate::web::{self, Asset};
 
@@ -43,6 +44,10 @@ enum Route<'a> {
     Metrics,
     /// `GET` of a file of the web page.
     Page(&'static Asset),
+    /// `GET /web/config`.
+    WebConfig,
+    /// `POST /web/search`.
+    WebSearch,
     /// A known path with another method; holds the `Allow` value.
     WrongMethod(&'static str),
     /// Anything else.
@@ -66,6 +71,8 @@ impl<'a> Route<'a> {
         }
 
         match head.path.as_str() {
+            search::CONFIG_PATH if web_ui => pick(get, Self::WebConfig, "GET, HEAD"),
+            search::SEARCH_PATH if web_ui => pick(post, Self::WebSearch, "POST"),
             "/v1/chat/completions" => pick(post, Self::ChatCompletions, "POST"),
             "/v1/completions" => pick(post, Self::Completions, "POST"),
             "/v1/messages" => pick(post, Self::Messages, "POST"),
@@ -104,6 +111,8 @@ impl<'a> Route<'a> {
             | Self::Healthz
             | Self::Metrics
             | Self::Page(_)
+            | Self::WebConfig
+            | Self::WebSearch
             | Self::WrongMethod(_)
             | Self::Unknown => Api::Other,
         }
@@ -288,7 +297,10 @@ fn serve_one(
         closing: Cell::new(false),
     };
     // Health, metrics and the web page are not API traffic and stay out of the request metrics.
-    if matches!(route, Route::Healthz | Route::Metrics | Route::Page(_)) {
+    if matches!(
+        route,
+        Route::Healthz | Route::Metrics | Route::Page(_) | Route::WebConfig
+    ) {
         if read_ignored_body(&exchange, (conn, limits)).is_err() {
             return false;
         }
@@ -335,10 +347,15 @@ fn serve_page(exchange: &Exchange<'_>, asset: &Asset) {
     }
 }
 
-/// Serves `/healthz`, `/metrics` or the web page.
+/// Serves `/healthz`, `/metrics`, the web page or its settings.
 fn serve_public(exchange: &Exchange<'_>, route: Route<'_>) {
     if let Route::Page(asset) = route {
         serve_page(exchange, asset);
+        return;
+    }
+
+    if route == Route::WebConfig {
+        exchange.send_json((200, &search::config(exchange.shared.search.as_ref())));
         return;
     }
 
@@ -375,7 +392,9 @@ fn serve_api(
     exchange: &Exchange<'_>,
     (route, conn, limits): (Route<'_>, &mut Conn<'_>, &ReadLimits),
 ) -> Option<Finished> {
-    let protected = exchange.head.path.starts_with("/v1/") || exchange.head.path == "/v1";
+    let is_search = route == Route::WebSearch;
+    let protected =
+        is_search || exchange.head.path.starts_with("/v1/") || exchange.head.path == "/v1";
     if protected && !authorized(exchange.shared, exchange.head) {
         // The check comes before reading the body, so that strangers cannot make the server buffer
         // one. An unread body means the connection cannot be reused.
@@ -395,6 +414,8 @@ fn serve_api(
         return Some(exchange.send_error(&error));
     }
 
+    let small = search::read_limits(limits);
+    let limits = if is_search { &small } else { limits };
     let body = match conn.read_body((exchange.head, limits)) {
         Ok(body) => body,
         Err(ReadError::Respond(error)) => {
@@ -417,6 +438,7 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
         Route::CountTokens => anthropic::count_tokens(exchange, body),
         Route::ResumeStream(id) => generation::resume(exchange, id),
         Route::StopStream(id) => generation::stop(exchange, id),
+        Route::WebSearch => search::search(exchange, body),
         Route::WrongMethod(allow) => {
             let error = ApiError::new(ErrorKind::MethodNotAllowed, "method not allowed");
             let status = error.status(exchange.dialect);
@@ -428,7 +450,7 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
             exchange.send((&head, text.as_bytes()));
             Finished::plain(status, error.outcome())
         }
-        Route::Unknown | Route::Healthz | Route::Metrics | Route::Page(_) => {
+        Route::Unknown | Route::Healthz | Route::Metrics | Route::Page(_) | Route::WebConfig => {
             exchange.send_error(&ApiError::new(
                 ErrorKind::NotFound,
                 format!("no such endpoint: {}", exchange.head.path),

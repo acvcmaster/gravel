@@ -1,9 +1,10 @@
 //! Serves the mock backend, for the end-to-end checks with the official SDKs.
 //!
-//! Usage: `mock_server [PORT]`. `GRAVEL_API_KEY`, if set, turns on authentication. Prints
+//! Usage: `mock_server [PORT] [--no-web-search]`. `GRAVEL_API_KEY`, if set, turns on authentication. Prints
 //! `listening on ADDR`, flushed, once it accepts connections. It generates nothing real, and its
-//! GPU metrics are made-up values to exercise the exposition. `GRAVEL_MOCK_LOAD`, 1 or 2, makes the metrics of so many
-//! cards move as under load, for the web page. With 2 cards there are drafts too.
+//! GPU metrics are made-up values to exercise the exposition. The web search is made up too and uses no network.
+//! `GRAVEL_MOCK_LOAD`, 1 or 2, makes the metrics of so many cards move as under load, for the web page. With 2 cards there are
+//! drafts too.
 
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -14,8 +15,8 @@ use gravel_metrics::{
     CacheResult, DraftPosition, Drafter, GpuId, GpuSnapshot, Registry, Tier, TierPlacement,
     VramPurpose,
 };
-use gravel_server::mock::MockBackend;
-use gravel_server::{ApiKey, Server, ServerConfig, ServerError, ServerParts};
+use gravel_server::mock::{MockBackend, MockSearch};
+use gravel_server::{ApiKey, Server, ServerConfig, ServerError, ServerParts, WebSearch};
 
 /// One GiB.
 const GIB: i64 = 1 << 30;
@@ -127,6 +128,7 @@ fn main() -> Result<(), ServerError> {
         .nth(1)
         .and_then(|port| port.parse().ok())
         .unwrap_or(0);
+    let has_search = !std::env::args().any(|argument| argument == "--no-web-search");
     let metrics = Arc::new(Registry::new());
     metrics.record_gpu(&GpuSnapshot {
         gpu: 0,
@@ -144,6 +146,7 @@ fn main() -> Result<(), ServerError> {
     let server = Server::bind(ServerParts {
         config: ServerConfig {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            web_search: has_search.then(|| Arc::new(MockSearch) as Arc<dyn WebSearch>),
             api_key: std::env::var("GRAVEL_API_KEY").ok().map(ApiKey::new),
             ..ServerConfig::default()
         },

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -239,6 +240,29 @@ pub struct Usage {
     pub completion_tokens: u64,
     /// Generated tokens that were reasoning.
     pub reasoning_tokens: u64,
+    /// How long the engine worked on the prompt of this request, once it has run. It includes neither the queue nor
+    /// the turns of other requests.
+    pub prompt_time: Option<Duration>,
+}
+
+impl Usage {
+    /// The prompt tokens that had to run, which are those not served from the prefix cache.
+    #[must_use]
+    pub fn prompt_tokens_run(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_prompt_tokens)
+    }
+
+    /// The prompt tokens run per second. `None` if it was not measured.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "token counts are far below 2^52"
+    )]
+    #[must_use]
+    pub fn prompt_rate(&self) -> Option<f64> {
+        let seconds = self.prompt_time?.as_secs_f64();
+        (seconds > 0.0 && self.prompt_tokens_run() > 0)
+            .then(|| self.prompt_tokens_run() as f64 / seconds)
+    }
 }
 
 /// Why generation ended.
@@ -405,6 +429,25 @@ pub trait Backend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod prompt_rate {
+        use super::*;
+
+        #[test]
+        fn counts_only_what_ran_and_needs_a_time() {
+            let mut usage = Usage {
+                prompt_tokens: 1200,
+                cached_prompt_tokens: 200,
+                ..Usage::default()
+            };
+            assert_eq!(usage.prompt_rate(), None);
+            usage.prompt_time = Some(Duration::from_millis(500));
+            assert_eq!(usage.prompt_tokens_run(), 1000);
+            assert_eq!(usage.prompt_rate(), Some(2000.0));
+            usage.prompt_time = Some(Duration::ZERO);
+            assert_eq!(usage.prompt_rate(), None);
+        }
+    }
 
     mod cancel {
         use super::*;

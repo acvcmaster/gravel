@@ -106,6 +106,7 @@ fn chat_answers_in_one_body() {
     assert_eq!(body["usage"]["prompt_tokens"], 2);
     assert_eq!(body["usage"]["completion_tokens"], 5);
     assert_eq!(body["usage"]["total_tokens"], 7);
+    assert_eq!(body["timings"]["prompt_n"], 2);
 }
 
 #[test]
@@ -132,7 +133,12 @@ fn chat_reports_usage_last_when_asked() {
     let (usage, rest) = frames.split_last().unwrap();
     assert_eq!(usage["choices"], json!([]));
     assert_eq!(usage["usage"]["total_tokens"], 7);
+    assert_eq!(
+        usage["timings"],
+        json!({"prompt_n": 2, "cache_n": 0, "prompt_ms": 1.0, "prompt_per_second": 2000.0})
+    );
     assert!(rest.iter().all(|frame| frame["usage"].is_null()));
+    assert!(rest.iter().all(|frame| frame.get("timings").is_none()));
 }
 
 #[test]

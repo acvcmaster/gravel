@@ -44,6 +44,22 @@ fn usage_json(usage: &Usage) -> Value {
     })
 }
 
+/// The `timings` object of a chat completion, beside its final `usage`. What was not measured is left out.
+fn timings_json(usage: &Usage) -> Value {
+    let mut timings = json!({
+        "prompt_n": usage.prompt_tokens_run(),
+        "cache_n": usage.cached_prompt_tokens,
+    });
+    if let Some(time) = usage.prompt_time {
+        timings["prompt_ms"] = json!(time.as_secs_f64() * 1000.0);
+    }
+
+    if let Some(rate) = usage.prompt_rate() {
+        timings["prompt_per_second"] = json!(rate);
+    }
+    timings
+}
+
 /// The id of a tool call: the backend's, or one derived from the response and position.
 fn call_id((backend_id, index): (Option<&str>, u32), response_id: &str) -> String {
     backend_id.map_or_else(
@@ -94,6 +110,7 @@ pub(crate) fn chat_body(identity: &Identity, collected: &Collected) -> Value {
             "finish_reason": collected.finish.as_ref().map(finish_name),
         }],
         "usage": usage_json(&collected.usage),
+        "timings": timings_json(&collected.usage),
     })
 }
 
@@ -257,7 +274,11 @@ impl Encoder for ChatEncoder {
 
     fn finish(&mut self, out: &mut Vec<u8>) {
         if let Some(usage) = self.counts.last() {
-            push_data(out, &self.chunk((json!([]), Some(usage))));
+            let mut chunk = self.chunk((json!([]), Some(usage)));
+            if let Some(usage) = &self.counts.latest {
+                chunk["timings"] = timings_json(usage);
+            }
+            push_data(out, &chunk);
         }
         out.extend_from_slice(DONE);
     }
@@ -385,6 +406,7 @@ mod tests {
                     cached_prompt_tokens: 1,
                     completion_tokens: 2,
                     reasoning_tokens: 1,
+                    prompt_time: None,
                 },
                 finish: Some(FinishReason::StopSequence("x".into())),
                 ..Collected::default()
@@ -397,6 +419,33 @@ mod tests {
             assert_eq!(
                 body["usage"]["completion_tokens_details"]["reasoning_tokens"],
                 1
+            );
+        }
+
+        #[test]
+        fn has_the_timings_that_were_measured_and_no_others() {
+            let mut collected = Collected {
+                usage: Usage {
+                    prompt_tokens: 1200,
+                    cached_prompt_tokens: 200,
+                    prompt_time: Some(std::time::Duration::from_millis(250)),
+                    ..Usage::default()
+                },
+                ..Collected::default()
+            };
+            assert_eq!(
+                chat_body(&identity(), &collected)["timings"],
+                json!({"prompt_n": 1000, "cache_n": 200, "prompt_ms": 250.0, "prompt_per_second": 4000.0})
+            );
+            collected.usage.prompt_time = None;
+            assert_eq!(
+                chat_body(&identity(), &collected)["timings"],
+                json!({"prompt_n": 1000, "cache_n": 200})
+            );
+            assert!(
+                completion_body(&identity(), &collected)
+                    .get("timings")
+                    .is_none()
             );
         }
     }
