@@ -302,10 +302,11 @@ summary::-webkit-details-marker { display: none; }
 #context { position: relative; display: flex; align-items: center; gap: 5px; min-width: 34px; height: 34px; padding: 0 6px; border: 0; border-radius: var(--r-control); background: none;
   color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 #context svg { width: 22px; height: 22px; }
-.pie-whole { fill: none; stroke: var(--soft); stroke-width: 1.4; }
+.pie-whole { fill: var(--hover); stroke: var(--soft); stroke-width: 1.4; }
 .pie-part { fill: var(--soft); }
+.pie-part { stroke: var(--soft); stroke-width: .6; stroke-linejoin: round; }
 #context.full { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); font-weight: 650; }
-.full .pie-part { fill: var(--warn); }
+.full .pie-part { fill: var(--warn); stroke: var(--warn); }
 .full .pie-whole { stroke: var(--warn); }
 .context-note { position: absolute; right: -44px; bottom: calc(100% + 10px); z-index: 2; width: 236px; padding: 10px 14px; border-radius: var(--r-control); background: var(--ink); color: var(--sheet);
   box-shadow: var(--lift-high); font-size: 13px; font-weight: 400; line-height: 1.5; text-align: left; }

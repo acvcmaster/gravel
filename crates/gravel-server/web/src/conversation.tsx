@@ -247,12 +247,14 @@ function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
 
 // How full the context is, as a pie: the share by its shape and the exact numbers on hover, focus and touch.
 const NEARLY_FULL = 0.8;
+// The smallest slice, so that the circle is never empty once something is used.
+const LEAST_SLICE = 0.06;
 
 function ContextPie({messages}: {messages: Message[]}) {
   const [open, setOpen] = useState(false), use = contextUse(messages);
   if (!use) return null;
   const share = Math.min(1, use.used / use.whole), percent = Math.floor(share * 100), isFull = share >= NEARLY_FULL;
-  const [x, y] = [10 + 7 * Math.sin(2 * Math.PI * share), 10 - 7 * Math.cos(2 * Math.PI * share)];
+  const slice = Math.max(LEAST_SLICE, share), [x, y] = [10 + 7 * Math.sin(2 * Math.PI * slice), 10 - 7 * Math.cos(2 * Math.PI * slice)];
   const exact = `${use.used.toLocaleString("en")} of ${use.whole.toLocaleString("en")} tokens`;
   return (
     <button type="button" id="context" className={isFull ? "full" : ""} aria-label={`Context: ${exact} used, ${percent}%${isFull ? ", nearly full" : ""}`}
