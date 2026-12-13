@@ -29,6 +29,7 @@ use gravel_kernels::dense::{Linear, WeightFormat};
 use gravel_kernels::head::Sampling;
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, DevicePtr, Stream};
+use std::time::Duration;
 
 use crate::decode::{DecodeError, Result};
 pub(crate) use dflash::{PassRows, Taps};
@@ -85,6 +86,23 @@ impl DraftCounters {
     pub fn acceptance_length(&self) -> f64 {
         self.tokens as f64 / self.windows.max(1) as f64
     }
+}
+
+/// One round, for measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoundRecord {
+    /// Drafts that the window verified. It had one row more.
+    pub drafts: usize,
+    /// Those that were kept.
+    pub kept: usize,
+    /// Tokens that came out.
+    pub tokens: usize,
+    /// The whole round.
+    pub total: Duration,
+    /// The part of it before the window: bringing the drafter up to date and drafting.
+    pub drafter: Duration,
+    /// The part of the window that the CPU spent on experts.
+    pub experts: Duration,
 }
 
 /// Bytes a drafter takes.

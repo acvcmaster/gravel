@@ -1,7 +1,5 @@
 //! The engine's side of drafting: what `crate::draft` needs of its card and its windows.
 
-use std::time::Duration;
-
 use gravel_kernels::head::SupportLayout;
 use gravel_model::geometry::LAYERS;
 use gravel_model::pack::Pack;
@@ -13,7 +11,7 @@ use super::window::CardWindow;
 use crate::draft::verify::{Distribution, Draft, Random};
 use crate::draft::{
     Ask, CommittedRows, DraftBytes, DraftConfig, DraftCounters, DraftSequence, DraftSizes, Drafter,
-    DrafterKind, Taps, Target, WindowPolicy,
+    DrafterKind, RoundRecord, Taps, Target, WindowPolicy,
 };
 
 /// Rows that the engine just committed, and where their hidden states are.
@@ -48,6 +46,8 @@ pub(super) struct Drafting {
     counters: DraftCounters,
     /// Rows that the drafter has not followed yet.
     waiting: Option<Waiting>,
+    /// The rounds so far, if somebody wants to know.
+    trace: Option<Vec<RoundRecord>>,
 }
 
 /// Committed rows whose hidden states are still where the last window or pass left them, and which the drafter follows once
@@ -140,6 +140,7 @@ impl Drafting {
             policy: WindowPolicy::default(),
             counters: DraftCounters::default(),
             waiting: None,
+            trace: None,
         }))
     }
 
@@ -291,16 +292,46 @@ impl Engine {
         })
     }
 
-    /// Takes note of a round: the drafts it verified, how many were kept, how many tokens came out and how long it took.
-    pub(crate) fn learn(
-        &mut self,
-        (drafts, (kept, tokens), time): (&[Draft], (usize, usize), Duration),
-    ) {
+    /// Verifies this many drafts from the next generation on, or as many as the policy picks. For measurements. Does nothing
+    /// without a drafter.
+    pub fn set_drafts(&mut self, drafts: Option<usize>) {
+        if let Some(drafting) = &mut self.drafting {
+            drafting.config.drafts = drafts;
+        }
+    }
+
+    /// Records every round from now on.
+    pub fn record_rounds(&mut self) {
+        if let Some(drafting) = &mut self.drafting {
+            drafting.trace = Some(Vec::new());
+        }
+    }
+
+    /// Takes the rounds recorded since the last call.
+    pub fn take_rounds(&mut self) -> Vec<RoundRecord> {
+        self.drafting
+            .as_mut()
+            .and_then(|drafting| drafting.trace.as_mut())
+            .map_or_else(Vec::new, std::mem::take)
+    }
+
+    /// Takes note of a round and the drafts it verified.
+    pub(crate) fn learn(&mut self, (drafts, round): (&[Draft], &RoundRecord)) {
         let Some(drafting) = &mut self.drafting else {
             return;
         };
         let margins = drafts.iter().map(|draft| draft.margin);
-        drafting.policy.learn((margins, kept, time.as_secs_f64()));
+        let RoundRecord {
+            kept,
+            tokens,
+            total,
+            ..
+        } = *round;
+        drafting.policy.learn((margins, kept, total.as_secs_f64()));
+        if let Some(trace) = &mut drafting.trace {
+            trace.push(*round);
+        }
+
         let counters = &mut drafting.counters;
         for proposed in &mut counters.proposed[..drafts.len()] {
             *proposed += 1;

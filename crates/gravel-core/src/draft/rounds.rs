@@ -5,7 +5,7 @@ use std::time::Instant;
 use gravel_kernels::head::Sampling;
 
 use super::verify::{Distribution, Draft, Random, Verified, greedy, sampled};
-use super::{Ask, DraftConfig, MAX_DRAFTS};
+use super::{Ask, DraftConfig, MAX_DRAFTS, RoundRecord};
 use crate::decode::{Choose, Engine, Fed, Result, WindowRequest, WindowTiming};
 
 /// Keeps the numbers of drafts apart from those that a generation without drafts uses.
@@ -152,6 +152,7 @@ impl Rounds {
         let start = Instant::now();
         engine.complete_follow(anchor)?;
         let drafts = self.draft((engine, anchor, limits))?;
+        let drafter = start.elapsed();
         let tokens: Vec<u32> = std::iter::once(anchor)
             .chain(drafts.iter().map(|draft| draft.token))
             .collect();
@@ -175,7 +176,15 @@ impl Rounds {
         tokens.truncate(useful((&tokens, limits)));
         self.rows = drafts.len() + 1;
         self.timing = output.timing;
-        engine.learn((&drafts, (kept, tokens.len()), start.elapsed()));
+        let record = RoundRecord {
+            drafts: drafts.len(),
+            kept,
+            tokens: tokens.len(),
+            total: start.elapsed(),
+            drafter,
+            experts: output.timing.experts,
+        };
+        engine.learn((&drafts, &record));
         Ok(OpenWindow { tokens, taken: 0 })
     }
 }
