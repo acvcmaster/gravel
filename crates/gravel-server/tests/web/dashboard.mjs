@@ -107,6 +107,7 @@ const checks = {
   async "has an address, and an answer goes on behind it"(tab) {
     await tab.run(() => document.getElementById("view-button").click());
     await tab.until("the chat", () => !document.getElementById("chat").hidden && document.getElementById("status").dataset.state === "ready");
+    await tab.run(() => document.getElementById("tool-date_time").click());
     const words = Array.from({length: 1500}, (_, i) => `secret${i}`).join(" ");
     proxy.slow = true;
     await tab.run(async (text) => {

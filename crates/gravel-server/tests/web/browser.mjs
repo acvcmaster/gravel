@@ -346,6 +346,7 @@ const checks = {
       for (const id of ["hostile", "broken", "worse"]) chats.delete(id);
       await new Promise((resolve) => { chats.transaction.oncomplete = resolve; });
       localStorage.clear();
+      localStorage.setItem("gravel.tools", '{"date_time": false}');
     });
     await tab.close();
   },
@@ -533,6 +534,8 @@ const checks = {
     const tab = await firefox.openTab();
     try {
       await tab.open(`${proxy.origin}/`);
+      await tab.run(() => localStorage.setItem("gravel.tools", '{"date_time": false}'));
+      await tab.open(`${proxy.origin}/`);
       await tab.until("the question for the key", () => document.getElementById("key-dialog").open);
       const enter = async (value) => tab.run((text) => {
         document.getElementById("key").value = text;
@@ -597,35 +600,6 @@ const checks = {
   },
 };
 
-async function takePictures({tab, proxy}) {
-  for (const theme of ["light", "dark"]) {
-    await tab.size(1200, 900);
-    await tab.run((value) => localStorage.setItem("gravel.theme", JSON.stringify(value)), theme);
-    await tab.open(`${proxy.origin}/`);
-    await tab.until("the model", () => document.getElementById("status").dataset.state === "ready");
-    await tab.run(() => { document.getElementById("new-button").click(); });
-    await tab.screenshot(join(pictures, `${theme}-empty.png`));
-    await ask(tab, `Why is the sum of the first n numbers n(n+1)/2? __echo__ ${SAMPLE}`);
-    await tab.until("the formulas", () => document.querySelectorAll(".answer math mfrac").length === 2);
-    // The mock can only repeat the question, which would fill the picture.
-    await tab.run(() => {
-      document.querySelector(".message.user .text").textContent = "Why is the sum of the first n numbers n(n+1)/2?";
-      document.querySelector(".chat.open .chat-title").textContent = "Why is the sum of the first n numbers n(n+1)/2?";
-    });
-    await tab.run(() => new Promise((resolve) => { setTimeout(resolve, 200); }));
-    await tab.screenshot(join(pictures, `${theme}.png`));
-    await tab.size(390, 800);
-    await tab.run(() => { document.getElementById("scroll").scrollTop = 0; });
-    await tab.screenshot(join(pictures, `${theme}-phone.png`));
-    await tab.size(1200, 900);
-    for (const name of ["settings", "about"]) {
-      await tab.run((id) => document.getElementById(`${id}-button`).click(), name);
-      await tab.screenshot(join(pictures, `${theme}-${name}.png`));
-      await tab.run((id) => document.getElementById(id).close(), name);
-    }
-  }
-}
-
 const server = await startServer("");
 const proxy = await startProxy(server.port);
 const firefox = await startFirefox();
@@ -635,6 +609,8 @@ try {
   await tab.size(1200, 900);
   await tab.open(`${proxy.origin}/`);
   await tab.until("the model", () => document.getElementById("status-text").textContent === "mock-qwen4");
+  // The mock would call a tool for every question. `tools.mjs` is about them.
+  await tab.run(() => { document.getElementById("tool-date_time").click(); });
   for (const [name, check] of Object.entries(checks)) {
     const before = firefox.logs.length;
     try {
@@ -650,7 +626,6 @@ try {
       if (pictures) await tab.screenshot(join(pictures, `failure-${failures}.png`)).catch(() => {});
     }
   }
-  if (pictures) await takePictures({tab, proxy});
 } finally {
   await firefox.stop();
   proxy.stop();

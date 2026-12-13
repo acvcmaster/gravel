@@ -3,8 +3,8 @@
 //
 // Small parts that several views use.
 
-import {useEffect, useRef, useState} from "react";
-import type {ButtonHTMLAttributes, ReactNode} from "react";
+import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import type {ButtonHTMLAttributes, ReactNode, SelectHTMLAttributes} from "react";
 
 /** An icon by the name of its symbol in `index.html`. */
 export function Icon({name, className = ""}: {name: string; className?: string}) {
@@ -39,16 +39,27 @@ export function CopyButton({text, title, hidden}: {text: string; title: string; 
   return <IconButton icon={done ? "check" : "copy"} title={title} hidden={hidden} onClick={() => { void copy(text).then(() => setDone(true)); }}/>;
 }
 
+/** A list of choices in the look of the page. */
+export function Select({children, className = "", ...rest}: SelectHTMLAttributes<HTMLSelectElement>) {
+  return <span className={`select ${className}`}><select {...rest}>{children}</select><Icon name="down"/></span>;
+}
+
 /** A dialog over the page. A click beside it closes it, like Escape. */
 export function Dialog({id, title, open, onClose, children}: {id: string; title: string; open: boolean; onClose: () => void; children: ReactNode}) {
   const place = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = place.current!;
-    if (open && !dialog.open) dialog.showModal();
+    if (open && !dialog.open) {
+      dialog.showModal();
+      // The browser would choose the button that closes it.
+      (dialog.querySelector<HTMLElement>("#key") ?? dialog).focus();
+    }
     if (!open && dialog.open) dialog.close();
   }, [open]);
   return (
-    <dialog id={id} ref={place} aria-label={title} onClose={onClose} onClick={(event) => { if (event.target === place.current) place.current.close(); }}>
+    <dialog id={id} ref={place} tabIndex={-1} aria-label={title} onClick={(event) => { if (event.target === place.current) place.current.close(); }}
+      // The browser tells this later, when it can be open again already.
+      onClose={() => { if (!place.current!.open) onClose(); }}>
       {children}
     </dialog>
   );

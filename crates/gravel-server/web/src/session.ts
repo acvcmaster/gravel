@@ -6,12 +6,12 @@
 // `chats-ui.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel: one state that is replaced and
 // never changed in place, so that React sees what is new, and only what this server can do.
 
-import {newChat, readChat, requestBody, retry, statsLine} from "./history.ts";
+import {figuresOf, newChat, readChat, requestBody, retry} from "./history.ts";
 import type {Timing} from "./history.ts";
 import {createChatStore, key, values} from "./store.ts";
 import {ServerError, startAnswer} from "./stream.ts";
-import type {AnswerRequest} from "./stream.ts";
-import type {Answer, Chat, Message, Model, Settings} from "./types.ts";
+import {MOST_ROUNDS, runCall} from "./tools.ts";
+import type {Answer, Chat, Delta, Figures, Message, Model, Settings, ToolCall, ToolName, Tools} from "./types.ts";
 
 export const EFFORTS = [["none", "Off"], ["low", "Low"], ["high", "High"], ["xhigh", "Extra high"]] as const;
 const DEFAULTS: Settings = {effort: "high", temperature: null, top_p: null, top_k: null, max_tokens: null, show_reasoning: true};
@@ -38,6 +38,9 @@ export interface State {
   model: Model | null;
   status: {state: "waiting" | "ready" | "busy" | "problem"; text: string};
   settings: Settings;
+  tools: Tools;
+  /** Who searches the web for the server, as it calls them. Null if it has no search, which is the normal case. */
+  provider: string | null;
   /** Why the key is asked for, while it is. */
   keyNote: string | null;
   toasts: Toast[];
@@ -52,10 +55,38 @@ function firstSettings(): Settings {
   return EFFORTS.some(([effort]) => effort === settings.effort) ? settings : {...settings, effort: DEFAULTS.effort};
 }
 
+// What is stored of the search is the provider that the reader agreed to. It is off until the server says that it is still the same.
+interface StoredTools {
+  date_time?: unknown;
+  web_search?: unknown;
+}
+const storedTools = () => values.get<StoredTools | null>("tools", null) ?? {};
+const firstTools = (): Tools => ({date_time: storedTools().date_time !== false, web_search: false});
+
+/** The tools that a question can use now. */
+export const activeTools = ({tools, provider}: State): Tools => ({date_time: tools.date_time, web_search: tools.web_search && provider !== null});
+
+// Puts the pieces of a call together, as they come.
+function addCalls(calls: ToolCall[], pieces: NonNullable<Delta["tool_calls"]>): ToolCall[] {
+  const out = [...calls];
+  for (const {index, id, function: called} of pieces) {
+    const before = out[index] ?? {id: "", name: "", arguments: "", state: "waiting"};
+    out[index] = {...before, id: id ?? before.id, name: called?.name ?? before.name, arguments: before.arguments + (called?.arguments ?? "")};
+  }
+  return out.filter(Boolean);
+}
+
+// What stops the work on an answer, whatever it is doing.
+interface Running {
+  stop: () => void;
+  /** The same while the page closes, where nothing can be waited for. */
+  abandon: () => void;
+}
+
 export class Session {
   private state: State = {
     chats: [], chat: newChat(), busy: false, draft: "", model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
-    keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false},
+    tools: firstTools(), provider: null, keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false},
   };
   private listeners = new Set<() => void>();
   private store = createChatStore({onProblem: (kind) => this.toast({
@@ -63,7 +94,7 @@ export class Session {
     full: "This browser has no more room, so this chat is not kept.",
     failed: "This browser could not keep the chat.",
   }[kind])});
-  private running: {request: AnswerRequest; stop: () => void} | null = null;
+  private running: Running | null = null;
   private checks = 0;
   private lastToast = 0;
   /** Whether the page shows something that needs the key. */
@@ -127,12 +158,22 @@ export class Session {
       const [model] = (await response.json()).data as Model[];
       this.set({model});
       this.showReady();
+      await this.readConfig();
     } catch {
       if (check !== this.checks) return;
       if (!this.state.busy) this.set({status: {state: "problem", text: "Server not reachable"}});
       setTimeout(() => { if (check === this.checks) void this.connect(); }, 3000);
     }
   };
+
+  // Asks who searches the web. A reader who agreed to one company did not agree to another.
+  private async readConfig() {
+    const config = await fetch("web/config", {cache: "no-store"}).then((answer) => (answer.ok ? answer.json() : null)).catch(() => null);
+    const provider: string | null = config?.web_search === true ? String(config.web_search_provider ?? "") : null;
+    const agreed = storedTools().web_search;
+    if (provider !== null && agreed !== provider && typeof agreed === "string") values.set("tools", {...storedTools(), web_search: false});
+    this.set({provider, tools: {...this.state.tools, web_search: provider !== null && agreed === provider}});
+  }
 
   private askForKey() {
     this.set({status: {state: "problem", text: "API key needed"}});
@@ -149,6 +190,11 @@ export class Session {
     const settings = {...this.state.settings, ...change};
     values.set("settings", settings);
     this.set({settings});
+  };
+  switchTool = (name: ToolName) => {
+    const tools = {...this.state.tools, [name]: !this.state.tools[name]};
+    values.set("tools", {...storedTools(), date_time: tools.date_time, ...(name === "web_search" ? {web_search: tools.web_search && this.state.provider} : {})});
+    this.set({tools});
   };
   resetSettings = () => { this.changeSettings(DEFAULTS); };
 
@@ -195,6 +241,8 @@ export class Session {
   // -------------------------------------------------------------- questions
 
   setDraft = (draft: string) => { this.set({draft}); };
+  /** Puts a text into the field for the reader to change or send. */
+  startDraft = (draft: string) => { this.set({draft}); this.focusInput(true); };
 
   send = () => {
     const text = this.state.draft.trim();
@@ -236,82 +284,138 @@ export class Session {
     }});
   }
 
-  // Asks for an answer to the messages as they are.
+  // Asks for an answer to the messages as they are. If the model calls tools, it gets their results and is asked again.
   private async answer() {
-    const {model, settings} = this.state, {id, messages} = this.state.chat;
-    const body = requestBody(messages, {model: model?.id ?? "gravel", settings});
-    const message: Answer = {role: "assistant", text: "", reasoning: "", time: Date.now()};
-    const timing: Timing = {startedAt: performance.now(), firstAt: 0, countedAt: 0, usage: null, resumed: false};
-    const started = Date.now();
+    const {id, messages} = this.state.chat, started = Date.now(), tools = activeTools(this.state);
+    const parts: Answer[] = [];
+    // Shows the answer as it is now.
     const write = () => {
-      message.stats = statsLine(timing, this.state.model?.context_length);
       const chat = this.state.chats.find((item) => item.id === id);
-      if (chat) this.replace({...chat, time: started, messages: [...messages, {...message}]});
+      if (chat) this.replace({...chat, time: started, messages: [...messages, ...parts.map((part) => ({...part}))]});
     };
     const save = () => {
       const chat = this.state.chats.find((item) => item.id === id);
       if (chat) this.save(chat);
     };
-    let frame = 0, saved = performance.now(), connected = true;
-    const paint = () => {
-      frame = 0;
-      write();
-      const text = !connected ? "Reconnecting" : message.text ? "Writing" : message.reasoning ? "Reasoning" : "Reading the prompt";
-      if (this.state.busy) this.set({status: {state: "busy", text}});
+    const start = () => {
+      const part: Answer = {role: "assistant", text: "", reasoning: "", time: Date.now()};
+      parts.push(part);
+      return part;
     };
-    const repaint = () => { frame ||= requestAnimationFrame(paint); };
-    const request = startAnswer({
-      body,
-      headers: this.headers,
-      onConnection(is) { connected = is; timing.resumed = true; repaint(); },
-      onChunk(chunk) {
-        const now = performance.now();
-        const choice = chunk.choices?.[0];
-        const {reasoning_content: reasoning, content} = choice?.delta || {};
-        if (reasoning || content) {
-          timing.firstAt ||= now;
-          timing.countedAt = now;
-        }
-        if (reasoning) message.reasoning += reasoning;
-        if (content) {
-          if (message.reasoning && !message.seconds) message.seconds = (now - timing.firstAt) / 1000;
-          message.text += content;
-        }
-        if (choice?.finish_reason === "length") message.limited = true;
-        if (chunk.usage) timing.usage = chunk.usage;
-        // So that a crash or a full battery does not lose a long answer.
-        if (now - saved > 3000) { saved = now; write(); save(); }
-        repaint();
-      },
-    });
-    this.running = {request, stop() { message.stopped = true; write(); }};
+    let part = start(), refused: number | null = null, figures: Figures | null = null;
     write();
     this.set({busy: true, jump: this.state.jump + 1});
-    repaint();
-    let refused: number | null = null;
-    try { await request.done; } catch (error) {
-      message.error = (error as Error).message;
-      refused = error instanceof ServerError ? error.status : null;
+    for (let round = 0;; round++) {
+      const around = {part, tools, write, save, figures, mustAnswer: round >= MOST_ROUNDS};
+      ({refused, figures} = await this.ask([...messages, ...parts.slice(0, -1)], around));
+      if (part.error || part.stopped || part.limited || !part.calls?.length || round >= MOST_ROUNDS) break;
+      await this.runCalls(around);
+      save();
+      if (part.stopped) break;
+      part = start();
+      write();
     }
-    if (frame) cancelAnimationFrame(frame);
+    // What was not run any more never will be.
+    if (part.calls) part.calls = part.calls.map((call) => (["waiting", "running"].includes(call.state) ? {...call, state: "stopped"} : call));
     this.running = null;
     this.set({busy: false});
     write();
     save();
     this.showReady();
     if (refused === 401) this.askForKey();
-    if (message.error && !refused) void this.connect();
+    if (part.error && !refused) void this.connect();
   }
 
-  stop = () => {
-    this.running?.stop();
-    void this.running?.request.stop();
-  };
+  // Sends one request and reads its answer into a part.
+  private async ask(messages: Message[], {part, tools, write, save, figures: before, mustAnswer}: Around): Promise<{refused: number | null; figures: Figures | null}> {
+    const {model, settings} = this.state;
+    const timing: Timing = {startedAt: performance.now(), firstAt: 0, countedAt: 0, usage: null, timings: null, resumed: false};
+    const measure = () => {
+      const figures = figuresOf(timing, this.state.model?.context_length, before);
+      if (figures) part.figures = figures;
+      return figures;
+    };
+    let frame = 0, saved = performance.now(), connected = true;
+    const paint = () => {
+      frame = 0;
+      measure();
+      write();
+      const text = !connected ? "Reconnecting" : part.text ? "Writing" : part.reasoning ? "Reasoning" : "Reading the prompt";
+      this.set({status: {state: "busy", text}});
+    };
+    const repaint = () => { frame ||= requestAnimationFrame(paint); };
+    const request = startAnswer({
+      body: requestBody(messages, {model: model?.id ?? "gravel", settings, tools, mustAnswer}),
+      headers: this.headers,
+      onConnection(is) { connected = is; timing.resumed = true; repaint(); },
+      onChunk(chunk) {
+        const now = performance.now();
+        const choice = chunk.choices?.[0];
+        const {reasoning_content: reasoning, content, tool_calls: calls} = choice?.delta || {};
+        if (reasoning || content || calls) {
+          timing.firstAt ||= now;
+          timing.countedAt = now;
+        }
+        if (reasoning) part.reasoning += reasoning;
+        if ((content || calls) && part.reasoning && !part.seconds) part.seconds = (now - timing.firstAt) / 1000;
+        if (content) part.text += content;
+        if (calls) part.calls = addCalls(part.calls ?? [], calls);
+        if (choice?.finish_reason === "length") part.limited = true;
+        if (chunk.usage) timing.usage = chunk.usage;
+        if (chunk.timings) timing.timings = chunk.timings;
+        // So that a crash or a full battery does not lose a long answer.
+        if (now - saved > 3000) { saved = now; write(); save(); }
+        repaint();
+      },
+    });
+    const halt = (end: () => unknown) => () => { part.stopped = true; write(); void end(); };
+    this.running = {stop: halt(request.stop), abandon: halt(request.abandon)};
+    repaint();
+    let refused: number | null = null;
+    try { await request.done; } catch (error) {
+      part.error = (error as Error).message;
+      refused = error instanceof ServerError ? error.status : null;
+    }
+    if (frame) cancelAnimationFrame(frame);
+    const figures = measure();
+    write();
+    return {refused, figures};
+  }
+
+  // Runs the calls of a part, one after the other. Each step is shown, so that the reader sees what goes out before it does.
+  private async runCalls({part, tools: offered, write}: Around) {
+    const control = new AbortController(), halt = () => { part.stopped = true; control.abort(); };
+    this.running = {stop: halt, abandon: halt};
+    const set = (index: number, call: ToolCall) => { part.calls = part.calls!.map((item, at) => (at === index ? call : item)); write(); };
+    for (const [index, call] of part.calls!.entries()) {
+      if (control.signal.aborted) return;
+      this.set({status: {state: "busy", text: call.name === "web_search" ? "Searching the web" : "Using a tool"}});
+      set(index, {...call, state: "running"});
+      // The server can have been started again with another provider since the page last asked.
+      if (call.name === "web_search") await this.readConfig();
+      // A tool that the reader turned off meanwhile does not run any more.
+      const now = activeTools(this.state);
+      const tools = {date_time: offered.date_time && now.date_time, web_search: offered.web_search && now.web_search};
+      set(index, await runCall(call, index, {tools, provider: this.state.provider, headers: this.headers, signal: control.signal}));
+    }
+  }
+
+  stop = () => { this.running?.stop(); };
   /** Stops while the page closes. The server would go on for minutes and keep others waiting, for a page that is gone. */
   leave = () => {
     if (!this.running) return;
-    this.running.stop();
+    this.running.abandon();
     this.save(this.state.chat);
-    this.running.request.abandon();
   };
+}
+
+// What the steps of one answer share.
+interface Around {
+  part: Answer;
+  tools: Tools;
+  write: () => void;
+  save: () => void;
+  /** Those of the requests before. */
+  figures: Figures | null;
+  mustAnswer: boolean;
 }

@@ -6,9 +6,10 @@
 // `apiMessages` in `app.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583), where parts came from pull requests
 // #1787 by Scotty-Hudson and #2615 by uppet. Changed for Gravel: earlier answers go back whole, with their reasoning.
 //
-// A message is {role, text, time}. An answer also has `reasoning`, and what is shown under it.
+// With tools, an answer is several messages in a row: each but the last ends with calls.
 
-import type {Answer, Chat, Message, Settings, Usage} from "./types.ts";
+import {definitions, readArguments} from "./tools.ts";
+import type {Answer, Chat, Figures, Message, Settings, Timings, Tools, Usage} from "./types.ts";
 
 const TITLE_LENGTH = 60;
 const DAY = 86400000;
@@ -19,6 +20,7 @@ export function newChat(now = Date.now(), random = Math.random()): Chat {
 
 // A chat as the browser kept it, or null if it is not one. Whatever else used this address before could have left anything
 // there, and one bad record must not keep the page from starting.
+const FIGURES: (keyof Figures)[] = ["requests", "prompt", "cached", "output", "reasoning", "context", "contextLength", "timed", "seconds", "wait", "ran", "ranMs"];
 type Unknown = Record<string, unknown>;
 export function readChat(stored: unknown): Chat | null {
   const value = stored as Unknown | null;
@@ -26,12 +28,25 @@ export function readChat(stored: unknown): Chat | null {
   if (typeof value?.id !== "string" || !Array.isArray(value.messages) || !value.messages.every(isMessage)) return null;
   const pick = (from: Unknown, type: string, names: string[]) => (
     Object.fromEntries(names.filter((name) => typeof from[name] === type).map((name) => [name, from[name]])));
-  const messages = value.messages.map((message: Unknown) => ({
-    reasoning: "",
-    ...pick(message, "string", ["role", "text", "reasoning", "error", "stats"]),
-    ...pick(message, "number", ["time", "seconds"]),
-    ...pick(message, "boolean", ["stopped", "limited"]),
+  const list = (items: unknown) => (Array.isArray(items) ? items : []).filter((item): item is Unknown => typeof item === "object" && item !== null);
+  const readCalls = (calls: unknown) => list(calls).filter((call) => ["id", "name", "arguments"].every((name) => typeof call[name] === "string")).map((call) => ({
+    ...pick(call, "string", ["id", "name", "arguments", "result", "sent", "provider"]),
+    // A call that was running when the page closed never ended.
+    state: ["done", "failed"].includes(call.state as string) && typeof call.result === "string" ? call.state : "stopped",
+    ...(Array.isArray(call.sources) ? {sources: list(call.sources).map((source) => ({title: "", url: "", ...pick(source, "string", ["title", "url"])}))} : {}),
   }));
+  const messages = value.messages.map((message: Unknown) => {
+    const calls = readCalls(message.calls), figures = pick((message.figures ?? {}) as Unknown, "number", FIGURES);
+    return {
+      reasoning: "",
+      ...pick(message, "string", ["role", "text", "reasoning", "error", "stats"]),
+      ...pick(message, "number", ["time", "seconds"]),
+      ...pick(message, "boolean", ["stopped", "limited"]),
+      ...(calls.length ? {calls} : {}),
+      // Some of them without the others would show nonsense.
+      ...(FIGURES.every((name) => Number.isFinite(figures[name])) ? {figures} : {}),
+    };
+  });
   return {title: "", time: 0, ...pick(value, "string", ["id", "title"]), ...pick(value, "number", ["time"]), messages} as Chat;
 }
 
@@ -66,31 +81,57 @@ export function retry(messages: Message[], index: number): Message[] | null {
   return at < 0 ? null : messages.slice(0, at + 1);
 }
 
-// Whether an answer is part of what the model sees next. One without any text is left out, together with its question, so
-// that the turns keep alternating. `gravel chat` does the same.
-export const isKept = (answer: Answer) => answer.text !== "";
+// Whether the last part of an answer makes the whole of it something that the model sees next. One without any text is left
+// out, together with its question, so that the turns keep alternating. `gravel chat` does the same.
+export const isKept = (answer: Answer) => answer.text !== "" && !answer.calls?.length;
 
-// The conversation for the server. Every answer goes back exactly as it came, reasoning included: the engine continues from
-// the tokens that it still has, as far as they are the same (docs/spec/prefix-reuse.md).
+// The conversation for the server. Every answer goes back exactly as it came, with its reasoning and its calls: the engine continues
+// from the tokens that it still has, as far as they are the same (docs/spec/prefix-reuse.md).
 interface RequestMessage {
   role: string;
-  content: string;
+  content: string | null;
   reasoning_content?: string;
+  tool_calls?: object[];
+  tool_call_id?: string;
 }
+
+function answerParts(answer: Answer): RequestMessage[] {
+  const {calls = []} = answer, message: RequestMessage = {role: "assistant", content: answer.text || (calls.length ? null : "")};
+  if (answer.reasoning) message.reasoning_content = answer.reasoning;
+  if (!calls.length) return [message];
+  // The server would refuse the whole conversation for arguments that are no object.
+  message.tool_calls = calls.map((call) => (
+    {id: call.id, type: "function", function: {name: call.name, arguments: readArguments(call.arguments) ? call.arguments : "{}"}}));
+  return [message, ...calls.map((call) => ({role: "tool", tool_call_id: call.id, content: call.result ?? "This call was stopped."}))];
+}
+
 export function requestMessages(messages: Message[]): RequestMessage[] {
   const out: RequestMessage[] = [];
-  for (const message of messages) {
-    if (message.role === "user") { out.push({role: "user", content: message.text}); continue; }
-    if (!isKept(message)) { out.pop(); continue; }
-    const answer: RequestMessage = {role: "assistant", content: message.text};
-    if (message.reasoning) answer.reasoning_content = message.reasoning;
-    out.push(answer);
+  for (let at = 0; at < messages.length;) {
+    const question = messages[at];
+    const answers: Answer[] = [];
+    let next = question.role === "user" ? at + 1 : at;
+    for (let message; (message = messages[next])?.role === "assistant"; next++) answers.push(message);
+    at = next;
+    const last = answers.at(-1), isOpen = at === messages.length && (!last || !!last.calls?.length);
+    if (last && !isOpen && !isKept(last)) continue;
+    // A question without an answer can only be the one that is asked.
+    if (!last && !isOpen) continue;
+    if (question.role === "user") out.push({role: "user", content: question.text});
+    out.push(...answers.flatMap(answerParts));
   }
   return out;
 }
 
 // The request for the next answer. What is not set is the server's default.
-export function requestBody(messages: Message[], {model, settings}: {model: string; settings: Settings}) {
+interface RequestOptions {
+  model: string;
+  settings: Settings;
+  tools?: Tools;
+  /** Whether the model may not call anything any more, although there are tools. */
+  mustAnswer?: boolean;
+}
+export function requestBody(messages: Message[], {model, settings, tools, mustAnswer}: RequestOptions) {
   const body: Record<string, unknown> = {
     model,
     messages: requestMessages(messages),
@@ -101,38 +142,93 @@ export function requestBody(messages: Message[], {model, settings}: {model: stri
   for (const name of ["temperature", "top_p", "top_k", "max_tokens"] as const) {
     if (typeof settings[name] === "number") body[name] = settings[name];
   }
+  const offered = tools ? definitions(tools) : [];
+  if (offered.length) body.tools = offered;
+  if (offered.length && mustAnswer) body.tool_choice = "none";
   return body;
 }
 
 const count = (number: number) => number.toLocaleString("en");
 
-// The line under an answer: speed, time to the first token, the share of the prompt that did not have to run, and the token
-// counts. The times are this page's, so they include the network.
+// What one request measured. The times to the first token and between tokens are this page's, so they include the network. Those
+// of the prompt are the engine's.
 export interface Timing {
   usage: Usage | null;
+  timings?: Timings | null;
   startedAt: number;
   firstAt: number;
   countedAt: number;
-  /** Whether the connection was lost meanwhile. */
+  /** Whether the connection was lost meanwhile. Many tokens come at once then, so that there is no speed to tell. */
   resumed: boolean;
 }
-export function statsLine({usage, startedAt, firstAt, countedAt, resumed}: Timing, contextLength?: number): string {
-  if (!usage) return "";
-  const parts = [];
-  const tokens = usage.completion_tokens, prompt = usage.prompt_tokens;
-  const seconds = (countedAt - firstAt) / 1000;
-  // A connection that broke delivers many tokens at once, so that there is no speed to tell.
-  if (!resumed && firstAt && tokens > 1 && seconds >= 0.2) parts.push(`${((tokens - 1) / seconds).toFixed(1)} tok/s`);
-  if (!resumed && firstAt) {
-    const wait = firstAt - startedAt;
-    parts.push(`first token ${wait < 1000 ? `${Math.round(wait)} ms` : `${(wait / 1000).toFixed(1)} s`}`);
+
+/** The figures of one request, added to those of the requests before it. Null without any count. */
+export function figuresOf({usage, timings, startedAt, firstAt, countedAt, resumed}: Timing, contextLength = 0, before: Figures | null = null): Figures | null {
+  if (!usage) return before;
+  const tokens = usage.completion_tokens, seconds = (countedAt - firstAt) / 1000, isTimed = !resumed && firstAt > 0;
+  const hasSpeed = isTimed && tokens > 1 && seconds > 0, hasPrompt = !!timings?.prompt_n && !!timings.prompt_ms;
+  const own: Figures = {
+    requests: 1,
+    prompt: usage.prompt_tokens,
+    cached: usage.prompt_tokens_details?.cached_tokens ?? timings?.cache_n ?? 0,
+    output: tokens,
+    reasoning: usage.completion_tokens_details?.reasoning_tokens ?? 0,
+    context: usage.prompt_tokens + tokens,
+    contextLength,
+    timed: hasSpeed ? tokens - 1 : 0,
+    seconds: hasSpeed ? seconds : 0,
+    wait: isTimed ? firstAt - startedAt : 0,
+    ran: hasPrompt ? timings!.prompt_n! : 0,
+    ranMs: hasPrompt ? timings!.prompt_ms! : 0,
+  };
+  if (!before) return own;
+  const sum = (name: keyof Figures) => before[name] + own[name];
+  return {...own, requests: sum("requests"), prompt: sum("prompt"), cached: sum("cached"), output: sum("output"), reasoning: sum("reasoning"), timed: sum("timed"),
+    seconds: sum("seconds"), wait: before.wait, ran: sum("ran"), ranMs: sum("ranMs")};
+}
+
+export interface Figure {
+  name: "speed" | "prefill" | "wait" | "cache" | "output" | "prompt" | "context" | "requests";
+  text: string;
+  /** What it means, for those who want to know. */
+  title: string;
+  /** For the cache: the share in percent. */
+  share?: number;
+}
+
+/** The line under an answer. What was not measured is not in it. */
+export function figureList(figures: Figures): Figure[] {
+  const {requests, prompt, cached, output, reasoning, context, contextLength, timed, seconds, wait, ran, ranMs} = figures;
+  const parts: Figure[] = [], all = requests > 1 ? ` Over all ${requests} requests of this answer.` : "";
+  if (seconds >= 0.2) parts.push({name: "speed", text: `${(timed / seconds).toFixed(1)} tok/s`, title: `How fast the answer was generated, as this page saw it.${all}`});
+  if (ranMs > 0) {
+    parts.push({name: "prefill", text: `prefill ${count(Math.round(ran / (ranMs / 1000)))} tok/s`,
+      title: `How fast the engine read the part of the prompt that was not cached: ${count(ran)} tokens.${all}`});
   }
-  const cached = usage.prompt_tokens_details?.cached_tokens || 0;
+  if (wait > 0) {
+    parts.push({name: "wait", text: `first token ${wait < 1000 ? `${Math.round(wait)} ms` : `${(wait / 1000).toFixed(1)} s`}`,
+      title: `The time until the answer began${requests > 1 ? ", for the first request" : ""}.`});
+  }
   // The usage ahead of the output has no cached tokens yet. Rounded down, so that 100% would mean all of it.
-  if (prompt > 0 && (cached > 0 || tokens > 0)) parts.push(`cache ${Math.floor((cached * 100) / prompt)}%`);
-  const reasoning = usage.completion_tokens_details?.reasoning_tokens || 0;
-  parts.push(`${count(tokens)} output${reasoning ? ` (${count(reasoning)} reasoning)` : ""}`);
-  parts.push(`${count(prompt)} prompt${cached ? ` (${count(cached)} cached)` : ""}`);
-  if (contextLength) parts.push(`context ${count(prompt + tokens)} of ${count(contextLength)}`);
-  return parts.join(" · ");
+  if (prompt > 0 && (cached > 0 || output > 0)) {
+    const share = Math.min(100, Math.floor((cached * 100) / prompt));
+    parts.push({name: "cache", text: `cache ${share}%`, share, title: `${count(cached)} of ${count(prompt)} prompt tokens were still there from before and did not have to run again.${all}`});
+  }
+  parts.push({name: "output", text: `${count(output)} output${reasoning ? ` (${count(reasoning)} reasoning)` : ""}`, title: `Tokens that were generated.${all}`});
+  parts.push({name: "prompt", text: `${count(prompt)} prompt${cached ? ` (${count(cached)} cached)` : ""}`, title: `Tokens of the conversation that was sent.${all}`});
+  if (contextLength) parts.push({name: "context", text: `context ${count(context)} of ${count(contextLength)}`, title: "Prompt and answer together, and the most that the model takes."});
+  if (requests > 1) parts.push({name: "requests", text: `${requests} requests`, title: "The model called tools. Each time, the conversation went to it again with the results."});
+  return parts;
+}
+
+/** The line as one text. */
+export const statsLine = (timing: Timing, contextLength?: number) => {
+  const figures = figuresOf(timing, contextLength);
+  return figures ? figureList(figures).map(({text}) => text).join(" · ") : "";
+};
+
+/** How full the context is with the chat as it is. Null as long as nothing was counted. */
+export function contextUse(messages: Message[]): {used: number; whole: number} | null {
+  const last = messages.findLast((message): message is Answer => message.role === "assistant" && !!message.figures?.contextLength);
+  return last?.figures ? {used: last.figures.context, whole: last.figures.contextLength} : null;
 }

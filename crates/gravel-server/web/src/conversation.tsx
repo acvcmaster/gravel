@@ -5,16 +5,18 @@
 // The conversation and the text field, after `terminal/serve/web/app.js` of Strata (https://github.com/Niko1221/Strata, commit
 // 7db50583). Changed for Gravel: React components, and the end stays in view whatever moves it.
 
-import {memo, useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
+import {Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
 import type {RefObject} from "react";
 
 import {AnswerText} from "./answer-text.tsx";
-import {isKept} from "./history.ts";
+import {contextUse, figureList, isKept} from "./history.ts";
 import {watch} from "./ime.ts";
-import {CopyButton, Icon, IconButton} from "./parts.tsx";
-import {EFFORTS} from "./session.ts";
+import {safeUrl} from "./markdown.ts";
+import {CopyButton, Icon, IconButton, Select} from "./parts.tsx";
+import {EFFORTS, activeTools} from "./session.ts";
 import type {Session, State} from "./session.ts";
-import type {Answer, Message, Question} from "./types.ts";
+import {providerName, providerNote, readArguments} from "./tools.ts";
+import type {Answer, Message, Question, ToolCall} from "./types.ts";
 
 function QuestionView({message, index, session, busy}: {message: Question; index: number; session: Session; busy: boolean}) {
   return (
@@ -22,6 +24,60 @@ function QuestionView({message, index, session, busy}: {message: Question; index
       <div className="text">{message.text}</div>
       <div className="actions"><IconButton icon="edit" title="Edit and ask again" disabled={busy} onClick={() => session.editQuestion(index)}/></div>
     </article>
+  );
+}
+
+// The sign that something is going on.
+const Stones = () => <span className="stones" aria-hidden="true"><i/><i/><i/></span>;
+
+const STATES = {waiting: "Waiting", running: "Running", done: "Done", failed: "Failed", stopped: "Stopped"};
+
+// What a call is, in words. The query is what the model wrote, until it is known what was sent.
+function callTitle(call: ToolCall): string {
+  if (call.name === "date_time") return "Date and time";
+  if (call.name !== "web_search") return `Unknown tool ${call.name}`;
+  return "Web search";
+}
+function callQuery(call: ToolCall): string {
+  if (call.sent !== undefined) return call.sent;
+  if (call.name !== "web_search") return "";
+  const {query} = readArguments(call.arguments) ?? {};
+  return typeof query === "string" ? query : "";
+}
+
+// A call with everything that went out and came back, so that nothing happens behind the reader's back. All of it is text.
+const Call = memo(({call, letGo}: {call: ToolCall; letGo: () => void}) => {
+  const query = callQuery(call);
+  return (
+    <details className="call" data-state={call.state}>
+      <summary onClick={({currentTarget}) => { if (!(currentTarget.parentElement as HTMLDetailsElement).open) letGo(); }}>
+        <Icon name={call.name === "web_search" ? "globe" : call.name === "date_time" ? "clock" : "tool"}/>
+        <span className="call-title"><strong>{callTitle(call)}</strong>{query && <q>{query}</q>}</span>
+        {["waiting", "running"].includes(call.state) ? <Stones/> : call.state !== "done" && <span className="call-state">{STATES[call.state]}</span>}
+        <Icon name="chevron"/>
+      </summary>
+      <div className="call-body">
+        <h4>What the model asked for</h4>
+        <pre>{call.arguments || "No arguments"}</pre>
+        {call.sent !== undefined && <><h4>Sent to {providerName(call.provider)}</h4><pre>{call.sent}</pre></>}
+        {!!call.sources?.length && <><h4>Found</h4><ol>{call.sources.map(({title, url}, index) => {
+          const href = safeUrl(url);
+          return <li key={index}>{href ? <a href={href} title={href} target="_blank" rel="noopener noreferrer nofollow">{title || href}</a> : `${title} ${url}`}</li>;
+        })}</ol></>}
+        {call.result !== undefined && <><h4>What the model got</h4><pre>{call.result}</pre></>}
+      </div>
+    </details>
+  );
+});
+
+// The line under an answer, without the context, which is the pie beside the text field. Chats from before have it as a text.
+function Stats({message}: {message: Answer}) {
+  if (!message.figures) return <span className="stats">{message.stats}</span>;
+  return (
+    <span className="stats">{figureList(message.figures).filter(({name}) => name !== "context").map(({name, text, title, share}, index) => (
+      <Fragment key={name}>{index > 0 && <span className="dot-between">{" · "}</span>}
+        <span className={`figure ${name}`} title={title}>{share !== undefined && <svg className="bar" viewBox="0 0 34 6" aria-hidden="true"><rect className="bar-whole" width="34" height="6" rx="3"/>
+          <rect className="bar-part" width={0.34 * share} height="6" rx="3"/></svg>}{text}</span></Fragment>))}</span>
   );
 }
 
@@ -49,7 +105,8 @@ function Reasoning({message, thinking, opens, onOpen}: ReasoningProps) {
         // What the reader opens stays where it is.
         if (!open) onOpen();
         setChosen(!open);
-      }}><Icon name="chevron"/><span>{done ? `Reasoned for ${message.seconds!.toFixed(1)} s` : "Reasoning"}</span></summary>
+      }}><Icon name="chevron"/><span>{done ? `Reasoned for ${message.seconds!.toFixed(1)} s` : "Reasoning"}</span>
+        {thinking && <Stones/>}</summary>
       {/* A long reasoning is only put on the page while it is open. */}
       <div className="reasoning-text" ref={text} onScroll={({currentTarget: area}) => {
         atEnd.current = area.scrollHeight - area.scrollTop - area.clientHeight < 24;
@@ -64,27 +121,32 @@ interface AnswerProps {
   session: Session;
   /** Whether it is being written. */
   running: boolean;
+  /** Whether another part of the same answer comes before or after it, with the results of tools. */
+  continues: boolean;
+  continued: boolean;
   opens: boolean;
   letGo: () => void;
 }
 
-function AnswerView({message, index, session, running, opens, letGo}: AnswerProps) {
-  const remarks = [
+function AnswerView({message, index, session, running, continues, continued, opens, letGo}: AnswerProps) {
+  const calls = message.calls ?? [], thinking = running && !message.text && !calls.length;
+  const remarks = continued ? [] : [
     message.stopped && "Stopped.",
     message.limited && "The token limit ended this answer.",
     !running && !isKept(message) && "Without an answer, the model will not see this question again.",
   ].filter(Boolean);
   return (
-    <article className="message assistant">
-      <Reasoning message={message} thinking={running && !message.text} opens={opens} onOpen={letGo}/>
-      <div className={`answer ${running ? "writing" : ""}`}><AnswerText text={message.text}/></div>
+    <article className={`message assistant ${continues ? "continues" : ""}`}>
+      <Reasoning message={message} thinking={thinking} opens={opens} onOpen={letGo}/>
+      <div className={`answer ${running && !calls.length && !(thinking && message.reasoning) ? "writing" : ""}`}><AnswerText text={message.text}/></div>
+      {calls.map((call, at) => <Call key={at} call={call} letGo={letGo}/>)}
       <p className="problem" hidden={!message.error}>{message.error}</p>
       <p className="remark" hidden={!remarks.length}>{remarks.join(" ")}</p>
-      <div className="actions">
+      {!continued && <div className="actions">
         <CopyButton title="Copy the answer" text={message.text} hidden={running || !message.text}/>
         <IconButton icon="retry" title="Try again" hidden={running} onClick={() => session.askAgain(index)}/>
-        <span className="stats">{message.stats}</span>
-      </div>
+        <Stats message={message}/>
+      </div>}
     </article>
   );
 }
@@ -103,7 +165,8 @@ const MemoQuestion = memo(QuestionView), MemoAnswer = memo(AnswerView);
 const Messages = memo(({messages, session, busy, opens, letGo}: MessagesProps) => messages.map((message, index) => (
   message.role === "user"
     ? <MemoQuestion key={index} message={message} index={index} session={session} busy={busy}/>
-    : <MemoAnswer key={index} message={message} index={index} session={session} running={busy && index === messages.length - 1} opens={opens} letGo={letGo}/>)));
+    : <MemoAnswer key={index} message={message} index={index} session={session} running={busy && index === messages.length - 1}
+      continues={messages[index - 1]?.role === "assistant"} continued={messages[index + 1]?.role === "assistant"} opens={opens} letGo={letGo}/>)));
 
 interface Follow {
   area: RefObject<HTMLDivElement | null>;
@@ -163,6 +226,36 @@ function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
   return useCallback(() => { state.current.following = false; }, []);
 }
 
+// How full the context is, as a pie: the share by its shape and the exact numbers on hover, focus and touch.
+const NEARLY_FULL = 0.8;
+
+function ContextPie({messages}: {messages: Message[]}) {
+  const [open, setOpen] = useState(false), use = contextUse(messages);
+  if (!use) return null;
+  const share = Math.min(1, use.used / use.whole), percent = Math.floor(share * 100), isFull = share >= NEARLY_FULL;
+  const [x, y] = [10 + 7 * Math.sin(2 * Math.PI * share), 10 - 7 * Math.cos(2 * Math.PI * share)];
+  const exact = `${use.used.toLocaleString("en")} of ${use.whole.toLocaleString("en")} tokens`;
+  return (
+    <button type="button" id="context" className={isFull ? "full" : ""} aria-label={`Context: ${exact} used, ${percent}%${isFull ? ", nearly full" : ""}`}
+      onPointerEnter={(event) => { if (event.pointerType !== "touch") setOpen(true); }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setOpen(false); }}
+      onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(true)}>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle className="pie-whole" cx="10" cy="10" r="8.5"/>
+        {share >= 1 ? <circle className="pie-part" cx="10" cy="10" r="7"/>
+          : <path className="pie-part" d={`M10 10V3A7 7 0 ${share > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`}/>}</svg>
+      {isFull && <span>{percent}%</span>}
+      {open && <span className="context-note" role="tooltip"><strong>{exact}</strong> of the context are used by this chat, {percent}%.
+        {isFull ? " It is nearly full: the model cannot go on when it is. Start a new chat for another subject." : ""}</span>}
+    </button>
+  );
+}
+
+function ToolSwitch({name, icon, title, on, session}: {name: "date_time" | "web_search"; icon: string; title: string; on: boolean; session: Session}) {
+  return (
+    <button type="button" className="switch" id={`tool-${name}`} aria-pressed={on} title={title} onClick={() => session.switchTool(name)}>
+      <Icon name={icon}/><span>{name === "web_search" ? "Search" : "Time"}</span></button>
+  );
+}
+
 interface ComposerProps {
   state: State;
   session: Session;
@@ -173,7 +266,7 @@ interface ComposerProps {
 
 function Composer({state, session, area, hidden, narrow}: ComposerProps) {
   const input = useRef<HTMLTextAreaElement>(null), forIme = useRef<(event: KeyboardEvent) => boolean>(() => false);
-  const {draft, busy, settings, focus} = state;
+  const {draft, busy, settings, focus, tools} = state;
   useEffect(() => { forIme.current = watch(input.current!); }, []);
   useLayoutEffect(() => {
     if (hidden) return;
@@ -202,16 +295,39 @@ function Composer({state, session, area, hidden, narrow}: ComposerProps) {
           session.send();
         }}/>
       <div className="composer-bar">
-        <label className="effort">Reasoning{" "}
-          <select id="effort" value={settings.effort} onChange={(event) => session.changeSettings({effort: event.currentTarget.value})}>
+        <label className="effort"><span>Reasoning</span>
+          <Select id="effort" value={settings.effort} onChange={(event) => session.changeSettings({effort: event.currentTarget.value})}>
             {EFFORTS.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
-          </select></label>
+          </Select></label>
+        <ToolSwitch name="date_time" icon="clock" on={tools.date_time} session={session} title="Let the model ask this browser for the date and time"/>
+        {state.provider !== null && <ToolSwitch name="web_search" icon="globe" on={tools.web_search} session={session}
+          title={`Let the model search the web. The search words ${providerNote(state.provider)}`}/>}
         <span className="spacer"/>
-        <span className="note" id="composer-note">Shift+Enter for a new line</span>
+        <ContextPie messages={state.chat.messages}/>
         <button className="round-button" id="stop-button" type="button" title="Stop" aria-label="Stop" hidden={!busy} onClick={session.stop}><Icon name="stop"/></button>
         <button className="round-button" id="send-button" type="submit" title="Send" aria-label="Send" hidden={busy} disabled={!draft.trim()}><Icon name="send"/></button>
       </div>
+      {activeTools(state).web_search && <p className="note" id="search-note">Web search is on: the model's search words, which can come from this chat, {providerNote(state.provider)}</p>}
     </form>
+  );
+}
+
+const STARTERS: [string, string][] = [
+  ["clock", "What day is it today, and how many days are left in this year?"],
+  ["code", "Write a Rust function that finds the longest word in a text, with a test."],
+  ["formula", "Why is the sum of the first n odd numbers n²? Show it with formulas."],
+];
+
+function Empty({state, session}: {state: State; session: Session}) {
+  return (
+    <div id="empty" hidden={state.chat.messages.length > 0}>
+      <img src="web/mark.svg" alt="" width="84" height="84"/>
+      <h2>What is on your mind?</h2>
+      <p id="empty-note">{state.model ? `${state.model.id} runs on this server.` : "The model runs on this server."}{" "}
+        {activeTools(state).web_search ? "Only the words of a web search go elsewhere." : "Nothing goes anywhere else."}</p>
+      <div className="starters">{STARTERS.map(([icon, text]) => (
+        <button type="button" key={text} onClick={() => session.startDraft(text)}><Icon name={icon}/><span>{text}</span></button>))}</div>
+    </div>
   );
 }
 
@@ -226,11 +342,7 @@ export function Conversation({state, session, hidden, narrow}: {state: State; se
         <div id="messages" ref={content}>
           <Messages key={state.chat.id} messages={messages} session={session} busy={state.busy} opens={state.settings.show_reasoning} letGo={letGo}/>
         </div>
-        <div id="empty" hidden={messages.length > 0}>
-          <img src="web/mark.svg" alt="" width="72" height="72"/>
-          <h2>What is on your mind?</h2>
-          <p id="empty-note">{state.model ? `${state.model.id} runs on this server.` : "The model runs on this server."} Nothing goes anywhere else.</p>
-        </div>
+        <Empty state={state} session={session}/>
       </div>
       <Composer state={state} session={session} area={area} hidden={hidden} narrow={narrow}/>
     </section>

@@ -281,7 +281,12 @@ fn node(arguments: &[&str]) {
 #[test]
 #[ignore = "needs Node"]
 fn the_scripts_of_the_page_pass_their_tests() {
-    node(&["--test", "page.test.mjs", "metrics.test.mjs"]);
+    node(&[
+        "--test",
+        "page.test.mjs",
+        "metrics.test.mjs",
+        "tools.test.mjs",
+    ]);
 }
 
 /// Copies a directory without what npm puts there.
@@ -332,4 +337,5 @@ fn the_page_works_in_a_browser() {
     let server = server.to_str().unwrap();
     node(&["browser.mjs", server]);
     node(&["dashboard.mjs", server]);
+    node(&["tools.mjs", server]);
 }

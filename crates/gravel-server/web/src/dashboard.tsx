@@ -11,6 +11,7 @@ import type {ReactNode} from "react";
 import {KeyFill, Meter, StackedBar, TimeChart} from "./charts.tsx";
 import type {Line, Part} from "./charts.tsx";
 import {INTERVAL, MOST_TEXT, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics, summary, tiersOf} from "./metrics.ts";
+import {Select} from "./parts.tsx";
 import type {Card, Drafter, Format, History, Labels, Point, Sample, Tier, Value, Values} from "./metrics.ts";
 
 const TIERS: Record<Tier, {label: string; look: string}> = {
@@ -293,8 +294,8 @@ export function Dashboard({visible}: {visible: boolean}) {
   return (
     <div className={`metrics-inner ${problem ? "stale" : ""}`}>
       <div className="metrics-bar">
-        <select className="field" aria-label="Time shown" value={span} onChange={(event) => setSpan(Number(event.currentTarget.value))}>
-          {RANGES.map(([seconds, text]) => <option key={seconds} value={seconds}>{text}</option>)}</select>
+        <Select aria-label="Time shown" value={span} onChange={(event) => setSpan(Number(event.currentTarget.value))}>
+          {RANGES.map(([seconds, text]) => <option key={seconds} value={seconds}>{text}</option>)}</Select>
         <span className="note">{reading && `Read at ${reading.text}, every ${INTERVAL} s`}</span></div>
       <p className="problem" hidden={!problem}>{problem && `No new figures. ${problem} Trying again.`}</p>
       {view && <>

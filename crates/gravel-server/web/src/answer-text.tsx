@@ -6,16 +6,19 @@
 import {createElement, memo, useLayoutEffect, useMemo, useRef} from "react";
 import type {ReactNode} from "react";
 
+import {highlight} from "./highlight.ts";
 import {ELEMENTS, parse, safeUrl} from "./markdown.ts";
 import type {ElementNode, MathNode, Node} from "./markdown.ts";
 import {draw} from "./math.ts";
 import {CopyButton} from "./parts.tsx";
 
 function CodeBlock({lang = "", text = ""}: ElementNode) {
+  const name = lang.split(/\s/)[0];
   return (
     <div className="code">
-      <div className="code-head"><span>{lang.split(/\s/)[0] || "text"}</span><CopyButton title="Copy the code" text={text}/></div>
-      <pre><code>{text}</code></pre>
+      <div className="code-head"><span>{name || "text"}</span><CopyButton title="Copy the code" text={text}/></div>
+      <pre tabIndex={0}><code>{highlight(text, name).map((piece, index) => (
+        typeof piece === "string" ? piece : <span key={index} className={`code-${piece.kind}`}>{piece.text}</span>))}</code></pre>
     </div>
   );
 }
@@ -44,6 +47,8 @@ function build(node: Node): ReactNode {
   }
   if (!ELEMENTS.has(element.tag)) throw new Error(`unexpected element ${element.tag}`);
   const start = element.start !== undefined && element.start > 1 ? {start: element.start} : null;
+  // A wide table scrolls by itself.
+  if (element.tag === "table") return <div className="table-frame" tabIndex={0}><table>{...children}</table></div>;
   return createElement(element.tag === "codespan" ? "code" : element.tag, start, ...children);
 }
 
