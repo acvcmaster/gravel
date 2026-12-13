@@ -104,7 +104,12 @@ def chat_tour(before, folder):
     type_text("Hello, 東京 👋")
     keys("Enter")
     check("an answer arrives", wait_for("Hello from the mock backend."))
+    check("the status has the speed of the prompt", wait_for("cache 0% · prefill 2000 tok/s"))
+    # Both do not fit in 80 columns.
+    tmux("resize-window", "-t", "e2e", "-x", "100", "-y", "24")
     check("the status has the server's counts", wait_for("output 10 (5 reasoning)"))
+    tmux("resize-window", "-t", "e2e", "-x", "80", "-y", "24")
+    time.sleep(0.4)
     screen("an answer with reasoning")
 
     keys("C-r")
