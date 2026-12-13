@@ -37,7 +37,8 @@ impl Tokens {
     }
 }
 
-/// What was measured of one answer. The times are the client's, so they include the network.
+/// What was measured of one answer. The times are the client's, so they include the network. Only the time of the prompt is
+/// the engine's.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     /// When the request was sent.
@@ -138,6 +139,10 @@ impl Timing {
         let cache = self
             .cache_percent()
             .map(|percent| format!("cache {percent}%"));
+        let prefill = self
+            .usage
+            .and_then(|usage| usage.prompt_rate())
+            .map(|rate| format!("prefill {rate:.0} tok/s"));
         let reasoning = self
             .usage
             .filter(|usage| usage.reasoning_tokens > 0)
@@ -151,7 +156,7 @@ impl Timing {
             let used = usage.prompt_tokens + tokens.count();
             format!("context {mark}{used}/{context_length}")
         });
-        [rate, ttft, cache, Some(output), prompt, context]
+        [rate, ttft, cache, prefill, Some(output), prompt, context]
             .into_iter()
             .flatten()
             .collect()
@@ -293,6 +298,22 @@ mod tests {
                     "context 61/100"
                 ]
             );
+        }
+
+        #[test]
+        fn have_the_speed_of_the_prompt_once_it_was_measured() {
+            let start = Instant::now();
+            let mut timing = Timing::start(start);
+            let usage = Usage {
+                prompt_tokens: 1000,
+                cached_prompt_tokens: 200,
+                completion_tokens: 1,
+                prompt_time: Some(Duration::from_millis(500)),
+                ..Usage::default()
+            };
+            timing.observe((&BackendEvent::Usage(usage), start));
+            let segments = timing.segments(0);
+            assert_eq!(segments[..2], ["cache 20%", "prefill 1600 tok/s"]);
         }
     }
 }
