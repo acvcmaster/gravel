@@ -152,6 +152,8 @@ pub struct NgramConfig {
     pub queue_depth: usize,
     /// How long `collect` waits for the drive before it gives up.
     pub timeout: Duration,
+    /// Threads that load the table with [`TablePlace::Ram`].
+    pub readers: usize,
 }
 
 impl NgramConfig {
@@ -161,6 +163,7 @@ impl NgramConfig {
         cache_bytes: 256 << 20,
         queue_depth: 256,
         timeout: Duration::from_secs(10),
+        readers: 6,
     };
 }
 
@@ -334,7 +337,7 @@ impl NgramStore {
     ) -> Result<Self, NgramError> {
         let rows = match config.table {
             TablePlace::Ssd => Rows::Ssd(Box::new(SsdStore::open_at((location, config))?)),
-            TablePlace::Ram => Rows::Ram(RamStore::load(location)?),
+            TablePlace::Ram => Rows::Ram(RamStore::load((location, config.readers))?),
         };
         Ok(Self { rows })
     }

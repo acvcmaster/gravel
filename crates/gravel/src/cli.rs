@@ -89,7 +89,7 @@ pub enum Command {
     /// `GRAVEL_API_KEY`.
     ///
     /// A client that disconnects cancels its request. One that sends `x-gravel-resumable: true` with a
-    /// streaming request can come back within 5 minutes instead: GET /v1/streams/ID, with the ID from the
+    /// streaming request can come back within --resume-window-secs instead: GET /v1/streams/ID, with the ID from the
     /// response's `x-gravel-stream` header, sends the events after the one in `Last-Event-ID`, and DELETE
     /// stops the generation.
     #[allow(

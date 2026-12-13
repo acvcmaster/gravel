@@ -43,8 +43,8 @@ prompt-path = true        # the same as "on"
 ### Settings without an effect
 
 One with a value of its own that means nothing is refused, for example `--ngram-cache-mib 1024` with `--ngram-table ram`. The default value is accepted, as it asks for
-nothing. A setting of the file that an option on the command line made meaningless is left alone, so that `--prompt-path off` can be tried without editing
-the file.
+nothing. A setting of the file that an option on the command line made meaningless is left alone, so that `--ngram-table ram` can be tried
+without taking `ngram-cache-mib` out of the file.
 
 ### What is in effect
 
@@ -211,13 +211,13 @@ They are in a section of their own at the end of the help. They need knowledge o
   proven one. A memory error is another. The test now fixes the number and prints it.
 - **The choice is made once for a window, not for each row.** `NgramStore` asks one of two stores for a whole window. The path from the SSD is the code from before.
 - **Nothing is cached and nothing is started ahead of time,** because there is nothing to wait for.
-- **Loading** uses `O_DIRECT` reads of 2 MiB on 6 threads, as for the experts. A second copy in the page cache would compete with the first. The memory is aligned to
+- **Loading** uses `O_DIRECT` reads of 2 MiB on `--load-threads` threads, as for the experts. A second copy in the page cache would compete with the first. The memory is aligned to
   2 MiB with transparent huge pages asked for, because 16 random rows for each token would otherwise miss the TLB as well as the caches. They are advice and
   not a condition.
 - **It is not pinned,** because no card reads it. So the system may swap it out if memory runs short, and then a window waits for the swap. `--ram-free-mib` is what keeps
   that from happening.
-- **The RAM is checked as a whole** (`gravel_core::ram::RamPlan`): experts and embedding 18.1 GB, snapshots, what the drafter pins, the table or what the n-gram cache
-  has beyond 256 MiB, what images may hold (768 MiB by default, taken only while there are any), and what must stay free. If it does not fit, it is refused with all the numbers, and says so if the SSD would do. With the other defaults that is about 42 GB, so a machine with 32 GB keeps the
+- **The RAM is checked as a whole** (`gravel_core::ram::RamPlan`): experts and embedding 19.2 GB, snapshots, what the drafter pins, the table or what the n-gram cache
+  has beyond 256 MiB, what images may hold (768 MiB by default, taken only while there are any), and what must stay free. If it does not fit, it is refused with all the numbers, and says so if the SSD would do. With the other defaults that is about 43 GB, so a machine with 32 GB keeps the
   table on the SSD.
 - **Any drive will do then.** While text is generated, the n-gram store is the only thing that reads the pack. The experts, the embedding, the dense weights and
   the tokenizer are read once, at the start, and none of those reads ever refused a rotational disk. With `ssd` it is still refused.

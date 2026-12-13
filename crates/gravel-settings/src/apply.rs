@@ -58,6 +58,7 @@ impl Settings {
             cache_bytes: mebibytes(self.ngram_cache_mib),
             queue_depth: self.ngram_queue_depth.get(),
             timeout: seconds(self.ngram_timeout_secs),
+            readers: self.load_threads.get(),
         }
     }
 
@@ -327,7 +328,7 @@ mod tests {
             ("ngram-table", "ram", "", "table: Ram,"),
             ("ngram-cache-mib", "3", "", "cache_bytes: 3145728,"),
             ("ngram-queue-depth", "64", "", "queue_depth: 64,"),
-            ("ngram-timeout-secs", "3", "", "timeout: 3s }, graphs"),
+            ("ngram-timeout-secs", "3", "", "timeout: 3s, readers"),
             ("prompt-path", "off", "vision=off", "prompt: None,"),
             ("prompt-pass-tokens", "8192", "", "pass: 8192,"),
             ("prompt-chunk-tokens", "256", "", "chunk: 256,"),
@@ -335,7 +336,7 @@ mod tests {
             ("prompt-min-tokens", "100", "", "shortest: 100 }"),
             ("cpus", "2-4", "", "cpus: Some([2, 3, 4]),"),
             ("cpu-threads", "2", "", "threads: Some(2) }"),
-            ("load-threads", "3", "", "readers: 3,"),
+            ("load-threads", "3", "", "readers: 3 }, graphs"),
             (
                 "peer-alloc",
                 "35,65",
@@ -414,6 +415,12 @@ mod tests {
                 assert!(!before.contains(want), "{name} proves nothing: {before}");
                 assert!(after.contains(want), "{name}: no {want:?} in {after}");
             }
+        }
+
+        #[test]
+        fn reaches_every_reader() {
+            let text = effect(&[("load-threads", "3")]);
+            assert_eq!(text.matches("readers: 3").count(), 2, "{text}");
         }
 
         #[test]

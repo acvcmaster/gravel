@@ -22,8 +22,6 @@ use crate::experts::store::available_bytes;
 
 /// Bytes that one read takes, a huge page, so that each is first touched by one thread.
 const PIECE: usize = 2 << 20;
-/// Threads that read the table, as many as read the experts. Not measured.
-const READERS: usize = 6;
 
 /// Opens the file for direct reads: a copy of the table in the page cache would compete with the one that is loaded. The
 /// disk may be a rotational one, because it is only read here.
@@ -73,15 +71,15 @@ impl RamStore {
     ///
     /// Fails with the numbers if the RAM does not suffice for the table, and if the file cannot be read or is too
     /// short.
-    pub fn load(location: TableLocation<'_>) -> Result<Self, NgramError> {
+    pub fn load((location, readers): (TableLocation<'_>, usize)) -> Result<Self, NgramError> {
         let available = available_bytes().ok_or(NgramError::UnknownRam)?;
         check_ram((TABLE_BYTES as u64, available))?;
-        Self::load_pieces((location, &|_| true))
+        Self::load_pieces((location, readers, &|_| true))
     }
 
     /// Loads the pieces of the table that are wanted, by number. The others stay zero and take no memory.
     fn load_pieces(
-        (location, wanted): (TableLocation<'_>, &(dyn Fn(usize) -> bool + Sync)),
+        (location, readers, wanted): (TableLocation<'_>, usize, &(dyn Fn(usize) -> bool + Sync)),
     ) -> Result<Self, NgramError> {
         let file = open(location)?;
         let failed = |source| NgramError::Load {
@@ -108,7 +106,7 @@ impl RamStore {
                 Ok(())
             };
             std::thread::scope(|scope| {
-                let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(run)).collect();
+                let readers: Vec<_> = (0..readers.max(1)).map(|_| scope.spawn(run)).collect();
                 readers
                     .into_iter()
                     .try_for_each(|reader| match reader.join() {
@@ -184,7 +182,7 @@ mod tests {
             .flat_map(|gram| gram.rows())
             .map(|row| usize::try_from(row).unwrap() * NGRAM_ROW_BYTES / PIECE)
             .collect();
-        RamStore::load_pieces((table.location(), &|piece| pieces.contains(&piece))).unwrap()
+        RamStore::load_pieces((table.location(), 2, &|piece| pieces.contains(&piece))).unwrap()
     }
 
     /// Delivers a window into fresh memory.
@@ -249,7 +247,7 @@ mod tests {
             table.file.sync_all().unwrap();
             let piece = (TABLE_BYTES - 1) / PIECE;
             let loaded =
-                RamStore::load_pieces((table.location(), &|index| index == piece)).unwrap();
+                RamStore::load_pieces((table.location(), 2, &|index| index == piece)).unwrap();
             let end = loaded.table.as_slice().last_chunk::<NGRAM_ROW_BYTES>();
             assert_eq!(end, Some(&content(last)));
         }
@@ -261,7 +259,7 @@ mod tests {
                 first_page: FIRST_PAGE + 1,
                 ..table.location()
             };
-            let loaded = RamStore::load_pieces((location, &|_| false));
+            let loaded = RamStore::load_pieces((location, 2, &|_| false));
             let Err(NgramError::TableTruncated { pages, needed, .. }) = loaded else {
                 panic!("a short table was accepted");
             };

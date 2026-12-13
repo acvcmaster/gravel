@@ -322,7 +322,7 @@ settings! {
         /// experts slower.
         cpu_threads: Auto<Count<1, 1024>>, "cpu-threads" "N" = "auto";
 
-        /// Threads that read the pack at the start. They may use every CPU.
+        /// Threads that read the experts and the n-gram table into RAM at the start. They may use every CPU.
         load_threads: Count<1, 256>, "load-threads" "N" = "6";
     }
 
