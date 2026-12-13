@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! cargo run --release -p gravel-core --example draft_speed -- DRAFTER [--settings LIST] [--tokens N] [--greedy] [--rounds]
-//!     [--pack PATH] [--card N] [--bf16] [--context N]
+//!     [--pack PATH] [--card N] [--peer N] [--bf16] [--context N]
+//!     [--copies N]
 //! ```
 //!
 //! DRAFTER is `dflash2`, `mtp` or `none`. LIST is of numbers from 0 to 7 and `policy`, separated by commas. The settings run in this
@@ -10,7 +11,9 @@
 //! texts each time: two whose tokens are hard to guess and two where they are easy.
 //!
 //! For each text it prints the speed after the first token, the tokens for each window, the mean times of a window and of the drafter, the
-//! time that the CPU spent on experts in a window, and how often each number of drafts ran. Run it with nothing else on the machine.
+//! time that the CPU spent on experts in a window, and how often each number of drafts ran. A second line has the host's view of a window:
+//! preparing, launching, waiting for n-gram rows, waiting for the cards with the CPU's experts in it, and finishing. With `--peer` it has the part
+//! that the main card waited for the second one. `--copies` limits the experts copied to a card per window, 32 by default. Run it with nothing else on the machine.
 //! `--rounds` prints a line for each round as well: drafts, kept, tokens, and the milliseconds in all, of the drafter and of the CPU.
 
 #![allow(
@@ -25,6 +28,8 @@ use gravel_core::decode::{
     open_card,
 };
 use gravel_core::draft::{DraftConfig, DrafterKind, RoundRecord};
+use gravel_core::experts::counters::ExpertSnapshot;
+use gravel_core::experts::peer::PeerConfig;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
@@ -104,6 +109,8 @@ struct Run {
     seconds: f64,
     /// Share of the expert evaluations that the CPU ran.
     cpu: f64,
+    /// Windows, and for each of them the experts copied to the cards and the milliseconds that the main card waited for the second.
+    per_window: (u64, f64, f64),
     /// The rounds. Empty without a drafter.
     rounds: Vec<RoundRecord>,
 }
@@ -123,10 +130,26 @@ fn run((engine, prompt, options): (&mut Engine, &[u32], GenerationOptions)) -> R
     let seconds = start.elapsed().as_secs_f64();
     let now = engine.expert_counters();
     let evaluations = now.card.evaluations - before.card.evaluations;
+    let windows = now.card.windows - before.card.windows;
+    let copies = |counters: &ExpertSnapshot| {
+        counters.card.copies_landed + counters.peer.map_or(0, |peer| peer.card.copies_landed)
+    };
+    let waited = |counters: &ExpertSnapshot| {
+        counters
+            .peer
+            .map_or(0.0, |peer| peer.waited.as_secs_f64() * 1000.0)
+    };
+    let each = |value: f64| value / windows.max(1) as f64;
+    let per_window = (
+        windows,
+        each((copies(&now) - copies(&before)) as f64),
+        each(waited(&now) - waited(&before)),
+    );
     Run {
         tokens,
         seconds,
         cpu: (now.host.evaluations - before.host.evaluations) as f64 / evaluations.max(1) as f64,
+        per_window,
         rounds: engine.take_rounds(),
     }
 }
@@ -153,6 +176,15 @@ fn print((setting, text, run): (&str, &str, &Run)) {
         milliseconds(mean(|round| round.total.as_secs_f64())),
         milliseconds(mean(|round| round.drafter.as_secs_f64())),
         milliseconds(mean(|round| round.experts.as_secs_f64())),
+    );
+    let (windows, copies, waited) = run.per_window;
+    say!(
+        "\t{windows} windows: prepare {:.2} ms, launch {:.2}, n-gram rows {:.2}, cards {:.2}, finish {:.2}, {copies:.1} experts copied, {waited:.2} ms waited for the second card",
+        milliseconds(mean(|round| round.window.prepare.as_secs_f64())),
+        milliseconds(mean(|round| round.window.launch.as_secs_f64())),
+        milliseconds(mean(|round| round.window.ngram.as_secs_f64())),
+        milliseconds(mean(|round| round.window.serve.as_secs_f64())),
+        milliseconds(mean(|round| round.window.finish.as_secs_f64())),
     );
 }
 
@@ -193,6 +225,8 @@ fn load((arguments, pack): (&[String], &Pack)) -> Engine {
             shortest: 320,
         }),
         drafter: kind.map(DraftConfig::new),
+        copies_per_window: get("--copies").map_or(32, |text| text.parse().unwrap()),
+        peer: get("--peer").map(|card| PeerConfig::new(open_card(card.parse().unwrap()).unwrap())),
         ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
     };
     let mut engine = Engine::load((&context, pack, &host, &config)).unwrap();

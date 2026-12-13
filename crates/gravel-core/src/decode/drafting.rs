@@ -137,7 +137,7 @@ impl Drafting {
             config: draft,
             drafter,
             sequence,
-            policy: WindowPolicy::default(),
+            policy: WindowPolicy::new(draft.kind.most_drafts()),
             counters: DraftCounters::default(),
             waiting: None,
             trace: None,
@@ -283,6 +283,14 @@ impl Engine {
         result
     }
 
+    /// Whether the next round should draft, if at most `limit` drafts are of use. Must be asked once for each round that the policy
+    /// sizes, before anything is drawn.
+    pub(crate) fn wants_drafts(&mut self, limit: usize) -> bool {
+        self.drafting
+            .as_mut()
+            .is_some_and(|drafting| drafting.policy.wants_drafts(limit))
+    }
+
     /// How many of these drafts to verify.
     pub(crate) fn pick_drafts(&mut self, (drafts, limit): (&[Draft], usize)) -> usize {
         self.drafting.as_mut().map_or(0, |drafting| {
@@ -321,13 +329,8 @@ impl Engine {
             return;
         };
         let margins = drafts.iter().map(|draft| draft.margin);
-        let RoundRecord {
-            kept,
-            tokens,
-            total,
-            ..
-        } = *round;
-        drafting.policy.learn((margins, kept, total.as_secs_f64()));
+        drafting.policy.learn((margins, round));
+        let RoundRecord { kept, tokens, .. } = *round;
         if let Some(trace) = &mut drafting.trace {
             trace.push(*round);
         }
