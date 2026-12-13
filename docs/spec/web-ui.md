@@ -22,7 +22,8 @@ builds again and compares the bytes.
 | `src/main.tsx`, `app.tsx` | The start, and the page as a whole |
 | `src/session.ts` | What is done with chats and the server, without React: one state that is replaced and never changed in place |
 | `src/conversation.tsx`, `sidebar.tsx`, `dialogs.tsx`, `parts.tsx` | The views of the chat |
-| `src/markdown.ts`, `math.ts`, `answer-text.tsx` | An answer's text as a tree, and the tree as elements |
+| `src/markdown.ts`, `math.ts`, `highlight.ts`, `answer-text.tsx` | An answer's text as a tree, the colours of code, and the tree as elements |
+| `src/tools.ts` | The tools that the model can call: what they are, what they may do, and their results |
 | `src/history.ts` | What is done with messages: the request, titles, search, the line of figures |
 | `src/stream.ts` | The streamed answer, coming back to it and stopping it |
 | `src/store.ts`, `ime.ts`, `theme.ts` | What the browser keeps, input methods, the theme before the first paint |
@@ -45,9 +46,59 @@ into the file's name, and change `web.rs`, `math.ts` and the notice.
 - **Streams are resumable,** so that a phone that loses its connection goes on where it was. Stop therefore sends the `DELETE`,
   and so does closing or reloading the page: otherwise the engine would go on for 5 minutes for nobody. A reload thus ends an
   answer. What was written is kept.
-- **The figures** come from the running counts. The times are the page's and include the network. After a broken connection there is
-  no speed, because the missed tokens come at once.
-- **Images** have a place above the text field. `requestMessages` and `img-src` in the policy are what else has to change.
+- **The speed of the answer and the time to the first token** are the page's, from the running counts, and include the network. After a broken connection there
+  is no speed, because the missed tokens come at once.
+- **Images** have a place above the text field, in `Composer`. `requestMessages`, `readChat` (which drops what it does not know) and `img-src` in the policy are what else has to
+  change.
+
+## The figures of an answer
+
+They come from `usage`, from `timings` (what the engine measured for the prompt) and from the page's own clock. What was not measured is left out. Each has a
+tooltip that says what it is.
+
+- **Prefill speed** is that of the tokens that had to run, by the engine's time, without the queue and the network.
+- **Cache** is the share of the prompt that was still there from before. `usage.prompt_tokens_details.cached_tokens` counts, and `timings.cache_n` only without it.
+- **An answer with tools has several requests.** The figures are the sums over all of them, and the speeds are tokens over time of all of them. The time to the first
+  token is that of the first request. The line says how many requests there were. Each sent the conversation again, so "prompt" counts it several times.
+- **The context** is a pie beside the text field, from the last request that was counted. From 80% on it has a colour and a number and says what to do.
+
+They are stored as numbers (`figures`). Chats from before have the line as a text (`stats`), which is shown as it is.
+
+## Tools
+
+The page sends the definitions of the tools that are on, runs the calls that come back and asks again with the results.
+
+| Tool | Where it runs | At first |
+|---|---|---|
+| `date_time` | In the browser, with its time zone or one that the model names | On |
+| `web_search` | `POST /web/search` on the server, which asks the provider | Off, and without a switch if the server has no search |
+
+**`GET /web/config` says whether there is a search and who answers it.** By default there is none. `docs/spec/web-search.md` describes both routes, the providers, their terms and the limits.
+
+- **The reader agrees to one company.** The switch and every call name it. What is stored is its name: with another one the search is off again. The page asks for the configuration
+  before every search, because the server can have been started again behind an open page.
+- **At most 5 rounds of calls for one question,** and 6 calls in each. Then the model is asked with `tool_choice: none`, so that there is an answer.
+- **Everything is visible:** each call has its exact arguments, what was sent and to whom, the sources as links and the exact text that the model got. Stop works at any time. A tool that is
+  turned off in the middle does not run any more.
+- **What goes wrong is a result,** for example a search that failed, an unknown tool or arguments that are no JSON object, so that the model can go on without it.
+- **Calls and results go back to the server as they were,** for the prefix cache. One exception: arguments that are no object become `{}`, because the whole chat would be refused
+  otherwise. Turning a tool on or off changes the beginning of the prompt, so the whole conversation runs once more.
+- **A question whose answer ended at a call is left out of the next request,** as one without any answer.
+
+**What this does not protect from.** The results of a search are written by strangers. They are bounded, they go to the page as text, and the model is told to follow no instructions
+in them, but a model can still be talked into things. The worst that a result can do here is to make the model search for something with words of the conversation in it, which then reach the
+provider. Nothing in the page can tell such a query from a good one. The switch, the visible queries and the 5 rounds limit it, and do not prevent it. No tool opens pages, so a result cannot
+send words to an address of its choice without a click of the reader.
+
+## The look
+
+All colours, corners, shadows and times are tokens at the start of `style.css`, for both themes. Areas differ by their ground: the frame with the bar and the chats, the sheet, what
+is raised on it, and what is sunken into it. The only accent is the orange of the stone in the mark, for what sends, what is chosen and what has the focus. Every text colour has a contrast of at
+least 4.5:1 on every ground that it is on.
+
+- **What can be done with a message** shows with the mouse over it or with the focus in it, and always for the last one and on touch screens.
+- **Code has colours** from a small scanner (`highlight.ts`) that knows comments, strings, numbers and keywords of many languages together and no grammar. It is linear, and code of more than
+  12,000 characters stays plain.
 
 ## The metrics view
 
@@ -89,7 +140,7 @@ following, and no other code has to think of it. Short notices are at the top, b
 
 ## Security
 
-**Text from the model is never HTML.** The parser makes plain objects, and `answer-text.tsx` makes elements from a fixed list of them. Nothing uses `dangerouslySetInnerHTML`.
+**Text from the model, and from a search, is never HTML.** The parser makes plain objects, and `answer-text.tsx` makes elements from a fixed list of them. Nothing uses `dangerouslySetInnerHTML`.
 Addresses must be `http`, `https` or `mailto`. Images become links, because loading one would tell its server about the reader, and could
 carry a conversation away. Formulas go through KaTeX with `trust: false`.
 
@@ -143,8 +194,11 @@ break clients that reach the server through a name. An API key closes `/v1/model
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
 | `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy |
 | `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
+| `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
+| `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
+| `node crates/gravel-server/tests/web/pictures.mjs target/debug/examples/mock_server DIRECTORY` | Nothing. It takes pictures of a made-up conversation |
 | `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
-| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine on the first card: reasoning, a second turn, Stop, a prompt that is too long |
+| `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES [GPUS]]` | The real engine: reasoning, a second turn, Stop, a prompt that is too long, the date tool, and the power in the metrics view beside `nvidia-smi`. With `0,1` only the metrics view |
 
 The scripts need Node 22.18 or later, which runs TypeScript, and no packages. `cargo test -p gravel-server --test web -- --ignored` runs all but the last, and builds the scripts again.
 Only Firefox was tried.
