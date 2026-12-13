@@ -185,6 +185,8 @@ the same card five times, and on the 5070.
   overclock and another job beside this one. Per `AGENTS.md` the next step is to repeat it at stock clocks, which is the owner's to set.
 - **The core clocks were raised too.** The owner took a core overclock off both cards at about 15:24 and left the memory overclock. Every run before that had both, this
   one (14:21 to 14:28) and the five that passed on the same card included. It is a further possible cause and not the explanation.
+- **Another wrong value came once, without an engine.** At 15:25:45 `parity_head` had one BF16 logit two steps off, from the dense product that drafting does not
+  touch, and then passed 6 of 6. The memory overclock was on, and the core had been set back shortly before, as far as is known. Its cause is unknown too.
 - **The test now helps:** when an answer differs, it says which experts in RAM changed since they were loaded.
 
 ## Acceptance measured (2026-12-13)
