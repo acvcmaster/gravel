@@ -179,10 +179,10 @@ use and the longest one were measured again.
 
 ### What was measured
 
-5070 with int8 and a limit of 250 W, or both cards (5060 Ti with 180 W), memory 16,801 MHz (overclocked), core at stock, context 32,768, DFlash 2, LTO off, T=1, top-p 0.95, top-k 20,
+5070 with int8 and a limit of 250 W, or both cards (5060 Ti with 180 W), memory 16,801 MHz (overclocked), core at stock as far as known, context 32,768, DFlash 2, LTO off, T=1, top-p 0.95, top-k 20,
 2026-12-13. `cargo run --release -p gravel-core --example draft_speed`.
 
-**Margins of 2,588 rounds of 8 rows** in two stories or essays, JSON and code: the share kept of the judged drafts, by the margin in logits.
+**Margins of 2,588 rounds of 8 rows** on the 5060 Ti, in a story, an essay, JSON and code: the share kept of the judged drafts, by the margin in logits.
 
 | | below 0.5 | to 1 | to 2 | to 4 | to 8 | above |
 |---|---|---|---|---|---|---|
@@ -222,9 +222,9 @@ kernel measurements (`decode-contract.md`) are the only figures for that.
 
 ### Swaps on two cards (not changed)
 
-With the default limit of 32 copied experts per window and card, windows took 0.8 to 3.4 ms longer than with a limit of 8, and their tokens per second were 8 to 29% lower in
-all eight cases (two texts of each kind, 2 and 7 drafts). The limit of 2 was 7 to 29% faster than 32 and about equal to 8. The copies compete with the
-cards for their memory. **This is from two runs at each limit with warm texts,** and a lower limit adapts more slowly to a new topic, so the 5070 alone, where more
+With a limit of 8 copied experts per window and card instead of the default 32, tokens per second were 7 to 29% higher in all eight cases (four texts, each with 2
+and with 7 drafts). A window was 0.8 to 2.5 ms shorter for the story and for code. With a limit of 2 they were 5 to 32% higher than with 32. The likely
+reason is that the copies compete with the windows for the cards' memory, which was not measured. **This is from two runs at each limit with warm texts,** and a lower limit adapts more slowly to a new topic, so the 5070 alone, where more
 experts are in RAM, may want another one. It is for the next work on swaps.
 
 ## Why greedy output does not change

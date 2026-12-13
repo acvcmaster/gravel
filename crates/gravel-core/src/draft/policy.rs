@@ -320,7 +320,7 @@ mod tests {
     use super::{MAX_DRAFTS, RoundRecord, WindowPolicy, float};
     use std::time::Duration;
 
-    /// A margin in each class, and how many drafts with such margins were kept, measured with `DFlash` 2 on the 5070 at T=1. The shares
+    /// A margin in each class, and how many drafts with such margins were kept, measured with `DFlash` 2 on the 5060 Ti at T=1. The shares
     /// hardly differed between texts.
     const MARGINS: [(f32, f64); 6] = [
         (0.2, 0.22),
