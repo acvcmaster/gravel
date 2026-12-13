@@ -196,6 +196,7 @@ main { position: relative; display: flex; flex: 1; min-height: 0; }
 .actions .icon-button { width: 30px; height: 30px; }
 .actions .icon { width: 17px; height: 17px; }
 .stats { margin-left: 8px; color: var(--soft); font-size: 12.5px; line-height: 1.7; font-variant-numeric: tabular-nums; }
+.figure { white-space: nowrap; }
 .stats .cache { color: var(--ink); font-weight: 600; }
 .bar { width: 34px; height: 6px; margin-right: 6px; vertical-align: 1px; }
 .bar-whole { fill: var(--line); }

@@ -100,10 +100,16 @@ try {
   for (const theme of ["light", "dark"]) {
     said = 0;
     await tab.run((value) => { localStorage.setItem("gravel.theme", JSON.stringify(value)); localStorage.setItem("gravel.tools", "{}"); localStorage.setItem("gravel.chat", '""'); }, theme);
+    // Without a search, as a server is by default.
+    server.config = {web_search: false};
     await tab.open("about:blank");
     await tab.open(`${server.origin}/`);
-    await tab.until("the model", () => document.getElementById("status").dataset.state === "ready" && !!document.getElementById("tool-web_search"));
+    await tab.until("the model", () => document.getElementById("status").dataset.state === "ready");
     await both(`${theme}-empty`);
+    server.config = null;
+    await tab.open("about:blank");
+    await tab.open(`${server.origin}/`);
+    await tab.until("the search", () => !!document.getElementById("tool-web_search"));
     server.pause = 12;
     await ask("Write a Rust function that finds the longest word in a text, with a test.", false);
     await tab.until("the reasoning", () => document.querySelector(".reasoning-text").textContent.length > 60);
