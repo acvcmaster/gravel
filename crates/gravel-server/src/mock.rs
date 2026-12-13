@@ -22,7 +22,7 @@ use crate::backend::{
     EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, Role,
     ToolCallAbortReason, ToolChoice, Usage,
 };
-use crate::search::{SearchError, SearchQuery, SearchResult, WebSearch};
+use crate::search::{SearchError, SearchProvider, SearchQuery, SearchResult, WebSearch};
 
 /// The model id the mock reports.
 pub const MOCK_MODEL: &str = "mock-qwen4";
@@ -493,7 +493,10 @@ fn chat_steps(request: &ChatRequest) -> Result<Vec<MockStep>, BackendError> {
 
 /// A web search without a web.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MockSearch;
+pub struct MockSearch {
+    /// Whose search it claims to be.
+    pub provider: SearchProvider,
+}
 
 impl MockSearch {
     /// Makes a result.
@@ -507,6 +510,10 @@ impl MockSearch {
 }
 
 impl WebSearch for MockSearch {
+    fn provider(&self) -> SearchProvider {
+        self.provider
+    }
+
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
         let asks = |word: &str| query.text.contains(word);
         if asks("__blocked__") {

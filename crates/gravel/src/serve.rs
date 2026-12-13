@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use gravel_core::backend::{CardOptions, GpuProbe};
 use gravel_metrics::{Registry, SummaryTracker};
-use gravel_server::{ApiKey, Server, ServerConfig, ServerParts};
+use gravel_server::{ApiKey, DuckDuckGo, Server, ServerConfig, ServerParts, WebSearch};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::cli::ServeArgs;
@@ -39,12 +39,14 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         .map(GpuProbe::open)
         .collect::<Result<Vec<_>, _>>()
         .context("cannot read the card's sensors")?;
+    let web_search = web_search(args)?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
     let server = Server::bind(ServerParts {
         config: ServerConfig {
             addr: args.listen,
             api_key: key,
             web_ui: !args.no_web_ui,
+            web_search,
             ..ServerConfig::default()
         },
         backend,
@@ -87,6 +89,15 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
 
         tokens = now;
     }
+}
+
+/// The web search of the page, unless it or the page is turned off.
+fn web_search(args: &ServeArgs) -> anyhow::Result<Option<Arc<dyn WebSearch>>> {
+    if args.no_web_ui || args.no_web_search {
+        return Ok(None);
+    }
+
+    Ok(Some(Arc::new(DuckDuckGo::new()?)))
 }
 
 /// The outcome of a server that a signal ended.

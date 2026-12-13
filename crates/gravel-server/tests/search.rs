@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use common::{Response, TestServer};
 use gravel_metrics::{Api, Outcome};
 use gravel_server::mock::MockSearch;
-use gravel_server::{ApiKey, SearchError, SearchQuery, SearchResult, ServerConfig, WebSearch};
+use gravel_server::{
+    ApiKey, SearchError, SearchProvider, SearchQuery, SearchResult, ServerConfig, WebSearch,
+};
 use serde_json::{Value, json};
 
 /// The search endpoint.
@@ -18,7 +20,7 @@ const SEARCH: &str = "/web/search";
 /// Settings with the made-up search.
 fn config() -> ServerConfig {
     ServerConfig {
-        web_search: Some(Arc::new(MockSearch)),
+        web_search: Some(Arc::new(MockSearch::default())),
         ..ServerConfig::default()
     }
 }
@@ -40,6 +42,10 @@ fn search(server: &TestServer, (body, headers): (&Value, &str)) -> Response {
 struct Recorder(Mutex<Vec<SearchQuery>>);
 
 impl WebSearch for Recorder {
+    fn provider(&self) -> SearchProvider {
+        SearchProvider::Ddg
+    }
+
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
         self.0.lock().unwrap().push(query.clone());
         // More than was asked for.
@@ -71,10 +77,17 @@ fn a_search_returns_titles_addresses_and_snippets() {
 
 #[test]
 fn the_page_learns_whether_there_is_a_search() {
-    assert_eq!(
-        page_config(&TestServer::with(config())).json(),
-        json!({"web_search": true})
-    );
+    for (provider, id) in [(SearchProvider::Ddg, "ddg"), (SearchProvider::Exa, "exa")] {
+        let server = TestServer::with(ServerConfig {
+            web_search: Some(Arc::new(MockSearch { provider })),
+            ..ServerConfig::default()
+        });
+        assert_eq!(
+            page_config(&server).json(),
+            json!({"web_search": true, "web_search_provider": id})
+        );
+    }
+
     let without = TestServer::start();
     assert_eq!(page_config(&without).json(), json!({"web_search": false}));
     let refused = search(&without, (&json!({"query": "a"}), ""));

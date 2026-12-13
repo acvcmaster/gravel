@@ -3,7 +3,9 @@
 //! `docs/spec/web-search.md` says what leaves the machine and when. A query is private: it is in no log line and no
 //! metric, and the error messages never repeat it.
 
+mod duckduckgo;
 mod gate;
+mod page;
 
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ use crate::error::{ApiError, ErrorKind};
 use crate::http::ReadLimits;
 use crate::json::{opt_u64, parse_object, req_str};
 
+pub use duckduckgo::DuckDuckGo;
 pub(crate) use gate::Gate;
 
 /// The path of the page's settings.
@@ -34,6 +37,36 @@ const DEFAULT_RESULTS: u64 = 8;
 
 /// The most results that a request can ask for.
 const MAX_RESULTS: u64 = 20;
+
+/// Whose search it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchProvider {
+    /// `DuckDuckGo`, through its page for browsers without JavaScript.
+    #[default]
+    Ddg,
+    /// Exa, through its API.
+    Exa,
+}
+
+impl SearchProvider {
+    /// The name in options and for the page.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Ddg => "ddg",
+            Self::Exa => "exa",
+        }
+    }
+
+    /// The name for people.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ddg => "DuckDuckGo",
+            Self::Exa => "Exa",
+        }
+    }
+}
 
 /// What to search for.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,6 +128,9 @@ impl From<SearchError> for ApiError {
 
 /// Something that searches the web. The server limits how often it is asked.
 pub trait WebSearch: std::fmt::Debug + Send + Sync + 'static {
+    /// Who answers, for the page to tell its reader.
+    fn provider(&self) -> SearchProvider;
+
     /// Searches. This may block, but for a bounded time.
     ///
     /// # Errors
@@ -156,7 +192,11 @@ fn body(query: &SearchQuery, results: &[SearchResult]) -> Value {
 
 /// The body of `GET /web/config`.
 pub(crate) fn config(gate: Option<&Arc<Gate>>) -> Value {
-    json!({"web_search": gate.is_some()})
+    let mut config = json!({"web_search": gate.is_some()});
+    if let Some(gate) = gate {
+        config["web_search_provider"] = json!(gate.provider().id());
+    }
+    config
 }
 
 /// Serves `POST /web/search`.

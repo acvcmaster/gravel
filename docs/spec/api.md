@@ -51,6 +51,34 @@ A text that stops inside a word is accepted, although the model would have cut i
 Every stream event of the engine's backend comes after a `Usage` that counts it. `stream_options.continuous_usage_stats` puts it in every chunk. It
 needs `include_usage`, and is refused without it. `gravel chat` and `gravel complete` ask for it.
 
+## Timings
+
+Chat completions have `timings` beside the final `usage`: in a whole answer, and in the last chunk of a stream with `include_usage`. The names are those
+of llama.cpp. SDKs keep unknown fields, so `reply.timings` works in the OpenAI SDK.
+
+| Field | Meaning |
+|---|---|
+| `prompt_n` | Prompt tokens that ran |
+| `cache_n` | Prompt tokens from the prefix cache. Both together are `usage.prompt_tokens` |
+| `prompt_ms` | How long the engine worked on this prompt. Left out if it was not measured |
+| `prompt_per_second` | `prompt_n` per second of that. Left out too, then |
+
+**`prompt_ms` is the sum of the work that moved this prompt,** by the clock of the engine's thread:
+
+- taking the slot, with restoring the state if tokens are reused;
+- every pass and every window that ran tokens of this prompt, each for its whole time. The last one also chooses the first token.
+
+It leaves out the queue, making tokens of the text, the network, and the passes and windows in which only other requests ran. **So with several slots it
+is not the time that the client waited.** A window shared with other requests counts in full for each of them, and a pass is
+shorter while others decode, which costs speed. Both make a prompt look slower than alone. With one slot it is the time from leaving the queue to the
+first token.
+
+**Few tokens give a low speed,** because restoring the state and the first window cost the same for 20 tokens as for 2,000. So the speed of a turn that comes
+mostly from the cache says little. The time does.
+
+The Anthropic API has no place for this and stays as it is. `gravel chat` shows `prefill N tok/s`, also for a server of another make that sends
+`timings.prompt_ms`. Without it, it shows none.
+
 ## Metrics
 
 - **The n-gram latency** needed no conversion: the engine's histogram and the exported one now have the same bounds. `Histogram::absorb` adds the counts

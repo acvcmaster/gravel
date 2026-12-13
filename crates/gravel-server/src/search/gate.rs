@@ -4,7 +4,7 @@ use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{SearchError, SearchQuery, SearchResult, WebSearch};
+use super::{SearchError, SearchProvider, SearchQuery, SearchResult, WebSearch};
 
 /// The limits.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +84,11 @@ impl Gate {
                 blocked: None,
             }),
         })
+    }
+
+    /// Who answers.
+    pub fn provider(&self) -> SearchProvider {
+        self.provider.provider()
     }
 
     /// The state.
@@ -179,6 +184,10 @@ mod tests {
     }
 
     impl WebSearch for Fake {
+        fn provider(&self) -> SearchProvider {
+            SearchProvider::Ddg
+        }
+
         fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
             self.asked.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(self.time);
