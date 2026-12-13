@@ -439,8 +439,10 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(Head, usize)>, ApiError> {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -505,6 +507,8 @@ pub(crate) struct ResponseHead<'a> {
     pub allow: Option<&'a str>,
     /// The id to resume this stream with.
     pub stream_id: Option<&'a str>,
+    /// More header lines, each with its line ending.
+    pub extra: &'a str,
 }
 
 impl ResponseHead<'_> {
@@ -518,14 +522,15 @@ impl ResponseHead<'_> {
             .stream_id
             .map_or_default(|id| format!("{STREAM_HEADER}: {id}\r\n"));
         format!(
-            "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: gravel\r\nContent-Type: {}\r\n{framing}\
-             Connection: {connection}\r\nrequest-id: {}\r\nx-request-id: {}\r\n{allow}{stream_id}\r\n",
+            "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: gravel\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\n{framing}\
+             Connection: {connection}\r\nrequest-id: {}\r\nx-request-id: {}\r\n{allow}{stream_id}{}\r\n",
             self.status,
             reason(self.status),
             http_date(SystemTime::now()),
             self.content_type,
             self.request_id,
             self.request_id,
+            self.extra,
         )
         .into_bytes()
     }

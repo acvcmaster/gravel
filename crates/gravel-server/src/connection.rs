@@ -14,7 +14,9 @@ use crate::error::{ApiError, Dialect, ErrorKind};
 use crate::generation;
 use crate::http::{Conn, Head, ReadError, ReadLimits, ResponseHead, linger_close};
 use crate::openai;
+use crate::origin;
 use crate::server::Shared;
+use crate::web::{self, Asset};
 
 /// What a path and method lead to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,8 @@ enum Route<'a> {
     Healthz,
     /// `GET /metrics`.
     Metrics,
+    /// `GET` of a file of the web page.
+    Page(&'static Asset),
     /// A known path with another method; holds the `Allow` value.
     WrongMethod(&'static str),
     /// Anything else.
@@ -46,8 +50,8 @@ enum Route<'a> {
 }
 
 impl<'a> Route<'a> {
-    /// Finds the route of a request.
-    fn of(head: &'a Head) -> Self {
+    /// Finds the route of a request. The web page has none if it is off.
+    fn of(head: &'a Head, web_ui: bool) -> Self {
         let get = matches!(head.method.as_str(), "GET" | "HEAD");
         let post = head.method == "POST";
         let pick = |allowed: bool, route: Self, allow: &'static str| {
@@ -57,6 +61,10 @@ impl<'a> Route<'a> {
                 Self::WrongMethod(allow)
             }
         };
+        if let Some(asset) = web::find(&head.path).filter(|_| web_ui) {
+            return pick(get, Self::Page(asset), "GET, HEAD");
+        }
+
         match head.path.as_str() {
             "/v1/chat/completions" => pick(post, Self::ChatCompletions, "POST"),
             "/v1/completions" => pick(post, Self::Completions, "POST"),
@@ -95,6 +103,7 @@ impl<'a> Route<'a> {
             | Self::StopStream(_)
             | Self::Healthz
             | Self::Metrics
+            | Self::Page(_)
             | Self::WrongMethod(_)
             | Self::Unknown => Api::Other,
         }
@@ -173,6 +182,7 @@ impl Exchange<'_> {
             request_id: &self.id,
             allow: None,
             stream_id: None,
+            extra: "",
         }
     }
 
@@ -253,6 +263,7 @@ fn refuse_unparsed(shared: &Arc<Shared>, (stream, error): (&TcpStream, &ApiError
         request_id: &id,
         allow: None,
         stream_id: None,
+        extra: "",
     };
     let body = error.body((Dialect::OpenAi, &id)).to_string();
     let _ = head.write_full((stream, body.as_bytes(), false));
@@ -265,7 +276,7 @@ fn serve_one(
     shared: &Arc<Shared>,
     (stream, conn, head, limits): (&TcpStream, &mut Conn<'_>, &Head, &ReadLimits),
 ) -> bool {
-    let route = Route::of(head);
+    let route = Route::of(head, shared.config.web_ui);
     let exchange = Exchange {
         shared,
         stream,
@@ -276,8 +287,8 @@ fn serve_one(
         started: Instant::now(),
         closing: Cell::new(false),
     };
-    // Health and metrics are not API traffic and stay out of the request metrics.
-    if matches!(route, Route::Healthz | Route::Metrics) {
+    // Health, metrics and the web page are not API traffic and stay out of the request metrics.
+    if matches!(route, Route::Healthz | Route::Metrics | Route::Page(_)) {
         if read_ignored_body(&exchange, (conn, limits)).is_err() {
             return false;
         }
@@ -309,8 +320,28 @@ fn read_ignored_body(
     }
 }
 
-/// Serves `/healthz` or `/metrics`.
+/// Serves a file of the web page, or tells the browser that it still has it.
+fn serve_page(exchange: &Exchange<'_>, asset: &Asset) {
+    let known = asset.is_known(exchange.head.header("if-none-match"));
+    let extra = asset.headers();
+    let head = ResponseHead {
+        extra: &extra,
+        ..exchange.response_head((if known { 304 } else { 200 }, asset.content_type))
+    };
+    let head_only = known || exchange.head.method == "HEAD";
+    let sent = head.write_full((exchange.stream, asset.body, head_only));
+    if sent.is_err() {
+        exchange.closing.set(true);
+    }
+}
+
+/// Serves `/healthz`, `/metrics` or the web page.
 fn serve_public(exchange: &Exchange<'_>, route: Route<'_>) {
+    if let Route::Page(asset) = route {
+        serve_page(exchange, asset);
+        return;
+    }
+
     if route == Route::Metrics {
         let text = exchange.shared.metrics.render_prometheus();
         let head = exchange.response_head((200, CONTENT_TYPE));
@@ -356,6 +387,14 @@ fn serve_api(
         return Some(exchange.send_error(&error));
     }
 
+    if protected
+        && exchange.shared.config.api_key.is_none()
+        && let Err(error) = origin::check(exchange.head)
+    {
+        exchange.closing.set(exchange.head.has_body());
+        return Some(exchange.send_error(&error));
+    }
+
     let body = match conn.read_body((exchange.head, limits)) {
         Ok(body) => body,
         Err(ReadError::Respond(error)) => {
@@ -389,10 +428,12 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
             exchange.send((&head, text.as_bytes()));
             Finished::plain(status, error.outcome())
         }
-        Route::Unknown | Route::Healthz | Route::Metrics => exchange.send_error(&ApiError::new(
-            ErrorKind::NotFound,
-            format!("no such endpoint: {}", exchange.head.path),
-        )),
+        Route::Unknown | Route::Healthz | Route::Metrics | Route::Page(_) => {
+            exchange.send_error(&ApiError::new(
+                ErrorKind::NotFound,
+                format!("no such endpoint: {}", exchange.head.path),
+            ))
+        }
     }
 }
 
@@ -450,7 +491,7 @@ mod tests {
 
         #[test]
         fn finds_each_endpoint() {
-            let of = |m, p: &str| format!("{:?}", Route::of(&head(m, p)));
+            let of = |m, p: &str| format!("{:?}", Route::of(&head(m, p), true));
             assert_eq!(of("POST", "/v1/chat/completions"), "ChatCompletions");
             assert_eq!(of("POST", "/v1/completions"), "Completions");
             assert_eq!(of("POST", "/v1/messages"), "Messages");
@@ -466,11 +507,11 @@ mod tests {
         #[test]
         fn tells_wrong_methods_from_unknown_paths() {
             let wrong = head("GET", "/v1/chat/completions");
-            assert_eq!(Route::of(&wrong), Route::WrongMethod("POST"));
+            assert_eq!(Route::of(&wrong, true), Route::WrongMethod("POST"));
             let unknown = head("GET", "/v1/nope");
-            assert_eq!(Route::of(&unknown), Route::Unknown);
+            assert_eq!(Route::of(&unknown, true), Route::Unknown);
             let nested = head("GET", "/v1/models/a/b");
-            assert_eq!(Route::of(&nested), Route::Unknown);
+            assert_eq!(Route::of(&nested, true), Route::Unknown);
         }
     }
 

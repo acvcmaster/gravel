@@ -256,6 +256,13 @@ pub struct ServeArgs {
     /// The address to listen on.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
+
+    /// Do not serve the web page.
+    ///
+    /// Without this option a page for chatting is at `/`, beside the APIs. If the server has an API key, the page is
+    /// public and asks for the key.
+    #[arg(long)]
+    pub no_web_ui: bool,
 }
 
 /// The arguments of `gravel bench`.
