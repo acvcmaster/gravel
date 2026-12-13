@@ -3,8 +3,7 @@
 What can be set when the engine runs, from where, with which default, and what cannot be set and why. The code is the crate
 `gravel-settings`.
 
-**State (2026-12-13):** the table in RAM, the definition of all settings, the config file and the checks are built and tested. **The
-commands do not use them yet:** that is phase 2, see the end.
+`docs/gravel.example.toml` is a config file with the most useful settings, and `gravel COMMAND --help` explains all of them.
 
 ## How it works
 
@@ -13,11 +12,15 @@ commands do not use them yet:** that is phase 2, see the end.
 - **The command line wins over the config file, and the file over the defaults.**
 - **Existing options keep their names and defaults:** `gpu`, `peer-alloc`, `context`, `dense`, `slots` and `listen` are in the table as they were. `gravel bench`
   keeps its own default context of 69,632, which its long prompt needs.
-- **Nothing is adjusted.** There are three stages of refusal, all before the weights are read, and each lists every problem, not only the first:
+- **Nothing is adjusted.** What cannot be honoured is refused in this order, and always before the weights are read:
   1. A value outside its range, while the command line or the file is read.
-  2. Values that do not go together (`Resolved::check`).
-  3. What this machine cannot do (`Resolved::check_machine`): too little RAM, forbidden CPUs, a pack on a rotational disk, buffers that
-     may not be locked. The memory of the cards is the engine's own plan (`MemoryPlan`), which phase 2 has to make before the experts are read.
+  2. Values that do not go together, all of them at once (`Resolved::check`). The pack is not opened before that.
+  3. What this machine cannot do (`CardRunner::load`), one at a time: forbidden CPUs, too little RAM, n-gram reads that cannot be set up, a pack on a
+     rotational disk, and settings that do not fit into the memory of the cards. `gravel doctor` with the same options lists all of them.
+- **The plan of the cards is made twice,** once before the RAM is filled and once after, because pinning it takes some MiB of a card as well. So settings at the very limit
+  can still be refused after the experts were read.
+- **The engine has no defaults of its own for the commands.** `Settings::card` gives a whole `CardOptions`, and `Settings::server` a whole `ServerConfig`. The test
+  `every_setting` changes each one and looks for it there.
 
 ### The config file
 
@@ -32,9 +35,10 @@ prompt-path = true        # the same as "on"
 - TOML, with the names of the options without the dashes in front. There are no sections. Values are numbers, strings and switches.
 - **Unknown keys are errors**, with the line. The message never repeats the value of one, because it may be a secret.
 - **No file is read unless `--config FILE` names it.**
-- **The API key is not a setting.** It stays in `GRAVEL_API_KEY`.
+- **API keys are not settings.** They stay in `GRAVEL_API_KEY` and `GRAVEL_EXA_API_KEY`.
 - **`--pack` and `--url` are not settings either:** they say what to run, not how.
-- **One file serves every command.** `chat`, `complete` and `bench` accept the settings of the server in it and do not use them. They do not have the options.
+- **One file serves every command.** `chat`, `complete` and `bench` accept the settings of the server in it and do not use them. They do not have the options, and run
+  one request at a time, whatever `slots` is in the file.
 
 ### Settings without an effect
 
@@ -44,13 +48,14 @@ the file.
 
 ### What is in effect
 
-- `Resolved::differences` gives the line that `gravel serve` logs at start: every setting that is not at its default, with its origin.
-- `gravel doctor --settings` (phase 2) prints all of them with their origin. The output is a config file that gives the same settings.
+- `gravel serve` logs every setting that is not at its default at start, with its origin.
+- `gravel bench` shows the settings of both sides, and `--against NAME=VALUE` changes any of them.
+- `gravel doctor --settings` prints all of them with their origin. The output is a config file that gives the same settings.
 
 ## Options
 
 **Where a default comes from:** *measured* means that a document in `docs/spec/` has the numbers. *Reasoned* means worked out and not measured. *Guessed* means
-that it works and nothing better is known. No default was changed or tuned in this task.
+that it works and nothing better is known. No default was changed or tuned when the settings were made.
 
 ### Model and server
 
@@ -186,6 +191,9 @@ They are in a section of their own at the end of the help. They need knowledge o
 | Spins and polls (`SPIN`, `NAP`, `POLL`, `IDLE_POLL`, `POLLS_PER_DONE_CHECK`, `CANCEL_POLL`, `poll_interval`), `PUBLISH_EVERY`, `TICK` | They trade CPU time for a reaction that is already far below what matters. The one of the workers (20 ms) has to be longer than a window, or they fall asleep in it |
 | `Policy::Mixed` | Two more numbers and a weight without a known good value. It stays in `policy_replay` |
 | The even split of time between prompts and decoding | A rule and not a number. `--prompt-slice-tokens` sets how coarse it is |
+| 20,000 pixels on a side of an image, and the formats | The decoders' own guard, and what was tested |
+| Limits of the web search, such as queries in a minute and the time for one | They keep the server a polite client of somebody else's service |
+| How the drafter learns (`MEMORY`, `PRIOR`, `EXPLORE_EVERY` and so on in `draft/policy.rs`) | Numbers inside an estimate. `--draft-tokens` replaces all of it |
 | `MAX_HEADERS`, `MAX_CHUNK_LINE`, `MAX_REFUSERS` | Guards against broken or hostile clients. No real client comes near them |
 | Anthropic's thinking budgets that count as low and medium (4,096 and 16,384) | A translation between two APIs. `--default-effort` sets what happens without one |
 | The waits of `gravel chat` and `complete` (`STALL`, `RESUME_PATIENCE`, `CONNECT_TIMEOUT` and so on) | Not the engine's. They could become options of those two commands if somebody needs it |
@@ -208,31 +216,12 @@ They are in a section of their own at the end of the help. They need knowledge o
   not a condition.
 - **It is not pinned,** because no card reads it. So the system may swap it out if memory runs short, and then a window waits for the swap. `--ram-free-mib` is what keeps
   that from happening.
-- **The RAM is checked as a whole** (`gravel_core::ram::RamPlan`): experts and embedding 18.1 GB, snapshots, the table or what the n-gram cache has beyond
-  256 MiB, and what must stay free. If it does not fit, it is refused with all the numbers, and says so if the SSD would do. By default that is about 41 GB, so a machine with 32 GB keeps the
+- **The RAM is checked as a whole** (`gravel_core::ram::RamPlan`): experts and embedding 18.1 GB, snapshots, what the drafter pins, the table or what the n-gram cache
+  has beyond 256 MiB, what images may hold (768 MiB by default, taken only while there are any), and what must stay free. If it does not fit, it is refused with all the numbers, and says so if the SSD would do. With the other defaults that is about 42 GB, so a machine with 32 GB keeps the
   table on the SSD.
-- **Any drive will do then.** On this branch the n-gram store is the only thing that reads the pack while the model runs. The experts, the embedding, the dense weights and
+- **Any drive will do then.** While text is generated, the n-gram store is the only thing that reads the pack. The experts, the embedding, the dense weights and
   the tokenizer are read once, at the start, and none of those reads ever refused a rotational disk. With `ssd` it is still refused.
-- **Images change that when they are merged:** `vision/tower.rs` reads 0.83 GiB of weights from the pack for every batch of images, normally from the page cache. From a
-  rotational disk that takes seconds (calculated, not measured), while everybody else waits. It stays correct. Whether that is acceptable, warned about or
-  refused has to be decided in phase 2.
+- **Images are the exception:** the vision tower reads 0.83 GiB of weights from the pack for every batch of new images, normally from the page cache. From a
+  rotational disk that takes seconds (calculated, not measured), and everybody else waits. It stays correct, so it is allowed, with a warning at start.
 - **Metrics.** `gravel_ngram_table_location{location="ssd"|"ram"}` is 1 for the place in use. With `ram` the series of reads and of the row cache are absent, and the
   summary line says `ngram in ram`, because zeros would look like a fault.
-
-## Phase 2: what is left to wire
-
-Files that others are changing now. Each point is small, and all of them together make the settings real.
-
-| Where | What |
-|---|---|
-| `gravel/src/cli.rs` | Flatten `EngineOptions` (chat, complete, bench) or `ServerOptions` (serve, doctor) in place of `CardArgs`, `slots`, `listen` and the options of `doctor`. Remove `Gpus` and `Dense`. Add `doctor --settings`. The texts that say that the pack has to be on an SSD. `--drafter`, `--no-web-ui` and the like go into the table, which needs a kind of option without a value for the last ones |
-| `gravel/src/source.rs` | `Options::resolve`, `check` and `check_machine` before anything is loaded, and that the options need `--pack`. Replaces `card_options` and `DEFAULT_CONTEXT` |
-| `gravel/src/serve.rs` | `Settings::server`, and the log of `Resolved::differences` |
-| `gravel/src/bench/setting.rs` | `--against NAME=VALUE` with any setting, through `Given::set`, and its own default context |
-| `gravel/src/doctor.rs`, `gravel-core/src/doctor{,/suggest}.rs` | Plan with the settings instead of `NgramConfig::DEFAULT`, `KEEP_FREE` and `SNAPSHOTS`. `Choice` gets the place of the table, and the commands it prints name it |
-| `gravel-core/src/backend/card.rs` | `CardOptions` carries an `EngineConfig`, the peer's values, the `RamRequest`, the `CpuChoice` and the reading threads, in place of `PROMPT`, `SNAPSHOTS*`, `KEEP_FREE` and `READERS`. `CardRunner::load` checks `RamPlan` and makes the plan of the card (`probe_card`, `plan_card`) **before** `HostWeights::load`. `publish_plan` calls `Registry::record_ngram_place` and logs where the table is |
-| `gravel-core/src/backend/mod.rs`, `backend/prompt.rs` | `QUEUE` from the settings. `choice`, `Room` and `chat` take the defaults of requests in place of `SamplingDefaults::OFFICIAL`, no limit and no effort |
-| `gravel-core/src/decode/engine.rs` | `EngineConfig` gets the CPUs, the rows of a window and of a mixed one, and the limit of a pass in place of `PASS_LIMIT`. `decode_pool` and the swap threads take `EngineCpus` in place of `Topology::detect` |
-| `gravel-core/src/decode/generation.rs` | `cut` and the mixed windows use the configured rows, `slice` the configured slice in place of `SLICE` |
-| `gravel-core/src/experts/{service,card,peer}.rs` | Take the CPUs that were chosen. `CardTier::with_swap_cpu` is there already |
-| The drafters and images | `--drafter`, the most drafts of a window, and the limits of a picture and of a request |

@@ -1,0 +1,66 @@
+# An example config file for Gravel.
+#
+#   gravel serve --pack /path/to/qwen4-35b-a3b.gravel --config gravel.toml
+#
+# The keys are the names of the options, so `gravel serve --help` explains all of them. An option on the command line wins
+# over this file. What is left out, or commented out as most lines here, has its default. Every value that is commented
+# out is the default one, unless it says otherwise.
+#
+# `gravel doctor --settings --config gravel.toml` prints every setting in effect and where it comes from.
+#
+# API keys do not belong here. They are read from the environment: GRAVEL_API_KEY and GRAVEL_EXA_API_KEY.
+
+# --- The model ---------------------------------------------------------------
+
+# The card to use. Two cards are "0,1": the first one runs the model, and the second one experts.
+# gpu = 0
+
+# The longest conversation in tokens, prompt and answer together. More takes room on the card from the experts.
+context = 32768
+
+# How the weights outside the experts are stored. "int8" is faster, and its effect on the answers was not measured yet.
+# dense = "bf16"
+
+# Requests that run at the same time, 1 to 8. Each takes the memory of a whole context.
+# slots = 1
+
+# --- Memory ------------------------------------------------------------------
+
+# Where the n-gram table is read from. "ram" takes 20.5 GB of RAM beside the 18 GB of the experts.
+# ngram-table = "ssd"
+
+# Memory to leave free on the card, and RAM to leave free on the machine, in MiB. Raise them if other programs need some.
+# vram-free-mib = 512
+# ram-free-mib = 2048
+
+# --- Prompts -----------------------------------------------------------------
+
+# The batch size of prompts: tokens that the kernels take at once, and tokens that go through a layer before the next.
+# The second is a multiple of the first.
+# prompt-chunk-tokens = 512
+# prompt-pass-tokens = 4096
+
+# --- CPU ---------------------------------------------------------------------
+
+# Threads for experts that are not on a card. The default is one for each performance core but the first. This is not the
+# default:
+# cpu-threads = 4
+
+# --- What requests get that do not say ---------------------------------------
+
+# default-temperature = 1.0
+# default-top-p = 0.95
+# default-top-k = 20
+# default-effort = "high"
+
+# --- The server --------------------------------------------------------------
+
+# The address to listen on. Set GRAVEL_API_KEY before other machines can reach it.
+listen = "127.0.0.1:8080"
+
+# The page for chatting at /, and whether it may search the web ("off", "ddg" or "exa").
+# web-ui = true
+# web-search = "off"
+
+# Requests that may wait for a slot before others are refused.
+# queue-requests = 32

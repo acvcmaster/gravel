@@ -45,9 +45,9 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | | |
 |---|---|
 | GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
-| RAM | About 18.5 GB free, so 32 GB in total |
+| RAM | About 18.5 GB free, so 32 GB in total. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
-| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints while you convert them |
+| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints while you convert them. Any disk will do for the pack with `--ngram-table ram` |
 | System | Linux, with a recent NVIDIA driver |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
 
@@ -86,7 +86,7 @@ gravel doctor                    # check the machine, without changing anything
 gravel convert                   # build the pack from the checkpoints
 ```
 
-`serve`, `chat` and `complete` share the options that matter most:
+`serve`, `chat`, `complete`, `bench` and `doctor` share the options for running the model. These matter most:
 
 | Option | Meaning |
 |---|---|
@@ -95,9 +95,27 @@ gravel convert                   # build the pack from the checkpoints
 | `--context TOKENS` | The longest conversation, 32,768 tokens by default |
 | `--dense bf16` or `--dense int8` | How the weights outside the experts are stored. `int8` is faster, and its effect on the answers has not been measured yet |
 | `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
+| `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
+| `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
 
-`gravel COMMAND --help` has the rest.
+`gravel COMMAND --help` has the rest, in groups: memory, prompts and their batch sizes, CPU threads, the second card, images, defaults of requests, and limits of the
+server. A setting that cannot work is refused before the model is loaded.
+
+### With a config file
+
+```toml
+# gravel.toml, for: gravel serve --pack FILE --config gravel.toml
+context = 65536
+dense = "int8"
+ngram-table = "ram"
+prompt-chunk-tokens = 1024
+default-temperature = 0.7
+```
+
+The keys are the names of the options, and an option on the command line wins over the file. [`docs/gravel.example.toml`](docs/gravel.example.toml) is a longer one with
+comments. `gravel doctor --settings` prints every setting in effect and where it comes from, and
+[`docs/spec/settings.md`](docs/spec/settings.md) says where each default comes from.
 
 ### In scripts
 
@@ -150,9 +168,9 @@ card's memory was overclocked to about 34 Gbps, so expect less at stock clocks. 
 
 | | |
 |---|---|
-| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, metrics, terminal chat, web chat |
+| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, metrics, terminal chat, web chat, a config file, the n-gram table in RAM |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
-| 🚧 In progress | Images, a new web page with a metrics dashboard and web search (the server's side, `--web-search`, is there already), more settings and a config file |
+| 🚧 In progress | Images, a new web page with a metrics dashboard and web search (the server's side, `--web-search`, is there already) |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works
@@ -167,6 +185,7 @@ crates/
   gravel-core       the engine: windows, prompts, expert tiers, n-gram reads, slots
   gravel-metrics    counters and the Prometheus format
   gravel-server     HTTP, both APIs, the web page
+  gravel-settings   every setting: options, config file, defaults, checks
   gravel            the command line
 kernels/            CUDA C++
 ```

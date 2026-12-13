@@ -219,6 +219,44 @@ mod tests {
         }
     }
 
+    mod example {
+        use super::*;
+        use crate::{Resolved, Use};
+
+        /// The file in the documentation.
+        const EXAMPLE: &str = include_str!("../../../docs/gravel.example.toml");
+
+        /// The settings of an example.
+        fn settings(text: &str) -> Resolved {
+            let given = Given::from_toml(text).unwrap();
+            let resolved = Resolved::new((&given, &Given::default())).unwrap();
+            resolved.check(Use::Server).unwrap();
+            resolved
+        }
+
+        #[test]
+        fn has_only_default_values_as_it_is() {
+            assert_eq!(settings(EXAMPLE).differences(), Vec::<String>::new());
+        }
+
+        #[test]
+        fn says_the_truth_about_what_is_commented_out() {
+            // Every line that is a setting once the mark is gone.
+            let is_setting = |line: &str| {
+                let name = line.split(" = ").next().unwrap_or_default();
+                Setting::find(name).is_some() && line.contains(" = ")
+            };
+            let lines = EXAMPLE
+                .lines()
+                .map(|line| line.trim_start_matches("# "))
+                .filter(|line| is_setting(line));
+            let lines: Vec<&str> = lines.collect();
+            assert!(lines.len() > 15, "{lines:?}");
+            let changed = settings(&lines.join("\n")).differences();
+            assert_eq!(changed, ["cpu-threads = 4 (config file)"]);
+        }
+    }
+
     mod from_file {
         use super::*;
 
