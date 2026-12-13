@@ -11,6 +11,7 @@
     reason = "this crate is one of the two allowed to hold unsafe code"
 )]
 
+mod choice;
 mod error;
 mod format;
 pub mod partial;
@@ -18,6 +19,7 @@ pub mod pool;
 mod tiled;
 pub mod topology;
 
+pub use choice::{ChoiceError, CpuChoice};
 pub use error::ExpertError;
 pub use partial::{
     ExpertRows, KernelVariant, PartialExecutor, PartialJob, TiledExpert, TokenInputs, tile_payload,
