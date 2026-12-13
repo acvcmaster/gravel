@@ -14,7 +14,8 @@
 //! time that the CPU spent on experts in a window, and how often each number of drafts ran. A second line has the host's view of a window:
 //! preparing, launching, waiting for n-gram rows, waiting for the cards with the CPU's experts in it, and finishing. With `--peer` it has the part
 //! that the main card waited for the second one. `--copies` limits the experts copied to a card per window, 32 by default. Run it with nothing else on the machine.
-//! `--rounds` prints a line for each round as well: drafts, kept, tokens, and the milliseconds in all, of the drafter and of the CPU.
+//! `--rounds` prints a line for each round as well: drafts, kept, tokens, and the milliseconds in all, of the drafter and of the CPU,
+//! and the margins of the drafts.
 
 #![allow(
     clippy::unwrap_used,
@@ -283,13 +284,14 @@ fn main() {
                 for round in &run.rounds {
                     let part = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
                     say!(
-                        "round\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}",
+                        "round\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.2?}",
                         round.drafts,
                         round.kept,
                         round.tokens,
                         part(round.total),
                         part(round.drafter),
-                        part(round.experts)
+                        part(round.experts),
+                        &round.margins[..round.drafts]
                     );
                 }
             }

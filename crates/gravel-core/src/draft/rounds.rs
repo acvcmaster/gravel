@@ -183,7 +183,13 @@ impl Rounds {
         tokens.truncate(useful((&tokens, limits)));
         self.rows = drafts.len() + 1;
         self.timing = output.timing;
+        let mut margins = [0.0; MAX_DRAFTS];
+        for (margin, draft) in margins.iter_mut().zip(&drafts) {
+            *margin = draft.margin;
+        }
+
         let record = RoundRecord {
+            margins,
             drafts: drafts.len(),
             kept,
             tokens: tokens.len(),

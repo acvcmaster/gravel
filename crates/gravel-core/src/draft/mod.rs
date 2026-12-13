@@ -89,7 +89,7 @@ impl DraftCounters {
 }
 
 /// One round.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RoundRecord {
     /// Drafts that the window verified. It had one row more.
     pub drafts: usize,
@@ -105,6 +105,8 @@ pub struct RoundRecord {
     pub drafter: Duration,
     /// The part of the window that the CPU spent on experts.
     pub experts: Duration,
+    /// The margins of the verified drafts, in logits. See [`verify::Draft`].
+    pub margins: [f32; MAX_DRAFTS],
     /// Where the window's time went.
     pub window: WindowTiming,
 }
