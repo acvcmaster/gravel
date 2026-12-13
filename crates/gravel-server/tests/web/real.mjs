@@ -15,19 +15,20 @@ if (pictures) await mkdir(pictures, {recursive: true});
 
 const env = {...process.env};
 delete env.GRAVEL_API_KEY;
-const server = spawn(gravel, ["serve", "--pack", pack, "--listen", "127.0.0.1:0"], {stdio: ["ignore", "ignore", "pipe"], env});
-const url = await new Promise((resolve, reject) => {
-  server.on("exit", (code) => reject(new Error(`gravel ended with ${code}`)));
-  createInterface({input: server.stderr}).on("line", (line) => {
-    console.log(`  ${line}`);
-    const m = /the web page is at (http:\S+)/.exec(line.replace(/\x1b\[\d*m/g, ""));
-    if (m) resolve(m[1]);
-  });
-});
-server.removeAllListeners("exit");
-
-const firefox = await startFirefox();
+const server = spawn(gravel, ["serve", "--pack", pack, "--gpu", "0", "--dense", "int8", "--listen", "127.0.0.1:0"], {stdio: ["ignore", "ignore", "pipe"], env});
+const ended = new Promise((resolve) => { server.on("exit", resolve); });
+let firefox = null;
 try {
+  const url = await new Promise((resolve, reject) => {
+    server.on("exit", (code) => reject(new Error(`gravel ended with ${code}`)));
+    createInterface({input: server.stderr}).on("line", (line) => {
+      console.log(`  ${line}`);
+      const m = /the web page is at (http:\S+)/.exec(line.replace(/\x1b\[\d*m/g, ""));
+      if (m) resolve(m[1]);
+    });
+  });
+
+  firefox = await startFirefox();
   const tab = await firefox.openTab();
   await tab.size(1200, 900);
   await tab.open(url);
@@ -39,6 +40,13 @@ try {
       document.getElementById("input").dispatchEvent(new Event("input"));
       document.getElementById("send-button").click();
     }, text);
+  };
+  // Waits longer than `until`, for what the engine has to do first.
+  const wait = async (what, code) => {
+    for (let i = 0; !(await tab.run(code)); i++) {
+      assert.ok(i < 1200, `${what}: not within 2 minutes`);
+      await new Promise((resolve) => { setTimeout(resolve, 100); });
+    }
   };
   const finish = async () => {
     for (let i = 0; !(await tab.run(idle)); i++) {
@@ -58,7 +66,13 @@ try {
   });
 
   await ask("Write a Rust function that adds two numbers, then give the quadratic formula in LaTeX. Be brief.");
+  await wait("the reasoning", () => {
+    const reasoning = [...document.querySelectorAll(".reasoning")].at(-1);
+    return reasoning && !reasoning.hidden && reasoning.open && reasoning.querySelector(".reasoning-text").textContent.length > 20;
+  });
+  if (pictures) await tab.screenshot(join(pictures, "real-reasoning.png"));
   const first = await finish();
+  assert.ok(first.thought);
   console.log("first:", first);
   assert.equal(first.problem, "");
   assert.match(first.answer, /fn /);
@@ -80,6 +94,10 @@ try {
       if (await tab.run(() => document.documentElement.dataset.theme) !== theme) await tab.run(() => document.getElementById("theme-button").click());
       await tab.screenshot(join(pictures, `real-${theme}.png`));
     }
+    await tab.size(390, 800);
+    await tab.run(() => new Promise((resolve) => { setTimeout(resolve, 300); }));
+    await tab.screenshot(join(pictures, "real-phone.png"));
+    await tab.size(1200, 900);
   }
 
   await ask("Count from one to one thousand in words.");
@@ -94,10 +112,21 @@ try {
     metrics = await (await fetch(new URL("metrics", url))).text();
   }
   assert.match(metrics, /gravel_requests_in_flight 0\n/, "the engine still works after Stop");
+
+  const [{context_length: context}] = (await (await fetch(new URL("v1/models", url))).json()).data;
+  await ask("word ".repeat(context + 1000));
+  const refused = await finish();
+  console.log("too long:", refused.problem, "|", refused.remark);
+  assert.match(refused.problem, /context|tokens/);
+  if (pictures) await tab.screenshot(join(pictures, "real-too-long.png"));
+  await ask("Say only the word done.");
+  const after = await finish();
+  console.log("after it:", after);
+  assert.equal(after.problem, "");
+  assert.match(after.answer, /done/i);
   console.log("all passed");
 } finally {
-  await firefox.stop();
-  const ended = new Promise((resolve) => { server.on("exit", resolve); });
+  await firefox?.stop();
   server.kill("SIGTERM");
   await ended;
 }
