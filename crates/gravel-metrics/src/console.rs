@@ -244,6 +244,8 @@ pub struct Summary {
     pub swaps: u64,
     /// Deadline misses.
     pub deadline_misses: u64,
+    /// Whether the n-gram table is in RAM. The four figures of its reads and cache mean nothing then.
+    pub ngram_in_ram: bool,
     /// Median n-gram read latency.
     pub ngram_read_p50: Option<Duration>,
     /// 99th percentile n-gram read latency.
@@ -273,8 +275,7 @@ impl fmt::Display for Summary {
         write!(
             f,
             "decode {:.1} tok/s | prefill {:.1} tok/s | ttft p50 {} | draft accept {:.1}% {:.2}/window \
-             | experts main {:.1}% peer {:.1}% ram {:.1}% swaps {} misses {} \
-             | ngram p50 {} p99 {} {:.0} iops cache {:.1}% | slots {}/{}",
+             | experts main {:.1}% peer {:.1}% ram {:.1}% swaps {} misses {} | ngram ",
             self.decode_tokens_per_second,
             self.prefill_tokens_per_second,
             millis(self.ttft_p50),
@@ -285,13 +286,21 @@ impl fmt::Display for Summary {
             self.ram_hit_percent,
             self.swaps,
             self.deadline_misses,
-            millis(self.ngram_read_p50),
-            millis(self.ngram_read_p99),
-            self.ngram_iops,
-            self.ngram_cache_hit_percent,
-            self.slots_active,
-            self.slots_total,
         )?;
+        if self.ngram_in_ram {
+            f.write_str("in ram")?;
+        } else {
+            write!(
+                f,
+                "p50 {} p99 {} {:.0} iops cache {:.1}%",
+                millis(self.ngram_read_p50),
+                millis(self.ngram_read_p99),
+                self.ngram_iops,
+                self.ngram_cache_hit_percent,
+            )?;
+        }
+
+        write!(f, " | slots {}/{}", self.slots_active, self.slots_total)?;
         self.gpus.iter().try_for_each(|gpu| {
             write!(
                 f,
@@ -357,6 +366,7 @@ impl SummaryTracker {
             ram_hit_percent: percent((ram, hits)),
             swaps: delta(|t| t.swaps),
             deadline_misses: delta(|t| t.deadline_misses),
+            ngram_in_ram: registry.ngram_in_ram(),
             ngram_read_p50: read_latency.quantile(0.5).map(Duration::from_nanos),
             ngram_read_p99: read_latency.quantile(0.99).map(Duration::from_nanos),
             ngram_iops: rate(|t| t.reads),
@@ -401,7 +411,7 @@ fn gpu_lines(registry: &Registry) -> Vec<GpuLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GpuSnapshot;
+    use crate::{GpuSnapshot, NgramPlace};
 
     mod format_placement {
         use super::*;
@@ -568,6 +578,17 @@ mod tests {
             ])
             .for_each(|part| assert!(text.contains(part), "{part} missing from {text}"));
             assert!(!text.contains("gpu0"));
+        }
+
+        #[test]
+        fn has_no_figures_of_reads_if_the_table_is_in_ram() {
+            let registry = Registry::new();
+            registry.record_ngram_place(NgramPlace::Ram);
+            let text = SummaryTracker::new()
+                .tick((&registry, Duration::from_secs(1)))
+                .to_string();
+            assert!(text.contains("| ngram in ram | slots"), "{text}");
+            assert!(!text.contains("iops"), "{text}");
         }
 
         #[test]

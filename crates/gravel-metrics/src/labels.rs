@@ -136,6 +136,16 @@ label_enum! {
 }
 
 label_enum! {
+    /// Where the n-gram table is.
+    NgramPlace, "location", {
+        /// On the SSD, behind a row cache.
+        Ssd => "ssd",
+        /// In RAM as a whole.
+        Ram => "ram",
+    }
+}
+
+label_enum! {
     /// One stage of the decode and prefill pipelines.
     Stage, "stage", {
         /// Embedding and building the batch.

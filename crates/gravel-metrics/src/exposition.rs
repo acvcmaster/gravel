@@ -445,6 +445,19 @@ impl Registry {
     /// Renders the N-gram group.
     fn render_ngram(&self, w: &mut Writer) {
         let n = &self.ngram;
+        w.family((
+            (
+                "gravel_ngram_table_location",
+                "1 for where the n-gram table is. In RAM there are no SSD reads and no row cache, and no series of them.",
+            ),
+            "gauge",
+            &n.place,
+            level,
+        ));
+        if self.ngram_in_ram() {
+            return;
+        }
+
         w.histogram((
             (
                 "gravel_ngram_read_seconds",
