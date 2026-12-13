@@ -113,8 +113,10 @@ fn advance((metrics, cards, step): (&Registry, usize, u32)) {
 fn keep_moving((metrics, cards): (Arc<Registry>, usize)) {
     place((&metrics, cards));
     std::thread::spawn(move || {
-        for step in 0.. {
+        let mut step = 0u32;
+        loop {
             advance((&metrics, cards, step));
+            step = step.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(500));
         }
     });

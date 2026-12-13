@@ -128,7 +128,7 @@ export function timeChart({title, note, format, dots = false, whole = false}) {
     plot.setAttribute("aria-label", `${title}. ${said.join(", ")}. Arrow keys read earlier values.`);
     legend.replaceChildren(...state.series.map(({key, label, look}) => {
       const value = state.points.at(-1)?.values[key];
-      return html("li", "", null, [keyLine(look), html("span", "", label), html("strong", "", isValue(value) ? format(value) : "–")]);
+      return html("li", "", null, [keyLine(look), html("span", "", label), html("strong", "", format(value))]);
     }));
     showChosen();
   }
@@ -195,7 +195,7 @@ export function stackedBar({parts, whole, format, label}) {
 
 // A value against its limit. Without a limit there is only the text.
 export function meter({label, value, limit, format, isShare = false}) {
-  const text = value === null ? "–" : limit && !isShare ? `${format(value)} of ${format(limit)}` : format(value);
+  const text = value !== null && limit && !isShare ? `${format(value)} of ${format(limit)}` : format(value);
   const row = html("div", "meter-row", null, [html("span", "", label), html("strong", "", text)]);
   if (value === null || !limit) return html("div", "meter", null, [row]);
   const fill = html("span", "");

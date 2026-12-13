@@ -34,10 +34,10 @@ const front = createServer((incoming, outgoing) => {
   const far = request({port: proxy.port, host: "127.0.0.1", path: incoming.url, method: incoming.method, headers: incoming.headers}, async (response) => {
     outgoing.writeHead(response.statusCode, response.headers);
     for await (const data of response) {
-      const size = proxy.slow && incoming.method === "POST" ? 1500 : data.length;
+      const slow = proxy.slow && incoming.method === "POST", size = slow ? 1500 : data.length;
       for (let at = 0; at < data.length && !outgoing.destroyed; at += size) {
         outgoing.write(data.subarray(at, at + size));
-        if (size < data.length) await sleep(25);
+        if (slow && proxy.slow) await sleep(25);
       }
     }
     outgoing.end();
@@ -192,8 +192,8 @@ const checks = {
 
   async "stays a page with hostile metrics"(tab) {
     const evil = "<img src=x onerror='window.hacked=1'>";
-    const lines = [`gravel_gpu_power_watts{gpu="${evil}"} 1e308`, `gravel_gpu_power_limit_watts{gpu="${evil}"} 1e-300`, 'gravel_gpu_power_watts{gpu="1"} -5',
-      "gravel_requests_in_flight 1e308", "gravel_slots_total -1", `gravel_tier_allocation_experts{tier="main"} 1e308`, `gravel_expert_hits_total{tier="main"} 1e308`];
+    const lines = [`gravel_gpu_power_watts{gpu="${evil}"} 1e19`, `gravel_gpu_power_limit_watts{gpu="${evil}"} 1e-300`, 'gravel_gpu_power_watts{gpu="1"} -5',
+      "gravel_requests_in_flight 1e308", `gravel_gpu_temperature_celsius{gpu="${evil}"} 1e308`, "gravel_slots_total -1", `gravel_tier_allocation_experts{tier="main"} 1e308`, `gravel_expert_hits_total{tier="main"} 1e308`];
     proxy.metrics = `${lines.join("\n")}\n`;
     await later(tab);
     await later(tab);
@@ -201,6 +201,7 @@ const checks = {
     const found = await tab.run(state);
     assert.deepEqual([found.hacked, found.images], [null, 0]);
     assert.match(found.text, /Card <img/);
+    assert.equal(await tab.run(problem), "");
     proxy.metrics = `gravel_a 1\n${"gravel_b 1\n".repeat(400000)}`;
     await tab.until("the refusal", () => /too long/.test(document.querySelector("#metrics .problem").textContent));
     proxy.metrics = "<html>not Gravel</html>";

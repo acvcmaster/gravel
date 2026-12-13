@@ -20,6 +20,8 @@ From `https://github.com/Niko1221/Strata`, commit `7db50583baa0cb355bcb156cd5165
 
 Parts of these came to Strata through pull requests by CC-David-CC (#2972, #2974), Scotty-Hudson (#1787) and uppet (#2615).
 
+The metrics view follows the choice of panels in Strata's Monitor and has its own code. `docs/spec/web-ui.md` lists them.
+
 **Not taken**, because the repository has no licence for it or it is their brand:
 
 - **Icons** (`sprite.svg`): "the Anron duotone set", without a licence. Gravel's are drawn for it, in `index.html`.

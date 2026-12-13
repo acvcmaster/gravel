@@ -29,8 +29,8 @@ describe("parseMetrics", () => {
     assert.equal(parse(String.raw`gravel_a{x="a\"b\\c\nd} 9"} 1`).all("gravel_a")[0].labels.x, 'a"b\\c\nd} 9');
   });
   it("has null for what is missing, and for what is not a number", () => {
-    const now = parse("gravel_nan NaN\ngravel_inf +Inf\ngravel_text abc\ngravel_empty\ngravel_hex 0x10\n");
-    for (const name of ["gravel_nan", "gravel_inf", "gravel_text", "gravel_empty", "gravel_hex", "gravel_missing"]) assert.equal(now.get(name), null, name);
+    const now = parse("gravel_nan NaN\ngravel_inf +Inf\ngravel_text abc\ngravel_empty\ngravel_hex 0x10\ngravel_huge 1e308\n");
+    for (const name of ["gravel_huge", "gravel_nan", "gravel_inf", "gravel_text", "gravel_empty", "gravel_hex", "gravel_missing"]) assert.equal(now.get(name), null, name);
     assert.equal(now.sum("gravel_missing"), null);
   });
   it("adds series up by some of their labels", () => {

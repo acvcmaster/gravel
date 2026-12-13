@@ -33,6 +33,38 @@ into the file's name, and change `web.rs`, `math.js` and the notice.
   no speed, because the missed tokens come at once.
 - **Images** have a place above the text field. `requestMessages` and `img-src` in the policy are what else has to change.
 
+## The metrics view
+
+It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` every 2 s while it can be seen, keeps at most an hour, and has no
+history on the server. `/metrics` is public and holds nothing of any conversation.
+
+- **What was not measured is a dash and never 0.** Some zeros that the server exports mean "does not exist", such as a second card without
+  one. They are left out by the gauges that say what there is.
+- **Rates are differences of counters.** If one goes back, the server was started again, and the lines break there. They also break where nobody
+  looked for more than 6 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
+- **Energy is an estimate** from the power at each reading of a card, every 5 s, with straight lines between them. Nothing is added for time
+  that the view did not see. Energy per token only counts the time between readings in which tokens were generated.
+- **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
+- **The power of the CPU is missing,** because only root can read its counter.
+- **Colours** are by the role of a card, blue for the main one. Dashes and the names in the legend say the same. The order was checked for colour
+  blindness on both grounds.
+
+Strata's Monitor (`index.html`, `app.js` at the commit in the notice) was the model for which panels there are. No code of it is used:
+
+| Strata | Here |
+|---|---|
+| Speed: decode and prompt, with a small line | Changed: charts with axes. Also time to the first token and between tokens |
+| GPU load, VRAM, temperature, power with its limit, PCIe | Changed: a panel for each card and charts with all cards. VRAM also by purpose |
+| Averages of power and temperature without idle time | Changed: energy used and energy per token |
+| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier |
+| Conversation cache | Changed: hits and reused tokens of the prefix cache |
+| Context fill | Left out here: KV cells of all slots instead |
+| Model state, model card | Left out: the state is in the bar, the model in About |
+| CPU load, system RAM, disk reads | Left out: the server does not export them. N-gram reads and pinned RAM instead |
+| Recent requests, and their texts in `monitor.html` | Left out: `/metrics` has no single requests, and no conversation may get there. Totals instead |
+| Heat map of the experts | Left out: the server does not export single experts |
+| Load and unload, MCP servers | Left out: Gravel has neither |
+
 ## Keeping the end in view
 
 The page follows the end of the conversation until the reader scrolls up. New text is not the only thing that moves the end: formulas are
@@ -93,6 +125,8 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy |
+| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
 | `node crates/gravel-server/tests/web/browser.mjs target/debug/examples/mock_server [PICTURES]` | The page in a Firefox without a window, against the mock, also with a slow stream |
 | `node crates/gravel-server/tests/web/real.mjs PATH_OF_GRAVEL PACK [PICTURES]` | One conversation with the real engine on the first card: reasoning, a second turn, Stop, a prompt that is too long |
 

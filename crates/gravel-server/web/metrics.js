@@ -20,6 +20,8 @@ const LONGEST_READING = 12;
 // More than any server of this kind sends. A longer text is refused and not cut, because a part of it would be wrong.
 export const MOST_TEXT = 2 * 1024 * 1024;
 const MOST_SERIES = 20000;
+// The server counts in 64 bits. What is beyond them is no measurement.
+const MOST_VALUE = 2 ** 64;
 
 const LABEL = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|\\.){0,200})",?/y;
 const VALUE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -59,7 +61,7 @@ export function parseMetrics(text) {
       continue;
     }
     const sample = readLine(line);
-    if (!sample || !Number.isFinite(sample.value)) continue;
+    if (!sample || !(Math.abs(sample.value) <= MOST_VALUE)) continue;
     if (values.size >= MOST_SERIES) throw new Error("The server has too many metrics.");
     values.set(keyOf(sample.name, sample.labels), sample.value);
     if (!families.has(sample.name)) families.set(sample.name, []);
@@ -264,7 +266,7 @@ const scaled = (value, base, units) => {
   return `${number(value, at ? digits(value) : 0)} ${units[at]}`;
 };
 
-export const format = {
+const formats = {
   count: (value) => number(value, value < 10 && value % 1 ? 1 : 0),
   speed: (value) => `${number(value, value < 100 ? 1 : 0)} tok/s`,
   percent: (value) => `${number(value, value < 10 || value > 99 ? 1 : 0)}%`,
@@ -283,6 +285,10 @@ export const format = {
     return seconds < 5400 ? `${number(seconds / 60, 0)} min` : `${number(seconds / 3600, 1)} h`;
   },
 };
+
+// Each of them shows what was not measured as a dash, so that nobody has to think of it.
+export const format = Object.fromEntries(Object.entries(formats).map(([name, how]) => (
+  [name, (value) => (Number.isFinite(value) ? how(value) : "–")])));
 
 // Round values for an axis from 0 to at least `top`.
 export function ticks(top, {most = 4, whole = false} = {}) {

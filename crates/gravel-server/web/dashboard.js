@@ -68,9 +68,6 @@ const CHARTS = {
 const SECTIONS = [["speed", "Speed"], ["cards", "Cards"], ["experts", "Experts"], ["ngram", "N-gram table"], ["drafts", "Drafting"],
   ["memory", "Memory and requests"]];
 
-// Shows a value or that there is none.
-const shown = (value, how) => (typeof value === "number" ? how(value) : "–");
-
 function tile(label, value, note) {
   return html("div", "tile card", null, [html("div", "note", label), html("div", "tile-value", value), html("div", "note", note)]);
 }
@@ -81,13 +78,14 @@ function facts(title, rows) {
   return html("div", "card facts-card", null, [html("strong", "", title), list]);
 }
 
-async function load(signal) {
-  const response = await fetch("metrics", {cache: "no-store", credentials: "omit", signal});
+async function load() {
+  const gone = () => { throw new Error("The server cannot be reached."); };
+  const response = await fetch("metrics", {cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(5000)}).catch(gone);
   if (!response.ok) throw new Error(`The server answered with HTTP ${response.status}.`);
   const reader = response.body.getReader(), decoder = new TextDecoder();
   let text = "";
   for (;;) {
-    const {value, done} = await reader.read();
+    const {value, done} = await reader.read().catch(gone);
     if (done) return text + decoder.decode();
     text += decoder.decode(value, {stream: true});
     if (text.length > MOST_TEXT) { reader.cancel(); throw new Error("The server's metrics are too long."); }
@@ -139,15 +137,15 @@ export function createDashboard(root) {
     const slots = sample.get("gravel_slots_total"), waiting = slots ? Math.max(0, values.inFlight - values.slots) : null;
     const first = points.findLast((point) => typeof point.values.ttft === "number");
     tiles.replaceChildren(
-      tile("Generating", shown(values.decode, format.speed), fastest?.high ? `Highest ${format.speed(fastest.high)}` : "Nothing generated yet"),
+      tile("Generating", format.speed(values.decode), fastest?.high ? `Highest ${format.speed(fastest.high)}` : "Nothing generated yet"),
       tile(cards.length > 1 ? "Power of the cards" : "Power of the card", cards.length && known ? format.watts(add(powers)) : "–",
         !cards.length ? "Not read yet" : limits.every((limit) => limit > 0) ? `of a limit of ${format.watts(add(limits))}` : "The limit is not known"),
-      tile("Energy used, est.", joules === null ? "–" : format.energy(joules),
+      tile("Energy used, est.", format.energy(joules),
         joules === null ? "Needs two readings, 5 s apart" : `In ${format.duration(seconds)} of watching`),
-      tile("Energy per token, est.", perToken === null ? "–" : format.energy(perToken),
+      tile("Energy per token, est.", format.energy(perToken),
         perToken === null ? "Nothing generated while watching" : "With prompts, without idle time"),
-      tile("Requests", shown(values.inFlight, format.count), slots ? `${format.count(values.slots)} of ${format.count(slots)} slots, ${format.count(waiting)} waiting` : "The slots are not known"),
-      tile("First token", first ? format.duration(first.values.ttft) : "–", first ? "The latest measured" : "No stream started yet"),
+      tile("Requests", format.count(values.inFlight), slots ? `${format.count(values.slots)} of ${format.count(slots)} slots, ${format.count(waiting)} waiting` : "The slots are not known"),
+      tile("First token", format.duration(first?.values.ttft), first ? "The latest measured" : "No stream started yet"),
     );
   }
 
@@ -167,10 +165,10 @@ export function createDashboard(root) {
         meter({label: "Busy", value: get("utilization_percent"), limit: 100, isShare: true, format: format.percent}),
         meter({label: "Memory", value: used, limit: total, format: format.bytes}),
         ...(planned > 0 ? [stackedBar({parts, whole: total ?? planned, format: format.bytes, label: "What the memory holds"})] : []),
-        facts("", [["Temperature", shown(get("temperature_celsius"), format.celsius)],
-          ["Graphics clock", shown(get("graphics_clock_mhz"), format.megahertz)], ["Memory clock", shown(get("memory_clock_mhz"), format.megahertz)],
-          ["PCIe to the card", shown(get("pcie_throughput_bytes_per_second", {direction: "rx"}), format.bytesPerSecond)],
-          ["PCIe from the card", shown(get("pcie_throughput_bytes_per_second", {direction: "tx"}), format.bytesPerSecond)]]),
+        facts("", [["Temperature", format.celsius(get("temperature_celsius"))],
+          ["Graphics clock", format.megahertz(get("graphics_clock_mhz"))], ["Memory clock", format.megahertz(get("memory_clock_mhz"))],
+          ["PCIe to the card", format.bytesPerSecond(get("pcie_throughput_bytes_per_second", {direction: "rx"}))],
+          ["PCIe from the card", format.bytesPerSecond(get("pcie_throughput_bytes_per_second", {direction: "tx"}))]]),
       ]);
     }));
     sections.cards.element.hidden = !cards.length;
@@ -188,14 +186,14 @@ export function createDashboard(root) {
         stackedBar({...shares(placed), label: "Where the experts are"}),
         whole(ran) ? stackedBar({...shares(ran), label: "Where they ran since the server's start"}) : html("p", "note", "None has run yet.")]),
       facts("Since the server's start", [
-        ...tiers.map((tier) => [`Experts: ${TIERS[tier].label.replace("Main", "main").replace("Second", "second")}`, `${shown(get("gravel_tier_allocation_experts", tier), format.count)} (${
-          shown(get("gravel_tier_allocation_bytes", tier), format.bytes)})`]),
-        ["Swaps", shown(sample.get("gravel_expert_swaps_total"), format.count)],
+        ...tiers.map((tier) => [`Experts: ${TIERS[tier].label.replace("Main", "main").replace("Second", "second")}`, `${format.count(get("gravel_tier_allocation_experts", tier))} (${
+          format.bytes(get("gravel_tier_allocation_bytes", tier))})`]),
+        ["Swaps", format.count(sample.get("gravel_expert_swaps_total"))],
         ...tiers.filter((tier) => tier !== "ram").map((tier) => [`Moved to the ${TIERS[tier].label.toLowerCase()}`,
-          shown(get("gravel_expert_bytes_moved_total", tier), format.bytes)]),
+          format.bytes(get("gravel_expert_bytes_moved_total", tier))]),
         // Only the second card has a deadline.
-        ...(tiers.includes("peer") ? [["Missed deadlines", shown(sample.get("gravel_expert_deadline_misses_total"), format.count)],
-          ["Round trip to the second card", trip ? format.duration(sample.get("gravel_peer_round_trip_seconds_sum") / trip) : "–"]] : []),
+        ...(tiers.includes("peer") ? [["Missed deadlines", format.count(sample.get("gravel_expert_deadline_misses_total"))],
+          ["Round trip to the second card", format.duration(sample.get("gravel_peer_round_trip_seconds_sum") / trip)]] : []),
       ]));
     sections.experts.element.hidden = !tiers.length;
   }
@@ -204,9 +202,9 @@ export function createDashboard(root) {
     const get = sample.get, sum = sample.sum;
     const lookups = sum("gravel_ngram_cache_lookups_total"), reads = get("gravel_ngram_reads_total");
     sections.ngram.extra.replaceChildren(facts("Since the server's start", [
-      ["Lookups", shown(lookups, format.count)],
+      ["Lookups", format.count(lookups)],
       ["Found in the row cache", lookups ? format.percent((100 * get("gravel_ngram_cache_lookups_total", {result: "hit"})) / lookups) : "–"],
-      ["SSD reads", shown(reads, format.count)],
+      ["SSD reads", format.count(reads)],
     ]));
     sections.ngram.element.hidden = lookups === null;
 
@@ -214,7 +212,7 @@ export function createDashboard(root) {
     sections.drafts.extra.replaceChildren(...proposed.map((drafter) => {
       const labels = {drafter}, all = sum("gravel_draft_proposed_tokens_total", labels), taken = sum("gravel_draft_accepted_tokens_total", labels);
       const windows = get("gravel_draft_windows_total", labels);
-      return facts(`${DRAFTERS[drafter].label} since the start`, [["Proposed tokens", format.count(all)], ["Accepted tokens", shown(taken, format.count)],
+      return facts(`${DRAFTERS[drafter].label} since the start`, [["Proposed tokens", format.count(all)], ["Accepted tokens", format.count(taken)],
         ["Accepted per window", windows ? format.count(Number((taken / windows).toFixed(2))) : "–"]]);
     }));
     sections.drafts.element.hidden = !proposed.length;
@@ -231,14 +229,14 @@ export function createDashboard(root) {
         meter({label: "Pinned RAM", value: pinned || null, limit: null, format: format.bytes})]),
       facts("Prefix cache since the start", [
         ["Prompts that continued earlier ones", prefix ? `${format.count(hits)} of ${format.count(prefix)}` : "–"],
-        ["Prompt tokens that did not have to run", shown(prefix ? get("gravel_prefix_cache_tokens_total") : null, format.count)],
+        ["Prompt tokens that did not have to run", format.count(prefix ? get("gravel_prefix_cache_tokens_total") : null)],
       ]),
       facts("Requests to the APIs since the start", names.filter(([name]) => name === "ok" || outcome(name) > 0)
         .map(([name, label]) => [label, format.count(outcome(name))])));
-    const kind = (name) => shown(sum("gravel_tokens_total", {kind: name}), format.count), queued = get("gravel_request_queue_seconds_count");
+    const kind = (name) => format.count(sum("gravel_tokens_total", {kind: name})), queued = get("gravel_request_queue_seconds_count");
     sections.speed.extra.replaceChildren(facts("Finished requests since the start", [["Prompt tokens", kind("prompt")],
       ["Of them from the prefix cache", kind("cached_prompt")], ["Generated tokens", kind("completion")], ["Of them reasoning", kind("reasoning")],
-      ["Average wait for a slot", queued ? format.duration(get("gravel_request_queue_seconds_sum") / queued) : "–"]]));
+      ["Average wait for a slot", format.duration(get("gravel_request_queue_seconds_sum") / queued)]]));
   }
 
   function render() {
@@ -260,7 +258,7 @@ export function createDashboard(root) {
       for (const {key, label} of lines) {
         const found = summary(points, key);
         rows.push(html("tr", "", null, [html("th", "", lines.length > 1 ? `${title}, ${label}` : title),
-          ...[values[key], found?.low, found?.average, found?.high].map((value) => html("td", "", shown(value, how)))]));
+          ...[values[key], found?.low, found?.average, found?.high].map((value) => html("td", "", how(value)))]));
       }
     }
     if (numbers.open) table.replaceChildren(...rows);
@@ -272,7 +270,7 @@ export function createDashboard(root) {
   async function poll(mine) {
     const began = performance.now();
     try {
-      const sample = parseMetrics(await load(AbortSignal.timeout(5000)));
+      const sample = parseMetrics(await load());
       if (mine !== turn) return;
       history.add(sample, now());
       problem.hidden = true;
@@ -281,7 +279,7 @@ export function createDashboard(root) {
       render();
     } catch (error) {
       if (mine !== turn) return;
-      problem.textContent = `No figures: ${error instanceof TypeError || error.name === "TimeoutError" ? "the server cannot be reached." : error.message} Trying again.`;
+      problem.textContent = `No new figures. ${error.message} Trying again.`;
       problem.hidden = false;
       root.classList.add("stale");
     }
