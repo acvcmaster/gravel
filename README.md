@@ -94,6 +94,7 @@ gravel convert                   # build the pack from the checkpoints
 | `--peer-alloc MAIN,PEER` | The share of the experts on each of two cards, in percent. What is left runs in RAM |
 | `--context TOKENS` | The longest conversation, 32,768 tokens by default |
 | `--dense bf16` or `--dense int8` | How the weights outside the experts are stored. `int8` is faster, and its effect on the answers has not been measured yet |
+| `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
 
 `gravel COMMAND --help` has the rest.
@@ -134,7 +135,7 @@ port can use the model. Connections are plain HTTP, so put a proxy with TLS in f
 
 ## Speed
 
-Measured in development, with greedy decoding, `--dense int8`, one card, and **without speculative decoding**, which is not in this version:
+Measured in development, with greedy decoding, `--dense int8`, one card, and **without speculative decoding**, whose gain has not been measured yet:
 
 | | RTX 5070, 12 GB |
 |---|---|
@@ -150,7 +151,8 @@ card's memory was overclocked to about 34 Gbps, so expect less at stock clocks. 
 | | |
 |---|---|
 | ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, metrics, terminal chat, web chat |
-| 🚧 In progress | Speculative decoding (DFlash 2 and MTP), images, a metrics dashboard, more settings and a config file |
+| 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
+| 🚧 In progress | Images, a new web page with a metrics dashboard and web search (the server's side, `--web-search`, is there already), more settings and a config file |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works
