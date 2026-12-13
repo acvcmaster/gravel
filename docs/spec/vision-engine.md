@@ -103,6 +103,20 @@ not be stored. `PromptImages::shared_prefix` cuts a common prefix of tokens to w
 reuse ends before an image that differs and goes on through one that is the same. **Anything else that compares prompts by their tokens
 has to do the same.**
 
+## What drafting has to know
+
+Read from the code of the drafting branch, not tested:
+
+- **The target is safe.** A window of drafts takes its positions from `ImagePositions`, also past the end of the prompt, so verification uses the right ones.
+  A merge must keep `places` in `ControlWords` and write it for every row of a draft window.
+- **MTP rotates by position.** After an image the rotary position is behind the token count, so its cells and queries need `ImagePositions::at`. Over an image
+  its input is the tower's row and not the embedding of the pad. Its code makes cell 0 any position because only differences matter; across an image the
+  differences are not those of the indexes.
+- **DFlash 2** has the same question for its context cells (**inferred**).
+- **A window with rows of an image runs launch by launch,** not as its graph. Whatever a drafter reads between layers has to be queued there too.
+- **Going back:** a drafter's state has to go back to what `Engine::resume` returns, which has compared the images. It must not compare tokens itself.
+- **Until that is built,** a request with images should run without drafts, and say so. A wrong draft costs only speed, because the target decides.
+
 ## Not done
 
 - Drafting does not know about these positions. MTP rotates by position, and DFlash 2 probably does.

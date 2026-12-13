@@ -131,6 +131,8 @@ def check_openai(base):
     names("openai red circle", ask(circle, question), "red", "circle")
     other = ask(openai_image(encode(shape("triangle", "green"))), question)
     names("openai green triangle of the same size", other, "green", "triangle")
+    only = ask(openai_image(encode(shape("triangle", "green"))), text("What colour is the shape? Answer in one word."))
+    says("openai colour of the green triangle", only, "green")
     names("openai red circle again", ask(circle, question), "red", "circle")
     names("openai question first", ask(question, circle), "red", "circle")
 
@@ -357,7 +359,7 @@ def check_hostile(base, server):
     damaged = bytearray(base64.b64decode(encode(picture)))
     damaged[len(damaged) // 2] ^= 0xFF
     refused("a PNG with a changed byte", raw(bytes(damaged)))
-    refused("an empty file", raw(b""))
+    refused("an empty file", raw(b""), word="base64")
     refused("base64 that is none", {"type": "image_url", "image_url": {"url": "data:image/png;base64,%%%%"}}, word="")
     for name, data in (("an SVG", b"<svg/>"), ("a PDF", b"%PDF-1.4"), ("a BMP", b"BM" + bytes(60)), ("zeros", bytes(1000))):
         refused(name, raw(data))
@@ -384,8 +386,8 @@ def check_hostile(base, server):
     def attack():
         try:
             errors.append(f"answered {ask(bomb)}")
-        except openai.APIError as error:
-            errors.append(type(error).__name__)
+        except openai.APIStatusError as error:
+            errors.append(error.status_code)
 
     threads = [threading.Thread(target=attack) for _ in range(16)]
     for thread in threads:
@@ -393,7 +395,9 @@ def check_hostile(base, server):
     for thread in threads:
         thread.join()
     grown = memory(server, "VmHWM") - before
-    check("16 cut-off images of 50 million pixels are refused", errors == ["BadRequestError"] * 16, str(errors))
+    # Each takes 48 MB of the 512 MB for all requests. Those that find no room are told to come back, which is a 503.
+    right = len(errors) == 16 and set(errors) <= {400, 503} and errors.count(400) >= 10
+    check("16 cut-off images of 50 million pixels are refused", right, str(errors))
     check("and take turns with the memory", grown < 700, f"{grown} MB more at the peak, {before} MB before")
     check("answers after all that", len(ask(small)) > 0)
     check("the server still runs after hostile images", server.poll() is None)
