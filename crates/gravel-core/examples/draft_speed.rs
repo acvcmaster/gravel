@@ -70,6 +70,9 @@ const TEXTS: [(&str, &str); 4] = [
     ),
 ];
 
+/// Tokens after a change of the text that are timed on their own.
+const EARLY: usize = 100;
+
 /// The official sampling.
 const OFFICIAL: Sampling = Sampling {
     temperature: 1.0,
@@ -110,8 +113,11 @@ struct Run {
     seconds: f64,
     /// Share of the expert evaluations that the CPU ran.
     cpu: f64,
-    /// Windows, and for each of them the experts copied to the cards and the milliseconds that the main card waited for the second.
-    per_window: (u64, f64, f64),
+    /// Seconds that the first [`EARLY`] tokens took, or all of them if there were fewer.
+    early: f64,
+    /// Windows, and for each of them the experts copied to the cards, those copied again soon, and the milliseconds that the main card
+    /// waited for the second.
+    per_window: (u64, f64, f64, f64),
     /// The rounds. Empty without a drafter.
     rounds: Vec<RoundRecord>,
 }
@@ -124,8 +130,12 @@ fn run((engine, prompt, options): (&mut Engine, &[u32], GenerationOptions)) -> R
     let before = engine.expert_counters();
     let start = Instant::now();
     let mut tokens = 0;
+    let mut early = None;
     while generation.next_token(engine).unwrap().is_some() {
         tokens += 1;
+        if tokens == EARLY {
+            early = Some(start.elapsed().as_secs_f64());
+        }
     }
 
     let seconds = start.elapsed().as_secs_f64();
@@ -134,6 +144,9 @@ fn run((engine, prompt, options): (&mut Engine, &[u32], GenerationOptions)) -> R
     let windows = now.card.windows - before.card.windows;
     let copies = |counters: &ExpertSnapshot| {
         counters.card.copies_landed + counters.peer.map_or(0, |peer| peer.card.copies_landed)
+    };
+    let repeated = |counters: &ExpertSnapshot| {
+        counters.card.copies_repeated + counters.peer.map_or(0, |peer| peer.card.copies_repeated)
     };
     let waited = |counters: &ExpertSnapshot| {
         counters
@@ -144,11 +157,13 @@ fn run((engine, prompt, options): (&mut Engine, &[u32], GenerationOptions)) -> R
     let per_window = (
         windows,
         each((copies(&now) - copies(&before)) as f64),
+        each((repeated(&now) - repeated(&before)) as f64),
         each(waited(&now) - waited(&before)),
     );
     Run {
         tokens,
         seconds,
+        early: early.unwrap_or(seconds),
         cpu: (now.host.evaluations - before.host.evaluations) as f64 / evaluations.max(1) as f64,
         per_window,
         rounds: engine.take_rounds(),
@@ -178,9 +193,15 @@ fn print((setting, text, run): (&str, &str, &Run)) {
         milliseconds(mean(|round| round.drafter.as_secs_f64())),
         milliseconds(mean(|round| round.experts.as_secs_f64())),
     );
-    let (windows, copies, waited) = run.per_window;
+    let first = run.tokens.min(EARLY);
     say!(
-        "\t{windows} windows: prepare {:.2} ms, launch {:.2}, n-gram rows {:.2}, cards {:.2}, finish {:.2}, {copies:.1} experts copied, {waited:.2} ms waited for the second card",
+        "\tfirst {first} tokens {:.1} tok/s, then {:.1}",
+        first as f64 / run.early,
+        (run.tokens - first) as f64 / (run.seconds - run.early).max(1e-9)
+    );
+    let (windows, copies, repeated, waited) = run.per_window;
+    say!(
+        "\t{windows} windows: prepare {:.2} ms, launch {:.2}, n-gram rows {:.2}, cards {:.2}, finish {:.2}, {copies:.1} experts copied, {repeated:.1} of them again within 200 windows, {waited:.2} ms waited for the second card",
         milliseconds(mean(|round| round.window.prepare.as_secs_f64())),
         milliseconds(mean(|round| round.window.launch.as_secs_f64())),
         milliseconds(mean(|round| round.window.ngram.as_secs_f64())),
