@@ -173,6 +173,18 @@ with the **same placement of the experts** the tokens and the committed state ar
 can differ with or without drafting, because an expert that moved to the CPU has other bits. A drafter also takes expert slots away, so more of them run on
 the CPU. Tests therefore give both engines the same slots.
 
+### One run that differed (2026-12-13, open)
+
+`dflash_changes_no_greedy_token` failed once on the 5060 Ti: the first answer with drafts left the undrafted one at token 24. The same program then passed on
+the same card five times, and on the 5070.
+
+- **Something stayed wrong in that process.** The next test in it loaded a new engine without a drafter, and its CPU ran 418,216 experts instead of the 418,466 of
+  every other run. With a frozen placement that number cannot change, so that engine was wrong without any drafting. All engines after it agreed with each other.
+- **What they share** is the pinned copy of the experts and the embedding in RAM, and the page cache with the dense weights. Each engine loads its card's memory anew.
+- **The cause is unknown.** A damaged bit in RAM would look like this, and so would a rare bug that writes there. The RAM has no ECC, and both cards ran with the memory
+  overclock and another job beside this one. Per `AGENTS.md` the next step is to repeat it at stock clocks, which is the owner's to set.
+- **The test now helps:** when an answer differs, it says which experts in RAM changed since they were loaded.
+
 ## Acceptance measured (2026-12-13)
 
 Tokens per window, int8 dense weights, thinking on, adaptive placement. The prompts have the wording and token limits of SpecForge's benchmark at

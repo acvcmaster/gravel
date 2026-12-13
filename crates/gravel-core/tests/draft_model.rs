@@ -32,6 +32,7 @@ use gravel_core::decode::{
     PromptSize, WindowRequest, open_card,
 };
 use gravel_core::draft::{DraftConfig, DraftCounters, DrafterKind};
+use gravel_core::experts::ExpertId;
 use gravel_core::experts::peer::PeerConfig;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::bf16_bits_to_f32;
@@ -48,6 +49,38 @@ struct Setup {
     pack: Pack,
     context: Context,
     host: Arc<HostWeights>,
+    /// A hash of each expert in RAM, right after loading.
+    experts: Vec<u64>,
+}
+
+/// FNV-1a, 8 bytes at a time.
+fn hash(bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .chain(rest.iter().map(|byte| u64::from(*byte)))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, word| {
+            (hash ^ word).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+fn expert_hashes(host: &HostWeights) -> Vec<u64> {
+    ExpertId::all()
+        .map(|id| hash(host.store().slot(id).unwrap().bytes()))
+        .collect()
+}
+
+/// Says which experts in RAM are not what was loaded. Nothing writes to them, so a wrong answer with changed experts is
+/// the machine's fault, and one with the right experts is not explained by them.
+fn report_changed_experts() {
+    let setup = setup();
+    let changed: Vec<String> = ExpertId::all()
+        .zip(expert_hashes(&setup.host).iter().zip(&setup.experts))
+        .filter(|(_, (now, loaded))| now != loaded)
+        .map(|(id, _)| format!("layer {} expert {}", id.layer(), id.expert()))
+        .collect();
+    println!("experts in RAM that changed since loading: {changed:?}");
 }
 
 fn setup() -> &'static Setup {
@@ -67,6 +100,7 @@ fn setup() -> &'static Setup {
         Setup {
             pack,
             context,
+            experts: expert_hashes(&host),
             host: Arc::new(host),
         }
     })
@@ -160,17 +194,8 @@ struct Answer {
     state: u64,
 }
 
-/// FNV-1a over the engine's committed state, 8 bytes at a time.
 fn state(engine: &Engine) -> u64 {
-    let bytes = engine.committed_state().unwrap();
-    let (words, rest) = bytes.as_chunks::<8>();
-    words
-        .iter()
-        .map(|word| u64::from_le_bytes(*word))
-        .chain(rest.iter().map(|byte| u64::from(*byte)))
-        .fold(0xcbf2_9ce4_8422_2325, |hash, word| {
-            (hash ^ word).wrapping_mul(0x0100_0000_01b3)
-        })
+    hash(&engine.committed_state().unwrap())
 }
 
 /// What the caller does about a token.
@@ -326,6 +351,10 @@ fn compare((name, kind): (&str, DrafterKind)) {
                 found.tokens.len(),
                 since((drafting.draft_counters(), before)).acceptance_length()
             );
+            if &found != expected {
+                report_changed_experts();
+            }
+
             assert_eq!(&found, expected, "{name} {drafts:?} {case_name}");
         }
     }
