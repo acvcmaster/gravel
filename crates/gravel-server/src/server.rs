@@ -15,6 +15,7 @@ use crate::connection;
 use crate::error::{ApiError, Dialect, ErrorKind};
 use crate::http::{ResponseHead, linger_close};
 use crate::replay::Replays;
+use crate::search::{Gate, WebSearch};
 
 /// The most connection-refusing threads at once. Further refused connections are just closed.
 const MAX_REFUSERS: usize = 16;
@@ -62,6 +63,8 @@ pub struct ServerConfig {
     pub api_key: Option<ApiKey>,
     /// Whether to serve the web page at `/`.
     pub web_ui: bool,
+    /// Who searches the web for the page. `None` means that there is no search, and nothing leaves the machine.
+    pub web_search: Option<Arc<dyn WebSearch>>,
     /// The most connections at once. Further ones get a 503.
     pub max_connections: usize,
     /// The most bytes in a request head.
@@ -90,6 +93,7 @@ impl Default for ServerConfig {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
             api_key: None,
             web_ui: true,
+            web_search: None,
             max_connections: 256,
             max_head_bytes: 64 * 1024,
             max_body_bytes: 64 * 1024 * 1024,
@@ -143,6 +147,8 @@ pub(crate) struct Shared {
     pub metrics: Arc<Registry>,
     /// The streams that clients can come back to.
     pub replays: Replays,
+    /// The web search, if there is one.
+    pub search: Option<Arc<Gate>>,
     /// Raised when the server shuts down.
     pub shutdown: AtomicBool,
     /// The open connections.
@@ -222,6 +228,7 @@ impl Server {
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
+                search: config.web_search.clone().map(Gate::new),
                 config,
                 backend,
                 metrics,

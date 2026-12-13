@@ -37,6 +37,10 @@ pub(crate) enum ErrorKind {
     NotImplemented,
     /// No capacity now.
     Overloaded,
+    /// Too many requests in a short time.
+    RateLimited,
+    /// A server that this one asked gave no usable answer.
+    Upstream,
     /// A failure of the server or backend.
     Internal,
 }
@@ -99,9 +103,11 @@ impl ApiError {
             (ErrorKind::MethodNotAllowed, _) => 405,
             (ErrorKind::Timeout, _) => 408,
             (ErrorKind::TooLarge, _) => 413,
+            (ErrorKind::RateLimited, _) => 429,
             (ErrorKind::HeadTooLarge, _) => 431,
             (ErrorKind::Internal, _) => 500,
             (ErrorKind::NotImplemented, _) => 501,
+            (ErrorKind::Upstream, _) => 502,
             (ErrorKind::Overloaded, Dialect::OpenAi) => 503,
             (ErrorKind::Overloaded, Dialect::Anthropic) => 529,
         }
@@ -117,8 +123,8 @@ impl ApiError {
             | ErrorKind::NotImplemented => Outcome::Invalid,
             ErrorKind::Authentication | ErrorKind::Forbidden => Outcome::Unauthorized,
             ErrorKind::TooLarge | ErrorKind::HeadTooLarge => Outcome::TooLarge,
-            ErrorKind::Overloaded => Outcome::Overloaded,
-            ErrorKind::Internal => Outcome::Error,
+            ErrorKind::Overloaded | ErrorKind::RateLimited => Outcome::Overloaded,
+            ErrorKind::Internal | ErrorKind::Upstream => Outcome::Error,
         }
     }
 
@@ -133,8 +139,15 @@ impl ApiError {
             }
             (ErrorKind::Timeout, Dialect::Anthropic) => "timeout_error",
             (ErrorKind::Overloaded, Dialect::Anthropic) => "overloaded_error",
-            (ErrorKind::Internal | ErrorKind::NotImplemented, Dialect::Anthropic) => "api_error",
-            (ErrorKind::Overloaded | ErrorKind::Internal, Dialect::OpenAi) => "server_error",
+            (ErrorKind::RateLimited, _) => "rate_limit_error",
+            (
+                ErrorKind::Internal | ErrorKind::NotImplemented | ErrorKind::Upstream,
+                Dialect::Anthropic,
+            ) => "api_error",
+            (
+                ErrorKind::Overloaded | ErrorKind::Internal | ErrorKind::Upstream,
+                Dialect::OpenAi,
+            ) => "server_error",
             _ => "invalid_request_error",
         }
     }

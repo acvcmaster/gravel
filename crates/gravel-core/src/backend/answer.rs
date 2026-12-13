@@ -2,6 +2,7 @@
 //! structure of the answer can tell.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gravel_server::{BackendEvent, FinishReason, Usage};
 use gravel_tokenizer::{ParserConfig, ResponseStart, Tokenizer, ids};
@@ -73,6 +74,8 @@ pub struct Answer {
     stream: bool,
     /// The counts so far.
     usage: Usage,
+    /// How long the engine has worked on the prompt so far.
+    prompt_time: Duration,
 }
 
 impl Answer {
@@ -104,6 +107,7 @@ impl Answer {
                 prompt_tokens: options.prompt_tokens,
                 ..Usage::default()
             },
+            prompt_time: Duration::ZERO,
         }
     }
 
@@ -116,6 +120,12 @@ impl Answer {
     /// Sets how many of the prompt's tokens did not have to run.
     pub fn set_cached(&mut self, tokens: u64) {
         self.usage.cached_prompt_tokens = tokens;
+    }
+
+    /// Adds to the time that the engine worked on the prompt. The first token ends the prompt, and the counts have the
+    /// time from then on.
+    pub fn add_prompt_time(&mut self, time: Duration) {
+        self.prompt_time += time;
     }
 
     /// What the first token has to be, if it is not the model's to choose.
@@ -161,6 +171,7 @@ impl Answer {
     pub fn push(&mut self, chosen: u32) -> Result<(Vec<BackendEvent>, Next), ResponseError> {
         let token = self.admit(chosen)?;
         self.usage.completion_tokens += 1;
+        self.usage.prompt_time.get_or_insert(self.prompt_time);
         let closes_call = !self.thinking && token == ids::TOOL_CALL_CLOSE;
         if self.thinking {
             self.usage.reasoning_tokens += 1;
