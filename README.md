@@ -135,16 +135,22 @@ port can use the model. Connections are plain HTTP, so put a proxy with TLS in f
 
 ## Speed
 
-Measured in development, with greedy decoding, `--dense int8`, one card, and **without speculative decoding**, whose gain has not been measured yet:
+Decoding, in tokens per second, with `--dense int8`. Each figure is the median of six answers of up to 512 tokens, from `gravel bench` in the order
+A-B-B-A with a new engine each time:
 
-| | RTX 5070, 12 GB |
-|---|---|
-| Decoding | about 162 tokens/s |
-| Reading a long prompt | about 3,200 tokens/s |
+| | RTX 5070 alone | RTX 5070 alone, `--drafter dflash2` | RTX 5070 and 5060 Ti | RTX 5070 and 5060 Ti, `--drafter dflash2` |
+|---|---|---|---|---|
+| Prose | 151 | 162 | 157 | **177** |
+| Code | 127 | 171 | 138 | **314** |
+| Structured output | 146 | 321 | 152 | **608** |
 
-The decoding figure comes from alternating A-B-B-A runs of 400 tokens with a context of 32,768. The prompt figure has fewer runs behind it. The
-card's memory was overclocked to about 34 Gbps, so expect less at stock clocks. Two cards are not faster than one yet. The targets are higher, and
-[`docs/plan.md`](docs/plan.md) has them. Run `gravel bench` for the figures of your own machine.
+- **Conditions:** commit "docs: describe drafting and the web search in the readme", context 69,632, one request at a time, default sampling, no reasoning, an i9-12900KS limited to 120 W that ran hot, and cards at
+  their standard power limits with their **memory overclocked to about 34 Gbps**. Expect less at stock clocks.
+- **Run-to-run spread** (highest to lowest, as a share of the median) is 2 to 5% without drafting and 8 to 24% with it, because how many drafts are kept depends on the text.
+- **Every prompt ran once before it was measured.** A conversation that changes its topic is slower, above all on one card, where experts that are not on it run on the CPU.
+- **Reading a long prompt** took the RTX 5070 about 3,200 tokens/s in fewer and older runs.
+
+Two cards hold all experts, so none has to run on the CPU. The targets in [`docs/plan.md`](docs/plan.md) are higher, and none of them is met yet. Run `gravel bench` for the figures of your own machine.
 
 ## Status
 
