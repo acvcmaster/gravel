@@ -1,6 +1,7 @@
 //! One card running one or several sequences, with the host's part of every window.
 
 mod batch;
+mod images;
 
 use gravel_cpu::{PartialExecutor, Topology, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
@@ -38,8 +39,10 @@ use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
 use crate::experts::tiers::Tiers;
 pub use batch::{BatchOutput, Segment};
+use images::{Placed, SequenceImages, image_runs};
 
 use crate::ngram::{NgramConfig, NgramContext, NgramCounters, NgramStore, NgramWindow};
+use crate::vision::{CardVision, PromptImages};
 
 /// How much longer than the SSD's own limit a kernel waits for the host, so that a slow drive is reported
 /// as such and not as a kernel's timeout.
@@ -169,6 +172,9 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// Whether prompts may have images. The vision tower borrows the ring of the prompt path, so it needs one, and its kernels
+    /// come out of the reserve: no expert slot is lost to it.
+    pub vision: bool,
     /// How to draft, which takes memory from the expert slots. Without it, every window decodes one token. Only an engine
     /// for one sequence drafts.
     pub drafter: Option<DraftConfig>,
@@ -197,6 +203,7 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            vision: false,
             drafter: None,
             snapshots: 0,
             peer: None,
@@ -303,7 +310,7 @@ enum Health {
 /// The control words of a window and the rows that get a token.
 enum Words {
     /// Of one sequence.
-    One(ControlWords, Option<HeadRows>),
+    One(Box<ControlWords>, Option<HeadRows>),
     /// Of several, with the number of chosen rows.
     Mixed(Box<MixedWords>, usize),
 }
@@ -347,6 +354,8 @@ impl Words {
 struct Rows<'a> {
     /// The tokens of each sequence, for their n-grams.
     grams: Vec<NgramWindow<'a>>,
+    /// Where the rows of each sequence are, for its images.
+    placed: Vec<Placed>,
     /// Rows of all of them.
     count: usize,
     /// What the card is told.
@@ -405,6 +414,10 @@ pub struct Engine {
     pub(super) window: u32,
     /// A window that is not committed yet.
     open: Option<Vec<OpenSegment>>,
+    /// The vision tower, if it is configured.
+    vision: Option<CardVision>,
+    /// The images of the sequence in each slot.
+    images: Vec<SequenceImages>,
     /// What can be reused in each slot, or nothing if prefix reuse is not configured.
     prefixes: Vec<Prefix>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
@@ -603,6 +616,13 @@ impl Engine {
             .map(|size| PromptPath::new((context, &card, size, plan.slots)))
             .transpose()?;
 
+        let vision = match (config.vision, &prompt) {
+            (false, _) => None,
+            (true, Some(_)) => Some(CardVision::new((context, pack))?),
+            (true, None) => {
+                return Err(DecodeError::Misuse("images need the prompt path"));
+            }
+        };
         let slots = if config.snapshots > 0 {
             config.sequences
         } else {
@@ -633,6 +653,10 @@ impl Engine {
             begun: 0,
             window: 0,
             open: None,
+            vision,
+            images: (0..config.sequences)
+                .map(|_| SequenceImages::default())
+                .collect(),
             prefixes,
             host: Arc::clone(host),
         })
@@ -732,6 +756,7 @@ impl Engine {
         self.begun += 1;
         self.sequences[self.slot] = Sequence::start(self.begun);
         self.open = None;
+        self.images[self.slot] = SequenceImages::default();
         if let Some(prefix) = self.prefixes.get_mut(self.slot) {
             prefix.history.clear();
         }
@@ -747,12 +772,17 @@ impl Engine {
     /// that is. At least one is always left to run. Without prefix reuse, after a lost sequence, and if nothing
     /// fits, it is [`Self::begin_sequence`].
     ///
+    /// Tokens of images are only in common if the images are the same. The sequence has the new prompt's images from then on, and
+    /// the rotary positions follow from them. For the tokens that are kept, they are those that the tokens ran with.
+    ///
     /// # Errors
     ///
-    /// Fails if the engine is broken or the driver refuses.
-    pub fn resume(&mut self, prompt: &[u32]) -> Result<usize> {
+    /// Fails if the engine is broken or the driver refuses, and on images if they are not configured.
+    pub fn resume(&mut self, (prompt, images): (&[u32], &Arc<PromptImages>)) -> Result<usize> {
+        self.check_images(images)?;
         let slot = self.slot;
-        let position = match (self.start((slot, prompt)), self.prefixes.get_mut(slot)) {
+        let start = self.start((slot, prompt, images));
+        let position = match (start, self.prefixes.get_mut(slot)) {
             (Start::Live, Some(_)) => self.sequences[slot].position,
             (Start::Point(point), Some(prefix)) => {
                 // Until everything is back in place, the state belongs to no sequence.
@@ -765,11 +795,13 @@ impl Engine {
             }
             _ => {
                 self.begin_sequence()?;
+                self.images[slot] = SequenceImages::new(Arc::clone(images));
                 return Ok(0);
             }
         };
         // A window that was never committed changed nothing.
         self.open = None;
+        self.images[slot] = SequenceImages::new(Arc::clone(images));
         self.begun += 1;
         self.sequences[slot] = Sequence {
             number: self.begun,
@@ -781,20 +813,22 @@ impl Engine {
     }
 
     /// Where a prompt would start in a slot.
-    fn start(&self, (slot, prompt): (usize, &[u32])) -> Start {
+    fn start(&self, (slot, prompt, images): (usize, &[u32], &PromptImages)) -> Start {
         if self.check_health(slot).is_err() {
             return Start::Cold;
         }
 
-        self.prefixes
-            .get(slot)
-            .map_or(Start::Cold, |prefix| prefix.history.start(prompt))
+        self.prefixes.get(slot).map_or(Start::Cold, |prefix| {
+            let images = (self.images[slot].images(), images);
+            prefix.history.start((prompt, images))
+        })
     }
 
-    /// How many tokens of a prompt [`Self::resume`] would reuse if this were the current slot.
+    /// How many tokens of a prompt with these images [`Self::resume`] would reuse if this were the current slot.
     #[must_use]
-    pub fn reusable(&self, (slot, prompt): (usize, &[u32])) -> usize {
-        match self.start((slot, prompt)) {
+    pub fn reusable(&self, start: (usize, &[u32], &PromptImages)) -> usize {
+        let slot = start.0;
+        match self.start(start) {
             Start::Cold => 0,
             Start::Live => self.sequences[slot].position,
             Start::Point(point) => point.position,
@@ -971,16 +1005,12 @@ impl Engine {
     /// The control words of a window of one sequence.
     fn control(&mut self, request: &WindowRequest<'_>) -> Result<ControlWords> {
         let position = self.position();
-        let mut words = ControlWords {
-            window: self.next_window(),
-            position: u32::try_from(position).map_err(|_| DecodeError::ContextFull {
-                needed: position,
-                context: self.plan.context,
-            })?,
-            tokens: [0; WINDOW_ROWS],
-            uniforms: [0.0; WINDOW_ROWS],
-        };
-        words.tokens[..request.tokens.len()].copy_from_slice(request.tokens);
+        let places = self.images[self.slot].places(&(position..position + request.tokens.len()));
+        let committed = u32::try_from(position).map_err(|_| DecodeError::ContextFull {
+            needed: position,
+            context: self.plan.context,
+        })?;
+        let mut words = ControlWords::new((self.next_window(), committed, request.tokens, &places));
         for (word, uniform) in words.uniforms.iter_mut().zip(request.uniforms) {
             *word = *uniform;
         }
@@ -996,6 +1026,16 @@ impl Engine {
         }
     }
 
+    /// The next `rows` rows of the current sequence, as the only ones of a window or a pass.
+    fn placed(&self, rows: usize) -> Placed {
+        let position = self.position();
+        Placed {
+            slot: self.slot,
+            range: position..position + rows,
+            first: 0,
+        }
+    }
+
     /// Runs a checked window of one sequence.
     fn run(
         &mut self,
@@ -1008,8 +1048,9 @@ impl Engine {
         });
         let rows = Rows {
             grams: vec![self.grams(request.tokens)],
+            placed: vec![self.placed(request.tokens.len())],
             count: request.tokens.len(),
-            words: Words::One(self.control(request)?, head),
+            words: Words::One(Box::new(self.control(request)?), head),
         };
         let timing = self.run_rows(&rows)?;
         let tokens = match chosen {
@@ -1021,6 +1062,10 @@ impl Engine {
 
     /// Runs a checked window up to its last launch, and checks that everything it waited for came.
     fn run_rows(&mut self, rows: &Rows<'_>) -> Result<WindowTiming> {
+        for placed in &rows.placed {
+            self.encode_images(placed)?;
+        }
+
         let start = Instant::now();
         for grams in &rows.grams {
             self.ngram.request(*grams)?;
@@ -1034,7 +1079,8 @@ impl Engine {
         rows.words.write(&self.card)?;
         self.experts
             .launch_peer((&self.card.stream, window, rows.count, None))?;
-        self.card.launch(rows.count)?;
+        let images = image_runs((&self.images, &rows.placed));
+        self.card.launch((rows.count, &images))?;
         rows.words.choose(&self.card)?;
         let launched = Instant::now();
         // A failure is reported to the card as well, which then finishes the window with NaN.
@@ -1104,11 +1150,17 @@ impl Engine {
     /// Runs a checked pass.
     fn run_prompt(&mut self, request: &PromptRequest<'_>) -> Result<Option<u32>> {
         let rows = request.tokens.len();
+        let here = self.placed(rows);
+        self.encode_images(&here)?;
         self.experts.begin_window(&self.card.stream)?;
         let words = self.pass_words(request)?;
         let window = words.window();
         words.write(&self.card)?;
+        let places = self.images[self.slot].places(&here.range);
+        let runs = image_runs((&self.images, &[here]));
         let pass = Pass {
+            places: &places,
+            images: &runs,
             tokens: request.tokens,
             position: self.sequences[self.slot].position,
             window,
@@ -1170,7 +1222,7 @@ impl Engine {
             count: 1,
             sampling,
         });
-        Ok(Words::One(words, head))
+        Ok(Words::One(Box::new(words), head))
     }
 
     /// The streams that the last pass left behind the last layer, as BF16 bits `[rows, 8192]`. For comparing
@@ -1355,8 +1407,9 @@ impl Engine {
         })?;
         Ok(Rows {
             grams: vec![self.grams(tokens)],
+            placed: vec![self.placed(tokens.len())],
             count: tokens.len(),
-            words: Words::One(words, None),
+            words: Words::One(Box::new(words), None),
         })
     }
 
@@ -1367,11 +1420,17 @@ impl Engine {
         (mut rows, inputs): (Rows<'_>, Option<&[Vec<u16>]>),
     ) -> Result<Vec<Vec<u16>>> {
         let count = rows.count;
+        for placed in &rows.placed {
+            self.encode_images(placed)?;
+        }
+
         self.card.rows.begin();
         self.ngram.collect_batch((&rows.grams, &self.card.rows))?;
         self.experts.begin_window(&self.card.stream)?;
         rows.words.write(&self.card)?;
         self.card.embed(count)?;
+        self.card
+            .place_images(&image_runs((&self.images, &rows.placed)))?;
         self.card.stream.sync()?;
         let mut streams = vec![self.card.streams(count)?];
         for layer in 0..self.card.layers() {

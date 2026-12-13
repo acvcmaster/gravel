@@ -11,7 +11,7 @@ Commands
   /clear           forget the conversation, but not the settings
   /system [TEXT]   set the system prompt; alone, show it; with -, remove it
   /effort [LEVEL]  set none, low, medium, high, xhigh or default; alone, show it
-  /image [SOURCE]  attach a file or URL to the next message; with -, detach all
+  /image [SOURCE]  attach an image file to the next message; with -, detach all
   /retry           ask the last message again, replacing its answer
   /quit            leave
   //text           send a message that starts with a slash

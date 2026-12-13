@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::error::{DecodeError, Result};
 use super::weights::{Attention, Hyper};
-use super::window::{AttentionMemory, CardWindow};
+use super::window::{AttentionMemory, CardWindow, ImageRun, PLACES_BEFORE, place_images};
 use crate::draft::PassRows;
 use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
@@ -83,6 +83,10 @@ pub(super) struct Pass<'a> {
     pub window: u32,
     /// The committed tokens before them, for the n-gram hash.
     pub context: NgramContext,
+    /// The rotary positions of the tokens, after those of the [`PLACES_BEFORE`] before them.
+    pub places: &'a [[u32; 3]],
+    /// The rows that images have in place of embeddings.
+    pub images: &'a [ImageRun<'a>],
 }
 
 /// Rows of a pass that run together.
@@ -134,6 +138,8 @@ pub(super) struct PromptPath {
     words: DeviceBuffer,
     /// The token ids.
     ids: DeviceBuffer,
+    /// The rotary positions, `u32 [3 + pass][3]`.
+    places: DeviceBuffer,
     /// The streams of the whole pass, BF16 `[pass, 4, 2048]`.
     streams: DeviceBuffer,
     /// A block's input, BF16 `[chunk, 2048]`.
@@ -220,6 +226,7 @@ impl PromptPath {
             events,
             words: context.alloc((1 + chunks) * 4)?,
             ids: context.alloc(size.pass * 4)?,
+            places: context.alloc((PLACES_BEFORE + size.pass) * size_of::<[u32; 3]>())?,
             streams: context.alloc(size.pass * STREAM_WIDTH * 2)?,
             mixed: context.alloc(chunk * HIDDEN * 2)?,
             injection: context.alloc(chunk * 8)?,
@@ -305,6 +312,7 @@ impl PromptPath {
             .collect();
         stream.write((&self.words, 0, words.as_slice()))?;
         stream.write((&self.ids, 0, pass.tokens))?;
+        stream.write((&self.places, 0, pass.places))?;
         stream.write((&self.table, 0, plan.table.as_slice()))?;
         self.start_rows((parts, pass))?;
         for chunk in self.chunks(pass) {
@@ -316,6 +324,8 @@ impl PromptPath {
             };
             parts.card.kernels.head.embed((stream, &lookup))?;
         }
+
+        place_images((stream, &self.streams, pass.images))?;
 
         for layer in 0..layers {
             self.copy_experts((parts, &plan, layer))?;
@@ -337,6 +347,15 @@ impl PromptPath {
         }
 
         Ok(())
+    }
+
+    /// The memory of the ring: the buffer, the first byte and the bytes. It is free between passes.
+    pub fn ring_region<'a>(&self, experts: &'a CardTier) -> (&'a DeviceBuffer, usize, usize) {
+        (
+            experts.slots(),
+            self.ring.first as usize * SLOT_STRIDE,
+            self.ring.slots as usize * SLOT_STRIDE,
+        )
     }
 
     /// Queues the copies of a layer's missing experts, each after the last use of its slot.
@@ -478,7 +497,11 @@ impl PromptPath {
                     input: self.mixed.ptr(),
                     output: self.output.ptr(),
                 };
-                kernels.qsa.rotations((stream, &window))?;
+                let places = self
+                    .places
+                    .ptr()
+                    .offset(chunk.first * size_of::<[u32; 3]>());
+                kernels.qsa.rotations_at((stream, &window, places))?;
                 kernels.qsa.forward((stream, &window))?;
             }
             _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),

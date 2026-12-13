@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gravel_core::backend::{EngineBackend, Runner, Step};
 use gravel_core::decode::{DecodeError, Finish, GenerationOptions};
+use gravel_core::vision::PromptImages;
 use gravel_metrics::Registry;
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, CompletionRequest, FinishReason, Sampling,
@@ -126,7 +127,7 @@ impl Runner for Echo {
         self.manner.slots
     }
 
-    fn reusable(&self, (slot, prompt): (usize, &[u32])) -> usize {
+    fn reusable(&self, (slot, prompt, _): (usize, &[u32], &PromptImages)) -> usize {
         let last = &self.last[slot];
         if prompt.len() > last.len() && prompt.starts_with(last) {
             return last.len();
@@ -140,7 +141,7 @@ impl Runner for Echo {
         (slot, prompt, options): (usize, &[u32], GenerationOptions),
     ) -> Result<usize, DecodeError> {
         assert!(self.lines[slot].is_none(), "slot {slot} is in use");
-        let reused = self.reusable((slot, prompt));
+        let reused = self.reusable((slot, prompt, &options.images));
         self.log.lock().unwrap().push(Work::Begin(slot, reused));
         self.last[slot] = prompt.to_vec();
         self.lines[slot] = Some(Line {

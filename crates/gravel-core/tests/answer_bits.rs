@@ -85,6 +85,7 @@ fn prints_the_hash_of_every_answer() {
             seed: 3,
             max_tokens: 150,
             stop: Vec::new(),
+            images: Arc::default(),
         };
         let prompt = &tokens[..length];
         let mut generation = Generation::start((&mut engine, prompt, options)).unwrap();

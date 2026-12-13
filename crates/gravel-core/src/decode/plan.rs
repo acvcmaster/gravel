@@ -15,6 +15,7 @@ use std::fmt;
 use super::WINDOW_ROWS;
 use super::prompt::PromptSize;
 use super::weights::{Hyper, is_qsa};
+use super::window::PLACES_BEFORE;
 
 /// Bytes of one QSA layer's cells and compressed keys, per token of context.
 const QSA_TOKEN_BYTES: usize = 2 * 1024 + 64;
@@ -145,6 +146,7 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
     let rows = size.chunk;
     let count = u32::try_from(rows).unwrap_or(u32::MAX);
     size.pass * (STREAM_WIDTH * 2 + 4)
+        + (size.pass + PLACES_BEFORE) * size_of::<[u32; 3]>()
         + rows * (2 * HIDDEN * 2 + 8 + gdn::GATED * 2 + GDN_ROW + PLE_ROW + MOE_ROW)
         + hyper_scratch(count)
         + qsa_bytes((rows, context))

@@ -25,6 +25,8 @@ pub(super) struct MixedWords {
     tokens: [u32; BATCH_ROWS],
     /// A random number in `[0, 1)` for each chosen row.
     uniforms: [f32; BATCH_ROWS],
+    /// The rotary positions of each segment's rows, after those of the 3 tokens before them.
+    places: [[[u32; 3]; qsa::SEGMENT_ROTATIONS]; BATCH_SEGMENTS],
     /// What the rows belong to.
     batch: BatchWindow,
     /// The chosen rows and how they are chosen.
@@ -35,6 +37,8 @@ pub(super) struct MixedWords {
 pub(super) const TOKENS_AT: usize = std::mem::offset_of!(MixedWords, tokens);
 /// Offset of the random numbers.
 pub(super) const UNIFORMS_AT: usize = std::mem::offset_of!(MixedWords, uniforms);
+/// Offset of the rotary positions.
+pub(super) const PLACES_AT: usize = std::mem::offset_of!(MixedWords, places);
 /// Offset of the segments.
 const BATCH_AT: usize = std::mem::offset_of!(MixedWords, batch);
 /// Offset of the chosen rows.
@@ -100,6 +104,7 @@ impl MixedWords {
             reserved: 0,
             tokens: [0; BATCH_ROWS],
             uniforms: [0.0; BATCH_ROWS],
+            places: [[[qsa::NO_PLACE; 3]; qsa::SEGMENT_ROTATIONS]; BATCH_SEGMENTS],
             batch: segments_of(placed)?,
             choices: [HeadChoice::default(); BATCH_ROWS],
         })
@@ -108,6 +113,11 @@ impl MixedWords {
     /// Sets the tokens from a row on.
     pub fn set_tokens(&mut self, (first, tokens): (usize, &[u32])) {
         self.tokens[first..first + tokens.len()].copy_from_slice(tokens);
+    }
+
+    /// Sets the rotary positions of a segment, from that of the third token before it on.
+    pub fn set_places(&mut self, (segment, places): (usize, &[[u32; 3]])) {
+        self.places[segment][..places.len()].copy_from_slice(places);
     }
 
     /// Chooses a token for a window row as the chosen row `index`.

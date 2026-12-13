@@ -12,6 +12,7 @@ use gravel_server::{BackendError, BackendEvent, CancelToken};
 use super::answer::{Answer, Next};
 use crate::decode::{DecodeError, Finish, GenerationOptions, Step};
 use crate::response::ResponseError;
+use crate::vision::PromptImages;
 
 /// How often the engine's counters are published while requests run.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
@@ -21,8 +22,8 @@ pub trait Runner {
     /// How many sequences can run at once, at least 1.
     fn slots(&self) -> usize;
 
-    /// How many tokens of a prompt a free slot would reuse from its last sequence.
-    fn reusable(&self, start: (usize, &[u32])) -> usize;
+    /// How many tokens of a prompt with these images a free slot would reuse from its last sequence.
+    fn reusable(&self, start: (usize, &[u32], &PromptImages)) -> usize;
 
     /// Starts a sequence in a slot in place of its last one, without running anything. Returns how many tokens of the
     /// prompt it reuses from that one, which then do not run.
@@ -181,11 +182,11 @@ impl<R: Runner> Scheduler<'_, R> {
 
     /// The free slot that reuses the most of a prompt. Of those that reuse the same, such as none, it is the one whose
     /// last conversation is the oldest, and the first one while there are unused ones.
-    fn best_slot(&self, prompt: &[u32]) -> Option<usize> {
+    fn best_slot(&self, (prompt, images): (&[u32], &PromptImages)) -> Option<usize> {
         (0..self.jobs.len())
             .filter(|slot| self.jobs[*slot].is_none())
             .max_by_key(|slot| {
-                let reused = self.runner.reusable((*slot, prompt));
+                let reused = self.runner.reusable((*slot, prompt, images));
                 (reused, Reverse((self.taken[*slot], *slot)))
             })
     }
@@ -200,7 +201,7 @@ impl<R: Runner> Scheduler<'_, R> {
             return;
         }
 
-        let Some(slot) = self.best_slot(&job.prompt) else {
+        let Some(slot) = self.best_slot((&job.prompt, &job.options.images)) else {
             return;
         };
         self.admitted += 1;

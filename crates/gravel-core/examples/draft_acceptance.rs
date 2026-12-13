@@ -214,6 +214,7 @@ fn main() {
                 seed: index as u64,
                 max_tokens: limit.min(CONTEXT.saturating_sub(prompt.len() + 1)),
                 stop: ids::STOP_TOKENS.to_vec(),
+                images: Arc::default(),
             };
             let before = engine.draft_counters();
             let tokens = answer((&mut engine, &prompt, options));

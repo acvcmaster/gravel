@@ -274,6 +274,22 @@ impl ReferenceModel {
     ///
     /// Returns an error if the token is outside the vocabulary or a weight cannot be read.
     pub fn step(&self, (state, token): (&mut State, u32)) -> Result<Vec<f32>, Error> {
+        let row = StepRow {
+            token,
+            embedding: None,
+            place: [state.position; 3],
+        };
+        self.step_row((state, &row))
+    }
+
+    /// Feeds one token of a prompt with images and returns its logits. A state saved inside an indexer group that
+    /// began at another place than its token's index does not restore right.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`], and if the row has another width than the model.
+    pub fn step_row(&self, (state, row): (&mut State, &StepRow<'_>)) -> Result<Vec<f32>, Error> {
+        let token = row.token;
         let index = usize::try_from(token).unwrap_or(usize::MAX);
         if index >= self.shape.vocab {
             return Err(Error::Token {
@@ -284,9 +300,19 @@ impl ReferenceModel {
 
         let _guard = self.variation.enter();
         let mut embedded = vec![0.0; self.shape.hidden];
-        self.weights.row((&self.embedding, index, &mut embedded))?;
+        match row.embedding {
+            Some(values) if values.len() == embedded.len() => embedded.copy_from_slice(values),
+            Some(values) => {
+                return Err(Error::Tensor {
+                    name: "an image's row".to_owned(),
+                    reason: format!("{} values", values.len()),
+                });
+            }
+            None => self.weights.row((&self.embedding, index, &mut embedded))?,
+        }
+
         let mut streams = embedded.repeat(self.shape.streams);
-        let rotation = self.rope.at(state.position);
+        let rotation = self.rope.at_place(row.place);
         if let Some(trace) = &mut state.trace {
             *trace = Trace::default();
         }
@@ -308,6 +334,17 @@ impl ReferenceModel {
         let mixed = self.mixer.forward(&streams).mixed;
         Ok(self.shape.precision.linear((&self.head, &mixed)))
     }
+}
+
+/// A token with what an image changes about it.
+#[derive(Clone, Copy, Debug)]
+pub struct StepRow<'a> {
+    /// The token, which the n-gram hash sees in any case.
+    pub token: u32,
+    /// What takes the place of its embedding, if it is an image's.
+    pub embedding: Option<&'a [f32]>,
+    /// Its position in time, rows and columns.
+    pub place: [usize; 3],
 }
 
 /// Reads what [`ReferenceModel::save_state`] wrote.

@@ -34,6 +34,7 @@ use gravel_core::decode::{
 use gravel_core::draft::{DraftConfig, DraftCounters, DrafterKind};
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::peer::PeerConfig;
+use gravel_core::vision::{ImageFile, PreparedImage, PromptImages};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::bf16_bits_to_f32;
 use gravel_kernels::head::Sampling;
@@ -251,6 +252,7 @@ fn options((sampling, max_tokens, stop): (Sampling, usize, &[u32])) -> Generatio
         seed: 5,
         max_tokens,
         stop: stop.to_vec(),
+        images: Arc::default(),
     }
 }
 
@@ -499,6 +501,135 @@ fn drafts_change_no_greedy_token_in_peer_mode() {
             println!("{kind:?}, {drafts:?} drafts, two cards: {length:.2} tokens per window");
             assert_eq!(found, expected);
         }
+    }
+}
+
+/// Tokens of a pass in the test with images, small so that there are snapshots between passes.
+const IMAGE_PASS: usize = 512;
+
+/// A prompt, its images, and how much of it the last turn left to reuse.
+struct Turn {
+    prompt: Vec<u32>,
+    images: Arc<PromptImages>,
+    reused: usize,
+}
+
+/// Three turns in one slot: text, the start of it with other text and an image, and the start of that with more text. The last one
+/// starts where the drafter followed the first turn, whose text was another.
+fn turns_with_an_image() -> [Turn; 3] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/golden/vision/alpha.png");
+    let file = ImageFile::new(std::fs::read(path).unwrap()).unwrap();
+    let image = Arc::new(PreparedImage::new(&file).unwrap());
+    let tokenizer = tokenizer();
+    let document = tokenizer.encode_text(include_str!("../../../docs/spec/text-decoder.md"));
+    let before = [&document[..600], &document[2200..2900]].concat();
+    let pads = vec![ids::IMAGE_PAD; image.grid().tokens()];
+    let prompts = [
+        document[..1400].to_vec(),
+        [&before[..], &pads, &document[3000..3100]].concat(),
+        [&before[..], &document[1400..1500]].concat(),
+    ];
+    let shown = PromptImages::new((&prompts[1], vec![image])).unwrap();
+    let images = [Arc::default(), Arc::new(shown), Arc::default()];
+    let mut reused = [0, IMAGE_PASS, 2 * IMAGE_PASS].into_iter();
+    let mut images = images.into_iter();
+    prompts.map(|prompt| Turn {
+        prompt,
+        images: images.next().unwrap(),
+        reused: reused.next().unwrap(),
+    })
+}
+
+/// Runs a turn. Returns the answer, the tokens reused, and what was drafted.
+fn run_turn((engine, turn): (&mut Engine, &Turn)) -> (Answer, usize, DraftCounters) {
+    let before = engine.draft_counters();
+    let options = GenerationOptions {
+        images: Arc::clone(&turn.images),
+        ..options((Sampling::GREEDY, 60, &[]))
+    };
+    let mut generation = Generation::start((engine, &turn.prompt, options)).unwrap();
+    let mut tokens = Vec::new();
+    while let Some(token) = generation.next_token(engine).unwrap() {
+        tokens.push(token);
+    }
+
+    let answer = Answer {
+        tokens,
+        finish: generation.finish(),
+        position: engine.position(),
+        state: state(engine),
+    };
+    let counters = since((engine.draft_counters(), before));
+    (answer, generation.reused(), counters)
+}
+
+/// A request with an image runs without drafts, and gives the tokens and the state of an engine without a drafter. So do the
+/// requests before and after it, which draft, and the drafter then has nothing of a text that the one with the image replaced.
+#[test]
+#[ignore = "needs a card, 19 GB of RAM and some minutes"]
+fn images_run_without_drafts_and_the_next_text_drafts_again() {
+    let load = |drafter| {
+        let setup = setup();
+        let config = EngineConfig {
+            format: WeightFormat::Int8Rows,
+            prompt: Some(PromptSize {
+                chunk: 256,
+                pass: IMAGE_PASS,
+                ring: 288,
+                shortest: 320,
+            }),
+            vision: true,
+            slots: Some(SLOTS),
+            copies_per_window: 0,
+            drafter,
+            snapshots: SNAPSHOTS,
+            ..EngineConfig::new(4096)
+        };
+        Engine::load((&setup.context, &setup.pack, &setup.host, &config)).unwrap()
+    };
+    let turns = turns_with_an_image();
+    let expected: Vec<Answer> = {
+        let mut plain = load(None);
+        turns
+            .iter()
+            .map(|turn| {
+                let (answer, reused, _) = run_turn((&mut plain, turn));
+                assert_eq!(reused, turn.reused);
+                answer
+            })
+            .collect()
+    };
+    for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+        let drafts = Some(7);
+        let mut engine = load(Some(DraftConfig { kind, drafts }));
+        let mut last = DraftCounters::default();
+        for (number, (turn, expected)) in turns.iter().zip(&expected).enumerate() {
+            let (answer, reused, counters) = run_turn((&mut engine, turn));
+            println!(
+                "{kind:?}, turn {number}: {reused} tokens reused, {} draft windows, {:?} of {:?} kept",
+                counters.windows, counters.kept, counters.proposed
+            );
+            if &answer != expected {
+                report_changed_experts();
+            }
+
+            assert_eq!((&answer, reused), (expected, turn.reused));
+            assert_eq!(counters.windows > 0, turn.images.is_empty());
+            last = counters;
+        }
+
+        // The last two turns again, on an engine that forgot the first. If its drafter kept anything of that one, then it drafts
+        // otherwise now.
+        engine.begin_sequence().unwrap();
+        run_turn((&mut engine, &turns[1]));
+        let (answer, reused, counters) = run_turn((&mut engine, &turns[2]));
+        assert_eq!((&answer, reused), (&expected[2], turns[2].reused));
+        assert_eq!(
+            (counters.kept, counters.windows),
+            (last.kept, last.windows),
+            "{kind:?} drafted from a text that was replaced"
+        );
     }
 }
 

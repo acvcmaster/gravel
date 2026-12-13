@@ -345,8 +345,10 @@ const ASSISTANT_TAGS: ContentTags = ContentTags {
 
 /// Returns the render order of the messages: runs of tool results follow the call order.
 ///
-/// A run moves only if each of its results matches a call of the latest assistant message.
-fn message_order(messages: &[Message]) -> Vec<usize> {
+/// A run moves only if each of its results matches a call of the latest assistant message. The placeholders of media are in
+/// this order too, so their inputs for [`Tokenizer::expand_media`] have to be.
+#[must_use]
+pub fn message_order(messages: &[Message]) -> Vec<usize> {
     let mut order = Vec::with_capacity(messages.len());
     let mut calls: HashMap<&str, usize> = HashMap::new();
     let mut at = 0;

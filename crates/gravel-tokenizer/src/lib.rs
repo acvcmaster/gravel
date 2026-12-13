@@ -22,7 +22,8 @@ mod unicode_data;
 
 pub use chat::{
     ChatError, Content, ContentPart, Conversation, MediaGrids, Message, ReasoningEffort,
-    RenderedPrompt, ResponseStart, Role, Segment, ToolCall, VideoGrid, render_segments,
+    RenderedPrompt, ResponseStart, Role, Segment, ToolCall, VideoGrid, message_order,
+    render_segments,
 };
 pub use json::{JsonError, JsonValue};
 pub use parser::{
