@@ -220,12 +220,46 @@ policy of ce82b57:
 last, 0.8 ms are the main card's wait for the second card. The host cannot see how the rest divides into dense kernels and the experts on the main card; the separate
 kernel measurements (`decode-contract.md`) are the only figures for that.
 
-### Swaps on two cards (not changed)
+### The limit of swaps per window (the default is not changed yet)
 
-With a limit of 8 copied experts per window and card instead of the default 32, tokens per second were 7 to 29% higher in all eight cases (four texts, each with 2
-and with 7 drafts). A window was 0.8 to 2.5 ms shorter for the story and for code. With a limit of 2 they were 5 to 32% higher than with 32. The likely
-reason is that the copies compete with the windows for the cards' memory, which was not measured. **This is from two runs at each limit with warm texts,** and a lower limit adapts more slowly to a new topic, so the 5070 alone, where more
-experts are in RAM, may want another one. It is for the next work on swaps.
+`copies_per_window` limits the experts copied to each card in a window, 32 by default. Four changing texts in a row (story, essay, JSON, code, up to 800 tokens each), DFlash 2, the
+conditions above with a CPU limit of 95 W, two runs for each limit in the order there and back, each started below 75 °C. Tokens per second over all texts
+(`examples/draft_speed.rs --copies`, commit 707b815):
+
+| Limit | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| Two cards, all tokens | 328 | 316 | 323 | 314 | 292 |
+| Two cards, first 100 tokens of each text | 298 | 290 | 293 | 266 | 239 |
+| 5070, all tokens | 140 | 155 | 180 | 212 | 227 |
+| 5070, first 100 tokens of each text | 113 | 110 | 114 | 129 | 146 |
+
+- **Proposed default: 8 with a second card, 32 with one.** On two cards nothing from 2 to 8 differs clearly, and right after a change of text a low limit does not hurt.
+  On the 5070 alone a missing expert runs on the CPU, so it needs its swaps.
+- **Above 32 on one card there is no clear gain:** 226 and 235 tok/s with 64 and 96 against 227 with 32. These are from the half of one run that nothing
+  disturbed.
+- **Many copies go back and forth.** With 32 on two cards, 15 to 23 of 33 to 64 copies in a window were of experts that had been copied at most 200
+  windows before (`CardCounters::copies_repeated`), and with 8 it was 0 to 2. On the 5070 with 32 it was 8 to 12 of 18 to 32. `Residency::plan` takes in an expert as soon as it is
+  hotter than the coldest one. A margin there may do better than a lower limit, also on one card. **Not built.**
+- **What the copies slow down was not measured.** The main card's wait for the second one fell from 0.4 to 2.0 ms per window at 32 to 0.1 to 0.8 ms at 8, which is
+  part of the gain.
+
+## State of the gate (2026-12-13, 18:55)
+
+| Part | With the policy of ce82b57 | With the present policy (44a5458) |
+|---|---|---|
+| Greedy on and off, tokens and committed state, both drafters, fixed sizes 0, 1, 3, 7 and the policy | Passed on the 5070 (tokens of both drafters; tokens and state of DFlash 2 in full and of MTP) and on the 5060 Ti in five of six runs. The sixth is "One run that differed" | Passed once on the 5060 Ti (150 comparisons). **Two more runs there are open** |
+| The same with prefix reuse, and with a second card | Passed | Not repeated |
+| Distribution of sampled tokens, chi-squared of 4,000 runs (limits 42.9 and 26.3) | DFlash 2: 16.0 and 4.8 (7 drafts), 16.0 and 2.9 (policy). MTP: 10.0 and 3.2 (3 drafts), 10.0 and 4.8 (policy) | DFlash 2: 9.1 and 3.9. It rarely drafts there (864 of 4,000 rounds), so the run with 7 drafts is the stronger one. **MTP is open** |
+| Acceptance against the published figures | Reached for DFlash 2 (below) | Does not depend on it |
+| Engine without a drafter against `m4/prompt` (cc26070) | Same tokens and state | Not repeated, the code without a drafter did not change |
+| Kernel tests `parity_dflash`, `parity_mtp` and `batch` after the merge of batching | **Open.** They passed before it. `parity_head` failed once and passed 6 of 6 | The same |
+
+The tests fail when they should: with one token too many accepted, the greedy test fails at the fourth token, and with a wrong rest after a rejected draft the
+distribution test gives 292 instead of at most 42.9.
+
+**Open work, in this order:** the runs marked open (`draft_model`, `--ignored`, filters `changes_no_greedy_token` and `sampled_mtp_drafts_in_windows_of_the_policy`, and the three
+kernel tests), the default of the swap limit in `gravel-settings` in a commit of its own, the swap study without a drafter, `gravel bench` for the 5070 with the CPU at 95 W (the
+runs of that part were at two different limits), and a margin against experts that go back and forth.
 
 ## Why greedy output does not change
 
@@ -248,6 +282,12 @@ the same card five times, and on the 5070.
   one (14:21 to 14:28) and the five that passed on the same card included. It is a further possible cause and not the explanation.
 - **Another wrong value came once, without an engine.** At 15:25:45 `parity_head` had one BF16 logit two steps off, from the dense product that drafting does not
   touch, and then passed 6 of 6. The memory overclock was on, and the core had been set back shortly before, as far as is known. Its cause is unknown too.
+- **The CPU or the RAM is a suspect as well.** At 18:05:03 `rustc` crashed with a segfault in LLVM while it built this crate, and the same build passed right after.
+  No card is involved in that. In `parity_head` the expected sum comes from the CPU, so the wrong value there may have been the CPU's and not the card's.
+  A memory test of the machine was proposed to the owner.
+- **A soak test** (`gravel-kernels/examples/soak.rs`) ran for 15 minutes on each card at 16,801 MHz with 0 errors: the head's product, tiled expert kernels over filled slots and a
+  memory pattern, 314 TB read on the 5070 and 262 TB on the 5060 Ti. It finds planted bit flips. It hardly tests the CPU and RAM, and 15 minutes without an error
+  only exclude rates above about 12 per hour.
 - **The test now helps:** when an answer differs, it says which experts in RAM changed since they were loaded.
 
 ## Acceptance measured (2026-12-13)
@@ -273,8 +313,8 @@ for MTP. `cargo run --release -p gravel-core --example draft_acceptance`.
 - **Every published DFlash 2 figure is within the sampling error.** So the hidden states are the right ones, which nothing else had checked. At T=1 the
   published figures use block verification and Gravel does not. The difference that should make is too small to see with this many prompts.
 - **MTP has no published figure to compare with.** Its most is 4 tokens per window.
-- **With the window policy** DFlash 2 gives 3.62 instead of 3.76 (greedy, 5060 Ti): it verifies fewer drafts where they seldom hold. Whether that is faster
-  was not measured.
+- **With the window policy of ce82b57** DFlash 2 gave 3.62 instead of 3.76 (greedy, 5060 Ti), because it verifies fewer drafts where they seldom hold. The acceptance of the
+  present policy was not measured on these prompts.
 
 ## Images
 
