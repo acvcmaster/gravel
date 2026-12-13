@@ -29,12 +29,13 @@ use super::{MAX_DRAFTS, RoundRecord};
 const MARGIN_STEPS: [f32; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
 /// Classes of margins.
 const CLASSES: usize = MARGIN_STEPS.len() + 1;
-/// How many rounds with drafts back the acceptance counts reach, about. All of them fade with every such round, and not only those that
-/// were judged, or a position that is rarely reached would keep what it learned from an earlier text.
-const MEMORY: f64 = 40.0;
+/// How many judged drafts back each count of the acceptance reaches, about. It is long because a margin means the same in every text:
+/// drafts with one below 0.5 were kept in 21 to 36% of the cases, and those above 8 always, in stories as well as in code. Texts differ
+/// in how often each margin comes, and that shows at once.
+const MEMORY: f64 = 400.0;
 /// How many drafts the first guess of an acceptance counts as.
 const PRIOR_WEIGHT: f64 = 4.0;
-/// The first guess for the first position. Every later one starts from the one before it.
+/// The first guess.
 const PRIOR: f64 = 0.7;
 /// The weight of a new time in an average that changes fast.
 const FAST: f64 = 0.1;
@@ -47,7 +48,7 @@ const ROW_WEIGHT: f64 = 30.0;
 /// The drafter's time, as a share of the card's part, until it is known.
 const DRAFTER_SHARE: f64 = 0.3;
 /// While drafting pays, every so many rounds the longest window runs, so that the acceptance at every position keeps being measured.
-const EXPLORE_EVERY: u64 = 256;
+const EXPLORE_EVERY: u64 = 64;
 /// While drafting does not pay, every so many rounds draft all the same, so that the policy notices when it does.
 const TRY_EVERY: u64 = 32;
 /// After a round that kept a draft, so many more draft whatever the policy thinks, so that it soon sees when drafts start to hold.
@@ -65,15 +66,9 @@ struct Rate {
 impl Rate {
     /// Counts a draft.
     fn add(&mut self, is_kept: bool) {
-        self.kept += f64::from(u8::from(is_kept));
-        self.judged += 1.0;
-    }
-
-    /// Lets a round pass.
-    fn fade(&mut self) {
         let fade = 1.0 - 1.0 / MEMORY;
-        self.kept *= fade;
-        self.judged *= fade;
+        self.kept = self.kept * fade + f64::from(u8::from(is_kept));
+        self.judged = self.judged * fade + 1.0;
     }
 
     /// The share that is kept, with a guess for when little is known.
@@ -226,9 +221,7 @@ impl WindowPolicy {
 
     /// The share of drafts kept at a position, of those whose predecessors were.
     fn position_share(&self, position: usize) -> f64 {
-        self.by_position[..=position]
-            .iter()
-            .fold(PRIOR, |guess, rate| rate.share(guess))
+        self.by_position[position].share(PRIOR)
     }
 
     /// The same for drafts with this margin.
@@ -308,11 +301,6 @@ impl WindowPolicy {
             };
         }
 
-        if round.drafts > 0 {
-            let rates = self.by_margin.as_flattened_mut().iter_mut();
-            rates.chain(&mut self.by_position).for_each(Rate::fade);
-        }
-
         for (position, margin) in margins.into_iter().enumerate().take(MAX_DRAFTS) {
             // A draft after a rejected one was never judged.
             if position <= round.kept {
@@ -332,11 +320,24 @@ mod tests {
     use super::{MAX_DRAFTS, RoundRecord, WindowPolicy, float};
     use std::time::Duration;
 
+    /// A margin in each class, and how many drafts with such margins were kept, measured with `DFlash` 2 on the 5070 at T=1. The shares
+    /// hardly differed between texts.
+    const MARGINS: [(f32, f64); 6] = [
+        (0.2, 0.22),
+        (0.7, 0.27),
+        (1.5, 0.4),
+        (3.0, 0.65),
+        (6.0, 0.92),
+        (9.0, 0.99),
+    ];
+
     /// What a text and the state of the machine do to a round. Times in milliseconds.
     #[derive(Clone, Copy, Debug)]
     struct Conditions {
-        /// The share kept of the drafts with a small and with a large margin. Half of them have each.
-        kept: (f64, f64),
+        /// How often each class of margins comes, in any unit.
+        margins: [f64; 6],
+        /// Multiplies how many are kept of every class. 1 in every real text.
+        kept: f64,
         /// The drafter's time.
         drafter: f64,
         /// The card's time for a window of one row, and what each further row adds.
@@ -347,11 +348,15 @@ mod tests {
 
     /// The 5070 alone, with the times measured there.
     const ONE_CARD: Conditions = Conditions {
-        kept: (0.3, 0.7),
+        margins: [312.0, 199.0, 244.0, 222.0, 98.0, 32.0],
+        kept: 1.0,
         drafter: 1.5,
         card: (5.2, 0.12),
         misses: 1.0,
     };
+
+    /// The margins of code.
+    const EASY: [f64; 6] = [69.0, 59.0, 109.0, 190.0, 462.0, 1053.0];
 
     impl Conditions {
         /// The mean time of a round, with or without drafting.
@@ -360,9 +365,29 @@ mod tests {
             drafter + self.card.0 + self.card.1 * float(rows - 1) + self.misses * float(rows)
         }
 
+        /// The margin that a random number picks.
+        fn margin(&self, uniform: f64) -> f32 {
+            let mut left = uniform * self.margins.iter().sum::<f64>();
+            for (often, (margin, _)) in self.margins.iter().zip(MARGINS) {
+                if left < *often {
+                    return margin;
+                }
+
+                left -= often;
+            }
+
+            MARGINS[5].0
+        }
+
         /// The tokens per second of the best fixed number of drafts, and of no drafter.
         fn best(&self) -> (f64, f64) {
-            let share = f64::midpoint(self.kept.0, self.kept.1);
+            let all: f64 = self.margins.iter().sum();
+            let share: f64 = self
+                .margins
+                .iter()
+                .zip(MARGINS)
+                .map(|(often, (_, kept))| often / all * (kept * self.kept).min(1.0))
+                .sum();
             let speed = |drafts: usize| {
                 let tokens: f64 = (0..=drafts)
                     .map(|position| share.powi(i32::try_from(position).unwrap()))
@@ -394,13 +419,7 @@ mod tests {
             let mut margins: Vec<f32> = Vec::new();
             if is_drafted {
                 margins = (0..MAX_DRAFTS)
-                    .map(|_| {
-                        if self.random.uniform() < 0.5 {
-                            0.1
-                        } else {
-                            9.0
-                        }
-                    })
+                    .map(|_| now.margin(self.random.uniform()))
                     .collect();
                 let count = self.policy.drafts((margins.iter().copied(), MAX_DRAFTS));
                 margins.truncate(count);
@@ -409,12 +428,8 @@ mod tests {
             let kept = margins
                 .iter()
                 .take_while(|margin| {
-                    let share = if **margin < 1.0 {
-                        now.kept.0
-                    } else {
-                        now.kept.1
-                    };
-                    self.random.uniform() < share
+                    let (_, share) = MARGINS[super::class(**margin)];
+                    self.random.uniform() < share * now.kept
                 })
                 .count();
             let rows = margins.len() + 1;
@@ -477,18 +492,18 @@ mod tests {
     }
 
     mod speed {
-        use super::{Conditions, ONE_CARD, Run};
+        use super::{Conditions, EASY, ONE_CARD, Run};
 
-        /// Texts by how easy their tokens are to guess, with the CPU's time for each row that texts like them had.
+        /// A story, an essay, JSON and code: how often each class of margins came, and the CPU's time for each row.
         fn texts() -> Vec<Conditions> {
             [
-                (0.08, 0.45, 1.0),
-                (0.2, 0.8, 0.6),
-                (0.6, 0.95, 2.0),
-                (0.9, 0.99, 3.0),
+                ([312.0, 199.0, 244.0, 222.0, 98.0, 32.0], 1.0),
+                ([409.0, 289.0, 334.0, 244.0, 121.0, 30.0], 0.6),
+                ([294.0, 160.0, 175.0, 244.0, 755.0, 1208.0], 2.0),
+                (EASY, 2.9),
             ]
-            .map(|(low, high, misses)| Conditions {
-                kept: (low, high),
+            .map(|(margins, misses)| Conditions {
+                margins,
                 misses,
                 ..ONE_CARD
             })
@@ -524,8 +539,7 @@ mod tests {
 
         #[test]
         fn gets_there_within_400_rounds_after_a_cold_start_and_every_change() {
-            // 400 rounds are about 4 seconds. Means over many changes, because 400 rounds of one text vary by several percent. The policy
-            // before this one, with a time for each size, reached 0.67 to 0.94 on one card here and did not get better after the first 400.
+            // 400 rounds are about 4 seconds. Means over many changes, because 400 rounds of one text vary by several percent.
             for texts in [texts(), on_two_cards()] {
                 let mut sums = vec![(0.0, 0.0, 0.0); texts.len()];
                 for seed in 0..40 {
@@ -547,7 +561,7 @@ mod tests {
                 for ((early, late, count), text) in sums.into_iter().zip(&texts) {
                     let (early, late) = (early / count, late / count);
                     assert!(
-                        early > 0.9 && late > 0.97,
+                        early > 0.97 && late > 0.97,
                         "{text:?}: {early:.3} in the first 400 rounds, {late:.3} after them"
                     );
                 }
@@ -557,10 +571,10 @@ mod tests {
         #[test]
         fn is_never_clearly_slower_than_without_a_drafter() {
             // Drafts that hardly ever hold, from where drafting always fails to where it nearly pays.
-            for kept in [0.0, 0.05, 0.1, 0.2, 0.3] {
+            for kept in [0.0, 0.1, 0.3, 0.5, 0.7] {
                 for misses in [0.0, 1.0, 5.0] {
                     let text = Conditions {
-                        kept: (kept, kept),
+                        kept,
                         misses,
                         ..ONE_CARD
                     };
@@ -574,7 +588,7 @@ mod tests {
     }
 
     mod wants_drafts {
-        use super::{Conditions, MAX_DRAFTS, ONE_CARD, Run, WindowPolicy, trained};
+        use super::{Conditions, EASY, MAX_DRAFTS, ONE_CARD, Run, WindowPolicy, trained};
 
         #[test]
         fn drafts_at_first_and_not_without_room() {
@@ -586,7 +600,7 @@ mod tests {
         #[test]
         fn stops_when_drafts_never_hold_and_tries_again_now_and_then() {
             let mut policy = trained(Conditions {
-                kept: (0.0, 0.0),
+                kept: 0.0,
                 ..ONE_CARD
             });
             let tries = (0..1600)
@@ -599,25 +613,28 @@ mod tests {
         fn starts_again_when_they_hold() {
             let mut run = Run::new(2);
             let mut text = Conditions {
-                kept: (0.0, 0.0),
+                kept: 0.0,
                 ..ONE_CARD
             };
             for _ in 0..2000 {
                 run.round(&text);
             }
 
-            text.kept = (0.9, 0.99);
+            text = Conditions {
+                margins: EASY,
+                ..ONE_CARD
+            };
             let drafted = (0..600).map(|_| run.round(&text).0).skip(400);
             assert!(drafted.sum::<usize>() > 200 * 3);
         }
     }
 
     mod drafts {
-        use super::{Conditions, MAX_DRAFTS, ONE_CARD, WindowPolicy, count, trained};
+        use super::{Conditions, EASY, MAX_DRAFTS, ONE_CARD, WindowPolicy, count, trained};
 
         /// A card on which a row costs nothing, so that every draft that may hold is worth it.
         const FREE_ROWS: Conditions = Conditions {
-            kept: (0.95, 0.95),
+            margins: EASY,
             card: (6.0, 0.0),
             misses: 0.0,
             ..ONE_CARD
@@ -640,7 +657,7 @@ mod tests {
             assert_eq!(count(trained(FREE_ROWS)), MAX_DRAFTS);
             let missing = |misses| {
                 count(trained(Conditions {
-                    kept: (0.7, 0.7),
+                    margins: [0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
                     misses,
                     ..FREE_ROWS
                 }))
@@ -652,7 +669,8 @@ mod tests {
         #[test]
         fn stops_at_the_first_small_margin_if_those_do_not_hold() {
             let mut policy = trained(Conditions {
-                kept: (0.02, 0.98),
+                margins: EASY,
+                misses: 4.0,
                 ..ONE_CARD
             });
             policy.rounds = 1;
@@ -664,7 +682,7 @@ mod tests {
         fn does_not_look_at_later_margins() {
             // What follows a draft depends on it, so it must not decide whether the draft is verified.
             let policy = trained(Conditions {
-                kept: (0.3, 0.97),
+                margins: EASY,
                 ..ONE_CARD
             });
             for prefix in 0..MAX_DRAFTS {
@@ -690,11 +708,11 @@ mod tests {
         #[test]
         fn runs_the_longest_window_now_and_then_while_drafting_pays() {
             let mut policy = trained(Conditions {
-                kept: (0.1, 0.9),
+                margins: EASY,
                 ..ONE_CARD
             });
             policy.rounds = 0;
-            let longest = (0..2560)
+            let longest = (0..640)
                 .filter(|_| {
                     policy.wants_drafts(MAX_DRAFTS)
                         && policy.drafts(([0.1; MAX_DRAFTS], MAX_DRAFTS)) == MAX_DRAFTS
