@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use gravel_core::doctor::{
     Asked, Choice, DoctorRequest, Finding, Suggestion, Verdict, Wish, examine, format_name,
 };
+use gravel_core::ngram::NgramConfig;
 
 use crate::cli::{CardArgs, DoctorArgs, Gpus};
 use crate::failure::Failure;
@@ -140,6 +141,7 @@ pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let request = DoctorRequest {
         pack: args.pack.as_deref(),
         checksums: args.checksums,
+        ngram: NgramConfig::DEFAULT,
         wish: wish(args)?,
     };
     let mut bad = 0;
