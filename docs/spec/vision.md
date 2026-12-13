@@ -1,6 +1,6 @@
 # Images
 
-How an image becomes rows of the text model. **Derived** means worked out from the code named here. **Inferred** means no source says it.
+How an image becomes rows of the text model. `vision-engine.md` says how the engine does it. **Derived** means worked out from the code named here. **Inferred** means no source says it.
 Nothing here covers video, except where a note says what it would change.
 
 ## Sources
@@ -23,7 +23,7 @@ everything below is a **patch** of 16x16 pixels. 2x2 patches are one **image tok
 
    Gravel does what each path does right: upright, and transparency onto white. Dropping the alpha channel would show colours that no viewer
    shows. **This is a choice**, and images with neither property are the same either way.
-   The composite is PIL's `alpha_composite` on an opaque background: `out = round((a*c + (255-a)*255) / 255)`, to within 1 of 255.
+   The composite is PIL's `alpha_composite` on an opaque background, `(a*c + (255-a)*255) / 255` in fixed point with its rounding.
    Grey is repeated to three channels.
 2. **Size** (`smart_resize`) with `factor = 32`, `min = 65536` and `max = 16777216` pixels. An aspect ratio above 200 is refused. `round` is
    Python's, ties to even:
@@ -97,7 +97,7 @@ What this changes, block by block (derived):
 | The rotation of a compressed key | From the three positions of the group's first token, which can be an image's while the group ends in text |
 | GDN, experts, hyper-connections, the head | None. They have no positions |
 | N-gram block | None beyond the ids above |
-| MTP and DFlash 2 | Both rotate by position, so a drafter needs the same positions (not checked for DFlash 2) |
+| MTP and DFlash 2 | MTP rotates by position, so it needs the same ones. DFlash 2 probably does too (**inferred**, not checked) |
 
 A window after an image therefore needs the positions of the 3 tokens before it as well as its own.
 
