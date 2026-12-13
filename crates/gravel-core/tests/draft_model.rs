@@ -11,7 +11,7 @@
 //! An expert's output depends on whether the card or the CPU runs it, and which of them does depends on what the last
 //! windows needed. So two runs of the same text can differ without drafting too, once experts move. The comparisons here
 //! freeze the placement: no expert is ever copied, and both engines have the same slots. What is left is whether windows
-//! of other sizes, with rejected rows among them, give the same tokens.
+//! of other sizes, with rejected rows among them, give the same tokens and leave the same state, bit for bit.
 
 #![allow(
     clippy::unwrap_used,
@@ -156,6 +156,21 @@ struct Answer {
     tokens: Vec<u32>,
     finish: Option<Finish>,
     position: usize,
+    /// A hash of the committed state: every bit that later tokens can depend on.
+    state: u64,
+}
+
+/// FNV-1a over the engine's committed state, 8 bytes at a time.
+fn state(engine: &Engine) -> u64 {
+    let bytes = engine.committed_state().unwrap();
+    let (words, rest) = bytes.as_chunks::<8>();
+    words
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .chain(rest.iter().map(|byte| u64::from(*byte)))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, word| {
+            (hash ^ word).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 /// What the caller does about a token.
@@ -201,6 +216,7 @@ fn answer(
         tokens,
         finish: generation.finish(),
         position: engine.position(),
+        state: state(engine),
     }
 }
 
@@ -362,6 +378,7 @@ fn converse(engine: &mut Engine) -> (Vec<Answer>, Vec<usize>, Vec<f64>) {
             tokens: tokens.clone(),
             finish: generation.finish(),
             position: engine.position(),
+            state: state(engine),
         });
         tokens
     };
