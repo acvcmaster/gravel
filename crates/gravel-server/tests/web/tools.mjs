@@ -297,7 +297,7 @@ const checks = {
 
   async "shows how full the context is, and warns"(tab, server) {
     await fresh(tab);
-    assert.equal(await tab.run(() => document.getElementById("context")), null);
+    assert.equal(await tab.run(() => !!document.getElementById("context")), false);
     server.answer = () => ({text: "A b c.", usage: {prompt: 1021, cached: 1000, output: 3}, timings: {prompt_n: 21, cache_n: 1000, prompt_ms: 10}});
     await ask(tab, "Small.");
     const pie = () => { const element = document.getElementById("context"); return [element.getAttribute("aria-label"), element.className, element.innerText.trim()]; };
@@ -370,7 +370,7 @@ try {
   await sleep(300);
   await ask(tab, "a");
   try {
-    assert.equal(await tab.run(() => document.getElementById("tool-web_search")), null);
+    assert.equal(await tab.run(() => !!document.getElementById("tool-web_search")), false);
     assert.deepEqual(server.requests.at(-1).tools.map((tool) => tool.function.name), ["date_time"]);
     console.log("ok      offers no search that the server does not have");
   } catch (error) { failures++; console.log(`FAILED  offers no search that the server does not have\n${error.stack}`); }

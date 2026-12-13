@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
+use super::drafting::{self, Drafting};
 use super::error::{DecodeError, Result};
 use super::mixed::MixedWords;
 use super::plan::{MemoryPlan, PlanError, PlanRequest, window_rows};
@@ -26,6 +27,7 @@ use super::sequence::Sequence;
 use super::snapshots::{Snapshots, read_state};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
+use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
@@ -167,6 +169,9 @@ pub struct EngineConfig {
     pub layers: usize,
     /// The prompt path, which takes memory from the expert slots. Without it, prompts go through windows.
     pub prompt: Option<PromptSize>,
+    /// How to draft, which takes memory from the expert slots. Without it, every window decodes one token. Only an engine
+    /// for one sequence drafts.
+    pub drafter: Option<DraftConfig>,
     /// Snapshots of each sequence's state to keep in RAM, so that a [`super::Generation`] can start from the tokens it has in
     /// common with the last one. They are pinned when the engine loads, out of [`HostRequest::snapshots`]. 0 turns
     /// prefix reuse off, and every generation starts cold.
@@ -192,6 +197,7 @@ impl EngineConfig {
             graphs: true,
             layers: LAYERS,
             prompt: None,
+            drafter: None,
             snapshots: 0,
             peer: None,
         }
@@ -372,11 +378,13 @@ pub struct Engine {
     /// The memory plan it was loaded with.
     plan: MemoryPlan,
     /// The card's side of a window.
-    card: CardWindow,
+    pub(super) card: CardWindow,
     /// The experts on the cards.
     experts: Tiers,
+    /// The drafter, if one is configured.
+    pub(super) drafting: Option<Drafting>,
     /// The prompt path, if it is configured.
-    prompt: Option<PromptPath>,
+    pub(super) prompt: Option<PromptPath>,
     /// Runs the experts the card lacks.
     service: MissService,
     /// Reads the routes.
@@ -394,7 +402,7 @@ pub struct Engine {
     /// Sequences begun so far.
     begun: u64,
     /// The last window's number, never 0 once one ran.
-    window: u32,
+    pub(super) window: u32,
     /// A window that is not committed yet.
     open: Option<Vec<OpenSegment>>,
     /// What can be reused in each slot, or nothing if prefix reuse is not configured.
@@ -443,6 +451,7 @@ fn plan_request((free, config): (usize, &EngineConfig)) -> PlanRequest {
         spares: 2 * config.copies_per_window,
         layers: config.layers,
         prompt: config.prompt,
+        drafter: drafting::bytes(config).card,
     }
 }
 
@@ -548,6 +557,7 @@ impl Engine {
             return Err(DecodeError::Misuse("an engine runs 1 to 8 sequences"));
         }
 
+        config.check_drafter()?;
         config.prompt.as_ref().map_or(Ok(()), PromptSize::check)?;
         let families = Families::load(context)?;
         let request = plan_request((free_bytes(context)?, config));
@@ -583,6 +593,7 @@ impl Engine {
             sequences: config.sequences,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        let drafting = Drafting::load((pack, &mut card, config))?;
         if config.graphs {
             card.capture()?;
         }
@@ -609,6 +620,7 @@ impl Engine {
         Ok(Self {
             plan,
             card,
+            drafting,
             experts,
             prompt,
             service,
@@ -722,6 +734,10 @@ impl Engine {
         self.open = None;
         if let Some(prefix) = self.prefixes.get_mut(self.slot) {
             prefix.history.clear();
+        }
+
+        if let Some(drafting) = &mut self.drafting {
+            drafting.forget();
         }
 
         Ok(self.begun)
@@ -938,7 +954,7 @@ impl Engine {
     }
 
     /// Records what a failure leaves usable.
-    fn note_failure(&mut self, error: Option<&DecodeError>) {
+    pub(super) fn note_failure(&mut self, error: Option<&DecodeError>) {
         match error {
             None => {}
             Some(error) if error.spares_the_engine() => self.sequences[self.slot].is_lost = true,

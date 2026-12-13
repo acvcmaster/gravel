@@ -6,3 +6,5 @@
 /.worktrees/
 __pycache__/
 /crates/gravel-server/web/node_modules/
+/MEMORY.md
+/.claude/

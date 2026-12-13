@@ -164,6 +164,10 @@ pub struct CardArgs {
     /// How to store the weights outside the experts. bf16 by default.
     #[arg(long, value_name = "FORMAT", requires = "pack")]
     pub dense: Option<Dense>,
+
+    /// How to draft tokens, so that one step of the model can check several. off by default. Works with one slot only.
+    #[arg(long, value_name = "DRAFTER", requires = "pack")]
+    pub drafter: Option<DrafterChoice>,
 }
 
 impl CardArgs {
@@ -173,6 +177,7 @@ impl CardArgs {
             || self.peer_alloc.is_some()
             || self.context.is_some()
             || self.dense.is_some()
+            || self.drafter.is_some()
     }
 }
 
@@ -230,6 +235,17 @@ pub enum Dense {
     Int8,
 }
 
+/// The drafters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DrafterChoice {
+    /// None: every step gives one token.
+    Off,
+    /// `DFlash` 2, up to 7 tokens at a time.
+    Dflash2,
+    /// The model's own MTP layer, up to 3 tokens at a time.
+    Mtp,
+}
+
 /// The arguments of `gravel serve`.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
@@ -264,12 +280,26 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_web_ui: bool,
 
-    /// Do not let the web page search the web.
+    /// Let the web page search the web, through this server.
     ///
-    /// Without this option the page can search through this server, once its reader turns that on. The words of a
-    /// search then go to `DuckDuckGo`, from this machine's address. Nothing else does, and nothing is sent before that.
-    #[arg(long)]
-    pub no_web_search: bool,
+    /// Without this option there is no search and nothing is sent anywhere. With it, the reader of the page still has to
+    /// turn it on. The model then writes queries with words from the conversation, and they go to the provider from this
+    /// machine's address.
+    #[arg(long, value_name = "PROVIDER")]
+    pub web_search: Option<SearchChoice>,
+}
+
+/// Who searches the web for the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchChoice {
+    /// `DuckDuckGo`, without a key. It has no official interface for this, so the server reads a page made for browsers,
+    /// which can change or refuse at any time. Its acceptable use policy forbids to "frame, inline link, or similarly
+    /// display any portion of the services within another service", which may cover this: decide for yourself.
+    /// See <https://duckduckgo.com/acceptable-use>
+    Ddg,
+    /// Exa, through its official API. It needs a key in `GRAVEL_EXA_API_KEY`, and each search costs the owner of the key
+    /// money. Exa may keep the queries and train models with them
+    Exa,
 }
 
 /// The arguments of `gravel bench`.
@@ -722,6 +752,10 @@ mod tests {
         #[test]
         fn takes_the_model_from_one_place() {
             let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
+            assert_eq!(local.server.card.drafter, None);
+            let drafting = complete(&["--pack", "p", "--drafter", "dflash2", "hi"]);
+            let found = drafting.server.card.drafter;
+            assert_eq!(found, Some(super::DrafterChoice::Dflash2));
             assert_eq!(
                 (local.server.card.gpu, local.server.card.dense),
                 (

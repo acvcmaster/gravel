@@ -4,10 +4,14 @@
 //! metric, and the error messages never repeat it.
 
 mod duckduckgo;
+mod exa;
 mod gate;
+mod https;
 mod page;
+mod text;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gravel_metrics::Outcome;
 use serde_json::{Value, json};
@@ -18,6 +22,7 @@ use crate::http::ReadLimits;
 use crate::json::{opt_u64, parse_object, req_str};
 
 pub use duckduckgo::DuckDuckGo;
+pub use exa::{Exa, ExaAnswer, ExaKey};
 pub(crate) use gate::Gate;
 
 /// The path of the page's settings.
@@ -107,9 +112,14 @@ pub enum SearchError {
     /// The search engine could not be reached, or gave an answer of unknown form.
     #[error("{0}")]
     Failed(String),
-    /// Too many searches at once or in a short time, by this server's own limits.
-    #[error("{0}")]
-    RateLimited(String),
+    /// Too many searches at once or in a short time, by this server's own limits or by the search engine's.
+    #[error("{message}")]
+    RateLimited {
+        /// What to tell the client.
+        message: String,
+        /// How long the search engine wants to be left alone.
+        wait: Duration,
+    },
 }
 
 impl From<SearchError> for ApiError {
@@ -117,7 +127,7 @@ impl From<SearchError> for ApiError {
         let (kind, code) = match &error {
             SearchError::Blocked(_) => (ErrorKind::Upstream, "search_blocked"),
             SearchError::Failed(_) => (ErrorKind::Upstream, "search_failed"),
-            SearchError::RateLimited(_) => (ErrorKind::RateLimited, "search_rate_limited"),
+            SearchError::RateLimited { .. } => (ErrorKind::RateLimited, "search_rate_limited"),
         };
         Self {
             code: Some(code),

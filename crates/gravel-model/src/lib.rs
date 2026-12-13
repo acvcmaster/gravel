@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod convert;
+pub mod drafting;
 pub mod geometry;
 pub mod nvfp4;
 pub mod pack;

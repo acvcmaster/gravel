@@ -525,7 +525,10 @@ impl WebSearch for MockSearch {
         }
 
         if asks("__limited__") {
-            return Err(SearchError::RateLimited("the mock is too busy".into()));
+            return Err(SearchError::RateLimited {
+                message: "the mock is too busy".into(),
+                wait: Duration::ZERO,
+            });
         }
 
         if asks("__nothing__") {

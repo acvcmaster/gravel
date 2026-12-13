@@ -234,7 +234,8 @@ try {
     const pie = await tab.run(() => document.getElementById("context").getAttribute("aria-label"));
     console.log("context:", pie);
     assert.match(pie, /^Context: [\d,]+ of [\d,]+ tokens used, \d+%$/);
-    assert.equal(await tab.run(() => document.getElementById("tool-web_search")), null);
+    // The server was started without a search, as it is by default.
+    assert.equal(await tab.run(() => !!document.getElementById("tool-web_search")), false);
     if (pictures) {
       await tab.run(() => document.querySelector(".call:last-of-type summary").click());
       await sleep(300);

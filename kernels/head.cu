@@ -24,6 +24,8 @@
 #define HEAD_CHUNKS ((HEAD_VOCAB + HEAD_CHUNK - 1) / HEAD_CHUNK)
 /// Logits a selection keeps.
 #define HEAD_TOP 64
+/// Words of a row's support: how many ranks are kept, three of padding, the ids, the probabilities and the logits.
+#define HEAD_SUPPORT_WORDS (4 + 3 * HEAD_TOP)
 /// The token returned for a row with no usable logits or a bad random number.
 #define HEAD_INVALID 0xffffffffu
 
@@ -283,6 +285,18 @@ __device__ __forceinline__ unsigned pick(const HeadSampleParams &p, SampleMemory
   return memory.ids[1][kept - 1];
 }
 
+/// Reports one rank of a row and, in the first thread, how many the row keeps.
+__device__ __forceinline__ void report_rank(unsigned *support, const SampleMemory &memory, unsigned rank) {
+  const float probability =
+      rank < memory.kept ? static_cast<float>(memory.weights[rank] / memory.total) : 0.0f;
+  support[4 + rank] = memory.ids[1][rank];
+  support[4 + HEAD_TOP + rank] = __float_as_uint(probability);
+  support[4 + 2 * HEAD_TOP + rank] = __float_as_uint(key_value(memory.keys[1][rank]));
+  if (rank == 0) {
+    support[0] = memory.kept;
+  }
+}
+
 /// Ranks one row's best 64 logits, samples a token and reports the probabilities of its candidates.
 __device__ __forceinline__ void sample_row(const HeadSampleParams &p) {
   __shared__ SampleMemory memory;
@@ -329,6 +343,10 @@ __device__ __forceinline__ void sample_row(const HeadSampleParams &p) {
   }
 
   __syncthreads();
+  if (p.support != nullptr && t < HEAD_TOP) {
+    report_rank(p.support + static_cast<unsigned long long>(row) * HEAD_SUPPORT_WORDS, memory, t);
+  }
+
   if (t >= p.candidates_per_row) {
     return;
   }
