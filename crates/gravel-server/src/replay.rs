@@ -10,9 +10,6 @@ use std::time::{Duration, Instant};
 
 use crate::backend::CancelToken;
 
-/// The most bytes of finished streams to keep. The oldest go first.
-const MAX_FINISHED_BYTES: usize = 64 << 20;
-
 /// Takes a lock, surviving a panic on another thread.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -223,8 +220,8 @@ impl Replays {
     }
 
     /// Forgets finished streams that nobody came back for within the window, and the oldest beyond the
-    /// size limit.
-    pub fn sweep(&self, window: Duration) {
+    /// limit on the bytes of all of them.
+    pub fn sweep(&self, (window, limit): (Duration, usize)) {
         let mut streams = locked(&self.0);
         let mut finished: Vec<(Instant, usize, String)> = streams
             .iter()
@@ -238,7 +235,7 @@ impl Replays {
         let mut kept = 0;
         for (since, bytes, id) in finished {
             kept += bytes;
-            if since.elapsed() >= window || kept > MAX_FINISHED_BYTES {
+            if since.elapsed() >= window || kept > limit {
                 streams.remove(&id);
             }
         }
@@ -253,6 +250,8 @@ mod tests {
     const NOW: Duration = Duration::ZERO;
     /// Longer than any test.
     const LONG: Duration = Duration::from_secs(600);
+    /// The most bytes of finished streams.
+    const LIMIT: usize = 1 << 20;
 
     /// A stream with events.
     fn stream(events: &[u8]) -> Arc<Replay> {
@@ -329,30 +328,30 @@ mod tests {
             let replay = stream(b"data: a\n\n");
             let id = streams.add(&replay).unwrap();
             replay.leave_original();
-            streams.sweep(NOW);
+            streams.sweep((NOW, LIMIT));
             assert!(streams.find(&id).is_some(), "it still generates");
             replay.end(End::Complete);
-            streams.sweep(LONG);
+            streams.sweep((LONG, LIMIT));
             assert!(streams.find(&id).is_some(), "the client may come back");
             let reader = replay.read_after(0);
-            streams.sweep(NOW);
+            streams.sweep((NOW, LIMIT));
             assert!(streams.find(&id).is_some(), "someone reads it");
             drop(reader);
-            streams.sweep(NOW);
+            streams.sweep((NOW, LIMIT));
             assert!(streams.find(&id).is_none());
         }
 
         #[test]
         fn forgets_the_oldest_beyond_the_size_limit() {
             let streams = Replays::default();
-            let big = vec![b'x'; MAX_FINISHED_BYTES / 2 + 1];
+            let big = vec![b'x'; LIMIT / 2 + 1];
             let ids = [(); 2].map(|()| {
                 let replay = stream(&big);
                 replay.end(End::Complete);
                 replay.leave_original();
                 streams.add(&replay).unwrap()
             });
-            streams.sweep(LONG);
+            streams.sweep((LONG, LIMIT));
             assert!(streams.find(&ids[0]).is_none());
             assert!(streams.find(&ids[1]).is_some());
         }
