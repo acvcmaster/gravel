@@ -183,6 +183,8 @@ the same card five times, and on the 5070.
 - **What they share** is the pinned copy of the experts and the embedding in RAM, and the page cache with the dense weights. Each engine loads its card's memory anew.
 - **The cause is unknown.** A damaged bit in RAM would look like this, and so would a rare bug that writes there. The RAM has no ECC, and both cards ran with the memory
   overclock and another job beside this one. Per `AGENTS.md` the next step is to repeat it at stock clocks, which is the owner's to set.
+- **The core clocks were raised too.** The owner took a core overclock off both cards at about 15:24 and left the memory overclock. Every run before that had both, this
+  one (14:21 to 14:28) and the five that passed on the same card included. It is a further possible cause and not the explanation.
 - **The test now helps:** when an answer differs, it says which experts in RAM changed since they were loaded.
 
 ## Acceptance measured (2026-12-13)
