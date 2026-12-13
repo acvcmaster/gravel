@@ -335,14 +335,28 @@ mod tests {
 
         /// The settings of a command line.
         fn of(against: &[&str]) -> Result<Vec<Setting>, Failure> {
+            with((EngineOptions::default(), against))
+        }
+
+        /// The settings of a command line with options of the engine.
+        fn with((options, against): (EngineOptions, &[&str])) -> Result<Vec<Setting>, Failure> {
             settings(&BenchArgs {
                 pack: "p".into(),
-                settings: EngineOptions::default(),
+                settings: options,
                 against: against.iter().map(|text| (*text).to_owned()).collect(),
                 workloads: Vec::new(),
                 runs: 1,
                 tokens: 1,
             })
+        }
+
+        #[test]
+        fn refuses_settings_that_cannot_work_also_without_a_comparison() {
+            let mut options = EngineOptions::default();
+            let shares = gravel_settings::Setting::find("peer-alloc").unwrap();
+            options.given.set((shares, "35,65")).unwrap();
+            let refused = with((options, &[])).unwrap_err().to_string();
+            assert!(refused.contains("--gpu MAIN,PEER"), "{refused}");
         }
 
         #[test]
