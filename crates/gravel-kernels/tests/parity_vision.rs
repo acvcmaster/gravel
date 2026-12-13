@@ -1,7 +1,7 @@
 //! The rotations of prompts with images against `gravel_model::reference`, and against the rotations of text. The vision tower
 //! itself is compared with its reference in `gravel_core::vision`, which loads its weights.
 //!
-//! On the 5070 only, as the owner decided.
+//! On one card, the first.
 
 #![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 
@@ -12,7 +12,7 @@ use gravel_kernels::fixture::f32_to_bf16_bits;
 use gravel_kernels::qsa::{Limits, NO_PLACE};
 use gravel_kernels::vision::VisionKernels;
 use gravel_model::reference::{Precision, Rope};
-use qsa_support::{Sequence, cards, read, upload, zero_weights};
+use qsa_support::{Sequence, card, read, upload, zero_weights};
 
 /// Rows of a window.
 const ROWS: usize = 40;
@@ -22,8 +22,8 @@ const VALUES: usize = 64;
 #[test]
 #[ignore = "needs a GPU"]
 fn parameter_sizes_match_the_compiled_kernels() {
-    let cards = cards();
-    let kernels = VisionKernels::load(&cards[0].context).unwrap();
+    let card = card(0);
+    let kernels = VisionKernels::load(&card.context).unwrap();
     for (function, size) in kernels.param_sizes() {
         assert_eq!(function.param_bytes(), size, "{}", function.name());
     }
@@ -32,8 +32,7 @@ fn parameter_sizes_match_the_compiled_kernels() {
 #[test]
 #[ignore = "needs a GPU"]
 fn rotations_take_the_three_positions_in_turn() {
-    let cards = cards();
-    let card = &cards[0];
+    let card = &card(0);
     let layer = upload((card, WeightFormat::Bf16, &zero_weights()));
     let limits = Limits {
         rows: ROWS,
@@ -67,8 +66,7 @@ fn rotations_take_the_three_positions_in_turn() {
 #[test]
 #[ignore = "needs a GPU"]
 fn equal_positions_give_the_bits_of_a_text_window() {
-    let cards = cards();
-    let card = &cards[0];
+    let card = &card(0);
     let layer = upload((card, WeightFormat::Bf16, &zero_weights()));
     let limits = Limits {
         rows: ROWS,

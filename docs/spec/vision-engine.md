@@ -17,14 +17,29 @@ How Gravel does what `vision.md` specifies. The code is `gravel_core::vision`, `
    before them, because an indexer group is rotated by its first token. For text they are the indexes, and the rotations are the same to the bit
    (`parity_vision`).
 
+## Several slots and a second card
+
+- **Each slot has its own images,** encoded rows and positions (`SequenceImages`). The tower is the only shared part, and it keeps nothing between two
+  runs. A mixed window writes the positions of every segment, and the rows of several images can be in one window.
+- **The positions of a mixed window** go through the same kernel as those of one sequence, with the 11 rows that a segment has room for and `NO_PLACE` in the
+  unused ones. `qsa_rotations_batch` is left for windows without images in the kernel tests; the engine does not launch it any more.
+- **An image that fails** takes only its own request with it: the window runs again with each segment alone.
+- **The tower stops everybody.** It needs the stream and the ring, so nobody else gets a token while it runs, which is up to 25 s for the largest image. The time
+  counts as part of the pass, so the others get as much before the next pass.
+- **A slot drops its pixels when its request ends** (`release_images`) and keeps the identities of the images, which prefix reuse needs. Otherwise idle slots
+  would hold the 512 MiB below, and everyone else would be refused.
+- **A request goes to the slot that reuses the most of it,** and the images count in that: `Engine::reusable` takes them.
+- **In peer mode** the second card runs experts only. Images change nothing there, and with `ReplyForm::Outputs` the bits are those of one card.
+
 ## Limits
 
 | | |
 |---|---|
 | Formats | PNG, JPEG, GIF (first frame), WebP, told by their first bytes and not by the media type |
+| Files that end early | Refused. The JPEG decoder would fill the rest with grey, so a JPEG also needs an end marker after its last scan |
 | File | 64 MiB. The server's limit on a request, 64 MiB with base64, comes first |
 | Pixels | 20,000 on a side, 50 million in all, checked from the header |
-| Memory of a decoder | 256 MiB, and only one image is decoded at a time |
+| Memory of a decoder | 256 MiB, and only one image is decoded and resized at a time |
 | Images of a request | 100 |
 | Pixels of all requests that run or wait | 512 MiB after resizing, about 170,000 image tokens. More are refused as overload |
 | Tokens of an image | 64 to 16,384, from its size. They count towards the context like any others |
@@ -91,5 +106,6 @@ has to do the same.**
 ## Not done
 
 - Drafting does not know about these positions. MTP rotates by position, and DFlash 2 probably does.
+- The tower cannot be interrupted or run in slices, so a large image is a pause for every slot.
 - Video. A patch already has two times, and `ImagePositions` would need a time that grows.
 - The detail levels of the `OpenAI` API are not applied. Every image is taken at its own size.

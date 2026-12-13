@@ -48,6 +48,9 @@ pub enum ImageError {
     /// The decoder refused it.
     #[error("it cannot be decoded: {0}")]
     Broken(#[from] image::ImageError),
+    /// The file was cut off.
+    #[error("its file ends before the image does")]
+    CutOff,
     /// The prompt has other image tokens than its images.
     #[error("the prompt's image tokens are not those of its images")]
     Tokens,
@@ -145,6 +148,10 @@ impl ImageFile {
             .ok()
             .filter(|format| accepted.contains(format))
             .ok_or(ImageError::Format)?;
+        if format == ImageFormat::Jpeg && !is_whole_jpeg(&bytes) {
+            return Err(ImageError::CutOff);
+        }
+
         let mut decoder = reader((&bytes, format)).into_decoder()?;
         let (width, height) = decoder.dimensions();
         if width.max(height) > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
@@ -212,6 +219,17 @@ impl ImageFile {
             .collect();
         Ok((rgb, size))
     }
+}
+
+/// Whether a JPEG has an end after its last scan. Its decoder fills what is missing with grey and reports nothing, and the model
+/// would then describe a picture that nobody sent. Neither marker occurs in the data of a scan.
+fn is_whole_jpeg(bytes: &[u8]) -> bool {
+    /// Starts a scan.
+    const SCAN: [u8; 2] = [0xff, 0xda];
+    /// Ends the image.
+    const END: [u8; 2] = [0xff, 0xd9];
+    let last_scan = bytes.windows(2).rposition(|marker| marker == SCAN);
+    last_scan.is_some_and(|at| bytes[at..].windows(2).any(|marker| marker == END))
 }
 
 /// A reader with the limits.
@@ -345,6 +363,29 @@ mod tests {
 
     mod resized {
         use super::*;
+
+        #[test]
+        fn refuses_files_that_end_early() {
+            for name in [
+                "small.png",
+                "alpha.png",
+                "photo.jpg",
+                "turned.jpg",
+                "indexed.gif",
+                "lossless.webp",
+            ] {
+                let whole = crate::vision::golden::file(name);
+                assert!(ImageFile::new(whole.clone()).unwrap().resized().is_ok());
+                for percent in [5, 30, 50, 70, 90, 98] {
+                    let part = whole[..whole.len() * percent / 100].to_vec();
+                    let result = ImageFile::new(part).and_then(|file| file.resized());
+                    assert!(
+                        result.is_err(),
+                        "{percent}% of {name} is taken for all of it"
+                    );
+                }
+            }
+        }
 
         /// The quick version of this is `survives_files_cut_off_or_changed_anywhere`. A release build ends the process on
         /// a panic, so this one looks at many more damaged files.
