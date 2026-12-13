@@ -7,5 +7,6 @@
 
 pub mod cuda;
 pub mod direct_io;
+pub mod host_memory;
 pub mod nvml;
 pub mod pinned;
