@@ -110,7 +110,7 @@ tokens and the state of an engine without a drafter. See "Images" in `drafting.m
 
 ## Open question for the accuracy work
 
-Asked for the shape and the colour of a green triangle (400x400, greedy, no reasoning), the engine with **int8 dense weights answered "triangle"**, both times that it
+Asked for the shape and the colour of a green triangle (400x400, greedy, no reasoning), the engine with **int8 dense weights answered "triangle"**, three times that it
 was asked (2026-12-13: one card with one slot, two cards with two slots). With BF16 it answered "triangle green". Asked for the colour alone, int8 says
 "green". The tower has the same BF16 weights either way. Whether int8 costs accuracy here or the choice of words was just close is not known. The check in
 `vision_e2e.py` stays as it is, so it fails with int8.

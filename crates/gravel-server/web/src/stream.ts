@@ -6,6 +6,8 @@
 // (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel: the stream is resumable, so that a phone that loses
 // its connection picks the answer up where it was.
 
+import type {Chunk} from "./types.ts";
+
 // How long to wait before each try to come back. The server keeps the stream for 5 minutes.
 const PAUSES = [250, 500, 1000, 2000, 4000, 8000, 8000, 8000];
 
@@ -14,48 +16,66 @@ const ID_WAIT = 2000;
 
 // The server refused or failed. `status` is null if it did so within a stream.
 export class ServerError extends Error {
-  constructor(message, status = null) {
+  status: number | null;
+  constructor(message: string, status: number | null = null) {
     super(message);
     this.status = status;
   }
 }
 
 // Splits server-sent events. Their data is one line here, as this server writes them.
-export function eventParser() {
+interface ServerEvent {
+  id: number | null;
+  data: string;
+}
+export function eventParser(): (text: string) => ServerEvent[] {
   let rest = "";
   return (text) => {
     rest += text;
     const frames = rest.split("\n\n");
-    rest = frames.pop();
+    rest = frames.pop() ?? "";
     return frames.flatMap((frame) => {
-      const event = {id: null, data: null};
+      let id: number | null = null, data: string | null = null;
       for (const line of frame.split("\n")) {
-        if (line.startsWith("id: ")) event.id = Number(line.slice(4));
-        if (line.startsWith("data: ")) event.data = line.slice(6);
+        if (line.startsWith("id: ")) id = Number(line.slice(4));
+        if (line.startsWith("data: ")) data = line.slice(6);
       }
-      return event.data === null ? [] : [event];
+      return data === null ? [] : [{id, data}];
     });
   };
 }
 
-async function refusal(response) {
+async function refusal(response: Response): Promise<ServerError> {
   let message = `The server answered with HTTP ${response.status}.`;
   try { message = (await response.json()).error.message || message; } catch { /* not from this server */ }
   return new ServerError(message, response.status);
 }
 
-const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
 // Asks for an answer. `onChunk` gets every chunk and `onConnection` whether the connection was lost. The result has `done`,
 // which ends when the answer does and fails with a `ServerError` or when the server is gone, and `stop`.
-export function startAnswer({body, headers, onChunk, onConnection = () => {}, fetch = globalThis.fetch, pauses = PAUSES}) {
+interface AnswerOptions {
+  body: unknown;
+  headers: () => Record<string, string>;
+  onChunk: (chunk: Chunk) => void;
+  onConnection?: (is: boolean) => void;
+  fetch?: typeof globalThis.fetch;
+  pauses?: number[];
+}
+export interface AnswerRequest {
+  done: Promise<void>;
+  stop(): Promise<void>;
+  abandon(): void;
+}
+export function startAnswer({body, headers, onChunk, onConnection = () => {}, fetch = globalThis.fetch, pauses = PAUSES}: AnswerOptions): AnswerRequest {
   const controller = new AbortController();
-  let streamId = null, last = 0, stopped = false, halt;
-  const halted = new Promise((resolve) => { halt = resolve; });
+  let streamId: string | null = null, last = 0, stopped = false, halt = () => {};
+  const halted = new Promise<void>((resolve) => { halt = resolve; });
 
   // Reads one connection. Returns whether the answer is complete.
-  async function read(response) {
-    const reader = response.body.getReader(), decoder = new TextDecoder(), parse = eventParser();
+  async function read(response: Response): Promise<boolean> {
+    const reader = response.body!.getReader(), decoder = new TextDecoder(), parse = eventParser();
     for (;;) {
       const {value, done} = await reader.read();
       if (done) return false;
@@ -103,7 +123,7 @@ export function startAnswer({body, headers, onChunk, onConnection = () => {}, fe
   });
 
   async function run() {
-    let response;
+    let response: Response;
     try { response = await opened; } catch (error) {
       throw error instanceof ServerError ? error : new Error("The server cannot be reached.");
     }
@@ -115,7 +135,7 @@ export function startAnswer({body, headers, onChunk, onConnection = () => {}, fe
   }
 
   // Tells the server to stop, which otherwise would go on for a reader that may come back.
-  const forget = () => {
+  const forget = (): Promise<unknown> => {
     if (!streamId) return Promise.resolve();
     return fetch(`v1/streams/${streamId}`, {method: "DELETE", headers: headers(), keepalive: true}).catch(() => {});
   };

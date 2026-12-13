@@ -9,6 +9,16 @@
 //
 // The text of a message stays as the model wrote it. A formula that cannot be drawn is shown as its source.
 
+import type {MathNode, Node} from "./markdown.ts";
+
+/** A formula and the text that it came from. */
+export interface Formula {
+  source: string;
+  display: boolean;
+  raw: string;
+}
+type Part = {raw: string; source?: undefined} | Formula;
+
 const KATEX = {output: "mathml", trust: false, throwOnError: true, strict: "ignore", maxExpand: 1000, maxSize: 20};
 
 // Longer ones are not drawn.
@@ -19,8 +29,8 @@ const OPEN = "", CLOSE = "";
 
 // Splits a text into {raw} and {source, display, raw}. \( \) and $x$ are formulas in a line, \[ \] and $$ $$ are on their own.
 // Code, the addresses of links and prices ($5 and $10) are not formulas, and neither is one without an end.
-export function split(text) {
-  const parts = [], missing = new Set();
+export function split(text: string): Part[] {
+  const parts: Part[] = [], missing = new Set<string | number>();
   let start = 0, i = 0;
   while (i < text.length) {
     const c = text[i];
@@ -56,7 +66,7 @@ export function split(text) {
 }
 
 // Where a code span ends, or the place after its opening if it does not.
-function skipSpan(text, i, n, missing) {
+function skipSpan(text: string, i: number, n: number, missing: Set<string | number>) {
   const ticks = "`".repeat(n);
   let end = text.indexOf(ticks, i + n);
   while (end >= 0 && text[end + n] === "`") {
@@ -67,16 +77,16 @@ function skipSpan(text, i, n, missing) {
   return end + n;
 }
 
-function escaped(text, i) {
+function escaped(text: string, i: number) {
   let n = 0;
   while (i > 0 && text[--i] === "\\" && n < 100) n++;
   return n % 2 === 1;
 }
 
 // The formula that starts here, if one does.
-function formula(text, i, missing) {
+function formula(text: string, i: number, missing: Set<string | number>): {part: Formula; end: number} | null {
   const two = text.slice(i, i + 2);
-  const close = {"\\(": "\\)", "\\[": "\\]", "$$": "$$"}[two];
+  const close = ({"\\(": "\\)", "\\[": "\\]", "$$": "$$"} as Record<string, string>)[two];
   if (close) {
     if (missing.has(close)) return null;
     let end = text.indexOf(close, i + 2);
@@ -95,8 +105,8 @@ function formula(text, i, missing) {
 }
 
 // Puts marks in place of the formulas, which Markdown then leaves alone.
-export function mark(text) {
-  const formulas = [];
+export function mark(text: string): {marked: string; formulas: Formula[]} {
+  const formulas: Formula[] = [];
   const marked = split(text.replace(/[]/g, "�")).map((part) => {
     if (part.source === undefined) return part.raw;
     formulas.push(part);
@@ -108,32 +118,37 @@ export function mark(text) {
 const MARK = /(\d+)/g;
 
 // The text as it was before `mark`.
-export function restore(text, formulas) {
-  return text.replace(MARK, (_, number) => formulas[+number].raw);
+export function restore(text: string, formulas: Formula[]) {
+  return text.replace(MARK, (_, number: string) => formulas[+number].raw);
 }
 
 // Splits a marked text into strings and nodes of formulas.
-export function splitMarked(text, formulas) {
-  return text.split(MARK).map((part, index) => (index % 2 ? {tag: "math", ...formulas[+part], children: []} : part))
+export function splitMarked(text: string, formulas: Formula[]): Node[] {
+  return text.split(MARK).map((part, index) => (index % 2 ? {tag: "math", ...formulas[+part], children: []} as MathNode : part))
     .filter((part) => part !== "");
 }
 
-let katex = null;
-const drawn = new Map();
+interface Engine {
+  render(source: string, into: Element, options: object): void;
+}
+let katex: Promise<Engine> | null = null;
+const drawn = new Map<string, Element>();
 
 // Draws a formula into an element that holds its source. KaTeX is loaded with the first one.
-export function draw(element, {source, display}) {
+export function draw(element: Element, {source, display}: {source: string; display: boolean}) {
   if (source.length > MAX_SOURCE) return;
   const key = `${display ? "d" : "i"}${source}`;
   const known = drawn.get(key);
   if (known) { element.replaceChildren(known.cloneNode(true)); return; }
   // It is made for a script element. As a module, it finds `self` and puts itself there.
-  katex ||= import("./vendor/katex-0.19.0.min.js").then(() => globalThis.katex);
+  // The path is a variable, so that nobody looks for types there.
+  const path = "./vendor/katex-0.19.0.min.js";
+  katex ||= import(path).then(() => (globalThis as unknown as {katex: Engine}).katex);
   katex.then((engine) => {
     const box = document.createElement("span");
     engine.render(source, box, {...KATEX, displayMode: display, macros: {}});
-    const result = box.querySelector("math");
-    if (drawn.size >= 256) drawn.delete(drawn.keys().next().value);
+    const result = box.querySelector("math")!;
+    if (drawn.size >= 256) drawn.delete(drawn.keys().next().value!);
     drawn.set(key, result);
     element.replaceChildren(result.cloneNode(true));
   }).catch(() => { element.classList.add("math-source"); });

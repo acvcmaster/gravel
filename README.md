@@ -6,7 +6,7 @@
 <p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on consumer NVIDIA Blackwell cards,<br>including cards that are too small to hold it.</p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.1.0-orange">
+  <img alt="version" src="https://img.shields.io/github/v/release/acvcmaster/gravel?include_prereleases&label=version&color=orange">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="rust" src="https://img.shields.io/badge/rust-edition%202024-DAE516">
   <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20Blackwell-76B900">
@@ -17,7 +17,9 @@ Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwe
 dimension is a compile-time constant and every kernel is written for its exact shape. The most used experts stay in VRAM, the rest go
 to a second card or to system RAM, and the 20 GB n-gram table is read from the SSD as it is needed.
 
-<p align="center"><img src="docs/images/web-chat.png" width="820" alt="The chat page of gravel serve: a question about a Rust function, its answer with a code block and a formula, and the speed of the answer"></p>
+<p align="center"><img src="docs/images/web-chat.png" width="820" alt="The chat page of gravel serve: a question about a Rust function, its answer with a code block and a formula, and the figures of the answer"></p>
+
+<p align="center"><img src="docs/images/web-metrics.png" width="820" alt="The metrics view of the same page: tokens per second, power and energy, and power, memory and temperature of two cards"></p>
 
 ## Disclaimer
 
@@ -32,7 +34,7 @@ risk.
 - **Two different cards work together.** `--gpu 0,1` lets a second card run the experts that the first has no room for, in either order, without
   NVLink or peer-to-peer access.
 - **Experts are kept byte for byte.** Their NVFP4 codes and scales come from the checkpoint unchanged, with no second rounding.
-- **Both APIs.** OpenAI and Anthropic endpoints with streaming, reasoning and tool calls, tested with both official SDKs.
+- **Both APIs.** OpenAI and Anthropic endpoints with streaming, reasoning, tool calls and images, tested with both official SDKs.
 - **Follow-up questions are cheap.** The engine continues from the tokens it already has, so a second turn only runs what is new.
 - **It tells you before it fails.** `gravel doctor` checks the machine and prints commands that fit it. A setting that cannot be
   honoured is refused at startup with the numbers, and never adjusted behind your back.
@@ -45,7 +47,7 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | | |
 |---|---|
 | GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
-| RAM | About 18.5 GB free, so 32 GB in total. Another 20.5 GB if you want the n-gram table in RAM |
+| RAM | About 22.5 GB free, so 32 GB in total. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints while you convert them. Any disk will do for the pack with `--ngram-table ram` |
 | System | Linux, with a recent NVIDIA driver |
@@ -95,6 +97,7 @@ gravel convert                   # build the pack from the checkpoints
 | `--context TOKENS` | The longest conversation, 32,768 tokens by default |
 | `--dense bf16` or `--dense int8` | How the weights outside the experts are stored. `int8` is faster, and its effect on the answers has not been measured yet |
 | `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
+| `--web-search ddg` or `--web-search exa` | Only for `serve`: lets the model search the web from the chat page, once its reader turns that on. Off by default. [What leaves your machine, and when](docs/spec/web-search.md) |
 | `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
 | `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
@@ -145,7 +148,7 @@ print(answer.choices[0].message.content)
 | `POST /v1/messages` | Anthropic |
 | `GET /v1/models` | The model |
 | `GET /metrics`, `GET /healthz` | Prometheus metrics and a health check |
-| `GET /` | The chat page. `--no-web-ui` turns it off |
+| `GET /` | The chat page, with a metrics view. `--no-web-ui` turns it off |
 
 The server listens on `127.0.0.1` only. Before you change that with `--listen`, set `GRAVEL_API_KEY`: without a key, anyone who reaches the
 port can use the model. Connections are plain HTTP, so put a proxy with TLS in front of it on a network you don't trust.
@@ -153,24 +156,30 @@ port can use the model. Connections are plain HTTP, so put a proxy with TLS in f
 
 ## Speed
 
-Measured in development, with greedy decoding, `--dense int8`, one card, and **without speculative decoding**, whose gain has not been measured yet:
+Decoding, in tokens per second, with `--dense int8`. Each figure is the median of six answers of up to 512 tokens, from `gravel bench` in the order
+A-B-B-A with a new engine each time:
 
-| | RTX 5070, 12 GB |
-|---|---|
-| Decoding | about 162 tokens/s |
-| Reading a long prompt | about 3,200 tokens/s |
+| | RTX 5070 alone | RTX 5070 alone, `--drafter dflash2` | RTX 5070 and 5060 Ti | RTX 5070 and 5060 Ti, `--drafter dflash2` |
+|---|---|---|---|---|
+| Prose | 151 | 162 | 157 | **177** |
+| Code | 127 | 171 | 138 | **314** |
+| Structured output | 146 | 321 | 152 | **608** |
 
-The decoding figure comes from alternating A-B-B-A runs of 400 tokens with a context of 32,768. The prompt figure has fewer runs behind it. The
-card's memory was overclocked to about 34 Gbps, so expect less at stock clocks. Two cards are not faster than one yet. The targets are higher, and
-[`docs/plan.md`](docs/plan.md) has them. Run `gravel bench` for the figures of your own machine.
+- **Conditions:** commit "docs: describe drafting and the web search in the readme", context 69,632, one request at a time, default sampling, no reasoning, an i9-12900KS limited to 120 W that ran hot, and cards at
+  their standard power limits with their **memory overclocked to about 34 Gbps**. Expect less at stock clocks.
+- **Run-to-run spread** (highest to lowest, as a share of the median) is 2 to 5% without drafting and 8 to 24% with it, because how many drafts are kept depends on the text.
+- **Every prompt ran once before it was measured.** A conversation that changes its topic is slower, above all on one card, where experts that are not on it run on the CPU.
+- **Reading a long prompt** took the RTX 5070 about 3,200 tokens/s in fewer and older runs.
+
+Two cards hold all experts, so none has to run on the CPU. The targets in [`docs/plan.md`](docs/plan.md) are higher, and none of them is met yet. Run `gravel bench` for the figures of your own machine.
 
 ## Status
 
 | | |
 |---|---|
-| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, metrics, terminal chat, web chat, a config file, the n-gram table in RAM |
+| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with a metrics view, tools for the time and web search, a config file, the n-gram table in RAM |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
-| 🚧 In progress | Images, a new web page with a metrics dashboard and web search (the server's side, `--web-search`, is there already) |
+| 🚧 In progress | Images in the web page |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works
@@ -207,7 +216,7 @@ cargo fmt --check
 cargo test --release -- --ignored           # needs the cards and the pack
 ```
 
-Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
+GitHub runs the first three for every push, and publishes a release for every version tag. Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
 
 ## Credits
 

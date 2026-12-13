@@ -567,6 +567,24 @@ impl Registry {
             float,
         ));
         w.family((
+            (
+                "gravel_gpu_power_limit_watts",
+                "The power limit in force, in watts.",
+            ),
+            "gauge",
+            &g.power_limit,
+            float,
+        ));
+        w.family((
+            (
+                "gravel_gpu_sampled_timestamp_seconds",
+                "When the values of this group were read, in seconds since 1970. It stands still if reading fails.",
+            ),
+            "gauge",
+            &g.sampled,
+            float,
+        ));
+        w.family((
             ("gravel_gpu_graphics_clock_mhz", "Graphics clock in MHz."),
             "gauge",
             &g.graphics_clock,
