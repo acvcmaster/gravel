@@ -6,7 +6,7 @@
 <p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on consumer NVIDIA Blackwell cards,<br>including cards that are too small to hold it.</p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.1.0-orange">
+  <img alt="version" src="https://img.shields.io/github/v/release/acvcmaster/gravel?include_prereleases&label=version&color=orange">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="rust" src="https://img.shields.io/badge/rust-edition%202024-DAE516">
   <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20Blackwell-76B900">
@@ -194,7 +194,7 @@ cargo fmt --check
 cargo test --release -- --ignored           # needs the cards and the pack
 ```
 
-Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
+GitHub runs the first three for every push, and publishes a release for every version tag. Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
 
 ## Credits
 
