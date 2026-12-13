@@ -3,7 +3,9 @@
 //! `docs/spec/web-search.md` says what leaves the machine and when. A query is private: it is in no log line and no
 //! metric, and the error messages never repeat it.
 
+mod duckduckgo;
 mod gate;
+mod page;
 
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ use crate::error::{ApiError, ErrorKind};
 use crate::http::ReadLimits;
 use crate::json::{opt_u64, parse_object, req_str};
 
+pub use duckduckgo::DuckDuckGo;
 pub(crate) use gate::Gate;
 
 /// The path of the page's settings.

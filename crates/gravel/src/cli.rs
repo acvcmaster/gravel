@@ -263,6 +263,13 @@ pub struct ServeArgs {
     /// public and asks for the key.
     #[arg(long)]
     pub no_web_ui: bool,
+
+    /// Do not let the web page search the web.
+    ///
+    /// Without this option the page can search through this server, once its reader turns that on. The words of a
+    /// search then go to `DuckDuckGo`, from this machine's address. Nothing else does, and nothing is sent before that.
+    #[arg(long)]
+    pub no_web_search: bool,
 }
 
 /// The arguments of `gravel bench`.
