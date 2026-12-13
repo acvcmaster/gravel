@@ -26,5 +26,5 @@ pub use backend::{
     EventStream, FinishReason, ImageSource, Message, ModelInfo, ReasoningEffort, ResponseFormat,
     Role, Sampling, ToolCall, ToolCallAbortReason, ToolChoice, ToolDefinition, Usage,
 };
-pub use search::{DuckDuckGo, SearchError, SearchQuery, SearchResult, WebSearch};
+pub use search::{DuckDuckGo, SearchError, SearchProvider, SearchQuery, SearchResult, WebSearch};
 pub use server::{ApiKey, Server, ServerConfig, ServerError, ServerHandle, ServerParts};

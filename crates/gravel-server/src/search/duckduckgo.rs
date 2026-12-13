@@ -13,7 +13,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use super::page::{self, Page};
-use super::{SearchError, SearchQuery, SearchResult, WebSearch};
+use super::{SearchError, SearchProvider, SearchQuery, SearchResult, WebSearch};
 
 /// The only host that is ever asked.
 const HOST: &str = "html.duckduckgo.com";
@@ -334,6 +334,10 @@ impl DuckDuckGo {
 }
 
 impl WebSearch for DuckDuckGo {
+    fn provider(&self) -> SearchProvider {
+        SearchProvider::Ddg
+    }
+
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResult>, SearchError> {
         let answer = (HOST, PORT)
             .to_socket_addrs()
