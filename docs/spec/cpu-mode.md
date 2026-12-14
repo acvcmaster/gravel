@@ -87,7 +87,7 @@ All of it is known from the settings, checked as a whole before anything is read
 | Dense weights, the embedding included | 5.7 GB | 3.4 GB |
 | KV cells and compressed keys, per token of context | 21.8 KB | 21.8 KB |
 | Recurrent state, and each snapshot | 66 MB | 66 MB |
-| Working memory of a chunk of 512 | about 0.17 GB | about 0.17 GB |
+| Working memory of a chunk of 512 | 0.13 GB | 0.13 GB |
 | The n-gram table with `--ngram-table ram` | 20.5 GB | 20.5 GB |
 
 With the defaults (BF16, context 32,768, 4 snapshots, the table on the SSD) that is 25.0 GB (23.3 GiB, as `gravel doctor --gpu none`

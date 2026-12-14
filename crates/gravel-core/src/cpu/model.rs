@@ -269,7 +269,7 @@ impl Scratch {
     /// Bytes for chunks of `tokens`.
     pub const fn bytes(tokens: usize) -> u64 {
         let floats = tokens
-            * (7 * STREAM_WIDTH
+            * (5 * STREAM_WIDTH
                 + HC_RANK
                 + HC_STREAMS
                 + 3 * HIDDEN
