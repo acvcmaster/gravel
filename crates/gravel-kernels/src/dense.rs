@@ -220,6 +220,12 @@ fn default_warps(cols: u32) -> u32 {
         .unwrap_or(1)
 }
 
+/// Columns that each warp of [`DenseKernels::product`] sums for a weight of `cols` columns. The wide kernels of
+/// [`crate::dense_wide`] sum the same chains to give the same bits.
+pub(crate) fn share_columns(cols: u32) -> u32 {
+    cols / default_warps(cols)
+}
+
 impl DenseKernels {
     /// Loads the kernels on `context`.
     ///

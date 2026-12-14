@@ -33,6 +33,8 @@ pub(crate) mod ffi {
     pub const ATTRIBUTE_CAPABILITY_MAJOR: c_int = 75;
     /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
     pub const ATTRIBUTE_CAPABILITY_MINOR: c_int = 76;
+    /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
+    pub const FUNC_MAX_DYNAMIC_SHARED: c_int = 8;
     /// `CU_MEMHOSTALLOC_PORTABLE` and `CU_MEMHOSTREGISTER_PORTABLE`.
     pub const HOST_PORTABLE: c_uint = 0x01;
     /// `CU_MEMHOSTALLOC_DEVICEMAP` and `CU_MEMHOSTREGISTER_DEVICEMAP`.
@@ -126,6 +128,8 @@ pub(crate) mod ffi {
             offset: *mut usize,
             size: *mut usize,
         ) -> CuResult;
+        /// `cuFuncSetAttribute`.
+        pub fn cuFuncSetAttribute(function: Handle, attribute: c_int, value: c_int) -> CuResult;
         /// `cuStreamCreate`.
         pub fn cuStreamCreate(stream: *mut Handle, flags: c_uint) -> CuResult;
         /// `cuStreamDestroy`.
@@ -1038,6 +1042,23 @@ impl Module {
             name: name.to_owned(),
             param_bytes: if info == 0 { size } else { 0 },
         })
+    }
+
+    /// Looks up a kernel by name, and allows its launches up to `bytes` of dynamic shared memory, above the default
+    /// of 48 KiB.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the module has no kernel of that name, or the card has less shared memory per block than that.
+    pub fn function_with_shared(&self, (name, bytes): (&str, u32)) -> Result<Function> {
+        let function = self.function(name)?;
+        let value = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+        // SAFETY: the function came from this live module, whose context `function` made current.
+        let code = unsafe {
+            ffi::cuFuncSetAttribute(function.handle, ffi::FUNC_MAX_DYNAMIC_SHARED, value)
+        };
+        check(("cuFuncSetAttribute", code))?;
+        Ok(function)
     }
 }
 

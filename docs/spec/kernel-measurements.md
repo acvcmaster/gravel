@@ -236,3 +236,33 @@ synchronization are left out, so real speed is lower.
 test that launches right after an upload read stale data in 13,399 of 20,000 rounds on the 5070 before the fix (`af6111b`), and in 0 of 80,000
 across both cards after it. Two `tiled` runs had faulted at address 0 on the 5060 Ti, which fits a kernel reading its table before it
 landed; both later runs completed.
+
+## Wide-tile dense products of prompt passes (2026-12-14)
+
+`kernels/dense_wide.cu` (see `prompt-path.md`, "Wide-tile dense products"), timed with `bench_dense_wide 512`: one launch of each
+product of a prompt chunk of 512 tokens, weights cycled through 192 MiB so that they come from device memory, median of 9 passes, in
+microseconds per launch. RTX 5070, 250 W, memory 16,801 MHz and graphics 2,820 to 2,872 MHz under load, CPU limit 120 W, the tree of
+`4793bb4` (run `tiles-512-c`; runs `tiles-512` and `-b` before it agree within 2% on the plain shapes). One run: figures, not a
+benchmark of record. Int8 / BF16 weights:
+
+| Product, `[rows, cols]` | Narrow (16 x 8) | 64 x 64 | 64 x 128 | 128 x 64 | 128 x 128 | 64 x 256 | 256 x 64 |
+|---|---|---|---|---|---|---|---|
+| GDN input `[12352, 2048]` | 982 / 1,334 | 457 / 466 | 466 / 463 | **457 / 460** | 541 / 555 | 568 / 554 | 544 / 543 |
+| GDN, QSA output `[2048, 4096]` | 354 / 449 | 169 / 182 | 173 / 172 | **170 / 171** | 237 / 245 | 249 / 243 | 237 / 238 |
+| QSA input `[9856, 2048]` | 788 / 1,145 | 352 / 382 | 359 / 357 | **353 / 353** | 423 / 434 | 446 / 434 | 424 / 425 |
+| Shared expert down `[2048, 512]` | 40 / 49 | 25 / 26 | 25 / 23 | **25 / 23** | 35 / 33 | 36 / 33 | 35 / 33 |
+| Shared expert gate and up, gated unit | inside `moe.cu` | **59 / 57** | 60 / 59 | 60 / 60 | 62 / 62 | 63 / 62 | 62 / 62 |
+| Hyper-connection `up` and mean | (see read) | 81 / 88 | 82 / 72 | **81 / 72** | 95 / 88 | 98 / 87 | 94 / 88 |
+| Hyper-connection `down`, split block | (see read) | 64 x 32, 8 warps on the columns: **82 / 76** | | | | | |
+
+- **The plain products take half the time or less,** 2.1 to 2.9 times faster. Calculated: the GDN input product in int8 is 25.9 GFLOP in
+  457 us, 57 TFLOP/s. *Inferred:* they are now limited by the tensor core, not by loads, since BF16 weights (twice the bytes) take the
+  same time as int8.
+- **Blocks of 128 x 64 are chosen** (best, or within 2% of it, everywhere). Blocks of 8 warps lose 15 to 40%: each thread keeps two
+  sets of 64 accumulators (the running chain and the total) and uses 188 to 208 registers, so a block of 256 threads fills an SM alone.
+- **`down` of a hyper-connection has 260 rows over 8,192 columns:** 5 row blocks, too few for 48 SMs, so every shape of the ring takes
+  125 to 135 us. The split block gives each of its 8 warps another chain of 256 columns and adds the chains in order through shared
+  memory: 76 to 82 us.
+- **The whole hyper-connection read is not faster:** narrow 190 / 207 us, wide 210 / 172 us with `up` on 128 x 128 (the shape
+  then chosen). In whole prompts the wide read was 1 to 4% slower (`prompt-path.md`), so passes keep the narrow read. *Inferred:*
+  its products are small (2.2 and 2.1 GFLOP), so per-block latency, the norm and the scattered BF16 pairs of the finishes dominate.

@@ -571,6 +571,8 @@ impl PromptPath {
             scratch: self.hyper.ptr(),
             tokens: small(chunk.rows),
         };
+        // `HyperKernels::read_wide` gives the same bits, but was 1 to 4% slower over whole prompts on the 5070
+        // (`docs/spec/prompt-path.md`, "Wide-tile dense products").
         Ok(card.kernels.hyper.read((&card.stream, &read))?)
     }
 
@@ -620,7 +622,9 @@ impl PromptPath {
                     output: self.output.ptr(),
                     tokens: small(chunk.rows),
                 };
-                kernels.gdn.forward_prompt((stream, &forward))?;
+                kernels
+                    .gdn
+                    .forward_prompt_wide((stream, &forward, &kernels.wide))?;
                 self.mark((stream, Family::Gdn))?;
             }
             (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
@@ -639,7 +643,7 @@ impl PromptPath {
                     .ptr()
                     .offset(chunk.first * size_of::<[u32; 3]>());
                 kernels.qsa.rotations_at((stream, &window, places))?;
-                kernels.qsa.forward((stream, &window))?;
+                kernels.qsa.forward_wide((stream, &window, &kernels.wide))?;
                 self.mark((stream, Family::Qsa))?;
             }
             _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),
@@ -687,6 +691,12 @@ impl PromptPath {
         };
         let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
+        // The shared expert runs on the wide tiles, so the expert kernels skip it as they do on a peer. Only the
+        // number of shared jobs reads these weights; the combine reads the shared output, whoever wrote it.
+        card.kernels.wide.shared_expert((&card.stream, &params))?;
+        params.shared_gate_weights = 0;
+        params.shared_up_weights = 0;
+        params.shared_down_weights = 0;
         if let Some((link, exchange)) = exchange {
             link.attach((&mut params, exchange))?;
         }

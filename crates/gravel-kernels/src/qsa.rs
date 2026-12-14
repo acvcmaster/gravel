@@ -17,6 +17,7 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
+use crate::dense_wide::WideKernels;
 use crate::params::batch::BATCH_SEGMENTS;
 use crate::params::qsa::{QsaBatchParams, QsaParams, QsaPlaceParams, QsaSlotMemory};
 use crate::{KernelError, Result};
@@ -839,15 +840,27 @@ impl QsaKernels {
         }
     }
 
+    /// Queues the whole block as [`Self::forward`] does, with the wide-tile products of prompt passes. The bits are
+    /// the same.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit the buffers or the driver refuses.
+    pub fn forward_wide(
+        &self,
+        (stream, window, wide): (&Stream, &Window<'_>, &WideKernels),
+    ) -> Result<()> {
+        window.check()?;
+        wide.product((stream, &input_product(window)?))?;
+        [Stage::Prepare, Stage::Select, Stage::Attend]
+            .iter()
+            .try_for_each(|stage| self.stage((stream, window, *stage)))?;
+        wide.product((stream, &output_product(window)?))
+    }
+
     /// Queues the stacked input projection.
     fn project(&self, (stream, window): (&Stream, &Window<'_>)) -> Result<()> {
-        let product = Product {
-            weight: window.layer.input,
-            inputs: Activations::Bf16(window.input),
-            output: Output::Bf16(window.workspace.projected.ptr()),
-            tokens: small(window.rows)?,
-        };
-        self.linear.product((stream, &product))
+        self.linear.product((stream, &input_product(window)?))
     }
 
     /// Queues the scores of a batch of rows: the first row and the count.
@@ -895,14 +908,28 @@ impl QsaKernels {
 
     /// Queues the output projection.
     fn finish(&self, (stream, window): (&Stream, &Window<'_>)) -> Result<()> {
-        let product = Product {
-            weight: window.layer.output,
-            inputs: Activations::Bf16(window.workspace.gated.ptr()),
-            output: Output::Bf16(window.output),
-            tokens: small(window.rows)?,
-        };
-        self.linear.product((stream, &product))
+        self.linear.product((stream, &output_product(window)?))
     }
+}
+
+/// The stacked input projection of a window.
+fn input_product(window: &Window<'_>) -> Result<Product> {
+    Ok(Product {
+        weight: window.layer.input,
+        inputs: Activations::Bf16(window.input),
+        output: Output::Bf16(window.workspace.projected.ptr()),
+        tokens: small(window.rows)?,
+    })
+}
+
+/// The output projection of a window.
+fn output_product(window: &Window<'_>) -> Result<Product> {
+    Ok(Product {
+        weight: window.layer.output,
+        inputs: Activations::Bf16(window.workspace.gated.ptr()),
+        output: Output::Bf16(window.output),
+        tokens: small(window.rows)?,
+    })
 }
 
 #[cfg(test)]
