@@ -22,9 +22,10 @@ use gravel_model::convert::{
 use gravel_model::geometry::{
     EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS, NGRAM_ROWS, NGRAM_SHARD_ROWS,
 };
+use gravel_model::identity::ModelName;
 use gravel_model::pack::{
     ByteHistogram, CHECKPOINT_TENSORS, DFLASH_TENSORS, MANIFEST_DIGEST, NGRAM_ROW_BYTES, Pack,
-    Projection, ProjectionScan, SectionKind, ValueScan,
+    Projection, ProjectionScan, Section, SectionKind, ValueScan,
 };
 use gravel_model::safetensors::SafetensorsIndex;
 
@@ -293,13 +294,22 @@ fn real_conversion_with_the_value_scan_reproduces_the_existing_pack() {
             dflash: &dflash_dir,
         },
         output: &output,
+        model: &ModelName::default(),
         progress: &mut |_| {},
     })
     .unwrap();
     println!("converted in {:?}", report.elapsed);
     assert_values_are_clean(&report.scan);
     let existing = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
-    assert_eq!(report.sections, existing.sections());
+    // A pack of version 1 has no model name, which changes only the blobs and the directory.
+    let named = |sections: &[Section]| -> Vec<Section> {
+        sections
+            .iter()
+            .filter(|section| !matches!(section.kind, SectionKind::Blobs | SectionKind::Directory))
+            .copied()
+            .collect()
+    };
+    assert_eq!(named(&report.sections), named(existing.sections()));
 }
 
 #[test]
@@ -323,6 +333,7 @@ fn real_checkpoint_round_trips_through_the_pack() {
         let report = convert(ConvertParams {
             dirs,
             output: &output,
+            model: &ModelName::default(),
             progress: &mut |progress| {
                 if last_stage != Some(progress.stage) {
                     last_stage = Some(progress.stage);

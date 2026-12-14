@@ -372,6 +372,16 @@ pub struct ConvertArgs {
     /// With --check, also read every expert scale and n-gram value, which is about 23 GB.
     #[arg(long, requires = "check", conflicts_with = "output")]
     pub full: bool,
+
+    /// The id that the pack gives the model, and that the APIs report: lowercase letters, digits, '-', '.' and '_'.
+    ///
+    /// Name a fine-tune of the same shape here, such as swift-qwen4-35b-a3b.
+    #[arg(long, value_name = "ID", default_value = gravel_model::identity::DEFAULT_ID, conflicts_with = "check")]
+    pub model_id: String,
+
+    /// Who owns the model, as `/v1/models` reports it.
+    #[arg(long, value_name = "NAME", default_value = gravel_model::identity::DEFAULT_OWNER, conflicts_with = "check")]
+    pub owned_by: String,
 }
 
 /// The reasoning levels of the API.
@@ -704,6 +714,52 @@ mod tests {
             );
             assert!(Cli::try_parse_from(with(&["--output", "o"])).is_ok());
             assert!(Cli::try_parse_from(with(&["--check", "--full"])).is_ok());
+        }
+
+        #[test]
+        fn names_the_model_by_default_as_the_radixark_checkpoint() {
+            let line = [
+                "gravel",
+                "convert",
+                "--checkpoint",
+                "c",
+                "--dflash",
+                "d",
+                "--output",
+                "o",
+            ];
+            let Command::Convert(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            assert_eq!(
+                (args.model_id.as_str(), args.owned_by.as_str()),
+                ("qwen4-35b-a3b", "Qwen")
+            );
+        }
+
+        #[test]
+        fn takes_a_model_name_only_when_converting() {
+            let base = ["gravel", "convert", "--checkpoint", "c", "--dflash", "d"];
+            let with = |extra: &[&'static str]| [&base[..], extra].concat();
+            let named = with(&[
+                "--output",
+                "o",
+                "--model-id",
+                "swift-qwen4-35b-a3b",
+                "--owned-by",
+                "UkisAI",
+            ]);
+            let Command::Convert(args) = Cli::try_parse_from(named).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            assert_eq!(
+                (args.model_id.as_str(), args.owned_by.as_str()),
+                ("swift-qwen4-35b-a3b", "UkisAI")
+            );
+            assert_eq!(
+                refusal(&with(&["--check", "--model-id", "x"])),
+                ErrorKind::ArgumentConflict
+            );
         }
     }
 

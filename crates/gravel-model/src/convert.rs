@@ -25,6 +25,7 @@ use crate::geometry::{
     NGRAM_HEADS, NGRAM_MULTIPLIERS, NGRAM_ROW_VALUES, NGRAM_SHARD_ROWS, NGRAM_SHARDS, PLE_LAYER,
     QSA_HEAD_DIM, QSA_INTERVAL, QSA_KV_HEADS, QSA_QUERY_HEADS, STREAM_WIDTH, VOCAB,
 };
+use crate::identity::{MODEL_BLOB, ModelName};
 use crate::pack::{
     EXPERT_STRIDE, EXPERT_VALUES_BYTES, EXPERT_VALUES_OFFSET, FinishedPack, MAX_REPORTED_PROBLEMS,
     NGRAM_ROW_BYTES, PackSizer, PackWriter, Projection, STREAM_BYTES, Section, SectionKind,
@@ -235,6 +236,8 @@ pub struct ConvertParams<'a> {
     pub dirs: CheckpointDirs<'a>,
     /// The pack to create, which must not exist.
     pub output: &'a Path,
+    /// The model's name, which the pack stores as [`MODEL_BLOB`].
+    pub model: &'a ModelName,
     /// Called at each stage and after each copied chunk.
     pub progress: &'a mut dyn FnMut(&Progress),
 }
@@ -739,7 +742,7 @@ impl<'a> Sources<'a> {
 
     /// The exact size of the pack a plan makes, given files that passed validation. It adds the
     /// sections in the order [`Copier::copy_all`] writes them.
-    fn pack_bytes(&self, plan: &Plan) -> Result<u64, Error> {
+    fn pack_bytes(&self, (plan, model): (&Plan, &ModelName)) -> Result<u64, Error> {
         let mut sizer = PackSizer::new();
         let experts = plan.layers * plan.experts_per_layer;
         sizer.add_aligned((experts * EXPERT_STRIDE) as u64);
@@ -768,7 +771,18 @@ impl<'a> Sources<'a> {
             sizer.add_tensor((SectionKind::Blobs, spec));
         }
 
+        let shape = [model.to_json().len()];
+        sizer.add_tensor((SectionKind::Blobs, model_spec(&shape)));
         Ok(sizer.finish())
+    }
+}
+
+/// How the model's name is stored: its JSON bytes, of this shape, as a `U8` tensor named [`MODEL_BLOB`].
+fn model_spec(shape: &[usize; 1]) -> TensorSpec<'_> {
+    TensorSpec {
+        name: MODEL_BLOB,
+        dtype: Dtype::U8,
+        shape,
     }
 }
 
@@ -1126,6 +1140,7 @@ fn run_with(
     let ConvertParams {
         dirs,
         output,
+        model,
         progress,
     } = params;
     ensure_absent(output)?;
@@ -1136,7 +1151,7 @@ fn run_with(
     });
     let sources = Sources::open(dirs)?;
     let validated = validate_sources(&sources, plan)?;
-    let needed = sources.pack_bytes(plan)?;
+    let needed = sources.pack_bytes((plan, model))?;
     // From here on, every return removes the partial file by dropping it, and only then unlocks it.
     let partial = PartialFile::claim(output)?;
     // Another conversion may have finished between the check above and the lock.
@@ -1163,6 +1178,7 @@ fn run_with(
         writer: PackWriter::new(partial.path(), file)?,
         buffer: vec![0; STREAM_BYTES],
         scanner: ValueScanner::new(),
+        model,
         progress,
         bytes_done: 0,
         bytes_total,
@@ -1200,6 +1216,8 @@ struct Copier<'a, 'b> {
     buffer: Vec<u8>,
     /// What has been seen of the expert scales and n-gram values.
     scanner: ValueScanner,
+    /// The model's name.
+    model: &'b ModelName,
     /// The caller's callback.
     progress: &'b mut dyn FnMut(&Progress),
     /// Source bytes copied so far.
@@ -1350,6 +1368,9 @@ impl Copier<'_, '_> {
             self.report(Stage::Copying(kind));
         }
 
+        let name = self.model.to_json();
+        self.writer.begin_tensor(model_spec(&[name.len()]))?;
+        self.writer.write(&name)?;
         self.writer.end_section()
     }
 }
@@ -1360,6 +1381,11 @@ mod tests {
     use crate::pack::{CHECKPOINT_TENSORS, DFLASH_TENSORS, MANIFEST_DIGEST, Pack};
     use crate::safetensors::test_support::{RawTensor, TestDir, write_file};
     use serde_json::json;
+
+    /// The name the tests' packs get.
+    fn test_name() -> ModelName {
+        ModelName::new(("test-model", "Tests")).unwrap()
+    }
 
     /// A plan small enough for tests: two layers of two experts, two shards and few named tensors.
     fn small_plan() -> Plan {
@@ -1573,7 +1599,10 @@ mod tests {
                 checkpoint: &qwen,
                 dflash: &dflash,
             });
-            sources.unwrap().pack_bytes(&self.plan).unwrap()
+            sources
+                .unwrap()
+                .pack_bytes((&self.plan, &test_name()))
+                .unwrap()
         }
 
         /// Asserts that the output is a pack with correct checksums.
@@ -1594,12 +1623,14 @@ mod tests {
             (free_bytes, progress): (FreeBytes<'_>, &mut dyn FnMut(&Progress)),
         ) -> Result<ConvertReport, Error> {
             let (qwen, dflash, output) = (self.qwen_dir(), self.dflash_dir(), self.output());
+            let model = test_name();
             let params = ConvertParams {
                 dirs: CheckpointDirs {
                     checkpoint: &qwen,
                     dflash: &dflash,
                 },
                 output: &output,
+                model: &model,
                 progress,
             };
             run_with(params, (&self.plan, free_bytes))
@@ -1661,6 +1692,18 @@ mod tests {
 
     mod convert_small {
         use super::*;
+
+        #[test]
+        fn stores_the_model_name() {
+            let fixture = Fixture::new("convert-name");
+            fixture.convert().unwrap();
+            let pack = Pack::open_shaped((&fixture.output(), fixture.plan.pack_shape())).unwrap();
+            assert_eq!((pack.version(), pack.model_name()), (2, &test_name()));
+            let blob = pack.tensor((SectionKind::Blobs, MODEL_BLOB)).unwrap();
+            let mut bytes = vec![0; usize::try_from(blob.range.length).unwrap()];
+            pack.read((blob.range.offset, &mut bytes)).unwrap();
+            assert_eq!(bytes, test_name().to_json());
+        }
 
         #[test]
         fn round_trips_every_part_of_the_pack() {
@@ -1730,12 +1773,14 @@ mod tests {
             let (qwen, dflash, output) =
                 (fixture.qwen_dir(), fixture.dflash_dir(), fixture.output());
             let mut reports = Vec::new();
+            let model = test_name();
             let params = ConvertParams {
                 dirs: CheckpointDirs {
                     checkpoint: &qwen,
                     dflash: &dflash,
                 },
                 output: &output,
+                model: &model,
                 progress: &mut |progress| reports.push(*progress),
             };
             run(params, &fixture.plan).unwrap();
@@ -1768,12 +1813,14 @@ mod tests {
             let doomed = qwen.join("tiktoken.model");
             let partial = fixture.dir.0.join("out.gravel.partial");
             let mut partial_seen = false;
+            let model = test_name();
             let params = ConvertParams {
                 dirs: CheckpointDirs {
                     checkpoint: &qwen,
                     dflash: &dflash,
                 },
                 output: &output,
+                model: &model,
                 progress: &mut |progress| {
                     if let Stage::Copying(SectionKind::Experts) = progress.stage {
                         partial_seen = partial.exists();

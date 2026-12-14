@@ -12,13 +12,16 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::geometry::{EXPERTS_PER_LAYER, LAYERS, NGRAM_ROW_VALUES, NGRAM_ROWS};
+use crate::identity::{MODEL_BLOB, ModelName};
 use crate::nvfp4::{is_e4m3_nan, is_valid_block_scale};
 use crate::safetensors::{Dtype, Error, io_error};
 
 /// The first eight bytes of every pack.
 pub const PACK_MAGIC: [u8; 8] = *b"GRAVELPK";
-/// The format version this code reads and writes.
-pub const PACK_VERSION: u32 = 1;
+/// The format version this code writes. Version 2 added the model's name, [`MODEL_BLOB`].
+pub const PACK_VERSION: u32 = 2;
+/// The oldest format version this code reads. Its packs have no name and are [`ModelName::default`].
+pub const OLDEST_PACK_VERSION: u32 = 1;
 /// The alignment of every section and tensor, and the size of the header.
 pub const PAGE_BYTES: u64 = PAGE_USIZE as u64;
 /// [`PAGE_BYTES`] as a `usize`, for buffers.
@@ -1280,6 +1283,10 @@ pub struct Pack {
     tensors: BTreeMap<SectionKind, BTreeMap<String, TensorLocation>>,
     /// The n-gram table.
     ngram: NgramTable,
+    /// The format version.
+    version: u32,
+    /// The model's name.
+    name: ModelName,
 }
 
 impl Pack {
@@ -1306,7 +1313,7 @@ impl Pack {
 
         let mut page = [0u8; PAGE_USIZE];
         file.read_exact_at(&mut page, 0).map_err(io_error(path))?;
-        let sections = decode_header(path, &page)?;
+        let (version, sections) = decode_header(path, &page)?;
         let validated = decode_record(&page);
         if validated != shape.validated {
             return Err(pack_error(
@@ -1322,6 +1329,7 @@ impl Pack {
         let directory_section = find_section(&sections, SectionKind::Directory);
         let directory = read_directory(path, (&file, directory_section))?;
         let tensors = locate_tensors(path, (directory, &sections))?;
+        let name = read_name((path, &file), (&tensors, version))?;
         let table = find_section(&sections, SectionKind::NgramTable);
         let scale_section = find_section(&sections, SectionKind::NgramScale);
         let mut scale = [0u8; 4];
@@ -1340,7 +1348,21 @@ impl Pack {
             sections,
             tensors,
             ngram,
+            version,
+            name,
         })
+    }
+
+    /// The format version of the file.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The model's name: the one the converter stored, or [`ModelName::default`] in a pack of version 1.
+    #[must_use]
+    pub fn model_name(&self) -> &ModelName {
+        &self.name
     }
 
     /// The file's path.
@@ -1509,18 +1531,47 @@ fn find_section(sections: &[Section], kind: SectionKind) -> Section {
         })
 }
 
-/// Validates a header page and decodes its section entries.
-fn decode_header(path: &Path, page: &[u8; PAGE_USIZE]) -> Result<Vec<Section>, Error> {
+/// Reads the model's name of a pack: from [`MODEL_BLOB`] from version 2 on, and the default before.
+fn read_name(
+    (path, file): (&Path, &File),
+    (tensors, version): (
+        &BTreeMap<SectionKind, BTreeMap<String, TensorLocation>>,
+        u32,
+    ),
+) -> Result<ModelName, Error> {
+    if version < 2 {
+        return Ok(ModelName::default());
+    }
+
+    let location = tensors
+        .get(&SectionKind::Blobs)
+        .and_then(|blobs| blobs.get(MODEL_BLOB))
+        .ok_or_else(|| pack_error(path, format!("format version {version} needs {MODEL_BLOB}")))?;
+    let length = usize::try_from(location.range.length).unwrap_or(usize::MAX);
+    if length > PAGE_USIZE {
+        return Err(pack_error(path, format!("{MODEL_BLOB} has {length} bytes")));
+    }
+
+    let mut bytes = vec![0; length];
+    file.read_exact_at(&mut bytes, location.range.offset)
+        .map_err(io_error(path))?;
+    ModelName::from_json(&bytes).map_err(|error| pack_error(path, error.to_string()))
+}
+
+/// Validates a header page and decodes its format version and section entries.
+fn decode_header(path: &Path, page: &[u8; PAGE_USIZE]) -> Result<(u32, Vec<Section>), Error> {
     if page[..8] != PACK_MAGIC {
         return Err(pack_error(path, "not a Gravel pack (bad magic)".to_owned()));
     }
 
     let (words, _) = page.as_chunks::<4>();
     let version = u32::from_le_bytes(words[2]);
-    if version != PACK_VERSION {
+    if !(OLDEST_PACK_VERSION..=PACK_VERSION).contains(&version) {
         return Err(pack_error(
             path,
-            format!("format version {version}, this build reads {PACK_VERSION}"),
+            format!(
+                "format version {version}, this build reads {OLDEST_PACK_VERSION} to {PACK_VERSION}"
+            ),
         ));
     }
 
@@ -1539,10 +1590,11 @@ fn decode_header(path: &Path, page: &[u8; PAGE_USIZE]) -> Result<Vec<Section>, E
         ));
     }
 
-    entries[..count]
+    let sections = entries[..count]
         .iter()
         .map(|entry| decode_section(path, entry))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((version, sections))
 }
 
 /// Decodes the validation record from a header page.
@@ -1761,6 +1813,16 @@ mod tests {
 
     /// Writes a small valid pack and returns its path.
     fn write_small_pack(dir: &TestDir) -> PathBuf {
+        write_small_pack_with((dir, Some(&small_name().to_json())))
+    }
+
+    /// The name that [`write_small_pack`] stores.
+    fn small_name() -> ModelName {
+        ModelName::new(("small-model", "Tests")).unwrap()
+    }
+
+    /// Writes the same small pack with these bytes as [`MODEL_BLOB`], or without it.
+    fn write_small_pack_with((dir, name): (&TestDir, Option<&[u8]>)) -> PathBuf {
         let path = dir.0.join("small.gravel");
         let mut writer = new_writer(&path);
         writer.begin_section(SectionKind::Experts).unwrap();
@@ -1785,18 +1847,37 @@ mod tests {
         }
 
         writer.end_section().unwrap();
-        for kind in [
-            SectionKind::Mtp,
-            SectionKind::Vision,
-            SectionKind::Dflash,
-            SectionKind::Blobs,
-        ] {
+        for kind in [SectionKind::Mtp, SectionKind::Vision, SectionKind::Dflash] {
             writer.begin_section(kind).unwrap();
             writer.end_section().unwrap();
         }
 
+        writer.begin_section(SectionKind::Blobs).unwrap();
+        if let Some(bytes) = name {
+            let spec = TensorSpec {
+                name: MODEL_BLOB,
+                dtype: Dtype::U8,
+                shape: &[bytes.len()],
+            };
+            writer.begin_tensor(spec).unwrap();
+            writer.write(bytes).unwrap();
+        }
+
+        writer.end_section().unwrap();
         writer.finish(SMALL.validated).unwrap();
         path
+    }
+
+    /// Rewrites the format version of a pack, with a header checksum to match.
+    fn set_version((path, version): (&Path, u32)) {
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        let mut page = [0u8; PAGE_USIZE];
+        file.read_exact_at(&mut page, 0).unwrap();
+        page[8..12].copy_from_slice(&version.to_le_bytes());
+        let checksum = header_checksum(&page);
+        page[HEADER_CHECKSUM_OFFSET..HEADER_CHECKSUM_OFFSET + 8]
+            .copy_from_slice(&checksum.to_le_bytes());
+        file.write_all_at(&page, 0).unwrap();
     }
 
     /// Flips one bit of a file.
@@ -1915,7 +1996,7 @@ mod tests {
             let path = write_small_pack(&dir);
             flip_bit(&path, 8);
             let error = Pack::open_shaped((&path, SMALL)).unwrap_err().to_string();
-            assert!(error.contains("format version 0"), "{error}");
+            assert!(error.contains("format version 3"), "{error}");
         }
 
         #[test]
@@ -2323,6 +2404,49 @@ mod tests {
             let writer = new_writer(&dir.0.join("a.gravel"));
             let error = writer.finish(SMALL.validated).unwrap_err().to_string();
             assert!(error.contains("was not written"), "{error}");
+        }
+    }
+
+    mod model_name {
+        use super::*;
+
+        #[test]
+        fn reads_the_stored_name() {
+            let dir = TestDir::new("pack-name");
+            let pack = Pack::open_shaped((&write_small_pack(&dir), SMALL)).unwrap();
+            assert_eq!((pack.version(), pack.model_name()), (2, &small_name()));
+        }
+
+        #[test]
+        fn is_the_default_in_a_pack_of_version_1() {
+            let dir = TestDir::new("pack-name-v1");
+            let path = write_small_pack_with((&dir, None));
+            set_version((&path, 1));
+            let pack = Pack::open_shaped((&path, SMALL)).unwrap();
+            assert_eq!(
+                (pack.version(), pack.model_name()),
+                (1, &ModelName::default())
+            );
+        }
+
+        #[test]
+        fn refuses_a_pack_of_version_2_without_a_name() {
+            let dir = TestDir::new("pack-name-missing");
+            let path = write_small_pack_with((&dir, None));
+            let error = Pack::open_shaped((&path, SMALL)).unwrap_err().to_string();
+            assert!(
+                error.contains("format version 2 needs gravel/model.json"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_bad_name() {
+            let dir = TestDir::new("pack-name-bad");
+            let path =
+                write_small_pack_with((&dir, Some(br#"{"id": "Not An Id", "owned_by": "o"}"#)));
+            let error = Pack::open_shaped((&path, SMALL)).unwrap_err().to_string();
+            assert!(error.contains("a model id has only"), "{error}");
         }
     }
 }

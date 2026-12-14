@@ -22,7 +22,7 @@ rounded up to a page, so a truncated file is refused at open.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, `GRAVELPK` |
-| 8 | 4 | Format version, currently 1 |
+| 8 | 4 | Format version, currently 2. Version 1 is still read |
 | 12 | 4 | Section count |
 | 16 | 8 | XXH64 of this page, computed with this field zeroed |
 | 24 | 8 | Validation record: manifest digest |
@@ -105,6 +105,13 @@ sections: `DFlash` 2 uses names such as `norm.weight`.
 `DFlash` 2 checkpoint get the prefix `dflash2/`. The list is `QWEN_BLOBS` and `DFLASH_BLOBS` in `convert.rs`: licences,
 configuration, `tiktoken.model`, tokenizer and chat files. READMEs and upstream tests are left out.
 
+The last blob, from version 2 on, is `gravel/model.json`, written by the converter and not copied from a checkpoint: a JSON object
+`{"id": ..., "owned_by": ...}` with the model's name (`gravel_model::identity`). `gravel convert --model-id ID --owned-by NAME`
+sets it, `qwen4-35b-a3b` and `Qwen` by default. The id has 1 to 64 bytes of lowercase ASCII letters, digits, `-`, `.` and `_`,
+and the owner 1 to 64 bytes without control characters. The APIs report the id and owner, unless `gravel serve --model-name`
+replaces the id. `Pack::open` refuses a pack of version 2 without this blob or with a name it would refuse, and gives a pack of
+version 1, which has none, the default name.
+
 ### `Directory`
 
 ```
@@ -141,7 +148,7 @@ It detects corruption, not tampering. A pack is as trustworthy as the disk it si
 | When | Checks |
 |---|---|
 | `convert::validate`, and `convert` before creating any file | Every expected tensor by name, dtype and shape, with none extra; total n-gram rows; values of the n-gram multipliers, head sizes, head offsets and scale; both `config.json` files against the constants; presence of every opaque file |
-| `Pack::open` | Magic, version, header checksum, validation record, one of each section, alignment and order, file size, expert and n-gram section sizes, directory checksum and every directory entry |
+| `Pack::open` | Magic, version 1 or 2, header checksum, validation record, one of each section, alignment and order, file size, expert and n-gram section sizes, directory checksum and every directory entry |
 | `Pack::verify` | Every section's checksum. This reads the whole file |
 | `Pack::scan_values`, `convert::scan_checkpoint`, and `convert` while copying | Every expert block scale, expert scalar and n-gram value, as described under [Value rules](#value-rules). This reads about 23 GB |
 
@@ -189,3 +196,4 @@ with the same record. Run `Pack::scan_values` to check any pack.
 | Version | Change |
 |---|---|
 | 1 | First format |
+| 2 | The blob `gravel/model.json` names the model, so that a fine-tune of the same shape can be told apart. Everything else is as in version 1 |

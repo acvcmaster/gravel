@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use gravel_model::convert::{
     CheckpointDirs, ConvertParams, Progress, Stage, convert, scan_checkpoint, validate,
 };
+use gravel_model::identity::ModelName;
 use gravel_model::pack::ValueScan;
 
 use crate::cli::ConvertArgs;
@@ -23,10 +24,13 @@ pub fn run(args: &ConvertArgs) -> anyhow::Result<()> {
     let Some(output) = &args.output else {
         return check((dirs, args.full));
     };
+    let model =
+        ModelName::new((&args.model_id, &args.owned_by)).context("cannot name the model")?;
     let mut reporter = Reporter::default();
     let report = convert(ConvertParams {
         dirs,
         output,
+        model: &model,
         progress: &mut |progress| {
             if let Some(line) = reporter.line((progress, Instant::now())) {
                 tracing::info!("{line}");
@@ -35,10 +39,12 @@ pub fn run(args: &ConvertArgs) -> anyhow::Result<()> {
     })
     .context("the conversion failed")?;
     print(&format!(
-        "wrote {}: {} bytes in {:.1} s",
+        "wrote {}: {} bytes in {:.1} s, the model {} of {}",
         output.display(),
         report.file_bytes,
-        report.elapsed.as_secs_f64()
+        report.elapsed.as_secs_f64(),
+        model.id(),
+        model.owned_by()
     ))
 }
 
