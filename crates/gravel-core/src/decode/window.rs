@@ -839,6 +839,13 @@ impl CardWindow {
         Ok(logits)
     }
 
+    /// Reads the input of the experts of the last layer that ran, BF16 bits `[rows, 2048]`. The stream must be idle.
+    pub fn expert_input(&self, rows: usize) -> Result<Vec<u16>> {
+        let mut input = vec![0; rows * HIDDEN];
+        self.buffers.mixed.read((0, input.as_mut_slice()))?;
+        Ok(input)
+    }
+
     /// Reads the streams, BF16 bits `[rows, 8192]`. The stream must be idle.
     pub fn streams(&self, rows: usize) -> Result<Vec<u16>> {
         let mut streams = vec![0; rows * STREAM_WIDTH];

@@ -25,6 +25,8 @@ pub enum PassKind {
     Decode,
     /// The last chunk of a pass of the prompt path, whose routes reach the tiers.
     Prompt,
+    /// A window that ran layer by layer, to be looked at.
+    Traced,
 }
 
 /// One window, as the tiers saw it.
@@ -44,6 +46,9 @@ pub struct WindowRecord {
     pub elapsed: Duration,
     /// When it began, from the start of the trace.
     pub began: Duration,
+    /// For a window that ran layer by layer, the input of each layer's experts, `[rows, 2048]` BF16 bits. Empty
+    /// for others.
+    pub inputs: Vec<Vec<u16>>,
 }
 
 /// The windows recorded so far.
@@ -55,6 +60,8 @@ pub struct RouteTrace {
     began: Option<Instant>,
     /// When the trace started.
     start: Instant,
+    /// The inputs of the experts of the window that runs layer by layer.
+    inputs: Vec<Vec<u16>>,
 }
 
 impl Default for RouteTrace {
@@ -63,6 +70,7 @@ impl Default for RouteTrace {
             records: Vec::new(),
             began: None,
             start: Instant::now(),
+            inputs: Vec::new(),
         }
     }
 }
@@ -83,6 +91,11 @@ impl RouteTrace {
     /// Notes that a window begins.
     pub fn begin(&mut self) {
         self.began = Some(Instant::now());
+    }
+
+    /// Records the input of one layer's experts of the window that runs layer by layer.
+    pub fn record_input(&mut self, input: Vec<u16>) {
+        self.inputs.push(input);
     }
 
     /// Records a window that ended, with the tables that its routes saw: the main card's, and the second card's if
@@ -116,6 +129,7 @@ impl RouteTrace {
                 .began
                 .take()
                 .map_or(Duration::ZERO, |began| began - self.start),
+            inputs: std::mem::take(&mut self.inputs),
         });
     }
 
@@ -160,7 +174,7 @@ mod tests {
             assert_eq!(runners[1], Runner::Host);
             assert_eq!(runners[8], Runner::Peer);
             assert_eq!(runners[9], Runner::Host);
-            assert!(trace.take().is_empty());
+            assert_eq!(trace.take(), []);
         }
     }
 }

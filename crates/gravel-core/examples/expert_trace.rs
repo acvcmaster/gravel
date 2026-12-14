@@ -150,6 +150,7 @@ fn write((output, chat, turn, records): (&mut impl Write, usize, usize, Vec<Wind
             "kind": match record.kind {
                 PassKind::Decode => "decode",
                 PassKind::Prompt => "prompt",
+                PassKind::Traced => "traced",
             },
             "rows": record.rows,
             "tokens": record.tokens,

@@ -40,6 +40,20 @@ impl Tiers {
         self.trace.as_mut().map_or_else(Vec::new, RouteTrace::take)
     }
 
+    /// Whether routes are recorded.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// Records the input of one layer's experts, `[rows, 2048]`, for the window that runs layer by layer, if routes
+    /// are recorded.
+    pub fn record_input(&mut self, input: Vec<u16>) {
+        if let Some(trace) = &mut self.trace {
+            trace.record_input(input);
+        }
+    }
+
     /// Records a window that ended, if routes are recorded. Call it before [`Self::end_window`], while the tables
     /// are still those that the window saw.
     pub fn record(&mut self, ended: &Ended<'_>) {
@@ -116,6 +130,25 @@ impl Tiers {
         }
 
         Ok(())
+    }
+
+    /// Tells the main card the tokens of the window that begins: see [`CardTier::begin_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card.
+    pub fn begin_tokens(&mut self, tokens: &[u32]) -> Result<(), CardError> {
+        self.main.begin_tokens(tokens)
+    }
+
+    /// Predicts the main card's windows: see [`CardTier::predict`]. The second card holds what the main card does
+    /// not, so a copy to it could only save the trip there, and it predicts nothing.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card.
+    pub fn predict(&mut self, prediction: Option<(f64, usize)>) -> Result<(), CardError> {
+        self.main.predict(prediction)
     }
 
     /// Queues the peer's part of a window, or of one layer of it. Call it before the main card's launch.
