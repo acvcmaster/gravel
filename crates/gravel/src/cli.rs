@@ -23,10 +23,10 @@ const HELP_TEMPLATE: &str = "\
 const DESCRIPTION: &str = "\
 An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
 
-Gravel runs the NVFP4 checkpoint and nothing else, so every kernel is written
-for its exact shape. The model doesn't have to fit in one card: the most used
-experts stay in VRAM, the others go to a second card or to system RAM, and the
-n-gram table is read from the SSD, or held in RAM.";
+Gravel runs the NVFP4 checkpoint and fine-tunes of exactly its shape, so every
+kernel is written for that shape. The model doesn't have to fit in one card:
+the most used experts stay in VRAM, the others go to a second card or to system
+RAM, and the n-gram table is read from the SSD, or held in RAM.";
 
 /// What `serve` and `chat` show when they start: the header of the top-level help and the block, without the usage.
 #[must_use]
