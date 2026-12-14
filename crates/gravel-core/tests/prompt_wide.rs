@@ -54,14 +54,14 @@ fn tokens() -> Vec<u32> {
     .collect()
 }
 
-/// A prompt size of the 16-bit path.
-fn size((chunk, pass): (usize, usize)) -> PromptSize {
+/// A prompt size, with FP4 experts or without.
+fn size((chunk, pass, fp4): (usize, usize, bool)) -> PromptSize {
     PromptSize {
         chunk,
         pass,
         ring: 288,
         shortest: 1,
-        fp4: false,
+        fp4,
     }
 }
 
@@ -111,10 +111,14 @@ fn wide_passes_give_the_logits_of_8_row_jobs() {
     let host = host((&context, &pack, LAYERS));
     let all = tokens();
     // One pass of 2,048 and a short one; then groups of 4,096 and 1,792 rows within one pass of 8,192.
-    for ((chunk, pass), count) in [((512, 2048), 2300), ((1024, 8192), all.len())] {
+    for ((chunk, pass, fp4), count) in [
+        ((512, 2048, false), 2300),
+        ((1024, 8192, false), all.len()),
+        ((512, 2048, true), 2300),
+    ] {
         let tokens = &all[..count];
         let config = EngineConfig {
-            prompt: Some(size((chunk, pass))),
+            prompt: Some(size((chunk, pass, fp4))),
             ..EngineConfig::new(8192)
         };
         let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();
@@ -133,7 +137,7 @@ fn wide_passes_give_the_logits_of_8_row_jobs() {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         println!(
-            "{count} tokens, chunks of {chunk}, passes of {pass}: wide chooses {wide_token:?}, jobs {jobs_token:?}; \
+            "{count} tokens, chunks of {chunk}, passes of {pass}, FP4 {fp4}: wide chooses {wide_token:?}, jobs {jobs_token:?}; \
              {differing} of {} logits differ, the largest by {largest}",
             wide.len()
         );
@@ -201,7 +205,7 @@ fn wide_passes_in_chunks_of_8_give_the_bits_of_decode_windows() {
         windows((&mut engine, tokens))
     };
     for (slots, pass) in [(ALL_SLOTS, 64), (FEW_SLOTS, 8), (FEW_SLOTS, 200)] {
-        let mut engine = engine((slots, Some(size((8, pass)))));
+        let mut engine = engine((slots, Some(size((8, pass, false)))));
         for round in 0..2 {
             engine.begin_sequence().unwrap();
             let got = passes((&mut engine, tokens));

@@ -22,10 +22,10 @@
 
 use gravel_kernels::fixture::{Rng, bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::moe::mailbox::{Mailbox, MailboxLayout};
-use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideWindow};
+use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideStage, WideWindow};
 use gravel_kernels::moe::{
-    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT, SLOT_SCALARS,
-    SLOT_STRIDE,
+    MoeFp4Scratch, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT,
+    SLOT_SCALARS, SLOT_STRIDE, Stage,
 };
 use gravel_kernels::params::moe::MoeTileParams;
 use gravel_model::nvfp4::{decode_e2m1, decode_ue4m3};
@@ -43,6 +43,10 @@ const WIDTH: usize = 512;
 const ROWS: usize = 2300;
 /// Rows of a window of the 8-row kernels.
 const CHUNK: usize = 512;
+/// Rows of the timed passes: those of a pass of the default size.
+const TIMED_ROWS: usize = 4096;
+/// Times each pass is timed.
+const TIMED_RUNS: usize = 5;
 /// Rows reported, from the end.
 const REPORTED: usize = 100;
 /// Every this many rows are checked on the CPU.
@@ -175,9 +179,9 @@ impl Rig {
             wide: WideKernels::load(&context).unwrap(),
             residency: context.alloc(40 * 1024).unwrap(),
             window: context.alloc(4).unwrap(),
-            report: context.alloc_mapped_host(ROWS * 16).unwrap(),
-            x: context.alloc(ROWS * HIDDEN * 2).unwrap(),
-            y: context.alloc(ROWS * HIDDEN * 2).unwrap(),
+            report: context.alloc_mapped_host(TIMED_ROWS * 16).unwrap(),
+            x: context.alloc(TIMED_ROWS * HIDDEN * 2).unwrap(),
+            y: context.alloc(TIMED_ROWS * HIDDEN * 2).unwrap(),
             host,
             kernels,
             slots,
@@ -223,7 +227,7 @@ impl Rig {
     /// Clears the output and the mailboxes.
     fn clear(&self) {
         self.y
-            .write((0, vec![0x7fc0u16; ROWS * HIDDEN].as_slice()))
+            .write((0, vec![0x7fc0u16; TIMED_ROWS * HIDDEN].as_slice()))
             .unwrap();
         self.host
             .view()
@@ -232,9 +236,10 @@ impl Rig {
     }
 
     /// Runs the rows through `MoeKernels::forward` in windows of [`CHUNK`] rows, reporting every row.
-    fn run_jobs(&self) -> Ran {
+    fn run_jobs(&self, fp4: bool) -> Ran {
         self.clear();
         let scratch = MoeScratch::new(&self.context, CHUNK).unwrap();
+        let rounded = MoeFp4Scratch::new(&self.context, CHUNK).unwrap();
         let report = self.context.device_pointer(self.report.view()).unwrap();
         let mut ran = Ran {
             y: Vec::new(),
@@ -250,10 +255,16 @@ impl Rig {
                 partial: DevicePtr::NULL,
                 rows: u32::try_from(rows).unwrap(),
             };
-            let params =
+            let mut params =
                 MoeKernels::params((&self.dense, &scratch, &self.tier(1_000_000), &window))
                     .unwrap();
-            self.kernels.forward((&self.stream, &params)).unwrap();
+            if fp4 {
+                rounded.attach(&mut params).unwrap();
+                self.kernels.forward_fp4((&self.stream, &params)).unwrap();
+            } else {
+                self.kernels.forward((&self.stream, &params)).unwrap();
+            }
+
             self.stream.sync().unwrap();
             collect((&scratch, first, rows, &mut ran));
         }
@@ -361,8 +372,13 @@ fn with_weights<T>((pack, layer): (&Pack, usize), load: impl Fn(&MoeWeights<'_>)
 
 /// Random block inputs of a realistic size, BF16 `[ROWS, 2048]`.
 fn inputs(seed: u64) -> Vec<u16> {
+    inputs_of((seed, ROWS))
+}
+
+/// Random block inputs of a realistic size, BF16 `[rows, 2048]`.
+fn inputs_of((seed, rows): (u64, usize)) -> Vec<u16> {
     let mut rng = Rng::new(seed);
-    (0..ROWS * HIDDEN)
+    (0..rows * HIDDEN)
         .map(|_| f32_to_bf16_bits(rng.normal() * 0.8))
         .collect()
 }
@@ -476,14 +492,63 @@ fn check_cpu((rig, ran, experts, x): (&Rig, &Ran, &[u16], &[u16])) -> CpuCheck {
     check
 }
 
+/// Runs a layer both ways on the FP4 tensor core and compares them bit for bit.
+fn check_layer_fp4((pack, layer): (&Pack, usize)) {
+    let rig = Rig::open((pack, layer));
+    let x = inputs(0xf4 + layer as u64);
+    rig.x.write((0, x.as_slice())).unwrap();
+    let jobs = rig.run_jobs(true);
+    let scratch = WideScratch::new(&rig.context, (ROWS, true)).unwrap();
+    rig.run_wide((&scratch, 1_000_000));
+    let mut wide = Ran {
+        y: rig.output(),
+        hidden: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+    };
+    collect((scratch.block(), 0, ROWS, &mut wide));
+    let differing = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+    let hidden_differing: usize = jobs
+        .hidden
+        .iter()
+        .map(|(key, values)| differing(values, &wide.hidden[key]))
+        .sum();
+    let outputs_differing = jobs
+        .outputs
+        .iter()
+        .filter(|(key, (bits, weight))| wide.outputs[*key] != (bits.clone(), *weight))
+        .count();
+    let rounded = scratch.fp4().unwrap().read(ROWS * 8).unwrap();
+    let finite = wide
+        .y
+        .iter()
+        .all(|bits| bf16_bits_to_f32(*bits).is_finite());
+    println!(
+        "layer {layer}, FP4: {} of {} block outputs differ from 8-row jobs, {hidden_differing} hidden values, \
+         {outputs_differing} of {} weighted outputs; {} of {} rounded input codes are not 0",
+        differing(&jobs.y, &wide.y),
+        jobs.y.len(),
+        jobs.outputs.len(),
+        rounded[0].iter().filter(|byte| **byte != 0).count(),
+        rounded[0].len(),
+    );
+    assert!(finite, "layer {layer}: not finite");
+    assert_eq!(
+        differing(&jobs.y, &wide.y),
+        0,
+        "layer {layer}: block outputs"
+    );
+    assert_eq!(hidden_differing, 0, "layer {layer}: hidden values");
+    assert_eq!(outputs_differing, 0, "layer {layer}: weighted outputs");
+}
+
 /// Runs a layer both ways and compares them bit for bit and against the CPU.
 fn check_layer((pack, layer): (&Pack, usize)) {
     let rig = Rig::open((pack, layer));
     let x = inputs(0x5eed + layer as u64);
     rig.x.write((0, x.as_slice())).unwrap();
-    let jobs = rig.run_jobs();
+    let jobs = rig.run_jobs(false);
     let experts = rig.reported(ROWS);
-    let scratch = WideScratch::new(&rig.context, ROWS).unwrap();
+    let scratch = WideScratch::new(&rig.context, (ROWS, false)).unwrap();
     let seconds = rig.run_wide((&scratch, 1_000_000));
     let mut wide = Ran {
         y: rig.output(),
@@ -567,18 +632,27 @@ fn a_pass_gives_the_bits_of_8_row_jobs_and_stays_in_the_cpu_bounds() {
 
 #[test]
 #[ignore = "needs a GPU and the pack; run in release mode"]
+fn fp4_passes_give_the_bits_of_8_row_jobs() {
+    let pack = open_pack();
+    for layer in [0, 3, 39] {
+        check_layer_fp4((&pack, layer));
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and the pack; run in release mode"]
 fn a_missing_expert_faults_and_leaves_the_other_rows_alone() {
     let pack = open_pack();
     let layer = 1;
     let rig = Rig::open((&pack, layer));
     rig.x.write((0, inputs(0xfa11).as_slice())).unwrap();
-    let scratch = WideScratch::new(&rig.context, ROWS).unwrap();
+    let scratch = WideScratch::new(&rig.context, (ROWS, false)).unwrap();
     rig.run_wide((&scratch, 1_000_000));
     let full = rig.output();
     let mut experts = vec![0u16; ROWS * 8];
     let trace = scratch.block().read_trace().unwrap();
     assert_eq!(trace.runs.len(), ROWS * 8);
-    rig.run_jobs();
+    rig.run_jobs(false);
     rig.report.view().read((0, experts.as_mut_slice())).unwrap();
     let missing = usize::from(experts[5 * 8 + 3]);
     rig.reside(&[missing]);
@@ -599,4 +673,103 @@ fn a_missing_expert_faults_and_leaves_the_other_rows_alone() {
     assert!(fault.is_some());
     assert_ne!(rows_with.len(), 0);
     assert_eq!(other_rows_differing, 0);
+}
+
+/// The median of some times.
+fn median(mut times: Vec<f32>) -> f32 {
+    times.sort_by(f32::total_cmp);
+    times[times.len() / 2]
+}
+
+#[test]
+#[ignore = "needs a GPU and the pack; run in release mode; prints times, checks nothing"]
+fn stage_times() {
+    let pack = open_pack();
+    let layer = 20;
+    let rig = Rig::open((&pack, layer));
+    rig.x
+        .write((0, inputs_of((0x7173, TIMED_ROWS)).as_slice()))
+        .unwrap();
+    let events: Vec<_> = (0..=WideStage::ALL.len())
+        .map(|_| rig.context.event().unwrap())
+        .collect();
+    let scratch = WideScratch::new(&rig.context, (TIMED_ROWS, false)).unwrap();
+    let window = WideWindow {
+        x: rig.x.ptr(),
+        y: rig.y.ptr(),
+        report: DevicePtr::NULL,
+        report_first: 0,
+        report_rows: 0,
+        rows: u32::try_from(TIMED_ROWS).unwrap(),
+    };
+    let params =
+        WideKernels::params((&rig.dense, &scratch, &rig.tier(1_000_000), &window)).unwrap();
+    let mut wide = vec![Vec::new(); WideStage::ALL.len()];
+    for run in 0..=TIMED_RUNS {
+        events[0].record(&rig.stream).unwrap();
+        for (index, stage) in WideStage::ALL.into_iter().enumerate() {
+            rig.wide
+                .stage((&rig.stream, &rig.kernels, &params, stage))
+                .unwrap();
+            events[index + 1].record(&rig.stream).unwrap();
+        }
+
+        rig.stream.sync().unwrap();
+        for (index, times) in wide.iter_mut().enumerate().filter(|_| run > 0) {
+            times.push(events[index + 1].elapsed_ms_since(&events[index]).unwrap());
+        }
+    }
+
+    let scratch = MoeScratch::new(&rig.context, CHUNK).unwrap();
+    let mut jobs = vec![Vec::new(); Stage::ALL.len()];
+    for run in 0..=TIMED_RUNS {
+        let mut sums = vec![0f32; Stage::ALL.len()];
+        for first in (0..TIMED_ROWS).step_by(CHUNK) {
+            let window = MoeWindow {
+                x: rig.x.ptr().offset(first * HIDDEN * 2),
+                y: rig.y.ptr().offset(first * HIDDEN * 2),
+                report: DevicePtr::NULL,
+                partial: DevicePtr::NULL,
+                rows: u32::try_from(CHUNK).unwrap(),
+            };
+            let params =
+                MoeKernels::params((&rig.dense, &scratch, &rig.tier(1_000_000), &window)).unwrap();
+            events[0].record(&rig.stream).unwrap();
+            for (index, stage) in Stage::ALL.into_iter().enumerate() {
+                rig.kernels.stage((&rig.stream, &params, stage)).unwrap();
+                events[index + 1].record(&rig.stream).unwrap();
+            }
+
+            rig.stream.sync().unwrap();
+            for (index, sum) in sums.iter_mut().enumerate() {
+                *sum += events[index + 1].elapsed_ms_since(&events[index]).unwrap();
+            }
+        }
+
+        for (times, sum) in jobs.iter_mut().zip(sums).filter(|_| run > 0) {
+            times.push(sum);
+        }
+    }
+
+    let card = Device::get(ordinal()).unwrap().name().unwrap();
+    let wide: Vec<f32> = wide.into_iter().map(median).collect();
+    let jobs: Vec<f32> = jobs.into_iter().map(median).collect();
+    println!(
+        "{card}, layer {layer}, {TIMED_ROWS} random rows, medians of {TIMED_RUNS} runs in ms. Wide: {}, total {:.3}. \
+         8-row jobs in windows of {CHUNK}: {}, total {:.3}",
+        WideStage::ALL
+            .iter()
+            .zip(&wide)
+            .map(|(stage, ms)| format!("{stage:?} {ms:.3}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        wide.iter().sum::<f32>(),
+        Stage::ALL
+            .iter()
+            .zip(&jobs)
+            .map(|(stage, ms)| format!("{stage:?} {ms:.3}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        jobs.iter().sum::<f32>(),
+    );
 }

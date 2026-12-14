@@ -12,7 +12,7 @@
 //! window. A pass brings in every expert of its layer, so that is a bug.
 
 use super::mailbox::MailboxLayout;
-use super::{MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWindow, Stage};
+use super::{MoeFp4Scratch, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWindow, Stage};
 use crate::params::moe::MoeWideParams;
 use crate::{KernelError, Result};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
@@ -37,21 +37,25 @@ pub struct WideScratch {
     block: MoeScratch,
     /// Each expert's runs, then the tasks.
     counts: DeviceBuffer,
+    /// Each run's input and hidden values rounded to NVFP4, for the FP4 kernels.
+    fp4: Option<MoeFp4Scratch>,
 }
 
 impl WideScratch {
-    /// Bytes of the scratch for passes of up to `rows` rows: about 82 KiB a row, 327 MiB for 4,096.
+    /// Bytes of the scratch for passes of up to `rows` rows, with or without FP4: about 82 KiB a row, 327 MiB for
+    /// 4,096, and 11.5 KiB a row more with FP4.
     #[must_use]
-    pub fn bytes(rows: usize) -> usize {
-        MoeScratch::bytes(rows) + COUNTS_BYTES
+    pub fn bytes((rows, fp4): (usize, bool)) -> usize {
+        let rounded = if fp4 { MoeFp4Scratch::bytes(rows) } else { 0 };
+        MoeScratch::bytes(rows) + COUNTS_BYTES + rounded
     }
 
-    /// Allocates scratch for passes of up to `rows` rows.
+    /// Allocates scratch for passes of up to `rows` rows, and with `fp4` for the FP4 kernels.
     ///
     /// # Errors
     ///
     /// Fails if `rows` is 0 or above [`MAX_PASS_ROWS`], or the card has no room.
-    pub fn new(context: &Context, rows: usize) -> Result<Self> {
+    pub fn new(context: &Context, (rows, fp4): (usize, bool)) -> Result<Self> {
         if rows == 0 || rows > MAX_PASS_ROWS {
             return Err(KernelError::Invalid {
                 kernel: "moe_wide",
@@ -65,7 +69,21 @@ impl WideScratch {
                 rows,
             },
             counts: context.alloc(COUNTS_BYTES)?,
+            fp4: fp4
+                .then(|| -> Result<MoeFp4Scratch> {
+                    Ok(MoeFp4Scratch {
+                        buffer: context.alloc(MoeFp4Scratch::bytes(rows))?,
+                        rows,
+                    })
+                })
+                .transpose()?,
         })
+    }
+
+    /// The FP4 arrays, for checks.
+    #[must_use]
+    pub fn fp4(&self) -> Option<&MoeFp4Scratch> {
+        self.fp4.as_ref()
     }
 
     /// The block's arrays, for checks.
@@ -103,6 +121,12 @@ pub struct WideKernels {
     gate_up: Function,
     /// `moe_wide_down`.
     down: Function,
+    /// `moe_wide_quantize`.
+    quantize: Function,
+    /// `moe_wide_gate_up_fp4`.
+    gate_up_fp4: Function,
+    /// `moe_wide_down_fp4`.
+    down_fp4: Function,
     /// Blocks of a product kernel.
     blocks: u32,
 }
@@ -120,6 +144,9 @@ impl WideKernels {
             group: module.function("moe_wide_group")?,
             gate_up: module.function("moe_wide_gate_up")?,
             down: module.function("moe_wide_down")?,
+            quantize: module.function("moe_wide_quantize")?,
+            gate_up_fp4: module.function("moe_wide_gate_up_fp4")?,
+            down_fp4: module.function("moe_wide_down_fp4")?,
             blocks: context.device().sm_count()?.max(1) * BLOCKS_PER_SM,
         })
     }
@@ -133,6 +160,9 @@ impl WideKernels {
             (&self.group, size),
             (&self.gate_up, size),
             (&self.down, size),
+            (&self.quantize, size),
+            (&self.gate_up_fp4, size),
+            (&self.down_fp4, size),
         ]
     }
 
@@ -168,6 +198,10 @@ impl WideKernels {
             rows: window.rows,
         };
         let mut block = MoeKernels::params((layer, &scratch.block, &roomy, &block_window))?;
+        if let Some(fp4) = &scratch.fp4 {
+            fp4.attach(&mut block)?;
+        }
+
         block.mailbox = tier
             .layout
             .addresses((tier.mailboxes, layer.layer as usize));
@@ -181,7 +215,8 @@ impl WideKernels {
     }
 
     /// Queues the whole block: logits, route, the grouping, the shared expert, the routed experts in wide tiles,
-    /// and the combine.
+    /// and the combine. With an FP4 scratch the routed experts run on the FP4 tensor core (W4A4) as in
+    /// [`MoeKernels::forward_fp4`], which needs every expert's gate and up to share their `input_scale`.
     ///
     /// # Errors
     ///
@@ -191,25 +226,96 @@ impl WideKernels {
         &self,
         (stream, moe, params): (&Stream, &MoeKernels, &MoeWideParams),
     ) -> Result<()> {
-        let block = &params.block;
-        for stage in [Stage::Logits, Stage::Route] {
-            moe.stage((stream, block, stage))?;
-        }
+        WideStage::ALL
+            .into_iter()
+            .try_for_each(|stage| self.stage((stream, moe, params, stage)))
+    }
 
+    /// Queues one stage of the block, for measuring them apart.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses a launch.
+    pub fn stage(
+        &self,
+        (stream, moe, params, stage): (&Stream, &MoeKernels, &MoeWideParams, WideStage),
+    ) -> Result<()> {
+        let block = &params.block;
+        let fp4 = block.fp4_inputs != 0;
         let dims = |blocks| Dims {
             blocks,
             threads: THREADS,
             shared_bytes: 0,
         };
-        stream.launch((&self.count, dims(EXPERTS), params))?;
-        stream.launch((&self.group, dims(EXPERTS), params))?;
-        // The grouping left the plan without jobs, so these run the shared expert alone.
-        for stage in [Stage::GateUp, Stage::Down] {
-            moe.stage((stream, block, stage))?;
+        match stage {
+            WideStage::Route => {
+                moe.stage((stream, block, Stage::Logits))?;
+                moe.stage((stream, block, Stage::Route))
+            }
+            WideStage::Count => Ok(stream.launch((&self.count, dims(EXPERTS), params))?),
+            WideStage::Group => Ok(stream.launch((&self.group, dims(EXPERTS), params))?),
+            // The grouping left the plan without jobs, so these run the shared expert alone.
+            WideStage::Shared => {
+                moe.stage((stream, block, Stage::GateUp))?;
+                moe.stage((stream, block, Stage::Down))
+            }
+            WideStage::Quantize if fp4 => {
+                let dims = Dims {
+                    blocks: self.blocks * 4,
+                    threads: 128,
+                    shared_bytes: 0,
+                };
+                Ok(stream.launch((&self.quantize, dims, params))?)
+            }
+            WideStage::Quantize => Ok(()),
+            WideStage::GateUp => {
+                let function = if fp4 {
+                    &self.gate_up_fp4
+                } else {
+                    &self.gate_up
+                };
+                Ok(stream.launch((function, dims(self.blocks), params))?)
+            }
+            WideStage::Down => {
+                let function = if fp4 { &self.down_fp4 } else { &self.down };
+                Ok(stream.launch((function, dims(self.blocks), params))?)
+            }
+            WideStage::Combine => moe.stage((stream, block, Stage::Combine)),
         }
-
-        stream.launch((&self.gate_up, dims(self.blocks), params))?;
-        stream.launch((&self.down, dims(self.blocks), params))?;
-        moe.stage((stream, block, Stage::Combine))
     }
+}
+
+/// The launches of the block, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideStage {
+    /// The router's logits and each row's experts.
+    Route,
+    /// Each expert's rows, and each row's resident bits.
+    Count,
+    /// The runs in order and their tasks.
+    Group,
+    /// The shared expert, in 8-row jobs.
+    Shared,
+    /// With FP4, the rounding of each run's input to NVFP4.
+    Quantize,
+    /// Gate, up and the gated unit of the routed experts, in wide tiles.
+    GateUp,
+    /// Down of the routed experts, in wide tiles.
+    Down,
+    /// The sum of everything.
+    Combine,
+}
+
+impl WideStage {
+    /// Every stage, in order.
+    pub const ALL: [Self; 8] = [
+        Self::Route,
+        Self::Count,
+        Self::Group,
+        Self::Shared,
+        Self::Quantize,
+        Self::GateUp,
+        Self::Down,
+        Self::Combine,
+    ];
 }

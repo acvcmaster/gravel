@@ -1481,17 +1481,17 @@ impl Engine {
     }
 
     /// Makes the prompt passes run their routed experts per chunk in 8-row jobs, as before the wide kernels, or in wide
-    /// tiles again. For checks and measurements: the jobs' scratch is outside the memory plan.
+    /// tiles again. For checks and measurements.
     ///
     /// # Errors
     ///
-    /// Fails without the prompt path, or if the card has no room for the scratch.
+    /// Fails without the prompt path.
     pub fn prompt_experts_in_jobs(&mut self, on: bool) -> Result<()> {
-        let context = self.card.context();
         self.prompt
             .as_mut()
             .ok_or(DecodeError::Misuse("the prompt path is not configured"))?
-            .experts_in_jobs((context, on))
+            .experts_in_jobs(on);
+        Ok(())
     }
 
     /// What the prompt passes since [`Self::time_prompts`] spent in each kind of work, if they are timed.

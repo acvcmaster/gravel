@@ -48,10 +48,15 @@ A **pass** takes `P` tokens, a multiple of the chunk, through one layer complete
 ```
 for each layer:
     bring in the layer's missing experts
-    for each chunk of up to 1,024 rows:
-        read, attention, commit of this layer's state
-        read, experts
+    for each group of up to 4,096 rows (the whole pass by default):
+        for each chunk of up to 1,024 rows of the group:
+            read, attention, commit of this layer's state
+            read of the experts' input
+        experts of the whole group, in wide tiles
+        residuals of the group
 ```
+
+With `--prompt-fp4` the experts still run chunk by chunk, after each chunk's attention (see "Experts once per pass" below).
 
 - Each missing expert is copied **once per pass**, not once per chunk.
 - It is correct because a layer's row `t` depends only on the layer below at rows up to `t`, and on its own state. The chunk before is
@@ -60,6 +65,67 @@ for each layer:
   the size of one chunk.
 - The copies of layer `n + 1` run beside the computation of layer `n`, on their own stream, ordered by events.
 - Nothing is decided by the routes, so the host never waits for the card inside a pass.
+
+## Experts once per pass
+
+On the 16-bit path a layer's routed experts run once per **group** of rows, `PromptSize::expert_rows`: the pass, at most
+`EXPERT_ROWS` (4,096) rounded down to whole chunks. Each expert's weights are then read once per 64 of its rows, instead of once per 8
+rows of each chunk (`gravel_kernels::moe::wide`, `kernels/moe_wide.cu`).
+
+### Why it is correct
+
+The argument of `basalt-prefill.md` ("experts don't feed the next chunk's attention"), checked against Gravel's order. A layer of a
+chunk is: (layer 1 only) the n-gram block on the chunk's streams, the attention read of the chunk's streams, the attention with its
+state, then the expert read, which first adds the attention's residual to the chunk's streams, then the experts and their residual.
+
+- **Hyper-connections are per row.** A read mixes the 4 streams of each row with that row's own weights; the injection adds a row's
+  output to that row's streams. Nothing reads another row's streams.
+- **State is carried only by the attention.** The GDN state is committed from what the forward left for the chunk (`GdnWindow`),
+  and the forward's input is the attention read of the chunk, made from streams that hold layer `n - 1`'s result. QSA appends cells made
+  from the same input. The n-gram block's history is committed from its own window, before the attention. None of these reads an
+  expert output of layer `n`.
+- **So row `t` of layer `n` needs layer `n - 1` at rows up to `t` and the layer's state, never layer `n`'s experts of earlier rows.**
+  The experts of a group can run after the attention of all its chunks, as long as each chunk's attention residual is added before the
+  next chunk's attention overwrites its buffer: the expert read of each chunk runs right after the chunk's attention, into the group's
+  buffers, and applies that residual. Layer `n + 1` starts after all of layer `n`'s residuals, as before.
+- The draft taps read the attention input, which is unchanged. Only the last chunk's routes are reported, as before.
+
+### Same bits
+
+The wide kernels do the operations of `moe_gate_up` and `moe_down` in the same order: the same k16 products, gate and up summed in the
+same four slices of 512 columns and added in the same order, the same factors and roundings. A column of a tensor core product depends
+only on that column's inputs, and the router, the shared expert and the combine are the kernels of the chunk path, which compute each
+row alone. **So a pass gives the bits of the chunk path,** and the order of sums does not change. Checked:
+
+- `gravel-kernels/tests/parity_moe_wide.rs`: 2,300 random rows through layers 0, 3 and 39 of the v2 pack, against `MoeKernels::forward`
+  in windows of 512: every hidden value, weighted expert output and block output has the same bits, on the 5070 and the 5060 Ti. Against
+  the CPU, for every 41st row: every hidden value in the range that its FP32 sums allow around the exact sums of the decoded weights, and
+  every weighted output within `(steps + 24) * 2^-24` of the sum of magnitudes of the exact down product (at most 0.31 of that bound).
+  A kernel that sums gate and up in one chain instead of four slices fails the bit check and passes the CPU one. A missing expert
+  faults, and leaves the other rows' bits alone.
+- `gravel-core/tests/prompt_wide.rs`, 40 layers on the 5070: the last logits of 2,300 tokens (passes of 2,048 in chunks of 512) and of
+  5,888 tokens (one pass of 8,192 in chunks of 1,024, so groups of 4,096 and 1,792) have the same bits in wide tiles and in 8-row jobs
+  (largest difference 0), and again on a second run. In chunks of 8, four layers give the streams of decode windows bit for bit.
+
+### Memory
+
+The group's expert scratch, input, injection weights and output take about 92 KiB a row, 377 MiB for 4,096 rows, against 43 MiB for a
+chunk of 512: the 5070's plan of `prompt_bench` (int8, 32K context, ring of 288) has 3,891 expert slots instead of 4,079. The
+largest part is the FP32 output of every expert of every row (64 KiB a row), which the combine needs to add a row's experts in
+ascending order.
+
+### FP4
+
+`--prompt-fp4` runs on the same tiles: a stage of 4 k16 steps of a tile is exactly one k64 step of the FP4 tensor core, so the
+staged weights feed `mma...mxf4nvf4` as they are. The rounded inputs and hidden values are read from global memory (their 4 scale
+bytes a step are too few for a bulk copy). Each run's input is still rounded on its own with its expert's gate `input_scale`
+(`moe_wide_quantize`), as `moe_quantize_fp4` does, so the FP4 path also keeps its bits; rounding each token once, as Basalt does,
+would save that work only where every expert of a layer shares the scale, which the startup check does not demand.
+
+### Jobs for checks, and the peer
+
+`Engine::prompt_experts_in_jobs(true)` (`prompt_bench` size suffix `:jobs`) runs the experts chunk by chunk in 8-row jobs, as before,
+for comparisons. The scratch of one chunk's experts is therefore always allocated (43 MiB for chunks of 512) and in the plan.
 
 ## What it needs
 

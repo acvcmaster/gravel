@@ -152,11 +152,11 @@ struct WidePass {
 }
 
 impl WidePass {
-    /// Allocates the buffers for groups of up to `rows` rows.
-    fn new((context, rows): (&Context, usize)) -> Result<Self> {
+    /// Allocates the buffers for groups of up to `rows` rows, with `fp4` for the FP4 kernels.
+    fn new((context, rows, fp4): (&Context, usize, bool)) -> Result<Self> {
         Ok(Self {
             kernels: WideKernels::load(context)?,
-            scratch: WideScratch::new(context, rows)?,
+            scratch: WideScratch::new(context, (rows, fp4))?,
             mixed: context.alloc(rows * HIDDEN * 2)?,
             injection: context.alloc(rows * 8)?,
             output: context.alloc(rows * HIDDEN * 2)?,
@@ -280,14 +280,14 @@ pub(super) struct PromptPath {
     ple_window: PleWindow,
     /// Where the host delivers each chunk's n-gram rows.
     rows: Vec<RowMailbox>,
-    /// Scratch of the expert blocks of chunks, with [`PromptSize::fp4`].
-    moe_scratch: Option<MoeScratch>,
-    /// Scratch of the FP4 expert kernels, with [`PromptSize::fp4`].
+    /// Scratch of the expert blocks of chunks, when they run chunk by chunk.
+    moe_scratch: MoeScratch,
+    /// Scratch of the FP4 expert kernels of chunks, with [`PromptSize::fp4`].
     fp4_scratch: Option<MoeFp4Scratch>,
-    /// The routed experts in wide tiles, on the 16-bit path: without [`PromptSize::fp4`].
-    wide: Option<WidePass>,
-    /// Whether the 16-bit path runs the routed experts per chunk in 8-row jobs instead, as before the wide kernels.
-    /// For checks and measurements.
+    /// The routed experts in wide tiles, once per group of rows.
+    wide: WidePass,
+    /// Whether the routed experts run per chunk in 8-row jobs instead, as before the wide kernels. For checks and
+    /// measurements.
     jobs: bool,
     /// The residency table of the pass.
     table: DeviceBuffer,
@@ -373,17 +373,12 @@ impl PromptPath {
             rows: (0..chunks)
                 .map(|_| RowMailbox::new((context, chunk)))
                 .collect::<gravel_kernels::Result<Vec<_>>>()?,
-            moe_scratch: size
-                .fp4
-                .then(|| MoeScratch::new(context, chunk))
-                .transpose()?,
+            moe_scratch: MoeScratch::new(context, chunk)?,
             fp4_scratch: size
                 .fp4
                 .then(|| MoeFp4Scratch::new(context, chunk))
                 .transpose()?,
-            wide: (!size.fp4)
-                .then(|| WidePass::new((context, size.expert_rows())))
-                .transpose()?,
+            wide: WidePass::new((context, size.expert_rows(), size.fp4))?,
             jobs: false,
             table: context.alloc(EXPERTS_TOTAL * 4)?,
             misses: zeroed(layout.stride())?,
@@ -410,16 +405,10 @@ impl PromptPath {
         });
     }
 
-    /// Makes the 16-bit path run the routed experts per chunk in 8-row jobs, as before the wide kernels, or in wide tiles
-    /// again. The scratch of the jobs is allocated the first time, outside the memory plan, so this is for checks and
-    /// measurements. FP4 passes always run in jobs.
-    pub fn experts_in_jobs(&mut self, (context, on): (&Context, bool)) -> Result<()> {
-        if on && self.moe_scratch.is_none() {
-            self.moe_scratch = Some(MoeScratch::new(context, self.size.chunk)?);
-        }
-
+    /// Makes the passes run the routed experts per chunk in 8-row jobs, as before the wide kernels, or in wide tiles
+    /// again. For checks and measurements.
+    pub fn experts_in_jobs(&mut self, on: bool) {
         self.jobs = on;
-        Ok(())
     }
 
     /// The times so far, if the passes are timed.
@@ -639,7 +628,7 @@ impl PromptPath {
                 self.deliver_rows((parts, pass))?;
             }
 
-            match self.wide.as_ref().filter(|_| !self.jobs) {
+            match (!self.jobs).then_some(&self.wide) {
                 Some(wide) => self.run_layer_wide((parts, pass, wide, layer))?,
                 None => {
                     for chunk in self.chunks(pass) {
@@ -865,10 +854,7 @@ impl PromptPath {
             partial: DevicePtr::NULL,
             rows: small(chunk.rows),
         };
-        let scratch = self.moe_scratch.as_ref().ok_or(DecodeError::Misuse(
-            "the expert blocks of chunks have no scratch",
-        ))?;
-        let mut params = MoeKernels::params((&layer.experts, scratch, &tier, &window))?;
+        let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
         match &self.fp4_scratch {
             Some(fp4) => {

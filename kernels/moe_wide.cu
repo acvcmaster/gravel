@@ -258,16 +258,17 @@ __device__ __forceinline__ void wait_stage(unsigned long long *bar, unsigned par
 }
 
 /// Starts the copies of one item into a stage, from every lane of the first warp. The weights are 8 tiles'
-/// shares of 4 k16 steps; the inputs are each run's 64 values of those steps: in gate+up from the block input,
-/// in down from the run's hidden values.
-template <bool Down>
+/// shares of 4 k16 steps, which are one k64 step. On the 16-bit path the inputs are each run's 64 values of those
+/// steps: in gate+up from the block input, in down from the run's hidden values. The FP4 path reads its rounded
+/// inputs from global memory instead, as their 4 scale bytes a step are too few for a bulk copy.
+template <bool Down, bool Fp4>
 __device__ __forceinline__ void issue_item(const MoeParams &p, WideShared &shared,
                                            const WideItem &item, unsigned stage) {
   const unsigned lane = threadIdx.x % GRAVEL_WARP;
   unsigned char *to = shared.stages[stage];
   unsigned long long *bar = &shared.full[stage];
   if (lane == 0) {
-    const unsigned bytes = WIDE_WEIGHT_BYTES + item.task.rows * WIDE_INPUT_BYTES;
+    const unsigned bytes = WIDE_WEIGHT_BYTES + (Fp4 ? 0 : item.task.rows * WIDE_INPUT_BYTES);
     const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(bar));
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     asm volatile(
@@ -293,7 +294,7 @@ __device__ __forceinline__ void issue_item(const MoeParams &p, WideShared &share
     bulk_copy(to + lane * WIDE_TILE_BYTES, from, WIDE_TILE_BYTES, bar);
   }
 
-  for (unsigned row = lane; row < item.task.rows; row += GRAVEL_WARP) {
+  for (unsigned row = lane; !Fp4 && row < item.task.rows; row += GRAVEL_WARP) {
     const unsigned run = item.task.first + row;
     const unsigned short *from =
         Down ? p.hidden + run * GRAVEL_EXPERT_HIDDEN + item.step * WIDE_STEPS * 16
@@ -312,7 +313,7 @@ __device__ __forceinline__ void stage_input(unsigned b[2], const unsigned char *
 }
 
 /// Starts the ring: barriers and the first stages.
-template <bool Down, unsigned Parts, unsigned Items>
+template <bool Down, bool Fp4, unsigned Parts, unsigned Items>
 __device__ __forceinline__ void start_ring(const MoeParams &p, WideShared &shared, unsigned items) {
   if (threadIdx.x == 0) {
     for (unsigned stage = 0; stage < WIDE_STAGES; ++stage) {
@@ -326,27 +327,26 @@ __device__ __forceinline__ void start_ring(const MoeParams &p, WideShared &share
   BARRIER();
   if (threadIdx.x < GRAVEL_WARP) {
     for (unsigned index = 0; index < WIDE_STAGES && index < items; ++index) {
-      issue_item<Down>(p, shared, wide_item<Parts, Items>(p, index), index);
+      issue_item<Down, Fp4>(p, shared, wide_item<Parts, Items>(p, index), index);
     }
   }
 }
 
-
 /// Runs a block's items through the ring: waits for each item's stage, hands it to `compute`, and once every
 /// warp is done with the stage, refills it from the first warp with the item `WIDE_STAGES` later.
-template <bool Down, unsigned Parts, unsigned Items, typename Compute>
+template <bool Down, bool Fp4, unsigned Parts, unsigned Items, typename Compute>
 __device__ __forceinline__ void run_ring(const MoeWideParams &w, WideShared &shared,
                                          Compute compute) {
   const MoeParams &p = w.block;
   const unsigned items = wide_items<Parts, Items>(w);
-  start_ring<Down, Parts, Items>(p, shared, items);
+  start_ring<Down, Fp4, Parts, Items>(p, shared, items);
   for (unsigned index = 0; index < items; ++index) {
     const unsigned stage = index % WIDE_STAGES;
     wait_stage(&shared.full[stage], (index / WIDE_STAGES) & 1u);
     compute(wide_item<Parts, Items>(p, index), shared.stages[stage]);
     BARRIER();
     if (threadIdx.x < GRAVEL_WARP && index + WIDE_STAGES < items) {
-      issue_item<Down>(p, shared, wide_item<Parts, Items>(p, index + WIDE_STAGES), stage);
+      issue_item<Down, Fp4>(p, shared, wide_item<Parts, Items>(p, index + WIDE_STAGES), stage);
     }
   }
 }
@@ -357,10 +357,72 @@ __device__ __forceinline__ void stage_weights(unsigned a[4], const unsigned char
   decode_packed(a, load_packed(stage + tile * WIDE_TILE_BYTES + step * MOE_STEP_BYTES, t));
 }
 
+/// Rounds each run's input to NVFP4 with its expert's gate `input_scale`, as `moe_quantize_fp4` does: one run per
+/// block and one block of 16 values per thread, so 128 threads.
+extern "C" __global__ void moe_wide_quantize(MoeWideParams w) {
+  const MoeParams &p = w.block;
+  const unsigned units = w.counts[WIDE_TASKS] * WIDE_TOKENS;
+  for (unsigned unit = blockIdx.x; unit < units; unit += gridDim.x) {
+    const MoeJob task = p.jobs[unit / WIDE_TOKENS];
+    const unsigned index = unit % WIDE_TOKENS;
+    if (index >= task.rows) {
+      continue;
+    }
+
+    const unsigned run = task.first + index;
+    const float *scalars =
+        reinterpret_cast<const float *>(p.slots + task.slot * MOE_SLOT_STRIDE + 3 * MOE_MATRIX_BYTES);
+    const float inverse = 1.0f / scalars[1];
+    const unsigned block = threadIdx.x;
+    unsigned words[2][4];
+    const unsigned short *source = p.x + p.runs[run].row * GRAVEL_EXPERT_INPUT + block * 16;
+    load_words(words[0], source);
+    load_words(words[1], source + 8);
+    float y[16];
+    for (unsigned i = 0; i < 16; ++i) {
+      const unsigned word = words[i / 8][i % 8 / 2];
+      const unsigned short half = static_cast<unsigned short>(i % 2 == 0 ? word : word >> 16);
+      y[i] = bf16_to_f32(half) * inverse;
+    }
+
+    quantize_block(y, p.fp4_inputs + run * FP4_INPUT_BYTES + block * 8,
+                   p.fp4_input_scales + run * FP4_INPUT_SCALES + block);
+  }
+}
+
+/// Rounds one column's two hidden values of this thread to NVFP4 for the FP4 down projection, as `quantize_hidden`
+/// of `moe.cu` does: the tile's 16 rows are one block, so the warp finds the largest across its 8 groups. Every lane
+/// has to call this.
+__device__ __forceinline__ void wide_quantize_hidden(const MoeParams &p,
+                                                     const unsigned values[2], float inverse,
+                                                     uint2 place) {
+  const unsigned g = (threadIdx.x % GRAVEL_WARP) / 4;
+  const float low = bf16_to_f32(static_cast<unsigned short>(values[0])) * inverse;
+  const float high = bf16_to_f32(static_cast<unsigned short>(values[1])) * inverse;
+  float largest = fmaxf(fabsf(low), fabsf(high));
+  for (unsigned lanes = 4; lanes < GRAVEL_WARP; lanes *= 2) {
+    largest = fmaxf(largest, __shfl_xor_sync(FULL_WARP, largest, lanes));
+  }
+
+  const unsigned char scale = f32_to_e4m3(largest * (1.0f / 6.0f));
+  const float decoded = f16_to_f32(static_cast<unsigned short>(e4m3x2_to_f16x2(scale) & 0xffffu));
+  const unsigned char codes = f32x2_to_e2m1x2(decoded > 0.0f ? low / decoded : 0.0f,
+                                              decoded > 0.0f ? high / decoded : 0.0f);
+  // `place` is the run and the tile, or a run of all ones for a column without a run.
+  if (place.x != 0xffffffffu) {
+    p.fp4_hidden[place.x * FP4_HIDDEN_BYTES + place.y * 8 + g] = codes;
+    if (g == 0) {
+      p.fp4_hidden_scales[place.x * FP4_HIDDEN_SCALES + place.y] = scale;
+    }
+  }
+}
+
 /// Gate, up and the gated unit of every task. A part is 4 tiles of 16 hidden rows of both matrices; warp `w`
 /// takes tile `w % 4` of both for rows `32 * (w / 4)` to `32 * (w / 4) + 31` of the task, so each staged weight
-/// serves 32 rows and each staged input 4 tiles of each matrix.
-extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_gate_up(MoeWideParams w) {
+/// serves 32 rows and each staged input 4 tiles of each matrix. With `Fp4` the routed experts run on the FP4 tensor
+/// core on the rounded inputs of `moe_wide_quantize`, and the hidden values are rounded too, as in `moe_gate_up_fp4`.
+template <bool Fp4>
+__device__ __forceinline__ void wide_gate_up(const MoeWideParams &w) {
   __shared__ __align__(128) WideShared shared;
   const MoeParams &p = w.block;
   const unsigned t = threadIdx.x % GRAVEL_WARP;
@@ -376,22 +438,43 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_gate_up(M
     up[n] = Tile{0, 0, 0, 0};
   }
 
-  run_ring<false, WIDE_GATE_UP_PARTS, WIDE_GATE_UP_ITEMS>(
+  run_ring<false, Fp4, WIDE_GATE_UP_PARTS, WIDE_GATE_UP_ITEMS>(
       w, shared, [&](const WideItem &item, const unsigned char *stage) {
         const unsigned rows = item.task.rows;
-#pragma unroll
-        for (unsigned step = 0; step < WIDE_STEPS; ++step) {
+        if (Fp4) {
           unsigned a_gate[4], a_up[4];
-          stage_weights(a_gate, stage, pair, step, t);
-          stage_weights(a_up, stage, 4 + pair, step, t);
+          const unsigned scale_gate = load_fp4_tiled(a_gate, stage + pair * WIDE_TILE_BYTES, 0, t);
+          const unsigned scale_up =
+              load_fp4_tiled(a_up, stage + (4 + pair) * WIDE_TILE_BYTES, 0, t);
 #pragma unroll
           for (unsigned n = 0; n < 4; ++n) {
             const unsigned first = half * 32 + n * 8;
             if (first < rows) {
+              const bool valid = first + g < rows;
+              const unsigned run = valid ? item.task.first + first + g : 0;
               unsigned b[2];
-              stage_input(b, stage, first + g, step, x);
-              mma_bf16(gate[n], a_gate, b);
-              mma_bf16(up[n], a_up, b);
+              const unsigned scale_b =
+                  load_fp4_input(b, p.fp4_inputs + run * FP4_INPUT_BYTES + x * 4,
+                                 p.fp4_input_scales + run * FP4_INPUT_SCALES, item.step, valid);
+              mma_fp4(gate[n], a_gate, b, scale_gate, scale_b);
+              mma_fp4(up[n], a_up, b, scale_up, scale_b);
+            }
+          }
+        } else {
+#pragma unroll
+          for (unsigned step = 0; step < WIDE_STEPS; ++step) {
+            unsigned a_gate[4], a_up[4];
+            stage_weights(a_gate, stage, pair, step, t);
+            stage_weights(a_up, stage, 4 + pair, step, t);
+#pragma unroll
+            for (unsigned n = 0; n < 4; ++n) {
+              const unsigned first = half * 32 + n * 8;
+              if (first < rows) {
+                unsigned b[2];
+                stage_input(b, stage, first + g, step, x);
+                mma_bf16(gate[n], a_gate, b);
+                mma_bf16(up[n], a_up, b);
+              }
             }
           }
         }
@@ -408,8 +491,10 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_gate_up(M
           const unsigned up_bits[4] = {up[n].d0, up[n].d1, up[n].d2, up[n].d3};
 #pragma unroll
           for (unsigned i = 0; i < 4; ++i) {
-            gate_sum[n][i] = first_slice ? acc_to_f32(gate_bits[i]) : gate_sum[n][i] + acc_to_f32(gate_bits[i]);
-            up_sum[n][i] = first_slice ? acc_to_f32(up_bits[i]) : up_sum[n][i] + acc_to_f32(up_bits[i]);
+            gate_sum[n][i] =
+                first_slice ? acc_to_f32(gate_bits[i]) : gate_sum[n][i] + acc_to_f32(gate_bits[i]);
+            up_sum[n][i] =
+                first_slice ? acc_to_f32(up_bits[i]) : up_sum[n][i] + acc_to_f32(up_bits[i]);
           }
 
           gate[n] = Tile{0, 0, 0, 0};
@@ -422,31 +507,53 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_gate_up(M
 
         const float *scalars = reinterpret_cast<const float *>(
             p.slots + item.task.slot * MOE_SLOT_STRIDE + 3 * MOE_MATRIX_BYTES);
-        const float gate_factor = scalars[0];
-        const float up_factor = scalars[2];
-        const unsigned r0 = (item.part * 4 + pair) * GRAVEL_TILE_ROWS + g * 2;
+        // The FP4 tensor core leaves out the activations' global scale too.
+        const float gate_factor = Fp4 ? scalars[0] * scalars[1] : scalars[0];
+        const float up_factor = Fp4 ? scalars[2] * scalars[3] : scalars[2];
+        const unsigned tile = item.part * 4 + pair;
+        const unsigned r0 = tile * GRAVEL_TILE_ROWS + g * 2;
 #pragma unroll
         for (unsigned n = 0; n < 4; ++n) {
+          if (half * 32 + n * 8 >= rows) {
+            continue;
+          }
+
 #pragma unroll
           for (unsigned i = 0; i < 2; ++i) {
             const unsigned column = half * 32 + n * 8 + x * 2 + i;
-            if (column >= rows) {
-              continue;
+            const unsigned values[2] = {
+                hidden_value(gate_sum[n][i] * gate_factor, up_sum[n][i] * up_factor),
+                hidden_value(gate_sum[n][2 + i] * gate_factor, up_sum[n][2 + i] * up_factor)};
+            const unsigned run = column < rows ? item.task.first + column : 0xffffffffu;
+            if (Fp4) {
+              wide_quantize_hidden(p, values, 1.0f / scalars[5], uint2{run, tile});
             }
 
-            const unsigned low = hidden_value(gate_sum[n][i] * gate_factor, up_sum[n][i] * up_factor);
-            const unsigned high =
-                hidden_value(gate_sum[n][2 + i] * gate_factor, up_sum[n][2 + i] * up_factor);
-            *reinterpret_cast<unsigned *>(p.hidden + (item.task.first + column) * GRAVEL_EXPERT_HIDDEN +
-                                          r0) = low | (high << 16);
+            if (column < rows) {
+              *reinterpret_cast<unsigned *>(p.hidden + run * GRAVEL_EXPERT_HIDDEN + r0) =
+                  values[0] | (values[1] << 16);
+            }
           }
         }
       });
 }
 
+/// Gate+up of passes in wide tiles.
+extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_gate_up(MoeWideParams w) {
+  wide_gate_up<false>(w);
+}
+
+/// Gate+up of passes in wide tiles on the FP4 tensor core (W4A4), after `moe_wide_quantize`.
+extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2)
+    moe_wide_gate_up_fp4(MoeWideParams w) {
+  wide_gate_up<true>(w);
+}
+
 /// Down of every task, each output multiplied by its run's weight into the run's place. A part is 8 tiles of
-/// 16 output rows; warp `w` takes tiles `2 * (w % 4)` and the one after for 32 rows of the task.
-extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down(MoeWideParams w) {
+/// 16 output rows; warp `w` takes tiles `2 * (w % 4)` and the one after for 32 rows of the task. With `Fp4`, on the
+/// FP4 tensor core with the rounded hidden values of `moe_wide_gate_up_fp4`.
+template <bool Fp4>
+__device__ __forceinline__ void wide_down(const MoeWideParams &w) {
   __shared__ __align__(128) WideShared shared;
   const MoeParams &p = w.block;
   const unsigned t = threadIdx.x % GRAVEL_WARP;
@@ -462,22 +569,43 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down(MoeW
     }
   }
 
-  run_ring<true, WIDE_DOWN_PARTS, WIDE_DOWN_ITEMS>(
+  run_ring<true, Fp4, WIDE_DOWN_PARTS, WIDE_DOWN_ITEMS>(
       w, shared, [&](const WideItem &item, const unsigned char *stage) {
         const unsigned rows = item.task.rows;
-#pragma unroll
-        for (unsigned step = 0; step < WIDE_STEPS; ++step) {
+        if (Fp4) {
           unsigned a0[4], a1[4];
-          stage_weights(a0, stage, pair * 2, step, t);
-          stage_weights(a1, stage, pair * 2 + 1, step, t);
+          const unsigned scale0 = load_fp4_tiled(a0, stage + pair * 2 * WIDE_TILE_BYTES, 0, t);
+          const unsigned scale1 =
+              load_fp4_tiled(a1, stage + (pair * 2 + 1) * WIDE_TILE_BYTES, 0, t);
 #pragma unroll
           for (unsigned n = 0; n < 4; ++n) {
             const unsigned first = half * 32 + n * 8;
             if (first < rows) {
+              const bool valid = first + g < rows;
+              const unsigned run = valid ? item.task.first + first + g : 0;
               unsigned b[2];
-              stage_input(b, stage, first + g, step, x);
-              mma_bf16(out[0][n], a0, b);
-              mma_bf16(out[1][n], a1, b);
+              const unsigned scale_b =
+                  load_fp4_input(b, p.fp4_hidden + run * FP4_HIDDEN_BYTES + x * 4,
+                                 p.fp4_hidden_scales + run * FP4_HIDDEN_SCALES, item.step, valid);
+              mma_fp4(out[0][n], a0, b, scale0, scale_b);
+              mma_fp4(out[1][n], a1, b, scale1, scale_b);
+            }
+          }
+        } else {
+#pragma unroll
+          for (unsigned step = 0; step < WIDE_STEPS; ++step) {
+            unsigned a0[4], a1[4];
+            stage_weights(a0, stage, pair * 2, step, t);
+            stage_weights(a1, stage, pair * 2 + 1, step, t);
+#pragma unroll
+            for (unsigned n = 0; n < 4; ++n) {
+              const unsigned first = half * 32 + n * 8;
+              if (first < rows) {
+                unsigned b[2];
+                stage_input(b, stage, first + g, step, x);
+                mma_bf16(out[0][n], a0, b);
+                mma_bf16(out[1][n], a1, b);
+              }
             }
           }
         }
@@ -488,7 +616,7 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down(MoeW
 
         const float *scalars = reinterpret_cast<const float *>(
             p.slots + item.task.slot * MOE_SLOT_STRIDE + 3 * MOE_MATRIX_BYTES);
-        const float factor = scalars[4];
+        const float factor = Fp4 ? scalars[4] * scalars[5] : scalars[4];
 #pragma unroll
         for (unsigned q = 0; q < 2; ++q) {
           const unsigned r0 = (item.part * 8 + pair * 2 + q) * GRAVEL_TILE_ROWS + g * 2;
@@ -512,4 +640,14 @@ extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down(MoeW
           }
         }
       });
+}
+
+/// Down of passes in wide tiles.
+extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down(MoeWideParams w) {
+  wide_down<false>(w);
+}
+
+/// Down of passes in wide tiles on the FP4 tensor core (W4A4), after `moe_wide_gate_up_fp4`.
+extern "C" __global__ void __launch_bounds__(WIDE_THREADS, 2) moe_wide_down_fp4(MoeWideParams w) {
+  wide_down<true>(w);
 }

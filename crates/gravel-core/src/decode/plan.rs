@@ -170,15 +170,17 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
         + prompt_expert_bytes(size)
 }
 
-/// Bytes of the prompt path's expert blocks: per chunk with FP4, else per group of [`PromptSize::expert_rows`] rows
-/// with the wide kernels' scratch and the group's input, injection weights and output.
+/// Bytes of the prompt path's expert blocks: the wide kernels' scratch and the input, injection weights and output of a
+/// group of [`PromptSize::expert_rows`] rows, and the scratch of the experts of one chunk.
 fn prompt_expert_bytes(size: PromptSize) -> usize {
-    if size.fp4 {
-        return size.chunk * MOE_ROW + MoeFp4Scratch::bytes(size.chunk);
-    }
-
     let rows = size.expert_rows();
-    WideScratch::bytes(rows) + rows * (2 * HIDDEN * 2 + 8)
+    let chunk = size.chunk * MOE_ROW
+        + if size.fp4 {
+            MoeFp4Scratch::bytes(size.chunk)
+        } else {
+            0
+        };
+    WideScratch::bytes((rows, size.fp4)) + rows * (2 * HIDDEN * 2 + 8) + chunk
 }
 
 /// The most rows of a window of an engine with this many sequences.
