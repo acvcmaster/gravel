@@ -258,6 +258,18 @@ impl Mapping {
     /// Maps `bytes` aligned to 2 MiB and asks for huge pages, which keeps the IOMMU and the driver's
     /// page tables small. Huge pages are advice: the region works without them.
     pub(crate) fn new(bytes: usize) -> std::io::Result<Self> {
+        Self::map((bytes, 0))
+    }
+
+    /// Like [`Mapping::new`], but reserves no RAM or swap for the range, so that a sparse table larger than both can be
+    /// mapped and only the pages it touches take memory. Under the default overcommit rule Linux refuses an ordinary
+    /// private mapping larger than the RAM and swap there are.
+    pub(crate) fn sparse(bytes: usize) -> std::io::Result<Self> {
+        Self::map((bytes, libc::MAP_NORESERVE))
+    }
+
+    /// Maps `bytes` aligned to 2 MiB with extra `mmap` flags, and asks for huge pages.
+    fn map((bytes, flags): (usize, libc::c_int)) -> std::io::Result<Self> {
         let length = bytes + HUGE_PAGE;
         // SAFETY: a null hint with an anonymous private mapping touches no existing memory.
         let base = unsafe {
@@ -265,7 +277,7 @@ impl Mapping {
                 ptr::null_mut(),
                 length,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | flags,
                 -1,
                 0,
             )
