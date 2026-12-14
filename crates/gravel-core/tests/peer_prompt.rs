@@ -90,10 +90,12 @@ impl Setup {
         Engine::load((&self.cards[card], &self.pack, &self.host, config)).unwrap()
     }
 
+    /// A peer that takes part in every pass, longer ones too.
     fn peer(&self, (card, shares, form): (usize, Option<&str>, ReplyForm)) -> PeerConfig {
         PeerConfig {
             shares: shares.map(|shares| shares.parse().unwrap()),
             form,
+            pass_tokens: usize::MAX,
             ..PeerConfig::new(self.cards[card].clone())
         }
     }
@@ -242,6 +244,20 @@ fn the_peer_runs_fp4_passes_as_the_main_card_does() {
     assert_eq!(token, want_token);
 }
 
+#[test]
+#[ignore = "needs both GPUs, the pack and about 20 GB of RAM; run in release mode"]
+fn by_default_only_short_passes_use_the_peer() {
+    let setup = setup((LAYERS, 0));
+    let tokens = text(("code", TOKENS));
+    let peer = PeerConfig::new(setup.cards[1].clone());
+    let mut engine = setup.load((0, &config((size(false), Some(peer)))));
+    last_logits((&mut engine, &tokens));
+    // Of 2,048 and 252 tokens: only the second is within the limit.
+    let counters = engine.expert_counters().peer.unwrap();
+    took_part((counters, 1, LAYERS));
+    assert_eq!(counters.pass_exchanges, LAYERS as u64);
+}
+
 /// Everything of a generation that has to be equal.
 #[derive(Debug, PartialEq)]
 struct Trace {
@@ -328,7 +344,10 @@ fn prefix_reuse_after_two_card_prompts_gives_the_bits_of_one_card() {
     for (name, prompt, reused) in &cases {
         let passes = two.expert_counters().peer.unwrap().passes;
         cold((&mut two, &first));
-        assert!(two.expert_counters().peer.unwrap().passes > passes, "{name}: no pass");
+        assert!(
+            two.expert_counters().peer.unwrap().passes > passes,
+            "{name}: no pass"
+        );
         let trace = run((&mut two, prompt));
         println!("{name}: {} tokens reused", trace.reused);
         assert_eq!(trace.reused, *reused, "{name}");

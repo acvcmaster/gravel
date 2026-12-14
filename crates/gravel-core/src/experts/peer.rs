@@ -66,8 +66,11 @@ pub struct PeerRows {
 }
 
 impl PeerConfig {
-    /// The default of [`Self::pass_tokens`]: every pass.
-    pub const PASS_TOKENS: usize = usize::MAX;
+    /// The default of [`Self::pass_tokens`]. Measured with a 5070 and a 5060 Ti on a link of `PCIe` 4 x4, in chunks of
+    /// 512: with the peer, passes of 512 and 1,024 tokens took 0.4 and 0.75 times as long, and those of 1,536 and 2,048
+    /// 1.05 and 1.2 times, as its exchanges cost about 0.07 ms a token while the ring's copies hide behind longer passes. See
+    /// "Prompts" in `docs/spec/peer-mode.md`.
+    pub const PASS_TOKENS: usize = 1024;
 
     /// The defaults. The reserve and the deadline are starting points that were not tuned. A round trip takes well under
     /// a millisecond, so only a peer in trouble misses this deadline.
