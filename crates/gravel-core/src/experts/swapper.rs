@@ -208,6 +208,9 @@ impl Swapper {
             queued: VecDeque::new(),
             link_free: Instant::now(),
             collected: Instant::now(),
+            unwanted: Vec::new(),
+            predicted_held: 0,
+            predicted_landed: 0,
         };
         let thread = std::thread::Builder::new()
             .name(format!("gravel-swap-{ordinal}"))
@@ -361,6 +364,8 @@ impl Guess {
 struct Batch {
     /// What they copy.
     loads: Vec<Load>,
+    /// Whether they were predicted.
+    is_predicted: bool,
     /// Passed once all of them are complete.
     event: Event,
 }
@@ -397,6 +402,12 @@ struct Worker {
     link_free: Instant,
     /// When the thread last looked whether copies had landed.
     collected: Instant,
+    /// Experts whose copy for the router ahead is on its way and not wanted any more.
+    unwanted: Vec<ExpertId>,
+    /// Slots that copies for the router ahead hold and that no proposal has taken in yet. At most its spares.
+    predicted_held: usize,
+    /// Those of them whose copy landed.
+    predicted_landed: usize,
 }
 
 /// What the thread needs to follow the router ahead.
@@ -633,6 +644,11 @@ impl Worker {
                 }
 
                 self.shared.ahead_wanted.fetch_add(1, Ordering::Relaxed);
+                if self.predicted_held >= ahead.prediction.spares {
+                    self.shared.ahead_no_slot.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
                 let lands = self.link_free.max(now) + copy;
                 if lands > deadline {
                     self.shared.ahead_late.fetch_add(1, Ordering::Relaxed);
@@ -648,6 +664,7 @@ impl Worker {
                     continue;
                 };
                 self.link_free = lands;
+                self.predicted_held += 1;
                 ahead.copied.push(id);
                 loads.push(load);
             }
@@ -695,14 +712,32 @@ impl Worker {
 
         if let Some(ahead) = &mut self.ahead {
             ahead.window = 0;
-            let used = ahead
-                .copied
-                .drain(..)
-                .filter(|id| uses((&window, *id)))
-                .count();
+            let mut used = 0;
+            // A copy that its window did not use does not enter the table, so that it evicts nobody. One that landed leaves
+            // with the next proposal, one on its way when it lands. One already in the table stays.
+            for id in ahead.copied.drain(..) {
+                if uses((&window, id)) {
+                    used += 1;
+                    continue;
+                }
+
+                if self.setup.residency.discard(id) {
+                    self.has_landed = true;
+                    continue;
+                }
+
+                let is_on_its_way = self
+                    .in_flight
+                    .iter()
+                    .any(|batch| batch.loads.iter().any(|load| load.expert == id));
+                if is_on_its_way {
+                    self.unwanted.push(id);
+                }
+            }
+
             self.shared
                 .predicted_used
-                .fetch_add(used as u64, Ordering::Relaxed);
+                .fetch_add(used, Ordering::Relaxed);
         }
 
         let SwapSetup {
@@ -867,7 +902,11 @@ impl Worker {
                 .fetch_add(loads.len() as u64, Ordering::Relaxed);
         }
 
-        self.in_flight.push_back(Batch { loads, event });
+        self.in_flight.push_back(Batch {
+            loads,
+            is_predicted,
+            event,
+        });
         Ok(())
     }
 
@@ -884,14 +923,26 @@ impl Worker {
                 self.link_free = self.link_free.min(Instant::now());
             }
 
-            if let Some(Batch { loads, event }) = self.in_flight.pop_front() {
+            if let Some(Batch {
+                loads,
+                is_predicted,
+                event,
+            }) = self.in_flight.pop_front()
+            {
                 self.shared
                     .landed
                     .fetch_add(loads.len() as u64, Ordering::Relaxed);
                 self.idle_events.push(event);
                 self.has_landed = true;
                 for load in loads {
-                    self.setup.residency.finish_load(load);
+                    self.predicted_landed += usize::from(is_predicted);
+                    match self.unwanted.iter().position(|id| *id == load.expert) {
+                        Some(at) => {
+                            self.unwanted.swap_remove(at);
+                            self.setup.residency.finish_unwanted(load);
+                        }
+                        None => self.setup.residency.finish_load(load),
+                    }
                 }
             }
         }
@@ -906,6 +957,9 @@ impl Worker {
         }
 
         self.setup.residency.propose(&self.setup.heat);
+        // Every copy that landed is in the table now, or left it.
+        self.predicted_held = self.predicted_held.saturating_sub(self.predicted_landed);
+        self.predicted_landed = 0;
         *lock(&self.shared.proposal) = Some(Proposal {
             table: self.setup.residency.table().to_vec(),
             resident: self.setup.residency.resident(),
