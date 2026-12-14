@@ -267,6 +267,7 @@ fn busy_registry() -> Registry {
     registry.experts.hits.get(Tier::Peer).inc();
     registry.ngram.read_latency.observe(90_000);
     registry.record_vram(((GpuId::new(0), VramPurpose::Experts), 1 << 34));
+    registry.count_predictions((GpuId::new(0), [11, 4]));
     registry.record_gpu(&GpuSnapshot {
         gpu: 1,
         power_watts: 180.5,
@@ -300,6 +301,8 @@ const REQUIRED: &[&str] = &[
     "gravel_tier_allocation_percent",
     "gravel_tier_allocation_experts",
     "gravel_tier_allocation_bytes",
+    "gravel_expert_predicted_copies_total",
+    "gravel_expert_predicted_copies_used_total",
     "gravel_ngram_read_seconds",
     "gravel_ngram_iops",
     "gravel_ngram_queue_depth",
@@ -365,6 +368,8 @@ fn values_reach_the_text() {
         "gravel_gpu_power_watts{gpu=\"1\"} 180.5\n",
         "gravel_gpu_pcie_throughput_bytes_per_second{gpu=\"1\",direction=\"rx\"} 1000000000\n",
         "gravel_vram_bytes{gpu=\"0\",purpose=\"experts\"} 17179869184\n",
+        "gravel_expert_predicted_copies_total{gpu=\"0\"} 11\n",
+        "gravel_expert_predicted_copies_used_total{gpu=\"0\"} 4\n",
         "gravel_window_duration_seconds_bucket{size=\"4\",le=\"0.008\"} 1\n",
         "gravel_time_to_first_token_seconds_bucket{le=\"+Inf\"} 2\n",
         "gravel_time_to_first_token_seconds_count 2\n",
@@ -386,6 +391,21 @@ fn a_gpu_that_never_reported_has_no_series() {
     );
     let direction = Direction::Tx;
     assert_eq!(direction.as_str(), "tx");
+}
+
+#[test]
+fn only_a_card_that_counts_predicted_copies_has_their_series() {
+    let registry = Registry::new();
+    let text = registry.render_prometheus();
+    assert!(text.contains("# TYPE gravel_expert_predicted_copies_total counter\n"));
+    assert!(!text.contains("gravel_expert_predicted_copies_total{"));
+    registry.count_predictions((GpuId::new(1), [0, 0]));
+    let text = registry.render_prometheus();
+    validate(&text);
+    assert!(text.contains("gravel_expert_predicted_copies_total{gpu=\"1\"} 0\n"));
+    assert!(text.contains("gravel_expert_predicted_copies_used_total{gpu=\"1\"} 0\n"));
+    assert!(!text.contains("gravel_expert_predicted_copies_total{gpu=\"0\"}"));
+    assert!(!text.contains("gravel_gpu_power_watts{gpu=\"1\"}"));
 }
 
 #[test]
