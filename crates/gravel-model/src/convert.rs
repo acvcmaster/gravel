@@ -786,7 +786,7 @@ fn check_tensors(index: &SafetensorsIndex, (expected, problems): (&[Expected], &
             ));
             continue;
         };
-        if info.dtype != tensor.dtype || info.shape != tensor.shape {
+        if info.dtype != tensor.dtype || !shape_matches((tensor, &info.shape)) {
             let found = describe((info.dtype, &info.shape));
             problems.push(format!("{}: expected {want}, found {found}", tensor.name));
         }
@@ -800,6 +800,13 @@ fn check_tensors(index: &SafetensorsIndex, (expected, problems): (&[Expected], &
             "{name}: expected nothing (unexpected), found {found}"
         ));
     }
+}
+
+/// Whether a found shape is the expected one. The n-gram table's scale is one F32, stored as `[1]` by
+/// `RadixArk/Qwen4-35B-A3B-NVFP4` and as a scalar `[]` by other `ModelOpt` exports of the same model, such as
+/// `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`. Both hold the same 4 bytes, and the pack stores only those.
+fn shape_matches((tensor, found): (&Expected, &[usize])) -> bool {
+    found == tensor.shape.as_slice() || (found.is_empty() && tensor.name == ngram_scale_name())
 }
 
 /// Formats a dtype and shape for a problem report.
@@ -1961,6 +1968,35 @@ mod tests {
             let mut fixture = Fixture::new("refuse-shape");
             fixture.replace((&code_name(), "U8", vec![512, 512]));
             fixture.assert_refused("expected U8 [512, 1024], found U8 [512, 512]");
+        }
+
+        #[test]
+        fn accepts_a_scalar_ngram_scale() {
+            let mut fixture = Fixture::new("scalar-scale");
+            fixture.replace((&ngram_scale_name(), "F32", Vec::new()));
+            let name = ngram_scale_name();
+            let tensor = fixture
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.0 == name)
+                .unwrap();
+            tensor.3 = 0.25f32.to_le_bytes().to_vec();
+            fixture.convert().unwrap();
+            fixture.assert_valid_output();
+        }
+
+        #[test]
+        fn refuses_an_ngram_scale_of_two_values() {
+            let mut fixture = Fixture::new("scale-two");
+            fixture.replace((&ngram_scale_name(), "F32", vec![2]));
+            fixture.assert_refused("expected F32 [1], found F32 [2]");
+        }
+
+        #[test]
+        fn refuses_a_scalar_code_tensor() {
+            let mut fixture = Fixture::new("scalar-code");
+            fixture.replace((&code_name(), "U8", Vec::new()));
+            fixture.assert_refused("expected U8 [512, 1024], found U8 []");
         }
 
         #[test]
