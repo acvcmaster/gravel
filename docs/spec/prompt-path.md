@@ -185,7 +185,7 @@ columns instead, 85,673 of 172,928 FP32 outputs of the GDN input product changed
   against exact `f64` sums within the FP32 bound of `parity_dense.rs`, the gated unit and the hyper-connection reads against
   their arithmetic on exact sums, and every block shape against the narrow kernels at 1, 37, 512 and 1,024 tokens, with random
   weights and with the v2 pack's weights of layers 0, 1, 3 and 39 and the final mixer: 148 comparisons, none with a differing
-  bit. The 5070 ran the end-to-end check below but not this test.
+  bit. After the merge below it also passed on the 5070.
 - End to end: the logits after 1,000, 4,096 and 16,384 tokens of a real text are byte for byte those of the branch's base
   (`60af58c`), with int8 and with BF16 dense weights (`examples/prompt_logits.rs`, `final.log`). So everything that holds for
   the bits of passes (decode windows, prefix reuse) holds unchanged.
@@ -215,8 +215,8 @@ One 16,384-token prompt of each, timed by kind of work (`--times`, not one of th
 | Wide tiles | 1,904 | 1,365 | 397 | 689 | 4,355 |
 
 - GDN layers lose 787 ms (37%) and QSA layers 228 ms (36%), which is the projections' share: per launch the GDN input product
-  went from 982 to 457 us and the output from 354 to 170 (`kernel-measurements.md`). The rest of a GDN layer, now about
-  1,040 ms of 1,365, is the recurrence and its commit.
+  went from 982 to 457 us and the output from 354 to 170 (`kernel-measurements.md`). The rest of a GDN layer, about
+  1,040 ms of 1,365 at the time, was the recurrence and its commit, which "The GDN recurrence of a chunk runs once" shortens.
 - Expert blocks lose about 5%: the shared expert. Their routed experts are unchanged.
 - **The hyper-connection read stays narrow.** Its wide form (`HyperKernels::read_wide`, a split block for `down`) has the same
   bits, but over whole prompts it was 1 to 4% slower, A-B-B-A of four runs per format against the same commit with the
@@ -224,10 +224,31 @@ One 16,384-token prompt of each, timed by kind of work (`--times`, not one of th
   5,064 against 5,129 to 5,146. "Everything else" spread by 15 to 25% between runs, more than the difference.
 - Decode keeps its kernels. The module of the wide kernels takes memory for 2 expert slots (4,077 against 4,079).
 
+### Together with the GDN recurrence that runs once
+
+After the merge of `m4/prompt` the GDN layers of a pass run `GdnKernels::forward_prompt_wide`: the wide projections around
+the recurrence that writes the state at a chunk's end. Base `5bd69ca` (`m4/prompt`, which has that recurrence and the peer's
+share of passes) against `31529a5` (it merged with the wide products), A-B-B-A as above, same conditions: 5070 alone, memory
+16,801 MHz in all 366 samples, graphics 2,505 to 2,865 MHz at full load, CPU limit 120 W, 2026-12-14 at 17:46
+(`merged-speed.sh`, `merged-speed.log`).
+
+| Prompt tokens | `m4/prompt`: median, range | With wide tiles: median, range | Change |
+|---|---|---|---|
+| 4,096 | 1,316 ms (1,237 to 1,390), 3,110 tok/s | 1,097 ms (1,017 to 1,175), 3,730 tok/s | -17% |
+| 16,384 | 5,255 ms (5,015 to 5,439), 3,120 tok/s | 4,283 ms (4,087 to 4,496), 3,830 tok/s | -18% |
+
+- By kind of work at 16,384 tokens (one run each): GDN 1,915 to 1,152 ms, QSA 618 to 395, expert blocks 1,974 to 1,891,
+  everything else 668 and 708.
+- The logits after 1,000, 4,096 and 16,384 tokens are byte for byte those of `m4/prompt`, int8 and BF16. With both cards
+  visible, `parity_dense_wide` passes on the 5070 and the 5060 Ti (296 comparisons, none with a differing bit), and so do
+  `gdn_prompt`, `prompt_gdn` (logits hash `5fcaa2e8dca0f5af`, as without the wide products), `peer_prompt` and `peer`
+  (`merged-tests.log`): the shared expert on wide tiles keeps one card's bits with a peer, as the combine reads its output
+  whoever computed it.
+
 ### Open
 
 - W8A8 (int8 activations, `m16n8k32` with int32 sums) would double the tensor rate; it changes the numerics and needs an
   accuracy check. The products now look bound by the tensor core (int8 and BF16 weights take the same time).
 - A chain register set that only the products of one chain need: half the accumulators, so wider blocks or more of them per SM.
 - The hyper-connection read: its norm, `down` and `up` in fewer launches, and the MoE combine folded into it as Basalt does.
-- The parity test on the 5070, and the shapes measured again on the 5060 Ti (36 SMs) and at other chunk sizes.
+- The shapes measured again on the 5060 Ti (36 SMs) and at other chunk sizes.
