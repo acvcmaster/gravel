@@ -152,7 +152,7 @@ print(answer.choices[0].message.content)
 | `POST /v1/messages` | Anthropic |
 | `GET /v1/models` | The model |
 | `GET /metrics`, `GET /healthz` | Prometheus metrics and a health check |
-| `GET /` | The chat page, with a metrics view. `--no-web-ui` turns it off |
+| `GET /` | The chat page, with a metrics view. A click on its context pie compacts a long chat into a summary. `--no-web-ui` turns it off |
 
 The server listens on `127.0.0.1` only. Before you change that with `--listen`, set `GRAVEL_API_KEY`: without a key, anyone who reaches the
 port can use the model. Connections are plain HTTP, so put a proxy with TLS in front of it on a network you don't trust.
@@ -183,6 +183,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 |---|---|
 | ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with images, a metrics view and tools for the time and web search, a config file, the n-gram table in RAM |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
+| 🧪 Experimental | Compacting a chat in the web page: a click on the context pie replaces the earlier turns with a summary that the model writes. Tested in parts, not yet with a real model in a browser ([how it works](docs/spec/web-ui.md#compaction)) |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works
