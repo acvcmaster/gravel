@@ -26,6 +26,13 @@ const SNAPSHOTS_OF_ONE: usize = 4;
 /// Snapshots of each of several slots with `auto`. Fewer, because every slot pins them.
 const SNAPSHOTS_OF_MANY: usize = 2;
 
+/// Experts copied to each card for each window with `auto` and one card. Measured on the 5070 alone with changing texts,
+/// A-B-B-A at a CPU limit of 95 W: 227 tok/s at 32 against 180 at 8, and nothing clearly better above 32.
+const COPIES_ALONE: usize = 32;
+/// Experts copied to each card for each window with `auto` and a second card. Measured with both cards and changing texts,
+/// A-B-B-A at 95 W: 323 tok/s at 8 against 292 at 32, and 293 against 239 in the first 100 tokens of a text.
+const COPIES_WITH_PEER: usize = 8;
+
 /// Bytes in a MiB.
 const MIB: usize = 1 << 20;
 
@@ -47,6 +54,16 @@ impl Settings {
             Some(count) => count.get(),
             None if slots > 1 => SNAPSHOTS_OF_MANY,
             None => SNAPSHOTS_OF_ONE,
+        }
+    }
+
+    /// Experts copied to each card for each window at most.
+    #[must_use]
+    pub fn copies_per_window(&self) -> usize {
+        match self.swap_copies_per_window.get() {
+            Some(count) => count.get(),
+            None if self.gpu.peer.is_some() => COPIES_WITH_PEER,
+            None => COPIES_ALONE,
         }
     }
 
@@ -127,7 +144,7 @@ impl Settings {
     /// The engine's configuration for some slots, without a second card.
     #[must_use]
     pub fn engine(&self, slots: usize) -> EngineConfig {
-        let copies = self.swap_copies_per_window.get();
+        let copies = self.copies_per_window();
         EngineConfig {
             format: match self.dense {
                 Dense::Bf16 => WeightFormat::Bf16,
@@ -492,6 +509,29 @@ mod tests {
             let lru = resolve(&[("swap-policy", "lru"), ("prompt-path", "off")]).settings;
             assert_eq!(lru.engine(1).policy, Policy::Lru);
             assert_eq!(lru.engine(1).prompt, None);
+        }
+    }
+
+    mod copies_per_window {
+        use super::*;
+
+        #[test]
+        fn auto_is_32_with_one_card() {
+            assert_eq!(defaults().copies_per_window(), 32);
+            assert_eq!(defaults().engine(1).copies_per_window, 32);
+        }
+
+        #[test]
+        fn auto_is_8_with_a_second_card() {
+            let settings = resolve(&[("gpu", "0,1")]).settings;
+            assert_eq!(settings.copies_per_window(), 8);
+            assert_eq!(settings.engine(1).copies_per_window, 8);
+        }
+
+        #[test]
+        fn a_number_wins_over_the_cards() {
+            let settings = resolve(&[("gpu", "0,1"), ("swap-copies-per-window", "0")]).settings;
+            assert_eq!(settings.copies_per_window(), 0);
         }
     }
 }
