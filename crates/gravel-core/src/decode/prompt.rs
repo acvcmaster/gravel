@@ -7,7 +7,7 @@
 //!
 //! The pass works on the decode path's weights and state, and has buffers of its own for everything else.
 
-use gravel_kernels::gdn::{GdnCommitTable, GdnForward, GdnScratch, GdnWindow};
+use gravel_kernels::gdn::{GdnForward, GdnScratch, GdnWindow};
 use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
@@ -197,12 +197,10 @@ pub(super) struct PromptPath {
     output: DeviceBuffer,
     /// Scratch of the hyper-connections.
     hyper: DeviceBuffer,
-    /// What a GDN layer leaves for its commit, which follows at once, so one is enough.
+    /// The projections of a GDN layer's chunk, which commits itself, so one is enough.
     gdn_window: GdnWindow,
     /// Scratch of the GDN layers.
     gdn_scratch: GdnScratch,
-    /// The commit of each GDN layer alone, for the state of each sequence, `[sequences][layers]`.
-    gdn_commits: Vec<Vec<Option<GdnCommitTable>>>,
     /// Scratch of the QSA layers.
     qsa_workspace: qsa::Workspace,
     /// The n-gram block's window.
@@ -241,17 +239,6 @@ impl PromptPath {
         let chunk = size.chunk;
         let chunks = size.pass / chunk;
         let gdn_window = GdnWindow::new((context, chunk))?;
-        let commit = |memory: &AttentionMemory| match memory {
-            AttentionMemory::Gdn(memory) => {
-                GdnCommitTable::new((context, &[(&memory.state, &gdn_window)])).map(Some)
-            }
-            AttentionMemory::Qsa(_) => Ok(None),
-        };
-        let gdn_commits = card
-            .sequences()
-            .iter()
-            .map(|sequence| sequence.attention.iter().map(commit).collect())
-            .collect::<gravel_kernels::Result<Vec<_>>>()?;
         let layout = MailboxLayout::new(chunk);
         let report = RouteReport::new(chunk);
         let zeroed = |bytes: usize| -> Result<MappedHost> {
@@ -285,7 +272,6 @@ impl PromptPath {
             hyper: context.alloc(hyper_scratch(small(chunk)))?,
             gdn_window,
             gdn_scratch: GdnScratch::new((context, chunk))?,
-            gdn_commits,
             qsa_workspace: qsa::Workspace::alloc((
                 context,
                 qsa::Limits {
@@ -596,11 +582,7 @@ impl PromptPath {
                     output: self.output.ptr(),
                     tokens: small(chunk.rows),
                 };
-                kernels.gdn.forward((stream, &forward))?;
-                if let Some(commit) = &self.gdn_commits[card.current()][index] {
-                    kernels.gdn.commit((stream, commit, small(chunk.rows)))?;
-                }
-
+                kernels.gdn.forward_prompt((stream, &forward))?;
                 self.mark((stream, Family::Gdn))?;
             }
             (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
