@@ -1,15 +1,19 @@
 # AGENTS.md
 
 Guidance for coding agents working on **Gravel** (binary `gravel`, crates `gravel-*`, variable prefix `GRAVEL_`), a
-highly specialized inference engine in Rust. It runs one model, **Qwen4-35B-A3B**, in one quantization,
-`RadixArk/Qwen4-35B-A3B-NVFP4`, on one GPU architecture, **NVIDIA Blackwell (sm_120)**. This file covers what is not
+highly specialized inference engine in Rust. It runs one model shape, **Qwen4-35B-A3B**, in one quantization recipe,
+that of `RadixArk/Qwen4-35B-A3B-NVFP4`, on one GPU architecture, **NVIDIA Blackwell (sm_120)**. This file covers what is not
 obvious from reading the code. The roadmap is in `docs/plan.md`; the model and reference notes are in `docs/spec/`.
 
 ## Non-negotiable rules
 
-- **One target.** No other model, quantization of the routed experts or GPU architecture. Dimensions are compile-time
+- **One target.** No other model shape, quantization of the routed experts or GPU architecture. Dimensions are compile-time
   constants (`gravel_model::geometry`). Do not add generic paths, dispatch or configuration for other shapes.
   The only exception is `gravel_model::reference`, a verification tool that also runs small random models from tests.
+- **Fine-tunes of the same shape are allowed** (the owner, 2026-12-14), such as `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`: a
+  checkpoint whose tensors match the converter's manifest in name, dtype and shape, with NVFP4 routed experts in the same recipe.
+  The converter's manifest decides, not the checkpoint's name. A fine-tune needs no code path of its own; its pack records its name
+  (`convert --model-id`, `--owned-by`), and it is checked against the CPU reference on its own weights before it is published.
 - **The n-gram table is on SSD by default**, in every mode, and then a rotational disk is refused at startup. `--ngram-table ram`
   holds all of it in RAM instead, about 20.5 GB, and is refused if that does not fit. It is then read only once, from any disk.
 - **Licence: MIT.** The notice reads `Copyright (c) 2026 The Gravel Engine contributors`. No personal names in copyright

@@ -13,7 +13,7 @@
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux-lightgrey">
 </p>
 
-Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and no other checkpoint. Every
+Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), and fine-tunes of exactly its shape and quantization. Every
 dimension is a compile-time constant and every kernel is written for its exact shape. The most used experts stay in VRAM, the rest go
 to a second card or to system RAM, and the 20 GB n-gram table is read from the SSD as it is needed.
 
