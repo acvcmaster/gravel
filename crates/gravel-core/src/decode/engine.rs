@@ -637,6 +637,26 @@ fn load_tiers(
     Ok(Tiers::new((main, Some(peer))))
 }
 
+/// The snapshots for prefix reuse: one set for each sequence, or none if the configuration keeps no snapshots.
+fn prefixes(
+    (host, context, config): (&Arc<HostWeights>, &Context, &EngineConfig),
+) -> Result<Vec<Prefix>> {
+    let slots = if config.snapshots > 0 {
+        config.sequences
+    } else {
+        0
+    };
+    (0..slots)
+        .map(|_| {
+            let size = (config.snapshots, config.layers);
+            Ok(Prefix {
+                history: History::new((config.snapshots, config.context)),
+                snapshots: Snapshots::new((&host.pool, context, size))?,
+            })
+        })
+        .collect()
+}
+
 impl Engine {
     /// Loads the dense weights onto a card, fills the rest of it with experts and captures the graphs.
     /// This pins the calling thread to a core: see the module's documentation.
@@ -714,20 +734,7 @@ impl Engine {
                 return Err(DecodeError::Misuse("images need the prompt path"));
             }
         };
-        let slots = if config.snapshots > 0 {
-            config.sequences
-        } else {
-            0
-        };
-        let prefixes = (0..slots)
-            .map(|_| {
-                let size = (config.snapshots, config.layers);
-                Ok(Prefix {
-                    history: History::new((config.snapshots, config.context)),
-                    snapshots: Snapshots::new((&host.pool, context, size))?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let prefixes = prefixes((host, context, config))?;
         Ok(Self {
             plan,
             peer_memory,
