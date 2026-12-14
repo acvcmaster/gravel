@@ -547,10 +547,9 @@ impl PromptPath {
             scratch: self.hyper.ptr(),
             tokens: small(chunk.rows),
         };
-        let kernels = &card.kernels;
-        Ok(kernels
-            .hyper
-            .read_wide((&card.stream, &read, &kernels.wide))?)
+        // `HyperKernels::read_wide` gives the same bits, but was 1 to 4% slower over whole prompts on the 5070
+        // (`docs/spec/prompt-path.md`, "Wide-tile dense products").
+        Ok(card.kernels.hyper.read((&card.stream, &read))?)
     }
 
     /// Queues a chunk's n-gram block, if this layer has it, and its attention, and commits their state.
