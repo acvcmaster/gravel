@@ -461,6 +461,7 @@ version = "0.1.0"
 name = "gravel-model"
 version = "0.1.0"
 dependencies = [
+ "gravel-metrics",
  "rustix",
  "serde_json",
  "thiserror",
@@ -500,6 +501,7 @@ dependencies = [
 name = "gravel-sys"
 version = "0.1.0"
 dependencies = [
+ "gravel-metrics",
  "libc",
  "thiserror",
 ]
