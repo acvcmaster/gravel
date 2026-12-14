@@ -8,6 +8,7 @@ mod suggest;
 use std::path::Path;
 
 use gravel_cpu::{ChoiceError, CpuChoice, KernelVariant, Topology};
+use gravel_metrics::units;
 use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::{Device, device_count, driver_version};
@@ -74,12 +75,6 @@ fn judge<E: std::fmt::Display>((subject, result): (&str, Result<String, E>)) -> 
         verdict,
         detail,
     }
-}
-
-/// Bytes as GiB, for display.
-#[expect(clippy::cast_precision_loss, reason = "a display value")]
-fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30))
 }
 
 /// Looks at everything, and picks a configuration that loads. A failed check does not keep the others from running.
@@ -167,14 +162,14 @@ fn ram((plan, available): (&RamPlan, u64)) -> Result<String, String> {
     let others: Vec<String> = others
         .iter()
         .filter(|(bytes, _)| *bytes > 0)
-        .map(|(bytes, what)| format!(", {what} takes {}", gib(*bytes)))
+        .map(|(bytes, what)| format!(", {what} takes {}", units::bytes(*bytes)))
         .collect();
     let others = others.concat();
     let numbers = format!(
         "{} are available, the engine pins {}{others} and leaves {} free",
-        gib(available),
-        gib(plan.weights + plan.snapshots + plan.drafter),
-        gib(plan.keep_free)
+        units::bytes(available),
+        units::bytes(plan.weights + plan.snapshots + plan.drafter),
+        units::bytes(plan.keep_free)
     );
     if plan.check_against(available).is_err() {
         return Err(format!("not enough RAM: {numbers}"));
@@ -186,7 +181,7 @@ fn ram((plan, available): (&RamPlan, u64)) -> Result<String, String> {
 /// Where the n-gram table is, and whether it could be in RAM if it is not. [`ram`] judges whether it fits.
 fn table((request, available): (&RamRequest, u64)) -> Finding {
     let ngram = request.ngram;
-    let size = gib(TABLE_BYTES as u64);
+    let size = units::bytes(TABLE_BYTES as u64);
     let detail = match ngram.table {
         TablePlace::Ram => format!("in RAM, {size}, so no rows are read from the drive"),
         TablePlace::Ssd => {
@@ -354,7 +349,7 @@ fn second_card((peer, wish): (&PeerOptions, &Wish<'_>)) -> Result<String, String
     Ok(format!(
         "{}, the kernels load, {} are free, and it would hold {held} of {EXPERTS_TOTAL} experts",
         facts.name,
-        gib(facts.free as u64)
+        units::bytes(facts.free as u64)
     ))
 }
 
@@ -367,7 +362,7 @@ fn fits((facts, wish): (&CardFacts, &Wish<'_>)) -> Result<String, String> {
         "{}, the kernels load, {} are free, which holds {experts} of {EXPERTS_TOTAL} experts with {} weights and a \
          context of {context} tokens",
         facts.name,
-        gib(facts.free as u64),
+        units::bytes(facts.free as u64),
         format_name(format)
     ))
 }
@@ -405,7 +400,7 @@ fn pack((path, checksums, table): (&Path, bool, TablePlace), report: Report<'_>)
         "pack",
         Ok(format!(
             "the header and the directory are valid, {}, format version {}, the model {} of {}",
-            gib(bytes),
+            units::bytes(bytes),
             pack.version(),
             pack.model_name().id(),
             pack.model_name().owned_by()
@@ -423,7 +418,7 @@ fn pack((path, checksums, table): (&Path, bool, TablePlace), report: Report<'_>)
     for section in pack.sections() {
         let result = pack
             .verify_section(section)
-            .map(|()| format!("{} match their checksum", gib(section.length)));
+            .map(|()| format!("{} match their checksum", units::bytes(section.length)));
         report(judge((section_name(section.kind), result)));
     }
 }

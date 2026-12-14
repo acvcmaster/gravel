@@ -7,6 +7,7 @@ use super::ExpertId;
 use gravel_cpu::topology::confine_current_thread;
 use gravel_cpu::{ExpertError, TiledExpert, Topology, tile_payload};
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
+use gravel_metrics::units;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS};
 use gravel_model::pack::{EXPERT_SCALARS_BYTES, Pack};
 use gravel_sys::cuda::Context;
@@ -24,8 +25,11 @@ const DIRECT_ALIGN: usize = 4096;
 pub enum StoreError {
     /// The machine has too little free RAM. Nothing was pinned.
     #[error(
-        "the experts need {needed} B of pinned RAM and {keep_free} B must stay free, but only \
-         {available} B are available"
+        "the experts need {} of pinned RAM and {} must stay free, but only {} are available, {} short",
+        units::bytes(*needed),
+        units::bytes(*keep_free),
+        units::bytes(*available),
+        units::bytes((needed + keep_free).saturating_sub(*available))
     )]
     NotEnoughRam {
         /// Bytes to pin.
