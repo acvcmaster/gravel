@@ -40,7 +40,10 @@ fn hash<I: IntoIterator<Item = u32>>(words: I) -> u64 {
 #[ignore = "needs the 5070, 19 GB of RAM and the pack; prints hashes to compare with another commit"]
 fn prints_the_hash_of_every_answer() {
     let context = open_card(0).unwrap();
-    let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+    // `GRAVEL_TEST_PACK` names another pack in `models/`, as in the other tests on the real weights.
+    let name =
+        std::env::var("GRAVEL_TEST_PACK").unwrap_or_else(|_| "qwen4-35b-a3b.gravel".to_owned());
+    let pack = Pack::open(&models().join(name)).unwrap();
     let host = Arc::new(
         HostWeights::load(&HostRequest {
             pack: &pack,
