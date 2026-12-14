@@ -635,7 +635,7 @@ fn run_block(
 
 /// What misses cost a window of the real expert block.
 fn device((pack, contexts, store): (&Pack, &[Context], &Arc<HostStore>)) {
-    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap())).unwrap();
+    let pool = WorkerPool::new(&decode_pool(&Topology::detect().unwrap().engine())).unwrap();
     let executor = PartialExecutor::detect((pool, 8)).unwrap();
     let mut service = MissService::new((Arc::clone(store), executor, 8));
     let mut state = 0x7777_5555_3333_1111u64;

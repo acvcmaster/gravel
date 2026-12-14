@@ -492,11 +492,9 @@ fn run_resumable(
     exchange: &Exchange<'_>,
     (start, cancel, encoder): (Start<'_>, &CancelToken, Box<dyn Encoder + '_>),
 ) -> Finished {
-    let (replays, window) = (
-        &exchange.shared.replays,
-        exchange.shared.config.resume_window,
-    );
-    replays.sweep(window);
+    let (replays, config) = (&exchange.shared.replays, &exchange.shared.config);
+    let limits = (config.resume_window, config.resume_bytes);
+    replays.sweep(limits);
     let replay = Arc::new(Replay::new(cancel.clone()));
     let id = match replays.add(&replay) {
         Ok(id) => id,
@@ -516,7 +514,7 @@ fn run_resumable(
         End::Cut
     };
     replay.end(end);
-    replays.sweep(window);
+    replays.sweep(limits);
     finished
 }
 
@@ -552,7 +550,8 @@ fn last_event(exchange: &Exchange<'_>) -> Option<usize> {
 /// come.
 pub(crate) fn resume(exchange: &Exchange<'_>, id: &str) -> Finished {
     let config = &exchange.shared.config;
-    exchange.shared.replays.sweep(config.resume_window);
+    let limits = (config.resume_window, config.resume_bytes);
+    exchange.shared.replays.sweep(limits);
     let Some(replay) = exchange.shared.replays.find(id) else {
         return exchange.send_error(&no_stream());
     };

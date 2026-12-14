@@ -240,7 +240,7 @@ impl PinPool {
 
 /// An anonymous private mapping aligned to 2 MiB, unmapped on drop.
 #[derive(Debug)]
-struct Mapping {
+pub(crate) struct Mapping {
     /// The aligned start.
     start: *mut u8,
     /// The whole mapping's start, including alignment slack.
@@ -257,7 +257,7 @@ unsafe impl Sync for Mapping {}
 impl Mapping {
     /// Maps `bytes` aligned to 2 MiB and asks for huge pages, which keeps the IOMMU and the driver's
     /// page tables small. Huge pages are advice: the region works without them.
-    fn new(bytes: usize) -> std::io::Result<Self> {
+    pub(crate) fn new(bytes: usize) -> std::io::Result<Self> {
         let length = bytes + HUGE_PAGE;
         // SAFETY: a null hint with an anonymous private mapping touches no existing memory.
         let base = unsafe {
@@ -284,6 +284,11 @@ impl Mapping {
             base,
             length,
         })
+    }
+
+    /// The aligned start, valid for the bytes asked for.
+    pub(crate) fn start(&self) -> *mut u8 {
+        self.start
     }
 }
 

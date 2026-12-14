@@ -20,9 +20,6 @@ use crate::search::{Gate, WebSearch};
 /// The most connection-refusing threads at once. Further refused connections are just closed.
 const MAX_REFUSERS: usize = 16;
 
-/// How long [`ServerHandle::shutdown`] waits for connections to end.
-const DRAIN_LIMIT: Duration = Duration::from_secs(5);
-
 /// An API key. Its `Debug` output is redacted, so no log can print it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
@@ -85,6 +82,10 @@ pub struct ServerConfig {
     /// How long a client may stay away from a resumable stream. After that its generation is cancelled, or
     /// its answer forgotten.
     pub resume_window: Duration,
+    /// The most bytes of finished resumable streams to keep. The oldest go first.
+    pub resume_bytes: usize,
+    /// How long [`ServerHandle::shutdown`] waits for connections to end.
+    pub shutdown_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -103,6 +104,8 @@ impl Default for ServerConfig {
             keepalive_interval: Duration::from_secs(15),
             poll_interval: Duration::from_millis(50),
             resume_window: Duration::from_secs(300),
+            resume_bytes: 64 << 20,
+            shutdown_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -307,7 +310,8 @@ impl ServerHandle {
         let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
         let _ = thread.join();
         let start = Instant::now();
-        while self.shared.active.load(Ordering::Relaxed) > 0 && start.elapsed() < DRAIN_LIMIT {
+        let limit = self.shared.config.shutdown_timeout;
+        while self.shared.active.load(Ordering::Relaxed) > 0 && start.elapsed() < limit {
             std::thread::sleep(Duration::from_millis(5));
         }
     }

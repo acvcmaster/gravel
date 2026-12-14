@@ -15,22 +15,18 @@ use gravel_tokenizer::ids;
 use super::decode::{ImageError, ImageFile, Result};
 use super::resize::CHANNELS;
 
-/// The most bytes that the pixels of all requests may take, waiting ones included: about 170,000 image tokens.
-const MAX_HELD_BYTES: usize = 512 << 20;
-
 /// The bytes taken now.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
-/// A part of [`MAX_HELD_BYTES`], given back on drop.
+/// A part of [`super::ImageLimits::held_bytes`], given back on drop.
 #[derive(Debug)]
 struct Held(usize);
 
 impl Held {
-    /// Takes a part.
-    fn take(bytes: usize) -> Result<Self> {
+    /// Takes a part of `limit` bytes.
+    fn take((bytes, limit): (usize, usize)) -> Result<Self> {
         HELD.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            held.checked_add(bytes)
-                .filter(|total| *total <= MAX_HELD_BYTES)
+            held.checked_add(bytes).filter(|total| *total <= limit)
         })
         .map(|_| Self(bytes))
         .map_err(|_| ImageError::Busy)
@@ -94,7 +90,7 @@ impl PreparedImage {
     pub fn new(file: &ImageFile) -> Result<Self> {
         let grid = file.grid();
         let (height, width) = grid.pixels();
-        let held = Held::take(height * width * CHANNELS)?;
+        let held = Held::take((height * width * CHANNELS, file.limits().held_bytes))?;
         let pixels = file.resized()?;
         Ok(Self {
             id: ImageId::new((grid, &pixels)),
@@ -316,7 +312,7 @@ impl PreparedImage {
             id: ImageId::new((grid, &pixels)),
             grid,
             pixels,
-            _held: Held::take(0).unwrap(),
+            _held: Held::take((0, 0)).unwrap(),
         })
     }
 }
@@ -429,8 +425,8 @@ mod tests {
 
         #[test]
         fn refuses_more_than_the_limit() {
-            assert!(Held::take(MAX_HELD_BYTES + 1).is_err());
-            assert!(Held::take(usize::MAX).is_err());
+            assert!(Held::take((1001, 1000)).is_err());
+            assert!(Held::take((usize::MAX, 1000)).is_err());
         }
     }
 

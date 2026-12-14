@@ -13,7 +13,7 @@ The repository starts empty. AGENTS.md comes first.
 | Inference modes | Single GPU with expert offload, and peer mode, in v1. Full-fit single GPU is **deferred**. |
 | Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
 | Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
-| N-gram table | Always on SSD, in every mode |
+| N-gram table | On SSD by default, in every mode. In RAM with `--ngram-table ram` (the owner allowed it on 2026-12-13) |
 | Drafting | **DFlash 2** as primary, MTP as second option |
 | Other v1 features | Continuous batching, images, tool calling |
 | Later | Video (interfaces reserved), full-fit mode |
@@ -94,7 +94,7 @@ These are the v1 acceptance targets, on the NVFP4 quant:
 | Structured | 308–461 | 630 |
 | Code | not measured | 350 |
 
-Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s prefill and lower decode than one card. Published Basalt speeds also mostly read the n-gram table from RAM, while we always use SSD. So these targets require real gains over the current state of the art on similar cards, and nothing here shows yet that they are reachable.
+Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s prefill and lower decode than one card. Published Basalt speeds also mostly read the n-gram table from RAM, while we use SSD for the targets. So these targets require real gains over the current state of the art on similar cards, and nothing here shows yet that they are reachable.
 
 **Tracking:** `gravel bench` prints each workload against its target from M3 onward. If projections at M3/M4 show a target is out of reach, I'll report that with the measured bottleneck rather than wait until M8. Int8 dense rows (non-expert weights only) are the first lever to try, along with KV format and the window policy.
 

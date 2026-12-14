@@ -17,7 +17,7 @@ pub use console::{RequestLine, Summary, SummaryTracker, TierPlacement, format_pl
 pub use exposition::CONTENT_TYPE;
 pub use labels::{
     Api, CacheResult, Direction, DraftPosition, Drafter, Family, GpuId, LabelSet, MAX_GPUS,
-    Outcome, Stage, Tier, TokenKind, VramPurpose, WindowSize,
+    NgramPlace, Outcome, Stage, Tier, TokenKind, VramPurpose, WindowSize,
 };
 pub use primitives::{Buckets, Counter, FloatGauge, Gauge, Histogram, HistogramSnapshot, buckets};
 pub use registry::{

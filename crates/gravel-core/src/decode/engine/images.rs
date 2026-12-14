@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gravel_kernels::qsa::NO_PLACE;
 use gravel_model::geometry::HIDDEN;
@@ -15,9 +14,6 @@ use super::Engine;
 use crate::decode::error::{DecodeError, Result};
 use crate::decode::window::{ImageRun, PLACES_BEFORE};
 use crate::vision::{CardVision, PreparedImage, PromptImages, Region};
-
-/// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
-const TOWER_LIMIT: Duration = Duration::from_secs(300);
 
 /// Rows of one sequence in a window or a pass.
 #[derive(Clone, Debug)]
@@ -169,8 +165,8 @@ impl Engine {
             let all: Vec<&PreparedImage> = waiting.iter().map(|(_, image)| *image).collect();
             let count = CardVision::batch((&all, bytes))?;
             let rows = vision
-                .encode((region, &self.card.stream, (&all[..count], TOWER_LIMIT)))?
-                .ok_or(DecodeError::Stuck(TOWER_LIMIT))?;
+                .encode((region, &self.card.stream, (&all[..count], self.image_limit)))?
+                .ok_or(DecodeError::Stuck(self.image_limit))?;
             let indexes = waiting.drain(..count).map(|(index, _)| index);
             own.encoded.extend(indexes.zip(rows));
         }

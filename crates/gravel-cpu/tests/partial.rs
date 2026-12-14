@@ -24,7 +24,13 @@ use gravel_model::reference::Precision;
 use std::time::Duration;
 
 const TOLERANCE: f64 = 1.0 / 65536.0;
-const VARIANTS: [KernelVariant; 2] = [KernelVariant::Avx2, KernelVariant::AvxVnni];
+
+/// The kernels that this CPU has. AVX2 is always tried, because the engine needs it, and AVX-VNNI is optional.
+fn variants() -> impl Iterator<Item = KernelVariant> + Clone {
+    [KernelVariant::Avx2, KernelVariant::AvxVnni]
+        .into_iter()
+        .filter(|variant| *variant == KernelVariant::Avx2 || variant.is_supported())
+}
 /// Columns of gate, up and down.
 const COLUMNS: [usize; 3] = [2048, 2048, 512];
 
@@ -212,7 +218,7 @@ fn partial_sums_stay_within_the_tolerance_of_the_definition() {
             .iter()
             .map(|expert| inputs.chunks(2048).map(|x| expert.definition(x)).collect())
             .collect();
-        for variant in VARIANTS {
+        for variant in variants() {
             let mut executor = executor((variant, 3, 8));
             let partial = run(
                 &mut executor,
@@ -266,7 +272,7 @@ fn a_row_has_the_same_bits_alone_in_a_window_and_on_any_threads() {
         &mut reference,
         (&experts, &routes, TokenInputs::F32(&inputs)),
     );
-    for variant in VARIANTS {
+    for variant in variants() {
         for threads in [1, 2, 7] {
             let mut executor = executor((variant, threads, count));
             let again = run(
@@ -299,7 +305,7 @@ fn the_largest_values_do_not_overflow() {
         let inputs = vec![x; 2 * 2048];
         let routes: Routes = vec![(vec![0, 1], vec![1.0, 1.0])];
         let (exact, bounds) = expert[0].definition(&inputs[..2048]);
-        for variant in VARIANTS {
+        for variant in variants() {
             let mut executor = executor((variant, 2, 2));
             let partial = run(&mut executor, (&expert, &routes, TokenInputs::F32(&inputs)));
             for (column, value) in partial.iter().enumerate() {

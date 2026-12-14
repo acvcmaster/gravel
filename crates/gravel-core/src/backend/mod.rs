@@ -9,6 +9,7 @@ mod forced_call;
 mod images;
 mod probe;
 mod prompt;
+mod requests;
 mod stop;
 mod worker;
 
@@ -29,9 +30,9 @@ use gravel_tokenizer::{Tokenizer, TokenizerAssets, TokenizerError};
 
 pub use answer::{Answer, AnswerOptions, Next};
 pub use card::{CardOptions, CardRunner, PeerOptions};
-pub(crate) use card::{KEEP_FREE, SNAPSHOTS, engine_config};
 pub use gravel_sys::nvml::Telemetry;
 pub use probe::GpuProbe;
+pub use requests::RequestSettings;
 pub use worker::Runner;
 
 use crate::decode::DecodeError;
@@ -42,8 +43,6 @@ use worker::{Job, work};
 
 /// The model id that responses report.
 pub const MODEL_ID: &str = "qwen4-35b-a3b";
-/// Requests that may wait for a slot. Further ones are refused as overload.
-const QUEUE: usize = 32;
 /// How often a waiting stream looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
@@ -93,6 +92,8 @@ pub struct EngineBackend {
     tokenizer: Arc<Tokenizer>,
     /// Tokens of context.
     context: usize,
+    /// How requests are treated.
+    settings: RequestSettings,
     /// The queue. `None` only while dropping.
     jobs: Option<SyncSender<Job>>,
     /// The engine's thread. `None` only while dropping.
@@ -109,6 +110,7 @@ impl EngineBackend {
     pub fn load((options, metrics): (CardOptions, Arc<Registry>)) -> Result<Self, LoadError> {
         let pack = Pack::open(&options.pack)?;
         let tokenizer = Arc::new(load_tokenizer(&pack)?);
+        let settings = options.requests.clone();
         let counters = Arc::clone(&metrics);
         let make = move || {
             let runner = CardRunner::load((&options, &pack))?;
@@ -116,15 +118,15 @@ impl EngineBackend {
             let context = runner.context();
             Ok((runner, context))
         };
-        Self::with_runner((tokenizer, metrics), make)
+        Self::start((tokenizer, metrics, settings), make)
     }
 
-    /// Starts a backend over any source of tokens. `make` runs on the engine's thread and returns the
-    /// source and its context.
+    /// Starts a backend over any source of tokens, with the default settings for requests. `make` is that of
+    /// [`Self::start`].
     ///
     /// # Errors
     ///
-    /// Fails if `make` does or the thread cannot start.
+    /// As [`Self::start`].
     pub fn with_runner<R, F>(
         (tokenizer, metrics): (Arc<Tokenizer>, Arc<Registry>),
         make: F,
@@ -133,7 +135,24 @@ impl EngineBackend {
         R: Runner,
         F: FnOnce() -> Result<(R, usize), DecodeError> + Send + 'static,
     {
-        let (jobs, queue) = sync_channel(QUEUE);
+        Self::start((tokenizer, metrics, RequestSettings::default()), make)
+    }
+
+    /// Starts a backend over any source of tokens. `make` runs on the engine's thread and returns the
+    /// source and its context.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `make` does or the thread cannot start.
+    pub fn start<R, F>(
+        (tokenizer, metrics, settings): (Arc<Tokenizer>, Arc<Registry>, RequestSettings),
+        make: F,
+    ) -> Result<Self, LoadError>
+    where
+        R: Runner,
+        F: FnOnce() -> Result<(R, usize), DecodeError> + Send + 'static,
+    {
+        let (jobs, queue) = sync_channel(settings.queue);
         let (ready, loaded) = channel();
         let thread = std::thread::Builder::new()
             .name("gravel-engine".to_owned())
@@ -154,6 +173,7 @@ impl EngineBackend {
         Ok(Self {
             tokenizer,
             context,
+            settings,
             jobs: Some(jobs),
             thread: Some(thread),
         })
@@ -169,8 +189,10 @@ impl EngineBackend {
             prompt: prompt.len(),
             max_tokens: request.max_tokens,
             context: self.context,
+            default: self.settings.max_tokens,
         };
-        let mut generation = prompt::options(request.sampling, room)?;
+        let sampling = (request.sampling, &self.settings.sampling);
+        let mut generation = prompt::options(sampling, room)?;
         generation.images = images::prepare((&prompt, files))?;
         let answer = Answer::new(&self.tokenizer, options);
         let first = BackendEvent::Usage(answer.usage());
@@ -190,7 +212,8 @@ impl EngineBackend {
             .try_send(job)
             .map_err(|error| match error {
                 TrySendError::Full(_) => BackendError::Overloaded(format!(
-                    "{QUEUE} requests are already waiting: try again later"
+                    "{} requests are already waiting: try again later",
+                    self.settings.queue
                 )),
                 TrySendError::Disconnected(_) => gone(),
             })?;
@@ -216,7 +239,7 @@ struct Limits<'a> {
 
 impl Backend for EngineBackend {
     fn chat(&self, request: ChatRequest) -> Result<EventStream, BackendError> {
-        let rendered = prompt::chat(&self.tokenizer, &request)?;
+        let rendered = prompt::chat((&self.tokenizer, &self.settings), &request)?;
         let options = AnswerOptions {
             parser: Some(rendered.parser),
             stream: request.stream,
@@ -254,7 +277,9 @@ impl Backend for EngineBackend {
     }
 
     fn count_tokens(&self, request: &ChatRequest) -> Result<u64, BackendError> {
-        Ok(prompt::chat(&self.tokenizer, request)?.tokens.len() as u64)
+        Ok(prompt::chat((&self.tokenizer, &self.settings), request)?
+            .tokens
+            .len() as u64)
     }
 
     fn model_info(&self) -> ModelInfo {

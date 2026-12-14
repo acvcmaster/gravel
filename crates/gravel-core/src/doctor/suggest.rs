@@ -3,8 +3,8 @@
 use gravel_kernels::dense::WeightFormat;
 use gravel_model::geometry::EXPERTS_TOTAL;
 
-use crate::backend::engine_config;
-use crate::decode::plan_card;
+use crate::backend::PeerOptions;
+use crate::decode::{EngineConfig, plan_card};
 
 /// Contexts that differ from what was asked are multiples of this.
 const CONTEXT_STEP: usize = 1024;
@@ -58,14 +58,18 @@ impl<T> Asked<T> {
 }
 
 /// What the configuration should be like.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Wish {
+#[derive(Clone, Copy, Debug)]
+pub struct Wish<'a> {
     /// The user's card, if there is a choice of it.
     pub card: Option<u32>,
     /// Tokens of context.
     pub context: Asked<usize>,
     /// How dense weights are stored.
     pub format: Asked<WeightFormat>,
+    /// Everything else about the engine.
+    pub base: &'a EngineConfig,
+    /// The second card, if there is one. It stays what it is.
+    pub peer: Option<&'a PeerOptions>,
 }
 
 /// A configuration that loads. An option that the engine gets later is a new field here, and the command line that
@@ -124,16 +128,24 @@ pub const fn format_name(format: WeightFormat) -> &'static str {
 /// Fails with the numbers if it does not fit.
 pub fn experts(
     (free, context, format): (usize, usize, WeightFormat),
+    base: &EngineConfig,
 ) -> Result<usize, crate::decode::PlanError> {
-    let config = engine_config((format, context, 1));
+    let config = EngineConfig {
+        format,
+        context,
+        ..base.clone()
+    };
     let plan = plan_card((free.saturating_sub(PINNING), &config))?;
     let spares = 2 * config.copies_per_window;
     Ok(plan.slots.saturating_sub(spares).min(EXPERTS_TOTAL))
 }
 
 /// Makes a choice, if it fits.
-fn choose((card, context, format): (&CardFacts, usize, WeightFormat)) -> Option<Choice> {
-    experts((card.free, context, format))
+fn choose(
+    (card, context, format): (&CardFacts, usize, WeightFormat),
+    base: &EngineConfig,
+) -> Option<Choice> {
+    experts((card.free, context, format), base)
         .ok()
         .map(|experts| Choice {
             card: card.ordinal,
@@ -144,9 +156,12 @@ fn choose((card, context, format): (&CardFacts, usize, WeightFormat)) -> Option<
 }
 
 /// The choice with the most context up to a limit that leaves [`SLACK`], if there is one.
-fn largest((card, limit, format): (&CardFacts, usize, WeightFormat)) -> Option<Choice> {
+fn largest(
+    (card, limit, format): (&CardFacts, usize, WeightFormat),
+    base: &EngineConfig,
+) -> Option<Choice> {
     let free = card.free.saturating_sub(SLACK);
-    let fits = |steps: usize| experts((free, steps * CONTEXT_STEP, format)).is_ok();
+    let fits = |steps: usize| experts((free, steps * CONTEXT_STEP, format), base).is_ok();
     // The memory a context takes only grows with it.
     let (mut low, mut high) = (0, limit / CONTEXT_STEP + 1);
     while high - low > 1 {
@@ -159,7 +174,7 @@ fn largest((card, limit, format): (&CardFacts, usize, WeightFormat)) -> Option<C
     }
 
     (low > 0)
-        .then(|| choose((card, low * CONTEXT_STEP, format)))
+        .then(|| choose((card, low * CONTEXT_STEP, format), base))
         .flatten()
 }
 
@@ -172,7 +187,7 @@ fn ranked(cards: &[CardFacts]) -> Vec<&CardFacts> {
 }
 
 /// Why this card.
-fn card_reason((card, ranked, wish): (u32, &[&CardFacts], &Wish)) -> String {
+fn card_reason((card, ranked, wish): (u32, &[&CardFacts], &Wish<'_>)) -> String {
     let find = |ordinal| ranked.iter().find(|card| card.ordinal == ordinal);
     let start = find(card).map_or_else(
         || format!("card {card}"),
@@ -203,7 +218,7 @@ fn card_reason((card, ranked, wish): (u32, &[&CardFacts], &Wish)) -> String {
 }
 
 /// Why each option of a choice has its value.
-fn reasons((choice, ranked, wish): (&Choice, &[&CardFacts], &Wish)) -> Vec<String> {
+fn reasons((choice, ranked, wish): (&Choice, &[&CardFacts], &Wish<'_>)) -> Vec<String> {
     let context = if choice.context == wish.context.value {
         wish.context.source()
     } else {
@@ -238,12 +253,12 @@ fn reasons((choice, ranked, wish): (&Choice, &[&CardFacts], &Wish)) -> Vec<Strin
 
 /// The nearest configuration to one that fits no card: first with less context, then with int8 weights if the user
 /// did not choose them.
-fn nearest((ranked, wish): (&[&CardFacts], &Wish)) -> Option<Choice> {
+fn nearest((ranked, wish): (&[&CardFacts], &Wish<'_>)) -> Option<Choice> {
     let most = |format| {
         // The first of those with the same context wins, because it is the faster card.
         ranked
             .iter()
-            .filter_map(|card| largest((card, wish.context.value, format)))
+            .filter_map(|card| largest((card, wish.context.value, format), wish.base))
             .reduce(|best, next| {
                 if next.context > best.context {
                     next
@@ -264,7 +279,7 @@ fn nearest((ranked, wish): (&[&CardFacts], &Wish)) -> Option<Choice> {
 /// `cards` are those that can run the model at all, only the user's if there is one, and `fix` is everything else that
 /// is in the engine's way.
 #[must_use]
-pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish, Vec<String>)) -> Suggestion {
+pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish<'_>, Vec<String>)) -> Suggestion {
     let ranked = ranked(cards);
     if ranked.is_empty() {
         fix.push(wish.card.map_or_else(
@@ -280,7 +295,7 @@ pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish, Vec<String>)) -> Su
     let asked = (wish.context.value, wish.format.value);
     let found = ranked
         .iter()
-        .find_map(|card| choose((card, asked.0, asked.1)));
+        .find_map(|card| choose((card, asked.0, asked.1), wish.base));
     if let Some(choice) = found {
         return Suggestion::AsAsked {
             reasons: reasons((&choice, &ranked, wish)),
@@ -306,7 +321,7 @@ pub fn suggest((cards, wish, mut fix): (&[CardFacts], &Wish, Vec<String>)) -> Su
         && choice.format != int8
         && ranked
             .iter()
-            .any(|card| choose((card, asked.0, int8)).is_some());
+            .any(|card| choose((card, asked.0, int8), wish.base).is_some());
     if rounded {
         reasons.push(format!("context {} would fit with --dense int8", asked.0));
     }
@@ -350,17 +365,34 @@ mod tests {
         [card(0, (128, 36, 15 * GIB)), card(1, (192, 50, 11 * GIB))]
     }
 
+    /// An engine with the prompt path.
+    fn base() -> &'static EngineConfig {
+        static BASE: std::sync::LazyLock<EngineConfig> =
+            std::sync::LazyLock::new(|| EngineConfig {
+                prompt: Some(crate::decode::PromptSize {
+                    chunk: 512,
+                    pass: 4096,
+                    ring: 288,
+                    shortest: 320,
+                }),
+                ..EngineConfig::new(32_768)
+            });
+        &BASE
+    }
+
     /// Nothing but defaults.
-    fn wish() -> Wish {
+    fn wish() -> Wish<'static> {
         Wish {
             card: None,
             context: Asked::or_default((None, 32_768)),
             format: Asked::or_default((None, WeightFormat::Bf16)),
+            base: base(),
+            peer: None,
         }
     }
 
     /// The choice, which must be what was asked.
-    fn as_asked((cards, wish): (&[CardFacts], &Wish)) -> (Choice, String) {
+    fn as_asked((cards, wish): (&[CardFacts], &Wish<'_>)) -> (Choice, String) {
         match suggest((cards, wish, Vec::new())) {
             Suggestion::AsAsked { choice, reasons } => (choice, reasons.join("\n")),
             other => panic!("{other:?}"),
@@ -368,7 +400,7 @@ mod tests {
     }
 
     /// The choice, which must differ from what was asked.
-    fn different((cards, wish): (&[CardFacts], &Wish)) -> (Choice, String) {
+    fn different((cards, wish): (&[CardFacts], &Wish<'_>)) -> (Choice, String) {
         match suggest((cards, wish, Vec::new())) {
             Suggestion::Different { choice, change, .. } => (choice, change),
             other => panic!("{other:?}"),
@@ -397,6 +429,20 @@ mod tests {
             let (choice, reasons) = as_asked((&cards, &wish()));
             assert_eq!(choice.card, 0);
             assert!(reasons.contains("equal cards"), "{reasons}");
+        }
+
+        #[test]
+        fn plans_with_everything_else_that_was_asked_for() {
+            let held = |base: &EngineConfig| {
+                let found = experts((11 * GIB, 32_768, WeightFormat::Bf16), base);
+                found.unwrap()
+            };
+            let several = EngineConfig {
+                sequences: 4,
+                ..base().clone()
+            };
+            let lost = held(base()) - held(&several);
+            assert!((1200..1400).contains(&lost), "{lost}");
         }
 
         #[test]
@@ -430,6 +476,7 @@ mod tests {
                 card: Some(0),
                 context: Asked::or_default((Some(5000), 32_768)),
                 format: Asked::or_default((Some(WeightFormat::Int8Rows), WeightFormat::Bf16)),
+                ..wish()
             };
             let (choice, reasons) = as_asked((&cards()[..1], &asked));
             let found = (choice.card, choice.context, choice.format);
@@ -475,7 +522,7 @@ mod tests {
             // It leaves the slack, and the next step would not.
             let fits = |context| {
                 let free = cards[1].free - SLACK;
-                experts((free, context, choice.format)).is_ok()
+                experts((free, context, choice.format), base()).is_ok()
             };
             assert!(fits(choice.context) && !fits(choice.context + CONTEXT_STEP));
         }
@@ -485,7 +532,8 @@ mod tests {
             let small = (4..12)
                 .map(|half| half * GIB / 2)
                 .find(|free| {
-                    let fits = |format| experts((free - SLACK, CONTEXT_STEP, format)).is_ok();
+                    let fits =
+                        |format| experts((free - SLACK, CONTEXT_STEP, format), base()).is_ok();
                     !fits(WeightFormat::Bf16) && fits(WeightFormat::Int8Rows)
                 })
                 .unwrap();

@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gravel_metrics::{
-    Api, Direction, DraftPosition, Drafter, GpuId, GpuSnapshot, Outcome, Registry, Stage, Tier,
-    TokenKind, VramPurpose, WindowSize,
+    Api, Direction, DraftPosition, Drafter, GpuId, GpuSnapshot, NgramPlace, Outcome, Registry,
+    Stage, Tier, TokenKind, VramPurpose, WindowSize,
 };
 
 /// One parsed sample line.
@@ -330,6 +330,28 @@ fn a_busy_registry_is_valid_and_covers_the_plan() {
     for name in REQUIRED {
         assert!(document.types.contains_key(*name), "{name} is missing");
     }
+}
+
+#[test]
+fn a_table_in_ram_has_no_series_of_reads_or_of_a_cache() {
+    let registry = busy_registry();
+    let series = |registry: &Registry| {
+        let document = validate(&registry.render_prometheus());
+        let names = document.types.keys();
+        names
+            .filter(|name| name.starts_with("gravel_ngram"))
+            .count()
+    };
+    registry.record_ngram_place(NgramPlace::Ssd);
+    let text = registry.render_prometheus();
+    assert!(text.contains("gravel_ngram_table_location{location=\"ssd\"} 1\n"));
+    assert!(text.contains("gravel_ngram_table_location{location=\"ram\"} 0\n"));
+    assert_eq!(series(&registry), 7);
+    registry.record_ngram_place(NgramPlace::Ram);
+    let text = registry.render_prometheus();
+    assert!(text.contains("gravel_ngram_table_location{location=\"ssd\"} 0\n"));
+    assert!(text.contains("gravel_ngram_table_location{location=\"ram\"} 1\n"));
+    assert_eq!(series(&registry), 1);
 }
 
 #[test]

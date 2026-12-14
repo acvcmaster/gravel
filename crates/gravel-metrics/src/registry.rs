@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::labels::{
-    Api, CacheResult, Direction, DraftPosition, Drafter, Family, GpuId, LabelSet, Outcome, Stage,
-    Tier, TokenKind, VramPurpose, WindowSize,
+    Api, CacheResult, Direction, DraftPosition, Drafter, Family, GpuId, LabelSet, NgramPlace,
+    Outcome, Stage, Tier, TokenKind, VramPurpose, WindowSize,
 };
 use crate::primitives::{Counter, FloatGauge, Gauge, Histogram, buckets};
 
@@ -85,6 +85,8 @@ pub struct ExpertMetrics {
 /// The N-gram group.
 #[derive(Debug)]
 pub struct NgramMetrics {
+    /// 1 for the place where the table is. Set it through [`Registry::record_ngram_place`].
+    pub place: Family<NgramPlace, Gauge>,
     /// Latency of one SSD read.
     pub read_latency: Histogram,
     /// SSD reads issued.
@@ -238,6 +240,7 @@ impl Registry {
                 tier_bytes: Family::default(),
             },
             ngram: NgramMetrics {
+                place: Family::default(),
                 read_latency: Histogram::new(&buckets::DISK),
                 reads: Counter::default(),
                 iops: FloatGauge::default(),
@@ -290,6 +293,20 @@ impl Registry {
     pub fn record_vram(&self, ((gpu, purpose), bytes): ((GpuId, VramPurpose), i64)) {
         self.vram_seen.fetch_or(1 << gpu.index(), Ordering::Relaxed);
         self.memory.vram.get((gpu, purpose)).set(bytes);
+    }
+
+    /// Stores where the n-gram table is. If it is in RAM, the series of SSD reads and of the row cache are not exposed,
+    /// because neither exists then and zeros would look like a fault.
+    pub fn record_ngram_place(&self, place: NgramPlace) {
+        for each in NgramPlace::ALL {
+            self.ngram.place.get(*each).set(i64::from(*each == place));
+        }
+    }
+
+    /// Whether the n-gram table is in RAM.
+    #[must_use]
+    pub(crate) fn ngram_in_ram(&self) -> bool {
+        self.ngram.place.get(NgramPlace::Ram).get() == 1
     }
 
     /// Whether a GPU has reported telemetry.

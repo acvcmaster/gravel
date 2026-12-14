@@ -1,13 +1,10 @@
 //! The command line. The doc comments here are the `--help` text.
 
-use std::fmt;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gravel_core::experts::placement::Shares;
 use gravel_server::{ReasoningEffort, Sampling};
+use gravel_settings::{EngineOptions, ServerOptions};
 
 /// A block of gravel, drawn in the top-level help. Dense characters are the lit face, which suits a
 /// dark terminal.
@@ -29,7 +26,7 @@ An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
 Gravel runs the NVFP4 checkpoint and nothing else, so every kernel is written
 for its exact shape. The model doesn't have to fit in one card: the most used
 experts stay in VRAM, the others go to a second card or to system RAM, and the
-n-gram table is read from the SSD.";
+n-gram table is read from the SSD, or held in RAM.";
 
 /// The command line.
 #[derive(Debug, Parser)]
@@ -92,7 +89,7 @@ pub enum Command {
     /// `GRAVEL_API_KEY`.
     ///
     /// A client that disconnects cancels its request. One that sends `x-gravel-resumable: true` with a
-    /// streaming request can come back within 5 minutes instead: GET /v1/streams/ID, with the ID from the
+    /// streaming request can come back within --resume-window-secs instead: GET /v1/streams/ID, with the ID from the
     /// response's `x-gravel-stream` header, sends the events after the one in `Last-Event-ID`, and DELETE
     /// stops the generation.
     #[allow(
@@ -135,187 +132,31 @@ pub enum Command {
     Convert(ConvertArgs),
 }
 
-/// How to run the model on a card. The options have no defaults here, so that one given together with a
-/// server can be told from none, and refused.
-#[derive(Clone, Debug, Default, Args)]
-pub struct CardArgs {
-    /// The card to use, as CUDA numbers them, or two: MAIN,PEER. 0 by default.
-    ///
-    /// The first card runs the model. A second one runs experts that the first has no room for. Both orders work.
-    #[arg(long, value_name = "N[,M]", requires = "pack")]
-    pub gpu: Option<Gpus>,
-
-    /// The percentage of the routed experts on each of two cards, for example 35,65.
-    ///
-    /// What is left of 100 runs in RAM. A share that does not fit its card is refused. Without this option the first
-    /// card is filled first, then the second.
-    #[arg(long, value_name = "MAIN,PEER", requires = "pack")]
-    pub peer_alloc: Option<Shares>,
-
-    /// The most tokens of a conversation, prompt and answer together. 32768 by default.
-    #[arg(
-        long,
-        value_name = "TOKENS",
-        requires = "pack",
-        value_parser = clap::value_parser!(u32).range(1..=262_144)
-    )]
-    pub context: Option<u32>,
-
-    /// How to store the weights outside the experts. bf16 by default.
-    #[arg(long, value_name = "FORMAT", requires = "pack")]
-    pub dense: Option<Dense>,
-
-    /// How to draft tokens, so that one step of the model can check several. off by default. Works with one slot only.
-    /// A request with an image anywhere in its conversation runs without drafts.
-    #[arg(long, value_name = "DRAFTER", requires = "pack")]
-    pub drafter: Option<DrafterChoice>,
-}
-
-impl CardArgs {
-    /// Whether any option was given.
-    pub fn is_given(&self) -> bool {
-        self.gpu.is_some()
-            || self.peer_alloc.is_some()
-            || self.context.is_some()
-            || self.dense.is_some()
-            || self.drafter.is_some()
-    }
-}
-
-/// The value of `--gpu`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gpus {
-    /// The card that runs the model.
-    pub main: u32,
-    /// The card that runs only experts.
-    pub peer: Option<u32>,
-}
-
-impl fmt::Display for Gpus {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.peer {
-            None => write!(formatter, "{}", self.main),
-            Some(peer) => write!(formatter, "{},{peer}", self.main),
-        }
-    }
-}
-
-impl FromStr for Gpus {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        let number = |text: &str| {
-            text.trim()
-                .parse::<u32>()
-                .map_err(|_| format!("'{text}' is not the number of a card"))
-        };
-        let Some((main, peer)) = text.split_once(',') else {
-            return Ok(Self {
-                main: number(text)?,
-                peer: None,
-            });
-        };
-        let (main, peer) = (number(main)?, number(peer)?);
-        if main == peer {
-            return Err(format!("card {main} cannot be both cards"));
-        }
-
-        Ok(Self {
-            main,
-            peer: Some(peer),
-        })
-    }
-}
-
-/// The formats of the weights outside the experts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum Dense {
-    /// The checkpoint's values.
-    Bf16,
-    /// Rounded to 8 bits, which is faster. Its effect on the answers has not been measured yet.
-    Int8,
-}
-
-/// The drafters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum DrafterChoice {
-    /// None: every step gives one token.
-    Off,
-    /// `DFlash` 2, up to 7 tokens at a time.
-    Dflash2,
-    /// The model's own MTP layer, up to 3 tokens at a time.
-    Mtp,
-}
-
 /// The arguments of `gravel serve`.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// The pack made by `gravel convert`. It must be on an SSD.
+    /// The pack made by `gravel convert`. It must be on an SSD, unless --ngram-table is ram.
     #[arg(long, value_name = "FILE")]
     pub pack: PathBuf,
 
-    /// How to run the model.
+    /// How to run the model and the server.
     #[command(flatten)]
-    pub card: CardArgs,
-
-    /// Requests that can run at the same time, 1 to 8.
-    ///
-    /// Each slot takes memory on the card for a whole --context, which is then missing for experts: about 0.76 GB at
-    /// the default of 32768 tokens. If they don't fit, the server doesn't start and says how much is missing.
-    #[arg(
-        long,
-        value_name = "N",
-        default_value_t = 1,
-        value_parser = clap::value_parser!(u8).range(1..=8)
-    )]
-    pub slots: u8,
-
-    /// The address to listen on.
-    #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
-    pub listen: SocketAddr,
-
-    /// Do not serve the web page.
-    ///
-    /// Without this option a page for chatting is at `/`, beside the APIs. If the server has an API key, the page is
-    /// public and asks for the key.
-    #[arg(long)]
-    pub no_web_ui: bool,
-
-    /// Let the web page search the web, through this server.
-    ///
-    /// Without this option there is no search and nothing is sent anywhere. With it, the reader of the page still has to
-    /// turn it on. The model then writes queries with words from the conversation, and they go to the provider from this
-    /// machine's address.
-    #[arg(long, value_name = "PROVIDER")]
-    pub web_search: Option<SearchChoice>,
-}
-
-/// Who searches the web for the page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum SearchChoice {
-    /// `DuckDuckGo`, without a key. It has no official interface for this, so the server reads a page made for browsers,
-    /// which can change or refuse at any time. Its acceptable use policy forbids to "frame, inline link, or similarly
-    /// display any portion of the services within another service", which may cover this: decide for yourself.
-    /// See <https://duckduckgo.com/acceptable-use>
-    Ddg,
-    /// Exa, through its official API. It needs a key in `GRAVEL_EXA_API_KEY`, and each search costs the owner of the key
-    /// money. Exa may keep the queries and train models with them
-    Exa,
+    pub settings: ServerOptions,
 }
 
 /// The arguments of `gravel bench`.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// The pack made by `gravel convert`. It must be on an SSD.
+    /// The pack made by `gravel convert`. It must be on an SSD, unless --ngram-table is ram.
     #[arg(long, value_name = "FILE")]
     pub pack: PathBuf,
 
     /// How to run the model. The default context is 69632 here, which the long prompt needs.
     #[command(flatten)]
-    pub card: CardArgs,
+    pub settings: EngineOptions,
 
-    /// Compare with a second setting, which differs in this option: gpu, peer-alloc, context or dense. Can be
-    /// repeated.
+    /// Compare with the same settings and this one changed, such as dense=int8. Any option of the engine can be given, with
+    /// `default` for its default value. Can be repeated.
     #[arg(long, value_name = "NAME=VALUE")]
     pub against: Vec<String>,
 
@@ -361,17 +202,13 @@ pub struct DoctorArgs {
     #[arg(long, requires = "pack")]
     pub checksums: bool,
 
-    /// The card to use, as CUDA numbers them. Without it, every card is looked at and one has to work.
-    #[arg(long, value_name = "N")]
-    pub gpu: Option<u32>,
+    /// Print every setting in effect and where it comes from, as a config file, and check nothing else.
+    #[arg(long = "settings")]
+    pub print: bool,
 
-    /// The most tokens of a conversation that should fit. 32768 by default.
-    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..=262_144))]
-    pub context: Option<u32>,
-
-    /// How the weights outside the experts would be stored. bf16 by default.
-    #[arg(long, value_name = "FORMAT")]
-    pub dense: Option<Dense>,
+    /// What should work. Without --gpu, every card is looked at and one has to.
+    #[command(flatten)]
+    pub settings: ServerOptions,
 }
 
 /// Where the model is.
@@ -385,7 +222,7 @@ pub struct ServerArgs {
     pub url: Option<String>,
 
     /// Run the model in this process, from the pack made by `gravel convert`, instead of using a
-    /// server. Loading it takes 18 GB of RAM.
+    /// server. Loading it takes 18 GB of RAM. The options that say how to run it need this one.
     #[arg(long, value_name = "FILE", conflicts_with = "url")]
     pub pack: Option<PathBuf>,
 
@@ -398,7 +235,7 @@ pub struct ServerArgs {
 
     /// How to run it.
     #[command(flatten)]
-    pub card: CardArgs,
+    pub settings: EngineOptions,
 }
 
 /// How to generate. What is not set is the server's default.
@@ -752,30 +589,11 @@ mod tests {
 
         #[test]
         fn takes_the_model_from_one_place() {
-            let local = complete(&["--pack", "p", "--gpu", "1", "--dense", "int8", "hi"]);
-            assert_eq!(local.server.card.drafter, None);
-            let drafting = complete(&["--pack", "p", "--drafter", "dflash2", "hi"]);
-            let found = drafting.server.card.drafter;
-            assert_eq!(found, Some(super::DrafterChoice::Dflash2));
-            assert_eq!(
-                (local.server.card.gpu, local.server.card.dense),
-                (
-                    Some(Gpus {
-                        main: 1,
-                        peer: None
-                    }),
-                    Some(Dense::Int8)
-                )
-            );
-            let two = complete(&["--pack", "p", "--gpu", "1,0", "--peer-alloc", "30,50", "hi"]);
-            assert_eq!(
-                two.server.card.gpu,
-                Some(Gpus {
-                    main: 1,
-                    peer: Some(0)
-                })
-            );
-            assert_eq!(two.server.card.peer_alloc, "30,50".parse().ok());
+            let local = complete(&["--pack", "p", "--gpu", "1,0", "--dense", "int8", "hi"]);
+            let given = &local.server.settings.given;
+            assert_eq!(given.get("gpu"), Some("1,0"));
+            assert_eq!(given.get("dense"), Some("int8"));
+            assert_eq!(given.get("drafter"), None);
             for (option, value) in [
                 ("--gpu", "0,0"),
                 ("--gpu", "0,1,2"),
@@ -795,10 +613,6 @@ mod tests {
                     "gravel", "complete", "--url", "http://x", "--pack", "p", "hi"
                 ]),
                 ErrorKind::ArgumentConflict
-            );
-            assert_eq!(
-                refusal(&["gravel", "complete", "--gpu", "1", "hi"]),
-                ErrorKind::MissingRequiredArgument
             );
         }
 
@@ -825,7 +639,7 @@ mod tests {
             let slots = |extra: &[&str]| {
                 let line = [&["gravel", "serve", "--pack", "p"][..], extra].concat();
                 Cli::try_parse_from(line).map(|cli| match cli.command {
-                    Command::Serve(args) => args.slots,
+                    Command::Serve(args) => args.settings.resolve().unwrap().settings.slots.get(),
                     _ => 0,
                 })
             };
@@ -842,12 +656,29 @@ mod tests {
             let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
                 panic!("parsed as another command");
             };
-            assert!(args.listen.ip().is_loopback());
-            assert!(!args.card.is_given());
+            let settings = args.settings.resolve().unwrap().settings;
+            assert!(settings.listen.ip().is_loopback());
+            assert!(!args.settings.is_given());
             assert_eq!(
                 refusal(&["gravel", "serve"]),
                 ErrorKind::MissingRequiredArgument
             );
+        }
+
+        #[test]
+        fn has_the_same_settings_in_every_command_that_runs_the_engine() {
+            let command = Cli::command();
+            for setting in gravel_settings::SETTINGS {
+                for name in ["serve", "doctor", "chat", "complete", "bench"] {
+                    let sub = command.find_subcommand(name).unwrap();
+                    let has = sub
+                        .get_arguments()
+                        .any(|arg| arg.get_long() == Some(setting.name));
+                    let only_server = setting.group.is_for_the_server();
+                    let want = !only_server || ["serve", "doctor"].contains(&name);
+                    assert_eq!(has, want, "{name} --{}", setting.name);
+                }
+            }
         }
 
         #[test]

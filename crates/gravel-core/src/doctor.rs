@@ -7,17 +7,18 @@ mod suggest;
 
 use std::path::Path;
 
-use gravel_cpu::{KernelVariant, Topology};
-use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
+use gravel_cpu::{ChoiceError, CpuChoice, KernelVariant, Topology};
+use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::{Device, device_count, driver_version};
-use gravel_sys::direct_io::{PAGE_SIZE, ensure_not_rotational};
+use gravel_sys::direct_io::{DirectIoError, PAGE_SIZE, ensure_not_rotational};
 use gravel_sys::nvml::Nvml;
 use gravel_sys::pinned::{available_kib, locked_limit};
 
-use crate::backend::{KEEP_FREE, SNAPSHOTS};
-use crate::decode::{DecodeError, HostWeights, open_card, probe_card};
-use crate::ngram::NgramConfig;
+use crate::backend::PeerOptions;
+use crate::decode::{DecodeError, EngineConfig, open_card, plan_cards, probe_card};
+use crate::ngram::{NgramConfig, TABLE_BYTES, TablePlace};
+use crate::ram::{RamPlan, RamRequest};
 
 pub use suggest::{Asked, CardFacts, Choice, Suggestion, Wish, format_name};
 
@@ -53,8 +54,10 @@ pub struct DoctorRequest<'a> {
     pub pack: Option<&'a Path>,
     /// Whether to read the whole pack, about 48 GB, and compare every checksum.
     pub checksums: bool,
+    /// What the engine would take of the RAM.
+    pub ram: RamRequest,
     /// The configuration that should work. Without a card in it, all of them are looked at and one has to.
-    pub wish: Wish,
+    pub wish: Wish<'a>,
 }
 
 /// Where findings go, as soon as they are known.
@@ -89,25 +92,24 @@ pub fn examine(request: &DoctorRequest<'_>, report: Report<'_>) -> Suggestion {
 
         report(finding);
     };
-    needed(judge(("cpu layout", cpu_layout())));
+    let available = available_kib() * 1024;
+    needed(judge(("cpu layout", cpu_layout(&request.wish.base.cpus))));
     needed(judge(("cpu kernels", cpu_kernels())));
     needed(judge((
         "ram",
-        ram((
-            (HostWeights::bytes(LAYERS) + HostWeights::snapshot_bytes((SNAPSHOTS, LAYERS))) as u64,
-            KEEP_FREE,
-            available_kib() * 1024,
-        )),
+        ram((&RamPlan::new(&request.ram), available)),
     )));
-    needed(judge((
-        "memlock limit",
-        memlock((
-            NgramConfig::default().queue_depth * PAGE_SIZE,
-            locked_limit(),
-        )),
-    )));
+    needed(table((&request.ram, available)));
+    let ngram = request.ram.ngram;
+    if ngram.table == TablePlace::Ssd {
+        needed(judge((
+            "memlock limit",
+            memlock((ngram.queue_depth * PAGE_SIZE, locked_limit())),
+        )));
+    }
+
     match request.pack {
-        Some(path) => pack((path, request.checksums), &mut needed),
+        Some(path) => pack((path, request.checksums, ngram.table), &mut needed),
         None => needed(Finding {
             subject: "pack".to_owned(),
             verdict: Verdict::Note,
@@ -118,6 +120,11 @@ pub fn examine(request: &DoctorRequest<'_>, report: Report<'_>) -> Suggestion {
     let driver = driver();
     let works = driver.is_ok();
     needed(judge(("driver", driver)));
+    if works && let Some(peer) = request.wish.peer {
+        let subject = format!("second card {}", peer.card);
+        needed(judge((&subject, second_card((peer, &request.wish)))));
+    }
+
     let cards = if works {
         cards(&request.wish, report)
     } else {
@@ -127,12 +134,13 @@ pub fn examine(request: &DoctorRequest<'_>, report: Report<'_>) -> Suggestion {
 }
 
 /// Where the engine's threads would run.
-fn cpu_layout() -> Result<String, gravel_cpu::TopologyError> {
-    let layout = Topology::detect()?;
-    let engine = layout.engine();
+fn cpu_layout(cpus: &CpuChoice) -> Result<String, ChoiceError> {
+    let engine = cpus.resolve()?;
     Ok(format!(
         "windows and missed experts on CPUs {:?}, swaps on {:?}, CPUs {:?} are left to the system",
-        engine.pool, engine.swap, layout.reserved
+        engine.pool,
+        engine.swap,
+        Topology::detect()?.reserved
     ))
 }
 
@@ -149,19 +157,59 @@ fn cpu_kernels() -> Result<String, &'static str> {
     Ok("AVX2".to_owned())
 }
 
-/// Whether the RAM holds what the engine pins, and leaves something.
-fn ram((needed, keep_free, available): (u64, u64, u64)) -> Result<String, String> {
+/// Whether the RAM holds what the engine takes, and leaves something.
+fn ram((plan, available): (&RamPlan, u64)) -> Result<String, String> {
+    let others = [
+        (plan.table, "the n-gram table"),
+        (plan.cache, "the larger n-gram cache"),
+        (plan.images, "what images may hold"),
+    ];
+    let others: Vec<String> = others
+        .iter()
+        .filter(|(bytes, _)| *bytes > 0)
+        .map(|(bytes, what)| format!(", {what} takes {}", gib(*bytes)))
+        .collect();
+    let others = others.concat();
     let numbers = format!(
-        "{} are available, the engine pins {} and leaves {} free",
+        "{} are available, the engine pins {}{others} and leaves {} free",
         gib(available),
-        gib(needed),
-        gib(keep_free)
+        gib(plan.weights + plan.snapshots + plan.drafter),
+        gib(plan.keep_free)
     );
-    if needed + keep_free > available {
+    if plan.check_against(available).is_err() {
         return Err(format!("not enough RAM: {numbers}"));
     }
 
     Ok(numbers)
+}
+
+/// Where the n-gram table is, and whether it could be in RAM if it is not. [`ram`] judges whether it fits.
+fn table((request, available): (&RamRequest, u64)) -> Finding {
+    let ngram = request.ngram;
+    let size = gib(TABLE_BYTES as u64);
+    let detail = match ngram.table {
+        TablePlace::Ram => format!("in RAM, {size}, so no rows are read from the drive"),
+        TablePlace::Ssd => {
+            let in_ram = RamPlan::new(&RamRequest {
+                ngram: NgramConfig {
+                    table: TablePlace::Ram,
+                    ..ngram
+                },
+                ..*request
+            });
+            let fits = if in_ram.check_against(available).is_ok() {
+                "which would fit"
+            } else {
+                "which does not fit"
+            };
+            format!("on the drive of the pack. --ngram-table ram would take {size} of RAM, {fits}")
+        }
+    };
+    Finding {
+        subject: "n-gram table".to_owned(),
+        verdict: Verdict::Note,
+        detail,
+    }
 }
 
 /// Whether the n-gram reads may register their buffers. The driver pins the experts itself, and they do not count
@@ -186,7 +234,7 @@ fn memlock((needed, limit): (usize, u64)) -> Result<String, String> {
 }
 
 /// Looks at the cards, and returns those that the kernels load on.
-fn cards(wish: &Wish, report: Report<'_>) -> Vec<CardFacts> {
+fn cards(wish: &Wish<'_>, report: Report<'_>) -> Vec<CardFacts> {
     let mut found = Vec::new();
     let mut look = |ordinal| {
         let facts = card(ordinal);
@@ -289,10 +337,31 @@ fn card(ordinal: u32) -> Result<CardFacts, String> {
     })
 }
 
+/// Whether a second card can run the experts that it would get.
+fn second_card((peer, wish): (&PeerOptions, &Wish<'_>)) -> Result<String, String> {
+    let facts = card(peer.card)?;
+    let plan = || -> Result<_, DecodeError> {
+        let config = EngineConfig {
+            context: wish.context.value,
+            format: wish.format.value,
+            peer: Some(peer.open()?),
+            ..wish.base.clone()
+        };
+        Ok(plan_cards((&open_card(wish.card.unwrap_or(0))?, &config))?.1)
+    };
+    let placement = plan().map_err(|error| format!("{}: {error}", facts.name))?;
+    let held = placement.map_or(0, |placement| placement.peer);
+    Ok(format!(
+        "{}, the kernels load, {} are free, and it would hold {held} of {EXPERTS_TOTAL} experts",
+        facts.name,
+        gib(facts.free as u64)
+    ))
+}
+
 /// Whether a card holds the wanted configuration.
-fn fits((facts, wish): (&CardFacts, &Wish)) -> Result<String, String> {
+fn fits((facts, wish): (&CardFacts, &Wish<'_>)) -> Result<String, String> {
     let (context, format) = (wish.context.value, wish.format.value);
-    let experts = suggest::experts((facts.free, context, format))
+    let experts = suggest::experts((facts.free, context, format), wish.base)
         .map_err(|error| format!("{}: {error}", facts.name))?;
     Ok(format!(
         "{}, the kernels load, {} are free, which holds {experts} of {EXPERTS_TOTAL} experts with {} weights and a \
@@ -303,10 +372,27 @@ fn fits((facts, wish): (&CardFacts, &Wish)) -> Result<String, String> {
     ))
 }
 
+/// Judges the drive of the pack. While text is generated, only n-gram rows are read from it, so with the table in RAM any
+/// drive will do.
+fn drive((checked, table): (Result<(), DirectIoError>, TablePlace)) -> Finding {
+    let mut finding = judge((
+        "drive of the pack",
+        checked.map(|()| "not rotational".to_owned()),
+    ));
+    if finding.verdict == Verdict::Bad && table == TablePlace::Ram {
+        finding.verdict = Verdict::Note;
+        finding.detail = format!(
+            "{}. The table would be in RAM here, so the drive will do, but the start is slow",
+            finding.detail
+        );
+    }
+
+    finding
+}
+
 /// Looks at the pack and at the drive it is on.
-fn pack((path, checksums): (&Path, bool), report: Report<'_>) {
-    let drive = ensure_not_rotational(path).map(|()| "not rotational".to_owned());
-    report(judge(("drive of the pack", drive)));
+fn pack((path, checksums, table): (&Path, bool, TablePlace), report: Report<'_>) {
+    report(drive((ensure_not_rotational(path), table)));
     let pack = match Pack::open(path) {
         Ok(pack) => pack,
         Err(error) => {
@@ -358,17 +444,85 @@ fn section_name(kind: SectionKind) -> &'static str {
 mod tests {
     use super::*;
 
+    /// What one slot takes by default.
+    const REQUEST: RamRequest = RamRequest {
+        layers: 40,
+        snapshots: 4,
+        ngram: NgramConfig::DEFAULT,
+        drafter: 0,
+        images: 0,
+        keep_free: 2 << 30,
+    };
+
     mod ram {
         use super::*;
 
         #[test]
         fn counts_what_has_to_stay_free() {
-            assert!(ram((18, 1, 19)).is_ok());
-            let error = ram((18 << 30, 1 << 30, 18 << 30)).unwrap_err();
+            let plan = RamPlan {
+                weights: 17 << 30,
+                snapshots: 1 << 30,
+                table: 0,
+                cache: 0,
+                drafter: 0,
+                images: 0,
+                keep_free: 1 << 30,
+            };
+            let fits = ram((&plan, 19 << 30)).unwrap();
+            assert!(!fits.contains("n-gram"), "{fits}");
+            let error = ram((&plan, 18 << 30)).unwrap_err();
             assert!(
                 error.contains("18.0 GiB are available") && error.contains("leaves 1.0 GiB"),
                 "{error}"
             );
+        }
+
+        #[test]
+        fn counts_a_table_in_ram() {
+            let mut request = REQUEST;
+            let plan = RamPlan::new(&request);
+            let on_ssd = plan.needed();
+            assert!(ram((&plan, on_ssd)).is_ok());
+            request.ngram.table = TablePlace::Ram;
+            let error = ram((&RamPlan::new(&request), on_ssd)).unwrap_err();
+            assert!(error.contains("the n-gram table takes 19.1 GiB"), "{error}");
+        }
+    }
+
+    mod table {
+        use super::*;
+
+        #[test]
+        fn says_whether_the_ram_would_hold_it() {
+            let detail = |available| table((&REQUEST, available)).detail;
+            assert!(detail(64 << 30).contains("which would fit"));
+            assert!(detail(32 << 30).contains("which does not fit"));
+        }
+
+        #[test]
+        fn needs_no_more_advice_in_ram() {
+            let mut request = REQUEST;
+            request.ngram.table = TablePlace::Ram;
+            let detail = table((&request, 0)).detail;
+            assert!(detail.starts_with("in RAM, 19.1 GiB"), "{detail}");
+        }
+    }
+
+    mod drive {
+        use super::*;
+
+        #[test]
+        fn may_be_rotational_only_if_the_table_is_in_ram() {
+            let judged = |table| {
+                let rotational = DirectIoError::Rotational {
+                    path: "p".into(),
+                    device: "sda".to_owned(),
+                };
+                drive((Err(rotational), table)).verdict
+            };
+            assert_eq!(judged(TablePlace::Ssd), Verdict::Bad);
+            assert_eq!(judged(TablePlace::Ram), Verdict::Note);
+            assert_eq!(drive((Ok(()), TablePlace::Ram)).verdict, Verdict::Good);
         }
     }
 
@@ -399,7 +553,9 @@ mod tests {
             // In the build directory, because a temporary directory in RAM has no disk to check.
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
             let mut findings = Vec::new();
-            pack((&path, true), &mut |finding| findings.push(finding));
+            pack((&path, true, TablePlace::Ssd), &mut |finding| {
+                findings.push(finding);
+            });
             let last = findings.last().unwrap();
             assert_eq!(
                 (last.subject.as_str(), last.verdict),

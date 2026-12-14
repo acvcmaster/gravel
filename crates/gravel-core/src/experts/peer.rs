@@ -85,6 +85,8 @@ pub struct PeerSetup<'a> {
     pub tier: CardSetup<'a>,
     /// The main card.
     pub main: &'a Context,
+    /// Where its swap thread runs, or `None` for wherever the system puts it.
+    pub swap_cpu: Option<usize>,
     /// The most rows of a window.
     pub rows: usize,
     /// Layers that run, from the first.
@@ -177,7 +179,7 @@ impl PeerCard {
         } = *setup;
         let context = &config.context;
         let layout = PeerLayout::new((rows, config.form));
-        let tier = CardTier::below((&setup.tier, main.published()))?;
+        let tier = CardTier::below((&setup.tier, main.published(), setup.swap_cpu))?;
         let exchange = mapped((context, LAYERS * layout.stride()))?;
         let fallback = mapped((context, LAYERS * layout.fallback().stride()))?;
         let regions_of = |card: &Context| -> Result<PeerRegions, CudaError> {

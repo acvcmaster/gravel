@@ -10,7 +10,8 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
 - **One target.** No other model, quantization of the routed experts or GPU architecture. Dimensions are compile-time
   constants (`gravel_model::geometry`). Do not add generic paths, dispatch or configuration for other shapes.
   The only exception is `gravel_model::reference`, a verification tool that also runs small random models from tests.
-- **The n-gram table always stays on SSD**, in every mode. Refuse a rotational disk at startup.
+- **The n-gram table is on SSD by default**, in every mode, and then a rotational disk is refused at startup. `--ngram-table ram`
+  holds all of it in RAM instead, about 20.5 GB, and is refused if that does not fit. It is then read only once, from any disk.
 - **Licence: MIT.** The notice reads `Copyright (c) 2026 The Gravel Engine contributors`. No personal names in copyright
   notices.
 - **Third-party material only under a permissive licence (MIT, Apache-2.0 or equivalent)**, with the copyright notice in

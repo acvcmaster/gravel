@@ -17,10 +17,11 @@ use anyhow::{Context as _, ensure};
 use gravel_core::backend::{GpuProbe, Telemetry};
 use gravel_metrics::Registry;
 use gravel_server::Backend;
+use gravel_settings::{SettingsError, Use};
 
 use crate::cli::{BenchArgs, Workload};
 use crate::failure::Failure;
-use crate::source::{card_options, load_engine};
+use crate::source::load_engine;
 use setting::Setting;
 use workload::{Sample, measure};
 
@@ -86,7 +87,7 @@ struct Local<'a>(&'a BenchArgs);
 
 impl Machine for Local<'_> {
     fn load(&mut self, setting: &Setting) -> anyhow::Result<Arc<dyn Backend>> {
-        let options = card_options((&self.0.pack, &setting.card()))?;
+        let options = setting.resolved.settings.card((&self.0.pack, 1));
         load_engine((options, Arc::new(Registry::new())))
     }
 
@@ -94,7 +95,8 @@ impl Machine for Local<'_> {
         &self,
         setting: &Setting,
     ) -> anyhow::Result<Box<dyn Fn() -> Option<Telemetry> + Send + Sync>> {
-        let probe = GpuProbe::open(setting.gpu.main).context("cannot read the card's sensors")?;
+        let probe = GpuProbe::open(setting.resolved.settings.gpu.main)
+            .context("cannot read the card's sensors")?;
         Ok(Box::new(move || probe.sample().ok()))
     }
 }
@@ -116,7 +118,9 @@ fn build() -> String {
 
 /// Reads the settings to run from the arguments.
 fn settings(args: &BenchArgs) -> Result<Vec<Setting>, Failure> {
-    let first = Setting::new(&args.card);
+    let usage = |error: SettingsError| Failure::Usage(error.to_string());
+    let first = Setting::new(&args.settings).map_err(usage)?;
+    first.resolved.check(Use::Alone).map_err(usage)?;
     if args.against.is_empty() {
         return Ok(vec![first]);
     }
@@ -124,7 +128,11 @@ fn settings(args: &BenchArgs) -> Result<Vec<Setting>, Failure> {
     let second = args
         .against
         .iter()
-        .try_fold(first, |setting, change| setting.with(change))
+        .try_fold(first.clone(), |setting, change| setting.with(change))
+        .map_err(|error| Failure::Usage(format!("--against: {error}")))?;
+    second
+        .resolved
+        .check(Use::Alone)
         .map_err(|error| Failure::Usage(format!("--against: {error}")))?;
     if second == first {
         return Err(Failure::Usage(format!(
@@ -218,8 +226,8 @@ pub fn run(args: &BenchArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{CardArgs, Dense};
     use gravel_server::mock::MockBackend;
+    use gravel_settings::EngineOptions;
 
     /// A machine that answers with the mock and writes down what it was asked.
     #[derive(Default)]
@@ -237,7 +245,7 @@ mod tests {
                 .as_ref()
                 .is_none_or(|last| last.strong_count() == 0);
             ensure!(gone, "the last engine is still loaded");
-            self.loaded.push(*setting);
+            self.loaded.push(setting.clone());
             let engine: Arc<dyn Backend> = Arc::new(MockBackend::new());
             self.engine = Some(Arc::downgrade(&engine));
             Ok(engine)
@@ -259,11 +267,8 @@ mod tests {
 
     /// A plan with two settings.
     fn plan() -> Plan {
-        let first = Setting::new(&CardArgs::default());
-        let second = Setting {
-            dense: Dense::Int8,
-            ..first
-        };
+        let first = Setting::new(&EngineOptions::default()).unwrap();
+        let second = first.clone().with("dense=int8").unwrap();
         Plan {
             settings: vec![first, second],
             workloads: vec![Workload::Prose, Workload::Prefill],
@@ -279,10 +284,11 @@ mod tests {
         fn alternates_the_settings_with_a_new_engine_each_time() {
             let (mut machine, plan) = (Fake::default(), plan());
             let legs = run_legs(&mut machine, &plan).unwrap();
-            let [a, b] = plan.settings[..] else {
+            let [a, b] = &plan.settings[..] else {
                 panic!("not two settings");
             };
-            assert_eq!(machine.loaded, [a, b, b, a]);
+            let loaded: Vec<_> = machine.loaded.iter().collect();
+            assert_eq!(loaded, [a, b, b, a]);
             for leg in &legs {
                 let kinds: Vec<_> = leg.samples.iter().map(|(workload, _)| *workload).collect();
                 let (prose, prefill) = (Workload::Prose, Workload::Prefill);
@@ -329,9 +335,14 @@ mod tests {
 
         /// The settings of a command line.
         fn of(against: &[&str]) -> Result<Vec<Setting>, Failure> {
+            with((EngineOptions::default(), against))
+        }
+
+        /// The settings of a command line with options of the engine.
+        fn with((options, against): (EngineOptions, &[&str])) -> Result<Vec<Setting>, Failure> {
             settings(&BenchArgs {
                 pack: "p".into(),
-                card: CardArgs::default(),
+                settings: options,
                 against: against.iter().map(|text| (*text).to_owned()).collect(),
                 workloads: Vec::new(),
                 runs: 1,
@@ -340,10 +351,24 @@ mod tests {
         }
 
         #[test]
+        fn refuses_settings_that_cannot_work_also_without_a_comparison() {
+            let mut options = EngineOptions::default();
+            let shares = gravel_settings::Setting::find("peer-alloc").unwrap();
+            options.given.set((shares, "35,65")).unwrap();
+            let refused = with((options, &[])).unwrap_err().to_string();
+            assert!(refused.contains("--gpu MAIN,PEER"), "{refused}");
+        }
+
+        #[test]
         fn refuses_a_comparison_of_equals() {
             assert_eq!(of(&[]).unwrap().len(), 1);
             assert_eq!(of(&["dense=int8"]).unwrap().len(), 2);
-            for bad in [&["dense=bf16"][..], &["nonsense"]] {
+            for bad in [
+                &["dense=bf16"][..],
+                &["nonsense"],
+                &["peer-alloc=35,65"],
+                &["drafter=mtp", "draft-tokens=7"],
+            ] {
                 assert!(matches!(of(bad), Err(Failure::Usage(_))), "{bad:?}");
             }
         }

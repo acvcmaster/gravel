@@ -1,0 +1,23 @@
+[package]
+name = "gravel-settings"
+description = "The engine's and the server's settings: options, config file, defaults and checks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+gravel-core.workspace = true
+gravel-cpu.workspace = true
+gravel-kernels.workspace = true
+gravel-model.workspace = true
+gravel-server.workspace = true
+gravel-sys.workspace = true
+gravel-tokenizer.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

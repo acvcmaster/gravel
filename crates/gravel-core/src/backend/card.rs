@@ -2,60 +2,37 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use gravel_cpu::{ExpertError, KernelVariant, Topology};
-use gravel_kernels::dense::WeightFormat;
+use gravel_cpu::{ExpertError, KernelVariant};
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::peer::ReplyForm;
 use gravel_metrics::{
-    CacheResult, DraftPosition, Drafter, GpuId, HistogramSnapshot, Registry, Tier, TierPlacement,
-    VramPurpose, format_placement,
+    CacheResult, DraftPosition, Drafter, GpuId, HistogramSnapshot, NgramPlace, Registry, Tier,
+    TierPlacement, VramPurpose, format_placement,
 };
-use gravel_model::geometry::{EXPERTS_TOTAL, LAYERS};
+use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::Pack;
+use gravel_sys::direct_io::{DirectIoError, ensure_not_rotational};
 
+use super::RequestSettings;
 use super::worker::Runner;
 use crate::decode::{
     DecodeError, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest,
-    HostWeights, PromptSize, Step, open_card,
+    HostWeights, Step, open_card, plan_cards,
 };
-use crate::draft::{DraftConfig, DraftCounters, DrafterKind};
+use crate::draft::{DraftCounters, DrafterKind};
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::PeerConfig;
 use crate::experts::placement::Shares;
-use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot};
+use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot, NgramStore, TablePlace};
+use crate::ram::{RamPlan, RamRequest};
 use crate::vision::PromptImages;
 
-/// RAM to leave available when everything is pinned. The n-gram cache, 256 MiB, is taken out of it afterwards, and
-/// with 1 GiB here the development machine swapped. Not measured further.
-pub(crate) const KEEP_FREE: u64 = 2 << 30;
-/// Snapshots for prefix reuse, 64.5 MB each. One is where the last turn began, one where the turn before did, and
-/// two are spread over the rest, for a conversation that shares only its start. More would mostly save parts of
-/// long prompts that are rarely left in the middle. Reasoned, not measured.
-pub(crate) const SNAPSHOTS: usize = 4;
-/// Snapshots for each slot if there are several: where the last turn began, and one before it. Fewer, because they are
-/// pinned RAM for every slot, 129 MB each. Reasoned, not measured.
-const SNAPSHOTS_OF_MANY: usize = 2;
-/// Threads that read the pack.
-const READERS: usize = 6;
+/// What the weights of the vision tower take in the pack, for a warning.
+const VISION_GIB: f64 = 0.83;
 
-/// Snapshots for each of some slots.
-const fn snapshots_of(slots: usize) -> usize {
-    if slots > 1 {
-        SNAPSHOTS_OF_MANY
-    } else {
-        SNAPSHOTS
-    }
-}
-
-/// How long prompts run. Measured on the 5070 with int8 weights (`docs/spec/prompt-path.md`).
-const PROMPT: PromptSize = PromptSize {
-    chunk: 512,
-    pass: 4096,
-    ring: 288,
-    shortest: 320,
-};
-
-/// How to run the model in this process.
+/// How to run the model in this process. `gravel-settings` makes it of the settings, and has all of their defaults.
 #[derive(Clone, Debug)]
 pub struct CardOptions {
     /// The pack.
@@ -64,23 +41,84 @@ pub struct CardOptions {
     pub card: u32,
     /// A second card for experts.
     pub peer: Option<PeerOptions>,
-    /// Tokens of context of each request.
-    pub context: usize,
-    /// Requests that can run at once, 1 to 8. Each takes the memory of a whole context.
-    pub slots: usize,
-    /// How dense weights are stored.
-    pub format: WeightFormat,
-    /// The drafter, or none.
-    pub drafter: Option<DrafterKind>,
+    /// How to run the card, without its peer, which is the field above.
+    pub engine: EngineConfig,
+    /// RAM that must stay available when everything is loaded. The n-gram cache is taken out of it, up to its default size.
+    pub keep_free: u64,
+    /// Threads that read the pack.
+    pub readers: usize,
+    /// How requests are treated.
+    pub requests: RequestSettings,
 }
 
-/// How to use a second card.
+/// How to use a second card. See [`PeerConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerOptions {
     /// The CUDA ordinal of the card.
     pub card: u32,
     /// The share of the experts on each card. Without it the main card is filled first, then this one.
     pub shares: Option<Shares>,
+    /// Bytes of the card to leave free.
+    pub reserve: usize,
+    /// How long the main card waits for a layer before it asks the CPU.
+    pub deadline: Duration,
+    /// What the card sends back.
+    pub form: ReplyForm,
+}
+
+impl PeerOptions {
+    /// Creates the context of the card, for the engine.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the card does not exist or the driver refuses.
+    pub fn open(&self) -> Result<PeerConfig, DecodeError> {
+        Ok(PeerConfig {
+            context: open_card(self.card)?,
+            shares: self.shares,
+            reserve: self.reserve,
+            deadline: self.deadline,
+            form: self.form,
+        })
+    }
+}
+
+impl CardOptions {
+    /// What all of it takes of the RAM.
+    #[must_use]
+    pub fn ram(&self) -> RamRequest {
+        let engine = &self.engine;
+        let images = self.requests.images.filter(|_| engine.vision);
+        RamRequest {
+            layers: engine.layers,
+            snapshots: engine.snapshots * engine.sequences,
+            ngram: engine.ngram,
+            drafter: engine.drafter_bytes().host as u64,
+            images: images.map_or(0, |limits| limits.ram_bytes()),
+            keep_free: self.keep_free,
+        }
+    }
+}
+
+/// What to warn about if the pack is on a rotational disk, or on one that cannot be identified. While the model runs, only
+/// n-gram rows and the weights for images are read from it. The n-gram store refuses such a disk for itself.
+fn disk_warning((checked, engine): (Result<(), DirectIoError>, &EngineConfig)) -> Option<String> {
+    let error = checked.err()?;
+    if engine.ngram.table == TablePlace::Ssd {
+        return None;
+    }
+
+    let images = if engine.vision {
+        format!(
+            ", and so is every request with new images: each reads {VISION_GIB} GiB of weights from it, which takes seconds \
+             unless they are in the page cache, and everybody else waits"
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{error}. The table is in RAM, so the pack may be there, but the start is slow{images}"
+    ))
 }
 
 /// The engine and the sequence in each of its slots.
@@ -99,22 +137,10 @@ pub struct CardRunner {
     ngram: NgramSnapshot,
     /// The draft counters published last.
     drafts: DraftCounters,
-    /// RAM that the drafter pinned.
-    drafter_host: usize,
-}
-
-/// How the engine runs with a format, a context and a number of slots. `gravel doctor` plans with it too.
-pub(crate) fn engine_config(
-    (format, context, slots): (WeightFormat, usize, usize),
-) -> EngineConfig {
-    EngineConfig {
-        format,
-        sequences: slots,
-        prompt: Some(PROMPT),
-        vision: true,
-        snapshots: snapshots_of(slots),
-        ..EngineConfig::new(context)
-    }
+    /// RAM that is pinned.
+    pinned: usize,
+    /// Where the n-gram table is.
+    table: TablePlace,
 }
 
 /// Converts a size or count for a gauge.
@@ -140,70 +166,91 @@ impl CardRunner {
     /// Fails if the model does not fit or the CPU is unsuitable, with the numbers, and reports any
     /// failure of the pack, the drive or the driver.
     pub fn load((options, pack): (&CardOptions, &Pack)) -> Result<Self, DecodeError> {
-        // Refuse an unsuitable CPU before 18 GB are read. The engine detects the layout again when it loads.
-        Topology::detect()?;
+        // Everything that can be refused is refused before 18 GB are read. The engine finds out again when it loads.
+        options.engine.check()?;
+        let cpus = options.engine.cpus.resolve()?;
         if !KernelVariant::Avx2.is_supported() {
             return Err(ExpertError::Unsupported(KernelVariant::Avx2).into());
         }
 
+        let request = options.ram();
+        let ram = RamPlan::new(&request);
+        ram.check()?;
+        NgramStore::probe((pack, options.engine.ngram))?;
         let context = open_card(options.card)?;
+        let peer = options.peer.as_ref().map(PeerOptions::open).transpose()?;
+        let config = EngineConfig {
+            peer,
+            ..options.engine.clone()
+        };
+        plan_cards((&context, &config))?;
+
         tracing::info!(
             "loading the model on card {}, {}",
             options.card,
             context.device().name()?
         );
-        let peer = options
-            .peer
-            .map(|peer| -> Result<PeerConfig, DecodeError> {
-                let context = open_card(peer.card)?;
-                tracing::info!(
-                    "running experts on card {} too, {}",
-                    peer.card,
-                    context.device().name()?
-                );
-                Ok(PeerConfig {
-                    shares: peer.shares,
-                    ..PeerConfig::new(context)
-                })
-            })
-            .transpose()?;
-        let config = EngineConfig {
-            peer,
-            drafter: options.drafter.map(DraftConfig::new),
-            ..engine_config((options.format, options.context, options.slots))
-        };
-        // Before 18 GB are read.
-        config.check_drafter()?;
+        if let Some(peer) = &config.peer {
+            tracing::info!(
+                "running experts on card {} too, {}",
+                peer.context.device().ordinal(),
+                peer.context.device().name()?
+            );
+        }
+
+        tracing::info!(
+            "windows and missed experts run on CPUs {:?}, swaps on {:?}",
+            cpus.pool,
+            cpus.swap
+        );
         if config.drafter.is_some() {
             tracing::info!(
                 "drafting is on, except for requests with an image in their conversation"
             );
         }
 
-        let drafter_host = config.drafter_bytes().host;
-        let snapshots = snapshots_of(options.slots);
+        let checked = ensure_not_rotational(pack.path());
+        if let Some(warning) = disk_warning((checked, &config)) {
+            tracing::warn!("{warning}");
+        }
+
         let host = Arc::new(HostWeights::load(&HostRequest {
             pack,
             context: &context,
-            keep_free: KEEP_FREE + drafter_host as u64,
-            threads: READERS,
-            layers: LAYERS,
-            snapshots: snapshots * options.slots,
+            keep_free: ram.needed() - ram.weights - ram.snapshots,
+            threads: options.readers,
+            layers: config.layers,
+            snapshots: request.snapshots,
         })?);
         let engine = Engine::load((&context, pack, &host, &config))?;
         tracing::info!("{}", engine.plan());
         tracing::info!(
-            "{} B of RAM are pinned for the experts and the embedding, and {} B for {} snapshots of prefix reuse",
-            HostWeights::bytes(LAYERS),
-            options.slots * HostWeights::snapshot_bytes((snapshots, LAYERS)),
-            snapshots * options.slots
+            "{} B of RAM are pinned for the experts and the embedding, {} B for {} snapshots of prefix reuse and {} B for \
+             the drafter",
+            ram.weights,
+            ram.snapshots,
+            request.snapshots,
+            ram.drafter
         );
+        match config.ngram.table {
+            TablePlace::Ssd => tracing::info!(
+                "the n-gram table is read from the SSD, with {} B of cache",
+                config.ngram.cache_bytes
+            ),
+            TablePlace::Ram => tracing::info!(
+                "the n-gram table is in RAM and takes {} B, which are not pinned",
+                ram.table
+            ),
+        }
+
+        let pinned = ram.weights + ram.snapshots + ram.drafter;
         Ok(Self {
             generations: (0..engine.slots()).map(|_| None).collect(),
             experts: engine.expert_counters(),
             ngram: engine.ngram_counters().snapshot(),
             drafts: engine.draft_counters(),
-            drafter_host,
+            pinned: usize::try_from(pinned).unwrap_or(usize::MAX),
+            table: config.ngram.table,
             engine,
             card: options.card,
             peer: options.peer.map(|peer| peer.card),
@@ -261,10 +308,11 @@ impl CardRunner {
             metrics.record_vram(((gpu, VramPurpose::Experts), gauge(bytes)));
         }
 
-        let slots = self.generations.len();
-        let snapshots = slots * HostWeights::snapshot_bytes((snapshots_of(slots), LAYERS));
-        let pinned = HostWeights::bytes(LAYERS) + snapshots + self.drafter_host;
-        metrics.memory.pinned_ram.set(gauge(pinned));
+        metrics.record_ngram_place(match self.table {
+            TablePlace::Ssd => NgramPlace::Ssd,
+            TablePlace::Ram => NgramPlace::Ram,
+        });
+        metrics.memory.pinned_ram.set(gauge(self.pinned));
         metrics
             .memory
             .kv_cells_total
@@ -469,6 +517,36 @@ impl Runner for CardRunner {
 
 #[cfg(test)]
 mod tests {
+    mod disk_warning {
+        use super::super::{DirectIoError, EngineConfig, TablePlace, disk_warning};
+
+        /// What is said about a rotational disk.
+        fn warning((table, vision): (TablePlace, bool)) -> Option<String> {
+            let mut config = EngineConfig::new(4096);
+            config.ngram.table = table;
+            config.vision = vision;
+            let rotational = DirectIoError::Rotational {
+                path: "p".into(),
+                device: "sdx".to_owned(),
+            };
+            assert_eq!(disk_warning((Ok(()), &config)), None);
+            disk_warning((Err(rotational), &config))
+        }
+
+        #[test]
+        fn says_what_images_cost_if_the_table_is_in_ram() {
+            let images = warning((TablePlace::Ram, true)).unwrap();
+            assert!(
+                images.contains("sdx") && images.contains("0.83 GiB") && images.contains("waits"),
+                "{images}"
+            );
+            let text = warning((TablePlace::Ram, false)).unwrap();
+            assert!(!text.contains("images"), "{text}");
+            // The n-gram store refuses the disk.
+            assert_eq!(warning((TablePlace::Ssd, true)), None);
+        }
+    }
+
     mod reads_since {
         use std::time::Duration;
 

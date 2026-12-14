@@ -1,15 +1,17 @@
 //! `gravel doctor`: prints what the engine would meet on this machine, and commands that run on it.
 
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use gravel_core::backend::CardOptions;
 use gravel_core::doctor::{
     Asked, Choice, DoctorRequest, Finding, Suggestion, Verdict, Wish, examine, format_name,
 };
+use gravel_settings::{Origin, Resolved, SETTINGS, ServerOptions, Use};
 
-use crate::cli::{CardArgs, DoctorArgs, Gpus};
+use crate::cli::DoctorArgs;
 use crate::failure::Failure;
-use crate::source::card_options;
+use crate::source::resolve;
 
 /// What stands for the pack if there is none.
 const PLACEHOLDER: &str = "/REPLACE/WITH/YOUR/PACK.gravel";
@@ -59,22 +61,73 @@ fn program() -> String {
     shell_path(&this).unwrap_or_else(|| "gravel".to_owned())
 }
 
+/// The options that were given and are no part of a [`Choice`], for the commands that are printed.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The second card.
+    peer: Option<u32>,
+    /// Options that every command has, each with a space in front.
+    common: String,
+    /// Those of `gravel serve` alone.
+    server: String,
+}
+
+impl Kept {
+    /// Keeps the options of a command line.
+    fn new((options, peer): (&ServerOptions, Option<u32>)) -> Result<Self, Failure> {
+        let mut kept = Self {
+            peer,
+            ..Self::default()
+        };
+        if let Some(path) = &options.config {
+            let path = shell_path(path).ok_or_else(|| {
+                Failure::Usage("the path of the config file cannot be printed".to_owned())
+            })?;
+            kept.common = format!(" --config {path}");
+        }
+
+        for setting in SETTINGS {
+            // A choice has these.
+            if ["gpu", "context", "dense"].contains(&setting.name) {
+                continue;
+            }
+
+            if let Some(value) = options.given.get(setting.name) {
+                let place = if setting.group.is_for_the_server() {
+                    &mut kept.server
+                } else {
+                    &mut kept.common
+                };
+                for word in [" --", setting.name, " ", &quote(value)] {
+                    place.push_str(word);
+                }
+            }
+        }
+
+        Ok(kept)
+    }
+}
+
 /// The commands that run a choice. An option that a [`Choice`] gets later is written here.
-fn commands((program, pack, choice): (&str, &str, &Choice)) -> Vec<String> {
-    ["chat", "serve"]
-        .map(|command| {
+fn commands((program, pack, choice): (&str, &str, &Choice), kept: &Kept) -> Vec<String> {
+    let peer = kept
+        .peer
+        .map_or_else(String::new, |peer| format!(",{peer}"));
+    [("chat", ""), ("serve", kept.server.as_str())]
+        .map(|(command, more)| {
             format!(
-                "{program} {command} --pack {pack} --gpu {} --context {} --dense {}",
+                "{program} {command} --pack {pack} --gpu {}{peer} --context {} --dense {}{}{more}",
                 choice.card,
                 choice.context,
-                format_name(choice.format)
+                format_name(choice.format),
+                kept.common
             )
         })
         .to_vec()
 }
 
 /// The section with the commands.
-fn section((suggestion, program, pack): (&Suggestion, &str, Option<&Path>)) -> String {
+fn section((suggestion, program, pack): (&Suggestion, &str, Option<&Path>), kept: &Kept) -> String {
     let (choice, reasons, mut lines) = match suggestion {
         Suggestion::Nothing { fix } => {
             let mut lines = vec!["No configuration can work yet. Fix this first:".to_owned()];
@@ -112,36 +165,54 @@ fn section((suggestion, program, pack): (&Suggestion, &str, Option<&Path>)) -> S
 
     lines.push(String::new());
     let path = path.as_deref().unwrap_or(PLACEHOLDER);
-    lines.extend(commands((program, path, choice)));
+    lines.extend(commands((program, path, choice), kept));
     lines.join("\n")
 }
 
-/// What to check, from the arguments.
-fn wish(args: &DoctorArgs) -> Result<Wish, Failure> {
-    let defaults = card_options((&PathBuf::new(), &CardArgs::default()))?;
-    let given = card_options((
-        &PathBuf::new(),
-        &CardArgs {
-            gpu: args.gpu.map(|main| Gpus { main, peer: None }),
-            peer_alloc: None,
-            context: args.context,
-            dense: args.dense,
-            drafter: None,
+/// What to check, from the settings and what they make of the engine.
+fn wish<'a>((resolved, options): (&Resolved, &'a CardOptions)) -> Wish<'a> {
+    let is_set = |name| resolved.origin(name) != Origin::Default;
+    let engine = &options.engine;
+    Wish {
+        card: is_set("gpu").then_some(options.card),
+        context: Asked {
+            value: engine.context,
+            fixed: is_set("context"),
         },
-    ))?;
-    Ok(Wish {
-        card: args.gpu,
-        context: Asked::or_default((args.context.map(|_| given.context), defaults.context)),
-        format: Asked::or_default((args.dense.map(|_| given.format), defaults.format)),
-    })
+        format: Asked {
+            value: engine.format,
+            fixed: is_set("dense"),
+        },
+        base: engine,
+        peer: options.peer.as_ref(),
+    }
 }
 
 /// Runs the command. It fails if anything is in the engine's way.
 pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
+    if args.print {
+        // Also if they cannot work together: they are what one wants to see then.
+        let resolved = args
+            .settings
+            .resolve()
+            .map_err(|error| Failure::Usage(error.to_string()))?;
+        write!(io::stdout().lock(), "{resolved}")?;
+    }
+
+    let resolved = resolve((&args.settings, Use::Server))?;
+    if args.print {
+        return Ok(());
+    }
+
+    let settings = &resolved.settings;
+    let pack = args.pack.clone().unwrap_or_default();
+    let options = settings.card((&pack, settings.slots.get()));
+    let kept = Kept::new((&args.settings, settings.gpu.peer))?;
     let request = DoctorRequest {
         pack: args.pack.as_deref(),
         checksums: args.checksums,
-        wish: wish(args)?,
+        ram: options.ram(),
+        wish: wish((&resolved, &options)),
     };
     let mut bad = 0;
     let mut written = Ok(());
@@ -151,7 +222,7 @@ pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         written = std::mem::replace(&mut written, Ok(())).and(result);
     });
     written?;
-    let section = section((&suggestion, &program(), request.pack));
+    let section = section((&suggestion, &program(), request.pack), &kept);
     writeln!(io::stdout().lock(), "\n{section}")?;
     anyhow::ensure!(bad == 0, "{bad} of the checks failed");
     Ok(())
@@ -163,7 +234,7 @@ mod tests {
     use gravel_kernels::dense::WeightFormat;
 
     use super::*;
-    use crate::cli::{Cli, Command, Dense};
+    use crate::cli::{Cli, Command};
 
     /// A configuration that differs from every default.
     const CHOICE: Choice = Choice {
@@ -247,31 +318,67 @@ mod tests {
             ] {
                 let path = Path::new(pack);
                 for suggestion in suggestions() {
-                    let text = section((&suggestion, "gravel", Some(path)));
+                    let text = section((&suggestion, "gravel", Some(path)), &Kept::default());
                     let lines = commands_of(&text);
                     assert_eq!(lines.len(), 2, "{text}");
                     for line in lines {
                         let cli = Cli::try_parse_from(split(line)).unwrap();
-                        let (found, card) = match cli.command {
-                            Command::Chat(args) => (args.server.pack.unwrap(), args.server.card),
-                            Command::Serve(args) => (args.pack, args.card),
+                        let (found, given) = match cli.command {
+                            Command::Chat(args) => {
+                                (args.server.pack.unwrap(), args.server.settings.given)
+                            }
+                            Command::Serve(args) => (args.pack, args.settings.given),
                             other => panic!("{other:?}"),
                         };
                         assert_eq!(found, std::path::absolute(path).unwrap());
-                        let gpu = Gpus {
-                            main: 3,
-                            peer: None,
-                        };
-                        assert_eq!((card.gpu, card.context), (Some(gpu), Some(5000)));
-                        assert_eq!(card.dense, Some(Dense::Int8));
+                        let names = ["gpu", "context", "dense"];
+                        let values = names.map(|name| given.get(name));
+                        assert_eq!(values, [Some("3"), Some("5000"), Some("int8")]);
                     }
                 }
             }
         }
 
         #[test]
+        fn keeps_the_other_options_where_they_exist() {
+            let line = [
+                "gravel",
+                "doctor",
+                "--gpu",
+                "3,1",
+                "--config",
+                "/a b.toml",
+                "--cpus",
+                "2-4",
+                "--context",
+                "9",
+                "--slots",
+                "2",
+            ];
+            let Command::Doctor(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            let kept = Kept::new((&args.settings, Some(1))).unwrap();
+            let text = section((&suggestions()[0], "gravel", None), &kept);
+            let [chat, serve] = commands_of(&text)[..] else {
+                panic!("{text}");
+            };
+            let common = "--gpu 3,1 --context 5000 --dense int8 --config '/a b.toml' --cpus 2-4";
+            assert!(chat.ends_with(common), "{chat}");
+            assert!(serve.ends_with(&format!("{common} --slots 2")), "{serve}");
+            for line in [chat, serve] {
+                Cli::try_parse_from(split(line)).unwrap();
+            }
+        }
+
+        #[test]
         fn quotes_only_what_needs_it() {
-            let text = |pack: &str| section((&suggestions()[0], "gravel", Some(Path::new(pack))));
+            let text = |pack: &str| {
+                section(
+                    (&suggestions()[0], "gravel", Some(Path::new(pack))),
+                    &Kept::default(),
+                )
+            };
             assert!(text("/a/b.gravel").contains("--pack /a/b.gravel "));
             assert!(text("/a b/c.gravel").contains("--pack '/a b/c.gravel' "));
         }
@@ -279,7 +386,7 @@ mod tests {
         #[test]
         fn says_that_a_placeholder_has_to_be_replaced() {
             for pack in [None, Some(Path::new("/a\nb"))] {
-                let text = section((&suggestions()[0], "gravel", pack));
+                let text = section((&suggestions()[0], "gravel", pack), &Kept::default());
                 assert!(text.contains("replace /REPLACE/"), "{text}");
                 assert!(
                     commands_of(&text)
@@ -291,7 +398,8 @@ mod tests {
 
         #[test]
         fn labels_an_alternative() {
-            let [asked, different] = suggestions().map(|found| section((&found, "gravel", None)));
+            let [asked, different] =
+                suggestions().map(|found| section((&found, "gravel", None), &Kept::default()));
             assert!(!asked.contains("different from"), "{asked}");
             assert!(
                 different.starts_with("Alternative") && different.contains("different from"),
@@ -304,7 +412,10 @@ mod tests {
             let nothing = Suggestion::Nothing {
                 fix: vec!["the RAM".to_owned()],
             };
-            let text = section((&nothing, "gravel", Some(Path::new("/p"))));
+            let text = section(
+                (&nothing, "gravel", Some(Path::new("/p"))),
+                &Kept::default(),
+            );
             assert!(
                 text.contains("the RAM") && !text.contains("--pack"),
                 "{text}"
@@ -317,14 +428,19 @@ mod tests {
 
         #[test]
         fn tells_the_users_options_from_the_defaults() {
-            let of = |line: &[&str]| {
+            let options = |line: &[&str]| {
                 let line = ["gravel", "doctor"].iter().chain(line);
                 match Cli::try_parse_from(line).unwrap().command {
-                    Command::Doctor(args) => wish(&args).unwrap(),
+                    Command::Doctor(args) => {
+                        let resolved = resolve((&args.settings, Use::Server)).unwrap();
+                        let options = resolved.settings.card((Path::new("p"), 1));
+                        (resolved, options)
+                    }
                     other => panic!("{other:?}"),
                 }
             };
-            let default = of(&[]);
+            let (resolved, card) = options(&[]);
+            let default = wish((&resolved, &card));
             assert_eq!(default.card, None);
             assert_eq!(
                 (default.context.value, default.context.fixed),
@@ -334,7 +450,9 @@ mod tests {
                 (default.format.value, default.format.fixed),
                 (WeightFormat::Bf16, false)
             );
-            let given = of(&["--gpu", "1", "--context", "32768", "--dense", "int8"]);
+            let (resolved, card) =
+                options(&["--gpu", "1", "--context", "32768", "--dense", "int8"]);
+            let given = wish((&resolved, &card));
             assert_eq!(given.card, Some(1));
             assert!(given.context.fixed && given.format.fixed);
             assert_eq!(given.format.value, WeightFormat::Int8Rows);

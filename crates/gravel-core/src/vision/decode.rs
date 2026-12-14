@@ -8,16 +8,11 @@ use gravel_model::vision::{Grid, SizeError};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
+use super::ImageLimits;
 use super::resize::resize;
 
-/// The most bytes of an image file.
-pub const MAX_FILE_BYTES: usize = 64 << 20;
 /// The most pixels on a side.
 pub const MAX_SIDE: u32 = 20_000;
-/// The most pixels of an image, some more than a phone's camera has.
-pub const MAX_PIXELS: u64 = 50_000_000;
-/// The most memory that decoding may take beside the file.
-const MAX_DECODED_BYTES: u64 = 256 << 20;
 
 /// Held while an image is decoded and resized, so that the memory above is taken once and not once per client.
 static DECODING: Mutex<()> = Mutex::new(());
@@ -29,19 +24,17 @@ pub enum ImageError {
     #[error("its base64 data is not valid")]
     Base64,
     /// The file is too large.
-    #[error("its file has {0} bytes, more than {MAX_FILE_BYTES}")]
-    File(usize),
+    #[error("its file has {0} bytes, more than {1}")]
+    File(usize, usize),
     /// The file is none of the formats.
     #[error("it is not a PNG, JPEG, GIF or WebP image")]
     Format,
     /// It has too many pixels.
-    #[error(
-        "it has {0}x{1} pixels, but at most {MAX_SIDE} on a side and {MAX_PIXELS} in all are accepted"
-    )]
-    Pixels(u32, u32),
+    #[error("it has {0}x{1} pixels, but at most {MAX_SIDE} on a side and {2} in all are accepted")]
+    Pixels(u32, u32, u64),
     /// It would take too much memory, because its pixels are wider than usual.
-    #[error("decoding it takes {0} bytes, more than {MAX_DECODED_BYTES}")]
-    Memory(u64),
+    #[error("decoding it takes {0} bytes, more than {1}")]
+    Memory(u64, u64),
     /// Its shape does not suit the model.
     #[error(transparent)]
     Shape(#[from] SizeError),
@@ -110,6 +103,8 @@ pub struct ImageFile {
     orientation: Orientation,
     /// Its patches.
     grid: Grid,
+    /// The limits it was checked against.
+    limits: ImageLimits,
 }
 
 impl ImageFile {
@@ -118,14 +113,23 @@ impl ImageFile {
     /// # Errors
     ///
     /// Fails on invalid base64, another format, a broken header, and sizes over the limits.
-    pub fn from_base64(data: &str) -> Result<Self> {
+    pub fn from_base64((data, limits): (&str, &ImageLimits)) -> Result<Self> {
         // Before the decoded copy is made.
         let length = data.len() / 4 * 3;
-        if length > MAX_FILE_BYTES + 3 {
-            return Err(ImageError::File(length));
+        if length > limits.file_bytes + 3 {
+            return Err(ImageError::File(length, limits.file_bytes));
         }
 
-        Self::new(base64(data)?)
+        Self::with_limits((base64(data)?, limits))
+    }
+
+    /// Reads the header of an image, with the default limits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_base64`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        Self::with_limits((bytes, &ImageLimits::DEFAULT))
     }
 
     /// Reads the header of an image.
@@ -133,9 +137,9 @@ impl ImageFile {
     /// # Errors
     ///
     /// As [`Self::from_base64`].
-    pub fn new(bytes: Vec<u8>) -> Result<Self> {
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(ImageError::File(bytes.len()));
+    pub fn with_limits((bytes, limits): (Vec<u8>, &ImageLimits)) -> Result<Self> {
+        if bytes.len() > limits.file_bytes {
+            return Err(ImageError::File(bytes.len(), limits.file_bytes));
         }
 
         let accepted = [
@@ -152,14 +156,17 @@ impl ImageFile {
             return Err(ImageError::CutOff);
         }
 
-        let mut decoder = reader((&bytes, format)).into_decoder()?;
+        let mut decoder = reader((&bytes, format, limits)).into_decoder()?;
         let (width, height) = decoder.dimensions();
-        if width.max(height) > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(ImageError::Pixels(width, height));
+        if width.max(height) > MAX_SIDE || u64::from(width) * u64::from(height) > limits.pixels {
+            return Err(ImageError::Pixels(width, height, limits.pixels));
         }
 
-        if decoder.total_bytes() > MAX_DECODED_BYTES {
-            return Err(ImageError::Memory(decoder.total_bytes()));
+        if decoder.total_bytes() > limits.decoded_bytes() {
+            return Err(ImageError::Memory(
+                decoder.total_bytes(),
+                limits.decoded_bytes(),
+            ));
         }
 
         let orientation = decoder.orientation()?;
@@ -182,7 +189,13 @@ impl ImageFile {
             format,
             orientation,
             grid,
+            limits: *limits,
         })
+    }
+
+    /// The limits it was checked against.
+    pub(super) const fn limits(&self) -> &ImageLimits {
+        &self.limits
     }
 
     /// The patches it will have.
@@ -200,7 +213,7 @@ impl ImageFile {
 
     /// Decodes it to upright RGB pixels, with transparency over white. Returns them with the height and width.
     fn pixels(&self) -> Result<(Vec<u8>, (usize, usize))> {
-        let decoder = reader((&self.bytes, self.format)).into_decoder()?;
+        let decoder = reader((&self.bytes, self.format, &self.limits)).into_decoder()?;
         let mut picture = DynamicImage::from_decoder(decoder)?;
         picture.apply_orientation(self.orientation);
         let size = (picture.height() as usize, picture.width() as usize);
@@ -233,12 +246,14 @@ fn is_whole_jpeg(bytes: &[u8]) -> bool {
 }
 
 /// A reader with the limits.
-fn reader((bytes, format): (&[u8], ImageFormat)) -> ImageReader<Cursor<&[u8]>> {
+fn reader<'a>(
+    (bytes, format, accepted): (&'a [u8], ImageFormat, &ImageLimits),
+) -> ImageReader<Cursor<&'a [u8]>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits.max_alloc = Some(accepted.decoded_bytes());
     reader.limits(limits);
     reader
 }
@@ -323,9 +338,12 @@ mod tests {
             let refused = |size| ImageFile::new(claiming(size)).unwrap_err();
             assert!(matches!(
                 refused((19_999, 19_999, 8)),
-                ImageError::Pixels(19_999, 19_999)
+                ImageError::Pixels(19_999, 19_999, 50_000_000)
             ));
-            assert!(matches!(refused((7000, 7000, 16)), ImageError::Memory(_)));
+            assert!(matches!(
+                refused((7000, 7000, 16)),
+                ImageError::Memory(_, 268_435_456)
+            ));
             assert!(matches!(refused((10, 9000, 8)), ImageError::Shape(_)));
             assert!(ImageFile::new(claiming((u32::MAX >> 1, 2, 8))).is_err());
         }

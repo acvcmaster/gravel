@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gravel_server::{BackendError, ContentPart, ImageSource, Message};
 use gravel_tokenizer::{MediaGrids, Tokenizer};
 
-use crate::vision::{ImageError, ImageFile, MAX_IMAGES, PreparedImage, PromptImages};
+use crate::vision::{ImageError, ImageFile, ImageLimits, PreparedImage, PromptImages};
 
 /// Refuses the images of a request.
 fn refuse(message: String) -> BackendError {
@@ -27,12 +27,15 @@ fn fault((index, error): (usize, &ImageError)) -> BackendError {
 }
 
 /// Reads the headers of a request's images, in the order in which the prompt has them: `order` lists the messages as they
-/// are rendered.
+/// are rendered. Without limits, the engine was loaded without images.
 ///
 /// # Errors
 ///
 /// Refuses URLs, too many images, and images that the model or the limits do not take.
-pub fn files((messages, order): (&[Message], &[usize])) -> Result<Vec<ImageFile>, BackendError> {
+pub fn files(
+    (messages, order): (&[Message], &[usize]),
+    limits: Option<&ImageLimits>,
+) -> Result<Vec<ImageFile>, BackendError> {
     let sources: Vec<&ImageSource> = order
         .iter()
         .filter_map(|index| messages.get(*index))
@@ -42,10 +45,19 @@ pub fn files((messages, order): (&[Message], &[usize])) -> Result<Vec<ImageFile>
             ContentPart::Text(_) => None,
         })
         .collect();
-    if sources.len() > MAX_IMAGES {
+    let Some(limits) = limits else {
+        return match sources.len() {
+            0 => Ok(Vec::new()),
+            _ => Err(refuse(
+                "this server was started without images, with --vision off".to_owned(),
+            )),
+        };
+    };
+    if sources.len() > limits.images {
         return Err(refuse(format!(
-            "{} images are more than the {MAX_IMAGES} that a request may have",
-            sources.len()
+            "{} images are more than the {} that a request may have",
+            sources.len(),
+            limits.images
         )));
     }
 
@@ -59,7 +71,7 @@ pub fn files((messages, order): (&[Message], &[usize])) -> Result<Vec<ImageFile>
             ))),
             // The media type is only the client's word for what the file says itself.
             ImageSource::Base64 { data, .. } => {
-                ImageFile::from_base64(data).map_err(|error| fault((index, &error)))
+                ImageFile::from_base64((data, limits)).map_err(|error| fault((index, &error)))
             }
         })
         .collect()
@@ -132,9 +144,12 @@ mod tests {
     mod files {
         use super::*;
 
+        /// The default limits.
+        const LIMITS: Option<&ImageLimits> = Some(&ImageLimits::DEFAULT);
+
         /// The message of the refusal.
         fn refusal(sources: Vec<ImageSource>) -> String {
-            match super::super::files((&[message(sources)], &[0])).unwrap_err() {
+            match super::super::files((&[message(sources)], &[0]), LIMITS).unwrap_err() {
                 BackendError::InvalidRequest { message, param } => {
                     assert_eq!(param.as_deref(), Some("messages"));
                     message
@@ -159,8 +174,35 @@ mod tests {
 
         #[test]
         fn refuses_too_many_before_decoding_any() {
-            let message = refusal(vec![inline("AAAA"); MAX_IMAGES + 1]);
+            let message = refusal(vec![inline("AAAA"); 101]);
             assert!(message.contains("101 images"), "{message}");
+        }
+
+        #[test]
+        fn refuses_every_image_without_images_and_lets_text_pass() {
+            let images = [message(vec![inline("AAAA")])];
+            let refused = super::super::files((&images, &[0]), None).unwrap_err();
+            assert!(format!("{refused:?}").contains("without images"));
+            let text = [message(Vec::new())];
+            assert_eq!(super::super::files((&text, &[0]), None).unwrap().len(), 0);
+        }
+
+        #[test]
+        fn applies_the_limits_that_were_set() {
+            let file = |limits: &ImageLimits| {
+                let images = [message(vec![inline("AAAAAAAAAAAA")])];
+                let error = super::super::files((&images, &[0]), Some(limits)).unwrap_err();
+                format!("{error:?}")
+            };
+            let small = ImageLimits {
+                file_bytes: 4,
+                ..ImageLimits::DEFAULT
+            };
+            assert!(
+                file(&small).contains("9 bytes, more than 4"),
+                "{}",
+                file(&small)
+            );
         }
     }
 }
