@@ -52,6 +52,7 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram` |
 | System | Linux, with a recent NVIDIA driver |
+| Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
 
 ## Models
@@ -121,6 +122,7 @@ the same shape there, and the APIs report its name.
 | Option | Meaning |
 |---|---|
 | `--gpu N` or `--gpu MAIN,PEER` | The card to use, or two |
+| `--gpu none` | The CPU mode: the whole model on the CPU, with no card at all. Experimental and far slower, see below |
 | `--peer-alloc MAIN,PEER` | The share of the experts on each of two cards, in percent. What is left runs in RAM |
 | `--context TOKENS` | The longest conversation, 32,768 tokens by default |
 | `--dense bf16` or `--dense int8` | How the weights outside the experts are stored. `int8` is faster, and its effect on the answers has not been measured yet |
@@ -183,6 +185,17 @@ The server listens on `127.0.0.1` only. Before you change that with `--listen`, 
 port can use the model. Connections are plain HTTP, so put a proxy with TLS in front of it on a network you don't trust.
 [`docs/spec/api.md`](docs/spec/api.md) has the details.
 
+### Without a card
+
+`--gpu none` runs the whole model on the CPU from the same pack, with the same commands, APIs, web page and metrics. It is
+**experimental** and far slower than any card (figures below), runs one request at a time, and has no drafting and no images. Without a
+usable card Gravel does not switch to it by itself: it refuses to start and names it. `gravel doctor --gpu none` says whether your RAM
+holds it and prints the commands. [How it works and what it refuses](docs/spec/cpu-mode.md).
+
+```sh
+./target/release/gravel chat --pack models/qwen4-35b-a3b.gravel --gpu none --dense int8
+```
+
 ## Speed
 
 Decoding, in tokens per second, with `--dense int8`. Each figure is the median of six answers of up to 512 tokens, from `gravel bench` in the order
@@ -207,6 +220,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 | | |
 |---|---|
 | ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with images, a metrics view and tools for the time and web search, a config file, the n-gram table in RAM |
+| 🧪 Experimental | The CPU mode, `--gpu none`: the whole model without a card, one request at a time, [far slower](docs/spec/cpu-mode.md) |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
 | 🧪 Experimental | Compacting a chat in the web page: a click on the context pie replaces the earlier turns with a summary that the model writes. Tested in parts, not yet with a real model in a browser ([how it works](docs/spec/web-ui.md#compaction)) |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
