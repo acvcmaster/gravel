@@ -1,13 +1,16 @@
 //! Times prompts of the whole model on one card, through decode windows and through the prompt path.
 //!
 //! ```text
-//! cargo run --release -p gravel-core --example prompt_bench -- TEXT [--pack PATH] [--card N] [--bf16]
-//!     [--context N] [--lengths N,N,...] [--sizes SIZE,SIZE,...] [--decode N]
+//! cargo run --release -p gravel-core --example prompt_bench -- TEXT [--pack PATH] [--card N] [--peer N] [--bf16]
+//!     [--context N] [--lengths N,N,...] [--sizes SIZE,SIZE,...] [--decode N] [--times]
 //! ```
 //!
-//! TEXT is a file to take the tokens from. A size is CHUNK:PASS:RING, or `windows` for no prompt path, and each
-//! gets a new engine, in the order given, so A-B-B-A is possible. Every length is timed twice in a row. `windows`
-//! feeds at most 1,024 tokens, because it is slow. `--decode` also times that many tokens after each prompt.
+//! TEXT is a file to take the tokens from. A size is CHUNK:PASS:RING, with `:fp4` for the FP4 experts of
+//! `--prompt-fp4`, or `windows` for no prompt path, and each gets a new engine, in the order given, so A-B-B-A is
+//! possible. Every length is timed twice in a row. `windows` feeds at most 1,024 tokens, because it is slow.
+//! `--decode` also times that many tokens after each prompt. `--peer` adds a second card with the defaults of
+//! `--gpu MAIN,PEER`. `--times` then runs the longest length once more with the passes timed by kind of work, which
+//! is slower and not counted in the speeds.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -19,6 +22,7 @@ use gravel_core::decode::{
     Engine, EngineConfig, Generation, GenerationOptions, HostRequest, HostWeights, PromptSize,
     open_card,
 };
+use gravel_core::experts::peer::PeerConfig;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
@@ -120,16 +124,8 @@ fn main() {
         context.device().name().unwrap(),
         tokens.len()
     );
-    let prompts = sizes.split(',').map(|size| {
-        let size = (size != "windows").then(|| numbers((size, ':')))?;
-        Some(PromptSize {
-            chunk: size[0],
-            pass: size[1],
-            ring: size[2],
-            shortest: 1,
-            fp4: false,
-        })
-    });
+    let prompts = sizes.split(',').map(prompt_size);
+    let peer = get("--peer").map(|card| open_card(card.parse().unwrap()).unwrap());
     for prompt in prompts {
         let config = EngineConfig {
             format: if arguments.iter().any(|argument| argument == "--bf16") {
@@ -138,6 +134,7 @@ fn main() {
                 WeightFormat::Int8Rows
             },
             prompt,
+            peer: peer.as_ref().map(|card| PeerConfig::new(card.clone())),
             ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
         };
         let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();
@@ -165,5 +162,47 @@ fn main() {
                 runs[1].2
             );
         }
+
+        let longest = lengths
+            .iter()
+            .copied()
+            .filter(|length| *length <= tokens.len())
+            .max();
+        if let (true, Some(_), Some(length)) =
+            (arguments.iter().any(|a| a == "--times"), prompt, longest)
+        {
+            print_times((&mut engine, &tokens[..length]));
+        }
     }
+}
+
+/// Reads a size: CHUNK:PASS:RING, with `:fp4` at the end for the FP4 experts, or `windows` for none.
+fn prompt_size(size: &str) -> Option<PromptSize> {
+    let fp4 = size.ends_with(":fp4");
+    let parts = (size != "windows").then(|| numbers((size.trim_end_matches(":fp4"), ':')))?;
+    Some(PromptSize {
+        chunk: parts[0],
+        pass: parts[1],
+        ring: parts[2],
+        shortest: 1,
+        fp4,
+    })
+}
+
+/// Runs a prompt once with its passes timed by kind of work, and prints the times.
+fn print_times((engine, prompt): (&mut Engine, &[u32])) {
+    engine.time_prompts(true);
+    time((engine, prompt, 0));
+    let times = engine.prompt_times().unwrap();
+    engine.time_prompts(false);
+    let total = times.gdn + times.qsa + times.experts + times.other;
+    say!(
+        "  {:>6} tokens timed by kind over {} passes: experts {:.1} ms, GDN {:.1} ms, QSA {:.1} ms, other {:.1} ms, total {total:.1} ms",
+        prompt.len(),
+        times.passes,
+        times.experts,
+        times.gdn,
+        times.qsa,
+        times.other
+    );
 }

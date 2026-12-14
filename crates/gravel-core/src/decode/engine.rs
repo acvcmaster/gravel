@@ -23,7 +23,7 @@ use super::error::{DecodeError, Result};
 use super::mixed::MixedWords;
 use super::plan::{MemoryPlan, PlanError, PlanRequest, window_rows};
 use super::prefix::{History, Start};
-use super::prompt::{Pass, PassParts, PromptPath, PromptSize};
+use super::prompt::{Pass, PassParts, PassTimes, PromptPath, PromptSize};
 use super::sequence::Sequence;
 use super::snapshots::{Snapshots, read_state};
 use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_embedding};
@@ -1279,6 +1279,7 @@ impl Engine {
             return Err(DecodeError::Stuck(self.pass_limit));
         }
 
+        prompt.count_times()?;
         if prompt.is_missing_rows(rows) {
             return Err(DecodeError::NgramFault);
         }
@@ -1449,6 +1450,20 @@ impl Engine {
         }
 
         self.card.logits(row)
+    }
+
+    /// Starts timing the kinds of work of prompt passes from zero, or stops it. Timing adds events between the
+    /// launches, so a timed pass is not one to measure the speed of. It does nothing without the prompt path.
+    pub fn time_prompts(&self, on: bool) {
+        if let Some(prompt) = &self.prompt {
+            prompt.time(on.then(|| self.card.context()));
+        }
+    }
+
+    /// What the prompt passes since [`Self::time_prompts`] spent in each kind of work, if they are timed.
+    #[must_use]
+    pub fn prompt_times(&self) -> Option<PassTimes> {
+        self.prompt.as_ref().and_then(PromptPath::times)
     }
 
     /// Runs a window one layer at a time and returns the streams after the embedding and after each layer,
