@@ -326,12 +326,12 @@ fn prefix_reuse_after_two_card_prompts_gives_the_bits_of_one_card() {
     let mut two = setup.load((0, &config(Some(peer))));
     let mut warm = Vec::new();
     for (name, prompt, reused) in &cases {
-        cold((&mut two, &first));
         let passes = two.expert_counters().peer.unwrap().passes;
+        cold((&mut two, &first));
+        assert!(two.expert_counters().peer.unwrap().passes > passes, "{name}: no pass");
         let trace = run((&mut two, prompt));
         println!("{name}: {} tokens reused", trace.reused);
         assert_eq!(trace.reused, *reused, "{name}");
-        assert!(two.expert_counters().peer.unwrap().passes > passes);
         let again = cold((&mut two, prompt));
         assert!(
             again == Trace { reused: 0, ..trace },
