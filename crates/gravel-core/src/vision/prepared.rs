@@ -312,7 +312,8 @@ impl PreparedImage {
             id: ImageId::new((grid, &pixels)),
             grid,
             pixels,
-            _held: Held::take((0, 0)).unwrap(),
+            // Not taken from the budget: other tests may hold some of it, which would make even 0 bytes over a limit of 0 fail.
+            _held: Held(0),
         })
     }
 }
