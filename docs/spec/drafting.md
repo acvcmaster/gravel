@@ -162,9 +162,121 @@ position `i + 1` depends on `d[i]`.
 | Images | A request that has one runs without drafts. See below |
 | Block verification | Not built |
 
-**The window policy** (`draft::policy`) is the plan's table: the share of drafts kept by position and class of margin, fading over about 400 rounds, and the mean time
-of a round by its number of rows. It takes drafts while that raises the expected tokens per second, and every 64th round runs the longest window so
-that all sizes keep being measured. Its constants were not tuned. `DraftConfig::drafts` turns it off.
+**The window policy** (`draft::policy`) is described in "The window policy" below.
+
+## The window policy
+
+It verifies drafts while that raises the expected tokens per second, and skips the drafter in rounds where drafting does not pay, trying again every 32nd.
+It needs two things:
+
+- **How often a draft is kept,** by position and class of margin, over about 400 judged drafts. A margin means the same in every text (below), so what
+  was learned from one text holds for the next.
+- **What a round takes.** A round of `n` rows takes `drafter + card(n) + n * misses`. The three parts are learned on their own. The drafter's part is constant,
+  the card's is a line that changes slowly, and the CPU's experts cost a time per row that changes fast.
+
+Before 44a5458 the policy kept one time for each size. A size that had been tried while the engine was cold kept a slow time, because only the size in
+use and the longest one were measured again.
+
+### What was measured
+
+5070 with int8 and a limit of 250 W, or both cards (5060 Ti with 180 W), memory 16,801 MHz (overclocked), core at stock as far as known, context 32,768, DFlash 2, LTO off, T=1, top-p 0.95, top-k 20,
+2026-12-13. `cargo run --release -p gravel-core --example draft_speed`.
+
+**Margins of 2,588 rounds of 8 rows** on the 5060 Ti, in a story, an essay, JSON and code: the share kept of the judged drafts, by the margin in logits.
+
+| | below 0.5 | to 1 | to 2 | to 4 | to 8 | above |
+|---|---|---|---|---|---|---|
+| Story | 0.21 | 0.20 | 0.40 | 0.49 | 0.86 | 1.00 |
+| Essay | 0.24 | 0.30 | 0.39 | 0.62 | 0.86 | 1.00 |
+| JSON | 0.22 | 0.26 | 0.38 | 0.68 | 0.97 | 1.00 |
+| Code | 0.36 | 0.47 | 0.59 | 0.79 | 0.96 | 1.00 |
+
+**Parts of a round, in ms, by the number of drafts** (two runs of 400 tokens for each text and size):
+
+| | 0 | 2 | 4 | 7 |
+|---|---|---|---|---|
+| Drafter | 1.5 | 1.5 | 1.5 | 1.5 |
+| Card, 5070 alone | 4.9 to 5.3 | 5.1 to 5.8 | 5.1 to 6.0 | 5.3 to 6.3 |
+| Card, both cards | 6.0 to 6.8 | 7.3 to 9.1 | 7.9 to 9.5 | 9.0 to 10.4 |
+| CPU experts, 5070 alone | 0.6 to 2.5 | 1.7 to 8.4 | 3.3 to 14.7 | 4.0 to 25.8 |
+
+**Tokens per second,** mean of two runs in the order before, after, after, before, each started below 75 °C, with four changing texts of up to 800 tokens in a row. "Before" is the
+policy of ce82b57:
+
+| | Story | Essay | JSON | Code |
+|---|---|---|---|---|
+| Two cards, before and after | 169 and 182 | 183 and 202 | 429 and 432 | 558 and 558 |
+| Two cards, without a drafter | 159 | 169 | 160 | 142 |
+| 5070, before and after | 156 and 168 | 165 and 189 | 254 and 293 | 262 and 279 |
+| 5070, without a drafter | 153 | 166 | 153 | 134 |
+
+- **A bench that keeps its topic shows little:** `gravel bench`, 512 tokens and three runs of each order, gave medians of +1.8% (prose), +7.1% (code) and -1.9%
+  (structured) on two cards, and +7.4%, +5.4% and -0.9% on the 5070. The ranges of the single runs overlap in every case.
+- **Replaying the margins offline** with a cold start and changing texts, 12 changes and 8 seeds each, gave 94% of the best fixed size before and 103% after on two
+  cards, 97% and 114% on the 5070. The best fixed size is picked for each text and round, so over 100% is what the margins are worth. A shorter memory of the
+  acceptance was worse (100% and 107%).
+
+**Where a window of 2 drafts goes on two cards** (host's view, story): 8.9 ms are 1.55 ms of drafting, 0.2 ms of waiting for n-gram rows and 7.1 ms for the cards. Of the
+last, 0.8 ms are the main card's wait for the second card. The host cannot see how the rest divides into dense kernels and the experts on the main card; the separate
+kernel measurements (`decode-contract.md`) are the only figures for that.
+
+### The limit of swaps per window
+
+`copies_per_window` limits the experts copied to each card in a window. Its default, `auto`, is 8 with a second card and 32 with one (since b32e7fb). Four changing texts in a row (story, essay, JSON, code, up to 800 tokens each), DFlash 2, the
+conditions above with a CPU limit of 95 W, two runs for each limit in the order there and back, each started below 75 °C. Tokens per second over all texts
+(`examples/draft_speed.rs --copies`, commit 707b815). Each figure pools four passes over the four texts. The logs do not record the cards' clocks; the notes of that day give
+16,801 MHz memory. Logs: `models/artifacts/2026-12-13/draft/swaps-*.log`.
+
+| Limit | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| Two cards, all tokens | 328 | 316 | 323 | 314 | 292 |
+| Two cards, first 100 tokens of each text | 298 | 290 | 293 | 266 | 239 |
+| 5070, all tokens | 140 | 155 | 180 | 212 | 227 |
+| 5070, first 100 tokens of each text | 113 | 110 | 114 | 129 | 146 |
+
+The spread of the four passes over all tokens: two cards 309 to 349 at 8 and 284 to 299 at 32; the 5070 179 to 182 at 8 and 225 to 230 at 32.
+
+- **The default: 8 with a second card, 32 with one.** On two cards nothing from 2 to 8 differs clearly, and right after a change of text a low limit does not hurt.
+  On the 5070 alone a missing expert runs on the CPU, so it needs its swaps. **The 5060 Ti alone was not measured:** it gets 32 too, which is a guess for that card.
+- **Without a drafter** on two cards, 8 gives 163.4 tok/s over all texts and 32 gives 156.5, and no text is slower with 8 (two runs each, same conditions). On the
+  5070 alone, 32 gives 151.2 and 64 gives 150.5, so nothing is gained above 32 there either.
+- **Above 32 on one card there is no clear gain:** 226 and 235 tok/s with 64 and 96 against 227 with 32. These are from the half of one run that nothing
+  disturbed.
+- **Many copies go back and forth.** With 32 on two cards, 15 to 23 of 33 to 64 copies in a window were of experts that had been copied at most 200
+  windows before (`CardCounters::copies_repeated`), and with 8 it was 0 to 2. On the 5070 with 32 it was 8 to 12 of 18 to 32. `Residency::plan` takes in an expert as soon as it is
+  hotter than the coldest one. A margin there may do better than a lower limit, also on one card. **Not built.**
+- **What the copies slow down was not measured.** The main card's wait for the second one fell from 0.4 to 2.0 ms per window at 32 to 0.1 to 0.8 ms at 8, which is
+  part of the gain.
+
+## State of the gate (2026-12-14)
+
+| Part | With the policy of ce82b57 | With the present policy (44a5458) |
+|---|---|---|
+| Greedy on and off, tokens and committed state, both drafters, fixed sizes 0, 1, 3, 7 and the policy | Passed on the 5070 (tokens of both drafters; tokens and state of DFlash 2 in full and of MTP) and on the 5060 Ti in five of six runs. The sixth is "One run that differed" | Passed in three runs on the 5060 Ti (2026-12-13 and twice on 2026-12-14, at 4cfe4f0) |
+| The same with prefix reuse, and with a second card | Passed | Not repeated |
+| Distribution of sampled tokens, chi-squared of 4,000 runs (limits 42.9 and 26.3) | DFlash 2: 16.0 and 4.8 (7 drafts), 16.0 and 2.9 (policy). MTP: 10.0 and 3.2 (3 drafts), 10.0 and 4.8 (policy) | DFlash 2: 9.1 and 3.9. It rarely drafts there (864 of 4,000 rounds), so the run with 7 drafts is the stronger one. MTP passed on the 5060 Ti (2026-12-14, at 4cfe4f0) |
+| Acceptance against the published figures | Reached for DFlash 2 (below) | Does not depend on it |
+| Engine without a drafter against `m4/prompt` (cc26070) | Same tokens and state | Not repeated, the code without a drafter did not change |
+| Kernel tests `parity_dflash`, `parity_mtp` and `batch` after the merge of batching | Passed on the 5060 Ti (2026-12-14, at 4cfe4f0). `parity_head` failed once on 2026-12-13 and passed 6 of 6 | The same |
+
+The tests fail when they should: with one token too many accepted, the greedy test fails at the fourth token, and with a wrong rest after a rejected draft the
+distribution test gives 292 instead of at most 42.9.
+
+Evidence of 2026-12-14: `models/artifacts/2026-12-14/draft/gate-*-5060ti.txt`. The machine made rare errors on those days (see "One run that differed"), and its
+RAM was not tested yet.
+
+**Open work, in this order:**
+
+- **Two flaws of the window policy, found in review on 2026-12-14.** They change only how often the engine drafts, not its answers, and need speed runs on trusted hardware:
+  - `Times::add` leaves the drafter's catch-up out of rounds that do not draft, but `Rounds::round` runs it every round. So `window(1)`, the speed without drafting,
+    misses that cost while `round(d)` includes it, and the policy stops drafting where it would pay. After a long stretch without drafting the next catch-up is long,
+    which raises the drafter's mean and keeps the policy from drafting again.
+  - Any round that keeps a draft resets `tries` to `FURTHER_TRIES`. Where the first draft is often kept but drafting does not pay (a slow drafter, or rows made dear
+    by the second card), it almost never stops. The tests cover a kept share of the first draft up to about 0.35 only.
+- `gravel bench` for the 5070 with the CPU at 95 W (the runs of that part were at two different limits), the swap study without a drafter on the 5060 Ti alone, and a margin
+  against experts that go back and forth.
+- Smaller: `RoundRecord.experts` repeats `RoundRecord.window.experts`, and `learn` takes the margins beside a record that holds them; `Line::at` guesses in no unit
+  before anything is known, and `Times` mixes that guess with seconds.
 
 ## Why greedy output does not change
 
@@ -183,6 +295,16 @@ the same card five times, and on the 5070.
 - **What they share** is the pinned copy of the experts and the embedding in RAM, and the page cache with the dense weights. Each engine loads its card's memory anew.
 - **The cause is unknown.** A damaged bit in RAM would look like this, and so would a rare bug that writes there. The RAM has no ECC, and both cards ran with the memory
   overclock and another job beside this one. Per `AGENTS.md` the next step is to repeat it at stock clocks, which is the owner's to set.
+- **The core clocks were raised too.** The owner took a core overclock off both cards at about 15:24 and left the memory overclock. Every run before that had both, this
+  one (14:21 to 14:28) and the five that passed on the same card included. It is a further possible cause and not the explanation.
+- **Another wrong value came once, without an engine.** At 15:25:45 `parity_head` had one BF16 logit two steps off, from the dense product that drafting does not
+  touch, and then passed 6 of 6. The memory overclock was on, and the core had been set back shortly before, as far as is known. Its cause is unknown too.
+- **The CPU or the RAM is a suspect as well.** At 18:05:03 `rustc` crashed with a segfault in LLVM while it built this crate, and the same build passed right after.
+  No card is involved in that. In `parity_head` the expected sum comes from the CPU, so the wrong value there may have been the CPU's and not the card's.
+  A memory test of the machine was proposed to the owner.
+- **A soak test** (`gravel-kernels/examples/soak.rs`) ran for 15 minutes on each card at 16,801 MHz with 0 errors: the head's product, tiled expert kernels over filled slots and a
+  memory pattern, 314 TB read on the 5070 and 262 TB on the 5060 Ti. It finds planted bit flips. It hardly tests the CPU and RAM, and 15 minutes without an error
+  only exclude rates above about 12 per hour.
 - **The test now helps:** when an answer differs, it says which experts in RAM changed since they were loaded.
 
 ## Acceptance measured (2026-12-13)
@@ -208,8 +330,8 @@ for MTP. `cargo run --release -p gravel-core --example draft_acceptance`.
 - **Every published DFlash 2 figure is within the sampling error.** So the hidden states are the right ones, which nothing else had checked. At T=1 the
   published figures use block verification and Gravel does not. The difference that should make is too small to see with this many prompts.
 - **MTP has no published figure to compare with.** Its most is 4 tokens per window.
-- **With the window policy** DFlash 2 gives 3.62 instead of 3.76 (greedy, 5060 Ti): it verifies fewer drafts where they seldom hold. Whether that is faster
-  was not measured.
+- **With the window policy of ce82b57** DFlash 2 gave 3.62 instead of 3.76 (greedy, 5060 Ti), because it verifies fewer drafts where they seldom hold. The acceptance of the
+  present policy was not measured on these prompts.
 
 ## Images
 

@@ -15,7 +15,8 @@ pub struct HostMemory {
 }
 
 impl HostMemory {
-    /// Maps `bytes` of zeroed memory. Only address space is taken, so this succeeds even if the RAM is not there.
+    /// Maps `bytes` of zeroed memory. Only address space is taken, and no RAM or swap is reserved, so this succeeds even if
+    /// the RAM is not there.
     ///
     /// # Errors
     ///
@@ -26,7 +27,7 @@ impl HostMemory {
         }
 
         Ok(Self {
-            mapping: Mapping::new(bytes)?,
+            mapping: Mapping::sparse(bytes)?,
             bytes,
         })
     }
@@ -60,6 +61,19 @@ mod tests {
             assert!(memory.as_slice().iter().all(|byte| *byte == 0));
             memory.as_mut_slice()[4_999_999] = 7;
             assert_eq!(memory.as_slice().last(), Some(&7));
+        }
+
+        #[test]
+        fn maps_more_than_the_ram_and_swap_without_touching_it() {
+            // Strict overcommit (mode 2) refuses this by design, whatever the flags.
+            let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
+                .is_ok_and(|mode| mode.trim() == "2");
+            if strict {
+                return;
+            }
+
+            let memory = HostMemory::new(1 << 40).unwrap();
+            assert_eq!(memory.as_slice().len(), 1 << 40);
         }
 
         #[test]

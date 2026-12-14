@@ -762,72 +762,81 @@ fn limit(freedom: usize) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
-fn sampled_dflash_drafts_keep_the_models_distribution() {
-    sampled(DrafterKind::Dflash2);
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_dflash_drafts_in_full_windows_keep_the_models_distribution() {
+    sampled((DrafterKind::Dflash2, Some(7)));
 }
 
 #[test]
-#[ignore = "needs the 5070, 19 GB of RAM and some minutes"]
-fn sampled_mtp_drafts_keep_the_models_distribution() {
-    sampled(DrafterKind::Mtp);
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_dflash_drafts_in_windows_of_the_policy_keep_the_models_distribution() {
+    sampled((DrafterKind::Dflash2, None));
+}
+
+#[test]
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_mtp_drafts_in_full_windows_keep_the_models_distribution() {
+    sampled((DrafterKind::Mtp, Some(7)));
+}
+
+#[test]
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_mtp_drafts_in_windows_of_the_policy_keep_the_models_distribution() {
+    sampled((DrafterKind::Mtp, None));
 }
 
 /// Samples the same two positions many times and compares them with the model's own probabilities.
-fn sampled(kind: DrafterKind) {
+fn sampled((kind, drafts): (DrafterKind, Option<usize>)) {
     const RUNS: u32 = 4000;
     let text = "The old man opened the door and saw";
     let prompt = tokenizer().encode_text(text);
     let anchor = tokenizer().encode_text(" a")[0];
     let after_anchor = [prompt.as_slice(), &[anchor]].concat();
-    for drafts in [Some(7), None] {
-        let config = DraftConfig { kind, drafts };
-        let mut engine = engine((Some(config), true));
-        let first = exact((&mut engine, &after_anchor));
-        let common = first[0].0;
-        let second = exact((&mut engine, &[after_anchor.as_slice(), &[common]].concat()));
-        println!("{} and {} possible tokens", first.len(), second.len());
-        let before = engine.draft_counters();
-        let (mut firsts, mut seconds) = (Counts::new(), Counts::new());
-        let count = |(counts, id): (&mut Counts, u32)| match counts
-            .iter_mut()
-            .find(|(other, _)| *other == id)
-        {
-            Some((_, count)) => *count += 1,
-            None => counts.push((id, 1)),
+    let config = DraftConfig { kind, drafts };
+    let mut engine = engine((Some(config), true));
+    let first = exact((&mut engine, &after_anchor));
+    let common = first[0].0;
+    let second = exact((&mut engine, &[after_anchor.as_slice(), &[common]].concat()));
+    println!("{} and {} possible tokens", first.len(), second.len());
+    let before = engine.draft_counters();
+    let (mut firsts, mut seconds) = (Counts::new(), Counts::new());
+    let count = |(counts, id): (&mut Counts, u32)| match counts
+        .iter_mut()
+        .find(|(other, _)| *other == id)
+    {
+        Some((_, count)) => *count += 1,
+        None => counts.push((id, 1)),
+    };
+    for seed in 0..RUNS {
+        let options = GenerationOptions {
+            seed: u64::from(seed),
+            ..options((OFFICIAL, 9, &[]))
         };
-        for seed in 0..RUNS {
-            let options = GenerationOptions {
-                seed: u64::from(seed),
-                ..options((OFFICIAL, 9, &[]))
-            };
-            let mut generation = Generation::start((&mut engine, &prompt, options)).unwrap();
-            generation.force(anchor);
-            let tokens: Vec<u32> = (0..3)
-                .map(|_| generation.next_token(&mut engine).unwrap().unwrap())
-                .collect();
-            count((&mut firsts, tokens[1]));
-            if tokens[1] == common {
-                count((&mut seconds, tokens[2]));
-            }
+        let mut generation = Generation::start((&mut engine, &prompt, options)).unwrap();
+        generation.force(anchor);
+        let tokens: Vec<u32> = (0..3)
+            .map(|_| generation.next_token(&mut engine).unwrap().unwrap())
+            .collect();
+        count((&mut firsts, tokens[1]));
+        if tokens[1] == common {
+            count((&mut seconds, tokens[2]));
         }
+    }
 
-        let counters = since((engine.draft_counters(), before));
+    let counters = since((engine.draft_counters(), before));
+    println!(
+        "{drafts:?} drafts: {:?} of {:?} kept",
+        counters.kept, counters.proposed
+    );
+    assert!(counters.kept[0] > 0 && counters.kept[0] < counters.proposed[0]);
+    for (name, counts, expected) in [("first", &firsts, &first), ("second", &seconds, &second)] {
+        let (found, freedom) = chi_squared((counts, expected));
+        let runs: u32 = counts.iter().map(|(_, count)| count).sum();
         println!(
-            "{drafts:?} drafts: {:?} of {:?} kept",
-            counters.kept, counters.proposed
+            "{drafts:?} drafts, {name} token: {found:.1} with {freedom} degrees of freedom, limit {:.1}, {runs} runs",
+            limit(freedom)
         );
-        assert!(counters.kept[0] > 0 && counters.kept[0] < counters.proposed[0]);
-        for (name, counts, expected) in [("first", &firsts, &first), ("second", &seconds, &second)]
-        {
-            let (found, freedom) = chi_squared((counts, expected));
-            let runs: u32 = counts.iter().map(|(_, count)| count).sum();
-            println!(
-                "{drafts:?} drafts, {name} token: {found:.1} with {freedom} degrees of freedom, limit {:.1}, {runs} runs",
-                limit(freedom)
-            );
-            assert!(found < limit(freedom));
-        }
+        assert!(found < limit(freedom));
     }
 }
 

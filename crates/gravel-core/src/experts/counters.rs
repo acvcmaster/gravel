@@ -14,6 +14,8 @@ pub struct CardCounters {
     pub evaluations: u64,
     /// Copies into VRAM started, without the initial placement.
     pub copies_started: u64,
+    /// Those of experts that had been copied at most 200 windows before, and evicted since.
+    pub copies_repeated: u64,
     /// Copies that reached the table.
     pub copies_landed: u64,
     /// Bytes those copies moved.

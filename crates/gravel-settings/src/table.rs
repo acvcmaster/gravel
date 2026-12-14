@@ -471,8 +471,8 @@ settings! {
 
         /// Experts copied to each card for each window at most. 0 leaves them where they are from the start.
         ///
-        /// Each takes two spare places on the card.
-        swap_copies_per_window: Count<0, 1024>, "swap-copies-per-window" "EXPERTS" = "32";
+        /// auto is 8 with a second card and 32 with one. Each takes two spare places on the card.
+        swap_copies_per_window: Auto<Count<0, 1024>>, "swap-copies-per-window" "EXPERTS" = "auto";
 
         /// What the second card sends back: sums for each row, or the outputs of each expert.
         ///

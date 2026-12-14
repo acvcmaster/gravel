@@ -100,6 +100,8 @@ pub mod mtp;
 pub mod ple;
 #[path = "params/qsa.rs"]
 pub mod qsa;
+#[path = "params/soak.rs"]
+pub mod soak;
 #[path = "params/vision.rs"]
 pub mod vision;
 
@@ -116,6 +118,7 @@ pub const FAMILIES: &[&[StructLayout]] = &[
     mtp::STRUCTS,
     ple::STRUCTS,
     qsa::STRUCTS,
+    soak::STRUCTS,
     vision::STRUCTS,
 ];
 

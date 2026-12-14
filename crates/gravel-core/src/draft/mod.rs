@@ -29,8 +29,9 @@ use gravel_kernels::dense::{Linear, WeightFormat};
 use gravel_kernels::head::Sampling;
 use gravel_model::pack::Pack;
 use gravel_sys::cuda::{Context, DevicePtr, Stream};
+use std::time::Duration;
 
-use crate::decode::{DecodeError, Result};
+use crate::decode::{DecodeError, Result, WindowTiming};
 pub(crate) use dflash::{PassRows, Taps};
 pub use policy::WindowPolicy;
 pub(crate) use rounds::{Limits, Rounds};
@@ -87,6 +88,29 @@ impl DraftCounters {
     }
 }
 
+/// One round.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoundRecord {
+    /// Drafts that the window verified. It had one row more.
+    pub drafts: usize,
+    /// Those that were kept.
+    pub kept: usize,
+    /// Tokens that came out.
+    pub tokens: usize,
+    /// Whether the drafter ran, also if none of its drafts was verified.
+    pub is_drafted: bool,
+    /// The whole round.
+    pub total: Duration,
+    /// The part of it before the window: bringing the drafter up to date and drafting.
+    pub drafter: Duration,
+    /// The part of the window that the CPU spent on experts.
+    pub experts: Duration,
+    /// The margins of the verified drafts, in logits. See [`verify::Draft`].
+    pub margins: [f32; MAX_DRAFTS],
+    /// Where the window's time went.
+    pub window: WindowTiming,
+}
+
 /// Bytes a drafter takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DraftBytes {
@@ -108,6 +132,15 @@ pub struct DraftSizes {
 }
 
 impl DrafterKind {
+    /// The most drafts it makes in a round.
+    #[must_use]
+    pub fn most_drafts(self) -> usize {
+        match self {
+            Self::Dflash2 => MAX_DRAFTS,
+            Self::Mtp => mtp::STEPS,
+        }
+    }
+
     /// What the drafter needs.
     #[must_use]
     pub fn bytes(self, sizes: DraftSizes) -> DraftBytes {

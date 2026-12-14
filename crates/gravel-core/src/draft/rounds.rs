@@ -5,7 +5,7 @@ use std::time::Instant;
 use gravel_kernels::head::Sampling;
 
 use super::verify::{Distribution, Draft, Random, Verified, greedy, sampled};
-use super::{Ask, DraftConfig, MAX_DRAFTS};
+use super::{Ask, DraftConfig, MAX_DRAFTS, RoundRecord};
 use crate::decode::{Choose, Engine, Fed, Result, WindowRequest, WindowTiming};
 
 /// Keeps the numbers of drafts apart from those that a generation without drafts uses.
@@ -117,16 +117,21 @@ impl Rounds {
         self.timing
     }
 
-    /// Drafts after `anchor`, and lets the policy pick how many of the drafts to verify.
+    /// Drafts after `anchor`, and lets the policy pick how many of the drafts to verify. `None` if the drafter does not run, because
+    /// no draft is of use or drafting does not pay.
     fn draft(
         &mut self,
         (engine, anchor, limits): (&mut Engine, u32, &Limits<'_>),
-    ) -> Result<Vec<Draft>> {
+    ) -> Result<Option<Vec<Draft>>> {
         // A window of n rows gives at most n tokens, and every row needs a cell.
         let room = engine.context_limit().saturating_sub(engine.position() + 1);
         let limit = MAX_DRAFTS.min(limits.remaining - 1).min(room);
-        if limit == 0 {
-            return Ok(Vec::new());
+        let wants = match self.config.drafts {
+            Some(fixed) => fixed > 0 && limit > 0,
+            None => engine.wants_drafts(limit),
+        };
+        if !wants {
+            return Ok(None);
         }
 
         let ask = Ask {
@@ -141,7 +146,7 @@ impl Rounds {
             None => engine.pick_drafts((&drafts, limit)),
         };
         drafts.truncate(wanted);
-        Ok(drafts)
+        Ok(Some(drafts))
     }
 
     /// Runs one round after `anchor`.
@@ -151,7 +156,10 @@ impl Rounds {
     ) -> Result<OpenWindow> {
         let start = Instant::now();
         engine.complete_follow(anchor)?;
-        let drafts = self.draft((engine, anchor, limits))?;
+        let proposal = self.draft((engine, anchor, limits))?;
+        let is_drafted = proposal.is_some();
+        let drafts = proposal.unwrap_or_default();
+        let drafter = start.elapsed();
         let tokens: Vec<u32> = std::iter::once(anchor)
             .chain(drafts.iter().map(|draft| draft.token))
             .collect();
@@ -175,7 +183,23 @@ impl Rounds {
         tokens.truncate(useful((&tokens, limits)));
         self.rows = drafts.len() + 1;
         self.timing = output.timing;
-        engine.learn((&drafts, (kept, tokens.len()), start.elapsed()));
+        let mut margins = [0.0; MAX_DRAFTS];
+        for (margin, draft) in margins.iter_mut().zip(&drafts) {
+            *margin = draft.margin;
+        }
+
+        let record = RoundRecord {
+            margins,
+            drafts: drafts.len(),
+            kept,
+            tokens: tokens.len(),
+            is_drafted,
+            total: start.elapsed(),
+            drafter,
+            experts: output.timing.experts,
+            window: output.timing,
+        };
+        engine.learn((&drafts, &record));
         Ok(OpenWindow { tokens, taken: 0 })
     }
 }

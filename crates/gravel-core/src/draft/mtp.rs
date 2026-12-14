@@ -20,7 +20,7 @@ use crate::decode::{DecodeError, Result};
 const STAGING_BYTES: usize = 64 << 20;
 /// The most drafts. Every one is a run of the layer and of the output head, and `SGLang`'s recipe for this model asks for 3.
 /// Not tuned.
-const STEPS: usize = 3;
+pub(super) const STEPS: usize = 3;
 /// The most rows whose cells are made at once.
 const FOLLOW_ROWS: usize = 256;
 /// Threads that round the experts at load.

@@ -20,7 +20,7 @@ use super::residency::{Load, Residency};
 use super::store::HostStore;
 use gravel_cpu::topology::pin_current_thread;
 use gravel_kernels::moe::SLOT_STRIDE;
-use gravel_model::geometry::{EXPERTS_PER_TOKEN, LAYERS};
+use gravel_model::geometry::{EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
 use gravel_sys::cuda::{Context, DeviceBuffer, Event, Stream};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Within how many windows the next copy of an expert counts as going back and forth: about 2 seconds.
+const BACK_SOON: u64 = 200;
 /// How often the thread looks whether copies have landed or a table was adopted, while it waits for either.
 /// A window takes milliseconds, so this delays no table by a window except at its very end.
 const POLL: Duration = Duration::from_micros(200);
@@ -68,6 +70,8 @@ struct Shared {
     started: AtomicU64,
     /// Copies landed.
     landed: AtomicU64,
+    /// Copies started of experts whose last copy was started at most [`BACK_SOON`] windows before.
+    repeated: AtomicU64,
 }
 
 /// Locks a mutex whose content stays valid even if a holder panicked.
@@ -125,6 +129,8 @@ impl Swapper {
             displaced: Vec::new(),
             is_proposed: false,
             has_landed: false,
+            windows: 0,
+            copied_at: vec![None; EXPERTS_TOTAL],
         };
         let thread = std::thread::Builder::new()
             .name(format!("gravel-swap-{ordinal}"))
@@ -144,11 +150,12 @@ impl Swapper {
         })
     }
 
-    /// Copies started and landed so far.
-    pub fn copies(&self) -> (u64, u64) {
+    /// Copies started, landed and repeated soon so far.
+    pub fn copies(&self) -> (u64, u64, u64) {
         (
             self.shared.started.load(Ordering::Relaxed),
             self.shared.landed.load(Ordering::Relaxed),
+            self.shared.repeated.load(Ordering::Relaxed),
         )
     }
 
@@ -229,6 +236,10 @@ struct Worker {
     is_proposed: bool,
     /// Whether copies have landed that no proposal holds yet.
     has_landed: bool,
+    /// Windows taken in.
+    windows: u64,
+    /// The window after which the last copy of each expert was started.
+    copied_at: Vec<Option<u64>>,
 }
 
 impl Worker {
@@ -282,6 +293,7 @@ impl Worker {
             copies_per_window,
             ..
         } = &mut self.setup;
+        self.windows += 1;
         residency.finish_window();
         heat.advance(window.rows);
         if let Some(above) = window.above {
@@ -327,10 +339,16 @@ impl Worker {
             stream,
             ..
         } = &self.setup;
+        let now = self.windows;
         for load in &loads {
-            // `learn` only wants experts that the store holds.
-            if let Some(source) = store.slot(load.expert) {
-                stream.copy_frozen((slots, load.slot as usize * SLOT_STRIDE, &source))?;
+            // `learn` only wants experts that the store holds. Only a real copy counts as one.
+            let Some(source) = store.slot(load.expert) else {
+                continue;
+            };
+            stream.copy_frozen((slots, load.slot as usize * SLOT_STRIDE, &source))?;
+            let last = self.copied_at[load.expert.index()].replace(now);
+            if last.is_some_and(|last| now - last <= BACK_SOON) {
+                self.shared.repeated.fetch_add(1, Ordering::Relaxed);
             }
         }
 

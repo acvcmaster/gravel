@@ -298,9 +298,10 @@ impl CardTier {
     /// What happened so far.
     #[must_use]
     pub fn counters(&self) -> CardCounters {
-        let (started, landed) = self.swapper.copies();
+        let (started, landed, repeated) = self.swapper.copies();
         CardCounters {
             copies_started: started,
+            copies_repeated: repeated,
             copies_landed: landed,
             copied_bytes: landed * SLOT_STRIDE as u64,
             ..self.counters
