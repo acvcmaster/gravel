@@ -27,7 +27,9 @@ pub mod verify;
 
 use gravel_kernels::dense::{Linear, WeightFormat};
 use gravel_kernels::head::Sampling;
+pub(crate) use gravel_kernels::mtp::InputRows;
 use gravel_model::pack::Pack;
+use gravel_model::vision::ImagePositions;
 use gravel_sys::cuda::{Context, DevicePtr, Stream};
 use std::time::Duration;
 
@@ -177,6 +179,11 @@ pub(crate) struct CommittedRows<'a> {
     pub streams: DevicePtr,
     /// The token after each row.
     pub next: &'a [u32],
+    /// What the target's input had in place of the embeddings of some of those tokens: the rows of an image. Their `first`
+    /// counts from the first row.
+    pub inputs: &'a [InputRows<'a>],
+    /// The rotary positions of the sequence.
+    pub positions: &'a ImagePositions,
 }
 
 /// What to draft.
@@ -270,18 +277,23 @@ impl Drafter {
         }
     }
 
-    /// Drafts the tokens after the anchor. Everything that the target committed must have been followed, or the drafts are
-    /// worse. Waits for the card.
+    /// Drafts the tokens after the anchor, in a sequence with these rotary positions. Everything that the target committed
+    /// must have been followed, or the drafts are worse. Waits for the card.
     pub fn propose(
         &self,
-        (target, sequence, (ask, random)): (&Target<'_>, &mut DraftSequence, (&Ask, &mut Random)),
+        (target, sequence, (ask, random, positions)): (
+            &Target<'_>,
+            &mut DraftSequence,
+            (&Ask, &mut Random, &ImagePositions),
+        ),
     ) -> Result<Vec<Draft>> {
         match (self, sequence) {
+            // `DFlash` 2 rotates by the token's index, as `SGLang` does, also after an image.
             (Self::Dflash(drafter), DraftSequence::Dflash(sequence)) => {
                 drafter.propose((target, sequence, (ask, random)))
             }
             (Self::Mtp(drafter), DraftSequence::Mtp(sequence)) => {
-                drafter.propose((target, sequence, (ask, random)))
+                drafter.propose((target, sequence, (ask, random, positions)))
             }
             _ => Err(OTHERS_SEQUENCE),
         }

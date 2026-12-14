@@ -3,12 +3,16 @@
 use gravel_kernels::dense::{DenseKernels, Uploader};
 use gravel_kernels::head::{HeadKernels, Selection, SupportLayout, scratch_bytes};
 use gravel_kernels::mtp::{
-    EXPERTS, Follow, MtpKernels, MtpState, MtpUpload, MtpWeights, MtpWorkspace, STREAM_BYTES, Step,
+    CHAIN_PLACES, EXPERTS, Follow, InputRows, MAX_STEPS, MtpKernels, MtpState, MtpUpload,
+    MtpWeights, MtpWorkspace, Place, STREAM_BYTES, Step, places_from,
 };
-use gravel_kernels::qsa::State;
+use gravel_kernels::qsa::{NO_PLACE, State};
 use gravel_model::drafting::quantize;
+use gravel_model::geometry::HIDDEN;
 use gravel_model::pack::{Pack, SectionKind};
+use gravel_model::vision::ImagePositions;
 use gravel_sys::cuda::{DeviceBuffer, DevicePtr, GraphExec, MappedHost};
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -218,6 +222,12 @@ impl MtpDrafter {
 
         for (index, next) in rows.next.chunks(FOLLOW_ROWS).enumerate() {
             let first = index * FOLLOW_ROWS;
+            let cell = rows.position - sequence.floor + first;
+            let images = chunk_inputs((rows.inputs, first..first + next.len()));
+            let floor = sequence.floor;
+            let places = places_from((cell, next.len(), &|cell| {
+                place((rows.positions, floor, cell))
+            }));
             let follow = Follow {
                 weights: &self.weights,
                 state: &sequence.state,
@@ -225,7 +235,9 @@ impl MtpDrafter {
                 embedding: target.embedding,
                 streams: rows.streams.offset(first * STREAM_BYTES),
                 next,
-                cell: word(rows.position - sequence.floor + first)?,
+                images: &images,
+                places: &places,
+                cell: word(cell)?,
             };
             self.kernels.follow((target.stream, &follow))?;
         }
@@ -239,7 +251,11 @@ impl MtpDrafter {
     /// there, so the host waits only once.
     pub fn propose(
         &self,
-        (target, sequence, (ask, random)): (&Target<'_>, &MtpSequence, (&Ask, &mut Random)),
+        (target, sequence, (ask, random, positions)): (
+            &Target<'_>,
+            &MtpSequence,
+            (&Ask, &mut Random, &ImagePositions),
+        ),
     ) -> Result<Vec<Draft>> {
         if ask.position != sequence.end || ask.position == sequence.floor {
             return Err(DecodeError::Misuse(
@@ -259,8 +275,13 @@ impl MtpDrafter {
         stream.write((&self.uniforms, 0, uniforms.as_slice()))?;
         stream.write((&self.tokens, 0, [ask.anchor].as_slice()))?;
         // The first step runs the last row that was followed again, this time to its end.
-        let cell = word(ask.position - 1 - sequence.floor)?;
-        MtpWorkspace::begin((stream, &self.workspace, cell))?;
+        let cell = ask.position - 1 - sequence.floor;
+        let places = places_from((cell, MAX_STEPS, &|cell| {
+            place((positions, sequence.floor, cell))
+        }));
+        let places = <[Place; CHAIN_PLACES]>::try_from(places)
+            .map_err(|_| DecodeError::Misuse("a chain has the wrong number of positions"))?;
+        MtpWorkspace::begin((stream, &self.workspace, (word(cell)?, &places)))?;
         let report = target.context.device_pointer(self.report.view())?;
         for (index, step) in sequence.steps.iter().enumerate().take(count) {
             stream.launch_graph(step)?;
@@ -309,6 +330,19 @@ impl MtpDrafter {
     }
 }
 
+/// The rotary position of cell `cell` of a sequence whose cell 0 is token `floor`: the target's position of its token, in
+/// time, rows and columns.
+///
+/// Only differences matter, in attention and in the indexer, as long as all three axes move together. So the time of cell 0
+/// is taken off each axis, which is never more than any of them from cell 0 on. For text that leaves the cell's number, as
+/// before images were drafted.
+fn place((positions, floor, cell): (&ImagePositions, usize, usize)) -> Place {
+    let start = positions.at(floor)[0];
+    positions
+        .at(floor + cell)
+        .map(|axis| u32::try_from(axis.saturating_sub(start)).unwrap_or(NO_PLACE))
+}
+
 impl MtpSequence {
     /// Goes back to a position, or starts anew there if the state does not reach it or cannot go back that far.
     ///
@@ -323,5 +357,86 @@ impl MtpSequence {
         }
 
         self.end = position;
+    }
+}
+
+/// The rows of images that fall into rows `range` of those followed, with their `first` counted from the range's start.
+fn chunk_inputs<'a>((inputs, range): (&[InputRows<'a>], Range<usize>)) -> Vec<InputRows<'a>> {
+    inputs
+        .iter()
+        .filter_map(|input| {
+            let end = input.first + input.rows.len() / HIDDEN;
+            let (first, last) = (input.first.max(range.start), end.min(range.end));
+            (first < last).then(|| InputRows {
+                first: first - range.start,
+                rows: &input.rows[(first - input.first) * HIDDEN..(last - input.first) * HIDDEN],
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    mod chunk_inputs {
+        use super::super::{HIDDEN, InputRows, chunk_inputs};
+
+        #[test]
+        fn cuts_rows_of_images_at_the_ends_of_the_range() {
+            let rows: Vec<u16> = (0..6 * HIDDEN)
+                .map(|value| u16::try_from(value / HIDDEN).unwrap_or(0))
+                .collect();
+            let inputs = [
+                InputRows {
+                    first: 1,
+                    rows: &rows[..4 * HIDDEN],
+                },
+                InputRows {
+                    first: 7,
+                    rows: &rows[4 * HIDDEN..],
+                },
+            ];
+            let found = chunk_inputs((&inputs, 3..8));
+            let firsts: Vec<(usize, u16, usize)> = found
+                .iter()
+                .map(|input| (input.first, input.rows[0], input.rows.len() / HIDDEN))
+                .collect();
+            assert_eq!(firsts, [(0, 2, 2), (4, 4, 1)]);
+            assert!(chunk_inputs((&inputs, 5..7)).is_empty());
+        }
+    }
+
+    mod place {
+        use super::super::{ImagePositions, place};
+        use gravel_model::vision::{Grid, ImageSpan};
+
+        /// The places of cells 0 to 9 of a sequence whose cell 0 is token `floor`.
+        fn places((positions, floor): (&ImagePositions, usize)) -> Vec<[u32; 3]> {
+            (0..10)
+                .map(|cell| place((positions, floor, cell)))
+                .collect()
+        }
+
+        #[test]
+        fn counts_cells_for_text_and_follows_the_target_after_an_image() {
+            assert_eq!(
+                places((&ImagePositions::default(), 7)),
+                (0..10).map(|cell| [cell; 3]).collect::<Vec<_>>()
+            );
+            // 2 rows of 3 tokens from index 4: they are at 4, and the text after them at 7.
+            let image = ImageSpan {
+                first: 4,
+                grid: Grid::new((2, 3)).unwrap(),
+            };
+            let positions = ImagePositions::new(&[image]).unwrap();
+            let from_start = places((&positions, 0));
+            assert_eq!(from_start[3], [3; 3]);
+            assert_eq!(from_start[4], [4, 4, 4]);
+            assert_eq!(from_start[9], [4, 5, 6]);
+            // From index 6, inside the image, whose time is 4.
+            let inside = places((&positions, 6));
+            assert_eq!(inside[0], [0, 0, 2]);
+            assert_eq!(inside[3], [0, 1, 2]);
+            assert_eq!(inside[4], [3; 3]);
+        }
     }
 }

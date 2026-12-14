@@ -286,6 +286,20 @@ impl Mtp {
         &self,
         (state, streams, embedding): (&mut MtpState, &[f32], &[f32]),
     ) -> Result<MtpStep, Error> {
+        let place = [state.0.count; 3];
+        self.step_at((state, (streams, embedding), place))
+    }
+
+    /// As [`Self::step`], at a rotary position in time, rows and columns instead of the cell's number, as after an image.
+    /// The embedding may be an image's row instead of a token's.
+    ///
+    /// # Errors
+    ///
+    /// Fails if an expert cannot be read.
+    pub fn step_at(
+        &self,
+        (state, (streams, embedding), place): (&mut MtpState, (&[f32], &[f32]), [usize; 3]),
+    ) -> Result<MtpStep, Error> {
         let token = self.precision.linear((
             &self.embedding_projection,
             &self.embedding_norm.apply(embedding),
@@ -305,7 +319,7 @@ impl Mtp {
             .collect();
         debug_assert_eq!(fused.len(), STREAM_WIDTH);
         debug_assert_eq!(STREAM_WIDTH, HC_STREAMS * HIDDEN);
-        let rotation = self.rope.at(state.0.count);
+        let rotation = self.rope.at_place(place);
         let read = self.attention_mix.forward(&fused);
         let (output, _) = self
             .attention
