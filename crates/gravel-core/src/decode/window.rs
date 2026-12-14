@@ -14,6 +14,7 @@
 //! and the selection are launched one by one, because their rows and sampling settings change.
 
 use gravel_kernels::dense::DenseKernels;
+use gravel_kernels::dense_wide::WideKernels;
 use gravel_kernels::gdn::{
     GdnCommitTable, GdnForward, GdnKernels, GdnScratch, GdnState, GdnWindow,
 };
@@ -64,6 +65,8 @@ pub(super) struct Families {
     pub ple: PleKernels,
     /// Linear layers, for uploads.
     pub dense: DenseKernels,
+    /// The wide-tile products of prompt passes.
+    pub wide: WideKernels,
 }
 
 impl Families {
@@ -78,6 +81,7 @@ impl Families {
             moe: MoeKernels::load(context)?,
             ple: PleKernels::load(context)?,
             dense,
+            wide: WideKernels::load(context)?,
         })
     }
 }

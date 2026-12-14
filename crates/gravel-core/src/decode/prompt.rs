@@ -547,7 +547,10 @@ impl PromptPath {
             scratch: self.hyper.ptr(),
             tokens: small(chunk.rows),
         };
-        Ok(card.kernels.hyper.read((&card.stream, &read))?)
+        let kernels = &card.kernels;
+        Ok(kernels
+            .hyper
+            .read_wide((&card.stream, &read, &kernels.wide))?)
     }
 
     /// Queues a chunk's n-gram block, if this layer has it, and its attention, and commits their state.
@@ -596,7 +599,9 @@ impl PromptPath {
                     output: self.output.ptr(),
                     tokens: small(chunk.rows),
                 };
-                kernels.gdn.forward((stream, &forward))?;
+                kernels
+                    .gdn
+                    .forward_wide((stream, &forward, &kernels.wide))?;
                 if let Some(commit) = &self.gdn_commits[card.current()][index] {
                     kernels.gdn.commit((stream, commit, small(chunk.rows)))?;
                 }
@@ -619,7 +624,7 @@ impl PromptPath {
                     .ptr()
                     .offset(chunk.first * size_of::<[u32; 3]>());
                 kernels.qsa.rotations_at((stream, &window, places))?;
-                kernels.qsa.forward((stream, &window))?;
+                kernels.qsa.forward_wide((stream, &window, &kernels.wide))?;
                 self.mark((stream, Family::Qsa))?;
             }
             _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),
@@ -663,6 +668,11 @@ impl PromptPath {
         };
         let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
+        // The shared expert runs on the wide tiles, so the expert kernels skip it as they do on a peer.
+        card.kernels.wide.shared_expert((&card.stream, &params))?;
+        params.shared_gate_weights = 0;
+        params.shared_up_weights = 0;
+        params.shared_down_weights = 0;
         match &self.fp4_scratch {
             Some(fp4) => {
                 fp4.attach(&mut params)?;
