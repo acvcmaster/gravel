@@ -89,8 +89,19 @@ pub fn draw(frame: &mut Frame<'_>, (app, now): (&mut App, Instant)) {
         usize::from(transcript.width),
         usize::from(transcript.height),
     ));
-    let lines: Vec<Line<'_>> = app.transcript.visible().map(line).collect();
-    frame.render_widget(Paragraph::new(lines), transcript);
+    if app.transcript.is_empty() {
+        let banner = crate::cli::banner();
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let lines: Vec<Line<'_>> = banner
+            .lines()
+            .map(|text| Line::styled(text.to_owned(), dim))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), transcript);
+    } else {
+        let lines: Vec<Line<'_>> = app.transcript.visible().map(line).collect();
+        frame.render_widget(Paragraph::new(lines), transcript);
+    }
+
     draw_editor(frame, (app, editor));
     let text = join_fitting(&app.status(now), usize::from(status.width));
     let bar = Style::new().add_modifier(Modifier::REVERSED);

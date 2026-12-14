@@ -10,6 +10,7 @@ mod view;
 mod wrap;
 
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -52,6 +53,7 @@ pub fn run(args: &ChatArgs) -> anyhow::Result<()> {
         .into());
     }
 
+    writeln!(std::io::stdout().lock(), "{}", crate::cli::banner())?;
     let source = Selection::from_args(&args.server)?.open()?;
     let app = App::new(source.backend.model_info(), args.generation.clone());
     let signal = watch_signals().context("cannot handle signals")?;
