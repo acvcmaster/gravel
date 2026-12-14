@@ -71,7 +71,7 @@ const checks = {
     // The mock makes 100 tokens a second. The machine may be busy.
     const speed = parseFloat(await tab.run(tile, "Generating"));
     assert.ok(speed > 70 && speed < 130, `${speed}`);
-    await tab.until("the energy", () => / (?:J|Wh)$/.test([...document.querySelectorAll(".tile-value")][2].textContent));
+    await tab.until("the energy", () => / kWh$/.test([...document.querySelectorAll(".tile-value")][2].textContent));
     assert.equal(await tab.run(tile, "First token"), "–");
     const index = await tab.run(chartIndex, "Power");
     assert.equal(await tab.run((at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length, index), 2);

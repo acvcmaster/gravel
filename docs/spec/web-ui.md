@@ -189,7 +189,8 @@ history on the server. `/metrics` is public and holds nothing of any conversatio
 - **Rates are differences of counters.** If one goes back, the server was started again, and the lines break there. They also break where nobody
   looked for three intervals, and at least 2 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
 - **Energy is an estimate** from the power at each reading of a card that the view gets, with straight lines between them. Nothing is added for time
-  that the view did not see. Energy per token only counts the time between readings in which tokens were generated.
+  that the view did not see. Energy per token only counts the time between readings in which tokens were generated. Both are in kilowatt-hours,
+  the unit of an electricity bill, with three significant digits; the energy per token is given per million tokens, which keeps it readable.
 - **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
 - **The power of the CPU is missing,** because only root can read its counter.
 - **Colours** are by the role of a card, blue for the main one. Dashes and the names in the legend say the same. The order was checked for colour

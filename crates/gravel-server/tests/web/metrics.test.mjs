@@ -245,8 +245,8 @@ describe("thin", () => {
 describe("numbers", () => {
   it("are short and have units", () => {
     assert.deepEqual([format.watts(7.84), format.watts(183.4), format.bytes(11 * 2 ** 30), format.bytesPerSecond(1.4e9), format.duration(0.00012),
-      format.duration(0.0123), format.duration(0.5), format.duration(90), format.energy(500), format.energy(7200), format.percent(99.95), format.speed(88.25)],
-    ["7.8 W", "183 W", "11 GiB", "1.4 GB/s", "120 µs", "12.3 ms", "500 ms", "2 min", "500 J", "2 Wh", "100%", "88.3 tok/s"]);
+      format.duration(0.0123), format.duration(0.5), format.duration(90), format.energy(500), format.energy(7200), format.energy(3.6e9), format.energy(0), format.percent(99.95), format.speed(88.25)],
+    ["7.8 W", "183 W", "11 GiB", "1.4 GB/s", "120 µs", "12.3 ms", "500 ms", "2 min", "0.000139 kWh", "0.002 kWh", "1,000 kWh", "0 kWh", "100%", "88.3 tok/s"]);
   });
   it("make round axes", () => {
     assert.deepEqual(ticks(100), [0, 25, 50, 75, 100]);

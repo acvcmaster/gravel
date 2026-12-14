@@ -391,7 +391,8 @@ const formats = {
   gigahertz: (value: number) => `${number(value / 1000, 2)} GHz`,
   bytes: (value: number) => scaled(value, 1024, ["B", "KiB", "MiB", "GiB", "TiB"]),
   bytesPerSecond: (value: number) => scaled(value, 1000, ["B/s", "kB/s", "MB/s", "GB/s"]),
-  energy: (joules: number) => (joules < 3600 ? `${number(joules, digits(joules))} J` : `${number(joules / 3600, joules < 36000 ? 2 : 1)} Wh`),
+  // In kilowatt-hours, the unit of an electricity bill, with three significant digits however small.
+  energy: (joules: number) => `${(joules / 3.6e6).toLocaleString("en", {maximumSignificantDigits: 3})} kWh`,
   duration(seconds: number) {
     if (seconds === 0) return "0 s";
     if (seconds < 0.001) return `${number(seconds * 1e6, 0)} µs`;

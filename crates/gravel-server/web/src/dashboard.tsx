@@ -123,7 +123,7 @@ function Tiles({sample, values, points, history}: View) {
       <Tile label={cards.length > 1 ? "Power of the cards" : "Power of the card"} value={cards.length && powers.length === cards.length ? format.watts(total(powers)) : "–"}>
         {!cards.length ? "Not read yet" : limits.length === cards.length ? `of a limit of ${format.watts(total(limits))}` : "The limit is not known"}</Tile>
       <Tile label="Energy used, est." value={format.energy(joules)}>{joules === null ? "Needs two readings" : `In ${format.duration(seconds)} of watching`}</Tile>
-      <Tile label="Energy per token, est." value={format.energy(perToken)}>{perToken === null ? "Nothing generated while watching" : "With prompts, without idle time"}</Tile>
+      <Tile label="Energy per million tokens, est." value={format.energy(perToken === null ? null : perToken * 1e6)}>{perToken === null ? "Nothing generated while watching" : "With prompts, without idle time"}</Tile>
       <Tile label="Requests" value={format.count(inFlight)}>
         {slots ? `${format.count(used)} of ${format.count(slots)} slots, ${format.count(Math.max(0, (inFlight ?? 0) - (used ?? 0)))} waiting` : "The slots are not known"}</Tile>
       <Tile label="First token" value={format.duration(first?.values.ttft)}>{first ? "The latest measured" : "No stream started yet"}</Tile>
