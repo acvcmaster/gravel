@@ -22,6 +22,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use gravel_metrics::{Align, Table};
+
 pub use args::{EngineOptions, Options, ServerOptions};
 pub use check::Use;
 pub use table::{Group, SETTINGS, Setting, Settings};
@@ -189,12 +191,38 @@ impl Resolved {
     /// The settings whose values are not the default ones, such as `context = 65536 (config file)`.
     #[must_use]
     pub fn differences(&self) -> Vec<String> {
+        self.changed()
+            .map(|(line, origin)| format!("{line} ({origin})"))
+            .collect()
+    }
+
+    /// The settings whose values are not the default ones, as lines of a config file with their origins in comments
+    /// lined up under a heading, or `None` if there are none.
+    #[must_use]
+    pub fn differences_table(&self) -> Option<Table> {
+        let mut table = Table::new((
+            "Settings that differ from the defaults".to_owned(),
+            &[Align::Left, Align::Left],
+        ));
+        let mut changed = self.changed().peekable();
+        changed.peek()?;
+        for (line, origin) in changed {
+            table.row([line, format!("# {origin}")]);
+        }
+
+        Some(table)
+    }
+
+    /// Each setting whose value is not the default one, as a line of a config file, with its origin.
+    fn changed(&self) -> impl Iterator<Item = (String, Origin)> {
         self.iter()
             .filter(|(setting, text, _)| *text != setting.default)
             .map(|(setting, text, origin)| {
-                format!("{} = {} ({origin})", setting.name, file::literal(text))
+                (
+                    format!("{} = {}", setting.name, file::literal(text)),
+                    origin,
+                )
             })
-            .collect()
     }
 }
 
@@ -339,6 +367,29 @@ mod tests {
         #[test]
         fn differs_in_nothing_by_default() {
             assert_eq!(resolve(&[]).differences(), Vec::<String>::new());
+            assert_eq!(resolve(&[]).differences_table(), None);
+        }
+
+        #[test]
+        fn lines_up_the_differences_as_a_config_file() {
+            let file = given(&[("context", "65536"), ("slots", "2")]);
+            let line = given(&[("gpu", "0,1")]);
+            let table = Resolved::new((&file, &line))
+                .unwrap()
+                .differences_table()
+                .unwrap();
+            println!("{table}");
+            let lines = table.lines();
+            assert_eq!(lines[0], "Settings that differ from the defaults");
+            assert!(lines.len() > 2, "{table}");
+            let column = |line: &String| line.find('#');
+            assert!(lines[1..].iter().all(|line| line.starts_with("  ")));
+            assert!(
+                lines[2..]
+                    .iter()
+                    .all(|line| column(line) == column(&lines[1]))
+            );
+            assert!(table.to_string().contains("context = 65536"), "{table}");
         }
 
         #[test]

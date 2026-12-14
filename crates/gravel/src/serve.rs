@@ -41,8 +41,12 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
     };
     interrupt::watch(&[SIGINT, SIGTERM], reaction).context("cannot handle signals")?;
     let metrics = Arc::new(Registry::new());
-    for difference in resolved.differences() {
-        tracing::info!("setting: {difference}");
+    for line in resolved
+        .differences_table()
+        .iter()
+        .flat_map(gravel_metrics::Table::lines)
+    {
+        tracing::info!("{line}");
     }
 
     tracing::info!(

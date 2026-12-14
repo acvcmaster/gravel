@@ -487,6 +487,7 @@ dependencies = [
  "gravel-core",
  "gravel-cpu",
  "gravel-kernels",
+ "gravel-metrics",
  "gravel-model",
  "gravel-server",
  "gravel-sys",

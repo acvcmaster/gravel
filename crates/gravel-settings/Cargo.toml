@@ -12,6 +12,7 @@ clap.workspace = true
 gravel-core.workspace = true
 gravel-cpu.workspace = true
 gravel-kernels.workspace = true
+gravel-metrics.workspace = true
 gravel-model.workspace = true
 gravel-server.workspace = true
 gravel-sys.workspace = true
