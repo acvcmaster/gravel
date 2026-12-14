@@ -28,6 +28,15 @@ for its exact shape. The model doesn't have to fit in one card: the most used
 experts stay in VRAM, the others go to a second card or to system RAM, and the
 n-gram table is read from the SSD, or held in RAM.";
 
+/// What `serve` and `chat` show when they start: the header of the top-level help and the block, without the usage.
+#[must_use]
+pub fn banner() -> String {
+    format!(
+        "gravel {}\n{DESCRIPTION}\n\n{GRAVEL_BLOCK}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// The command line.
 #[derive(Debug, Parser)]
 #[command(
@@ -460,6 +469,17 @@ mod tests {
             panic!("parsed as another command");
         };
         *args
+    }
+
+    mod banner {
+        use super::*;
+
+        #[test]
+        fn is_the_help_up_to_the_usage() {
+            let help = Cli::command().render_help().to_string();
+            let usage = help.find("Usage:").unwrap();
+            assert_eq!(help[..usage].trim_end(), banner().trim_end());
+        }
     }
 
     mod gravel_block {

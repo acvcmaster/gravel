@@ -1,5 +1,6 @@
 //! `gravel serve`: the HTTP server over the engine in this process.
 
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ const EXA_KEY_VARIABLE: &str = "GRAVEL_EXA_API_KEY";
 
 /// Runs the command until a signal ends it.
 pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
+    writeln!(std::io::stdout().lock(), "{}", crate::cli::banner())?;
     let key = api_key()?.map(ApiKey::new);
     let resolved = resolve((&args.settings, Use::Server))?;
     let settings = &resolved.settings;
