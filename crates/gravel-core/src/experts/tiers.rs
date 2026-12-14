@@ -4,6 +4,7 @@
 use super::card::{CardError, CardTier};
 use super::counters::PeerCounters;
 use super::peer::PeerCard;
+use super::trace::{Ended, RouteTrace, WindowRecord};
 use gravel_kernels::moe::peer::PeerLink;
 use gravel_sys::cuda::{HostView, Stream};
 use std::time::Duration;
@@ -14,13 +15,38 @@ pub struct Tiers {
     peer: Option<PeerCard>,
     /// The main card.
     main: CardTier,
+    /// The routes of every window, if they are recorded.
+    trace: Option<RouteTrace>,
 }
 
 impl Tiers {
     /// Puts them together.
     #[must_use]
     pub fn new((main, peer): (CardTier, Option<PeerCard>)) -> Self {
-        Self { peer, main }
+        Self {
+            peer,
+            main,
+            trace: None,
+        }
+    }
+
+    /// Records the routes of every window from now on, for [`Self::take_trace`].
+    pub fn record_routes(&mut self) {
+        self.trace.get_or_insert_with(RouteTrace::default);
+    }
+
+    /// Takes the windows recorded since the last call. Empty unless [`Self::record_routes`] was called.
+    pub fn take_trace(&mut self) -> Vec<WindowRecord> {
+        self.trace.as_mut().map_or_else(Vec::new, RouteTrace::take)
+    }
+
+    /// Records a window that ended, if routes are recorded. Call it before [`Self::end_window`], while the tables
+    /// are still those that the window saw.
+    pub fn record(&mut self, ended: &Ended<'_>) {
+        if let Some(trace) = &mut self.trace {
+            let peer = self.peer.as_ref().map(|peer| peer.tier().published());
+            trace.record((ended, [Some(self.main.published()), peer]));
+        }
     }
 
     /// The main card.
@@ -80,6 +106,10 @@ impl Tiers {
     ///
     /// Reports a failure of the main card. One of the peer only loses the peer, here and below.
     pub fn begin_window(&mut self, stream: &Stream) -> Result<(), CardError> {
+        if let Some(trace) = &mut self.trace {
+            trace.begin();
+        }
+
         self.main.begin_window(stream)?;
         if let Some(peer) = &mut self.peer {
             peer.begin_window((&self.main, stream))?;

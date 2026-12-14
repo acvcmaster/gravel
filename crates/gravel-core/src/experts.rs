@@ -10,6 +10,7 @@
 //! - [`peer`]: a second card that runs only experts.
 //! - [`tiers`]: the main card and the peer behind the calls for one card.
 //! - [`counters`]: what happened, for the metrics.
+//! - [`trace`]: the routes of every window, recorded for offline replays.
 //!
 //! # With a second card
 //!
@@ -29,6 +30,7 @@ pub mod service;
 pub mod store;
 mod swapper;
 pub mod tiers;
+pub mod trace;
 
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS};
 

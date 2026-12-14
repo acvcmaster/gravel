@@ -38,6 +38,7 @@ use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
 use crate::experts::tiers::Tiers;
+use crate::experts::trace::{Ended, PassKind, WindowRecord};
 pub use batch::{BatchOutput, Segment};
 use images::{Placed, SequenceImages, image_runs};
 
@@ -799,6 +800,17 @@ impl Engine {
         self.current().position
     }
 
+    /// Records the routes of every window and the last chunk of every pass from now on, for replaying placement
+    /// offline. Costs a copy of each window's routes.
+    pub fn record_routes(&mut self) {
+        self.experts.record_routes();
+    }
+
+    /// Takes the windows recorded since the last call. Empty unless [`Self::record_routes`] was called.
+    pub fn take_routes(&mut self) -> Vec<WindowRecord> {
+        self.experts.take_trace()
+    }
+
     /// What happened to the experts so far.
     #[must_use]
     pub fn expert_counters(&self) -> ExpertSnapshot {
@@ -1205,6 +1217,18 @@ impl Engine {
         let served = Instant::now();
         let experts = self.service.counters().busy.saturating_sub(busy);
         let routes = self.report.read((self.card.routes(), rows.count))?;
+        let tokens: Vec<u32> = rows
+            .grams
+            .iter()
+            .flat_map(|grams| grams.tokens)
+            .copied()
+            .collect();
+        self.experts.record(&Ended {
+            kind: PassKind::Decode,
+            tokens: &tokens,
+            routes,
+            rows: rows.count,
+        });
         self.experts
             .end_window((&self.card.stream, routes, rows.count))?;
         delivered?;
@@ -1308,8 +1332,15 @@ impl Engine {
             return Err(DecodeError::Misuse("a prompt pass missed an expert"));
         }
 
-        let (routes, rows) = prompt.routes(rows)?;
-        self.experts.end_window((&self.card.stream, routes, rows))?;
+        let (routes, chunk) = prompt.routes(rows)?;
+        self.experts.record(&Ended {
+            kind: PassKind::Prompt,
+            tokens: &request.tokens[rows - chunk..],
+            routes,
+            rows: chunk,
+        });
+        self.experts
+            .end_window((&self.card.stream, routes, chunk))?;
         let Some(_) = request.choose else {
             return Ok(None);
         };
