@@ -576,11 +576,6 @@ struct RowInput {
   }
 };
 
-/// The hidden value as the reference rounds it: gate, up, silu and the product each to BF16.
-__device__ __forceinline__ unsigned hidden_value(float gate, float up) {
-  return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
-}
-
 /// Rounds the hidden values of this thread's rows of a gate+up tile to NVFP4 for the FP4 down projection, with the
 /// expert's down `input_scale`. A tile's 16 rows are one block, so the warp has every value of a block: the largest
 /// is found across the 8 groups. Every lane of the warp has to call this.

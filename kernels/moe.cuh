@@ -37,6 +37,11 @@ __device__ __forceinline__ unsigned long long now_ns() {
 /// Rounds to BF16 and back.
 __device__ __forceinline__ float round_bf16(float value) { return bf16_to_f32(f32_to_bf16(value)); }
 
+/// The hidden value as the reference rounds it: gate, up, silu and the product each to BF16.
+__device__ __forceinline__ unsigned hidden_value(float gate, float up) {
+  return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
+}
+
 /// Decodes one byte of two E2M1 codes to BF16, low nibble to the low lane.
 __device__ __forceinline__ unsigned e2m1x2_to_bf16x2(unsigned short byte) {
   unsigned lanes;
