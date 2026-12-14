@@ -189,8 +189,9 @@ settings! {
 
         /// How to draft tokens, so that one step of the model can check several.
         ///
-        /// dflash2 drafts up to 7 tokens at a time, and mtp, the model's own layer, up to 3. Works with one slot only. A request
-        /// with an image anywhere in its conversation runs without drafts.
+        /// dflash2 drafts up to 7 tokens at a time, and mtp, the model's own layer, up to 3. Works with one slot only. Both
+        /// draft after images too: mtp at the positions of the model and with the image's rows, dflash2 by token count, as
+        /// their reference implementation does.
         drafter: Drafter, "drafter" "DRAFTER" = "off";
     }
 

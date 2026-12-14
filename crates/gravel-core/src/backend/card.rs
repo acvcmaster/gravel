@@ -203,11 +203,6 @@ impl CardRunner {
             cpus.pool,
             cpus.swap
         );
-        if config.drafter.is_some() {
-            tracing::info!(
-                "drafting is on, except for requests with an image in their conversation"
-            );
-        }
 
         let checked = ensure_not_rotational(pack.path());
         if let Some(warning) = disk_warning((checked, &config)) {
@@ -383,13 +378,6 @@ impl Runner for CardRunner {
     ) -> Result<usize, DecodeError> {
         self.generations[slot] = None;
         self.engine.select(slot)?;
-        if self.engine.drafter().is_some() && !options.images.is_empty() {
-            tracing::info!(
-                "this request runs without drafts, because its conversation has images: {}",
-                options.images.images().len()
-            );
-        }
-
         let generation = Generation::begin((&mut self.engine, prompt, options))?;
         Ok(self.generations[slot].insert(generation).reused())
     }
