@@ -5,6 +5,7 @@
 pub mod convert;
 pub mod drafting;
 pub mod geometry;
+pub mod identity;
 pub mod nvfp4;
 pub mod pack;
 mod partial;
