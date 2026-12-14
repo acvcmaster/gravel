@@ -404,8 +404,11 @@ fn pack((path, checksums, table): (&Path, bool, TablePlace), report: Report<'_>)
     report(judge::<&str>((
         "pack",
         Ok(format!(
-            "the header and the directory are valid, {}",
-            gib(bytes)
+            "the header and the directory are valid, {}, format version {}, the model {} of {}",
+            gib(bytes),
+            pack.version(),
+            pack.model_name().id(),
+            pack.model_name().owned_by()
         )),
     )));
     if !checksums {

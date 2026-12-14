@@ -88,6 +88,9 @@ gravel doctor                    # check the machine, without changing anything
 gravel convert                   # build the pack from the checkpoints
 ```
 
+`gravel convert --model-id ID --owned-by NAME` names the model in the pack, `qwen4-35b-a3b` of `Qwen` by default. Name a fine-tune of
+the same shape there, and the APIs report its name.
+
 `serve`, `chat`, `complete`, `bench` and `doctor` share the options for running the model. These matter most:
 
 | Option | Meaning |
@@ -101,6 +104,7 @@ gravel convert                   # build the pack from the checkpoints
 | `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
 | `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
+| `--model-name ID` | Only for `serve`: the model id that the APIs report, instead of the one in the pack |
 
 `gravel COMMAND --help` has the rest, in groups: memory, prompts and their batch sizes, CPU threads, the second card, images, defaults of requests, and limits of the
 server. A setting that cannot work is refused before the model is loaded.

@@ -50,6 +50,8 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, _>>()
         .context("cannot read the card's sensors")?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
+    let model = backend.model_info();
+    tracing::info!("serving the model {} of {}", model.id, model.owned_by);
     let server = Server::bind(ServerParts {
         config: settings.server((key, web_search)),
         backend,
