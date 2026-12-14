@@ -526,7 +526,9 @@ pub(super) mod tests {
             let config = NgramConfig {
                 cache_bytes,
                 queue_depth,
-                timeout: Duration::from_secs(5),
+                // No test here is about the timeout. A window read in many small rounds can take seconds on the slow disks
+                // of shared CI machines, so it must not end a test.
+                timeout: Duration::from_secs(60),
                 ..NgramConfig::default()
             };
             NgramStore::open_at((location, config)).unwrap()
