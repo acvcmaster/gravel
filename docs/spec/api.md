@@ -86,8 +86,8 @@ The Anthropic API has no place for this and stays as it is. `gravel chat` shows 
   looks, so its latency is an upper bound.
 - **The engine's counters are published every second** during a request, and at its end.
 - **Two gauges per card are for the page's metrics view:** `gravel_gpu_power_limit_watts`, the limit in force, and
-  `gravel_gpu_sampled_timestamp_seconds`, when the card was read. The server reads the cards every 5 s, and all values stay as they were if
-  that fails. Only the time shows it. Their only label is `gpu`.
+  `gravel_gpu_sampled_timestamp_seconds`, when the card was read. The server reads the cards every 250 ms (`SENSOR_TICK`), and the PCIe
+  traffic, which takes 20 ms in each direction, every 5 s (`SUMMARY_TICK`). All values stay as they were if that fails. Only the time shows it. Their only label is `gpu`.
 
 ## `gravel doctor`
 

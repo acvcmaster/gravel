@@ -270,9 +270,9 @@ fn busy_registry() -> Registry {
     registry.record_gpu(&GpuSnapshot {
         gpu: 1,
         power_watts: 180.5,
-        pcie_rx_bytes_per_second: 1e9,
         ..GpuSnapshot::default()
     });
+    registry.record_pcie((1, [1e9, 0.0]));
     registry
 }
 

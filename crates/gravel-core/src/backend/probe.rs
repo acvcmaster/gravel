@@ -43,21 +43,19 @@ impl GpuProbe {
         Ok(self.nvml.gpu(&self.bus_id)?.sample()?)
     }
 
-    /// Records one reading. It takes some tens of milliseconds, for the `PCIe` counters.
+    /// Records one reading, without the `PCIe` traffic. It takes some tens of microseconds.
     ///
     /// # Errors
     ///
     /// Fails if the driver refuses.
     pub fn record(&self, metrics: &Registry) -> Result<(), DecodeError> {
-        let gpu = self.nvml.gpu(&self.bus_id)?;
-        let sample = gpu.sample()?;
+        let sample = self.sample()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let traffic = gpu.pcie_throughput()?;
         let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         metrics.record_gpu(&GpuSnapshot {
-            gpu: usize::try_from(self.card).unwrap_or(usize::MAX),
+            gpu: self.gpu(),
             utilization_percent: f64::from(sample.gpu_utilization),
             power_watts: f64::from(sample.power_mw) / 1e3,
             power_limit_watts: f64::from(sample.power_limit_mw) / 1e3,
@@ -65,11 +63,27 @@ impl GpuProbe {
             graphics_clock_mhz: f64::from(sample.graphics_clock_mhz),
             memory_clock_mhz: f64::from(sample.memory_clock_mhz),
             temperature_celsius: f64::from(sample.temperature_c),
-            pcie_rx_bytes_per_second: f64::from(traffic.rx_kib_s) * 1024.0,
-            pcie_tx_bytes_per_second: f64::from(traffic.tx_kib_s) * 1024.0,
             memory_used_bytes: bytes(sample.memory_used),
             memory_total_bytes: bytes(sample.memory_total),
         });
         Ok(())
+    }
+
+    /// Records the `PCIe` traffic. The driver counts it for 20 ms in each direction, so this takes some tens of
+    /// milliseconds, most of them waiting.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses.
+    pub fn record_traffic(&self, metrics: &Registry) -> Result<(), DecodeError> {
+        let traffic = self.nvml.gpu(&self.bus_id)?.pcie_throughput()?;
+        let rate = |kib_s: u32| f64::from(kib_s) * 1024.0;
+        metrics.record_pcie((self.gpu(), [rate(traffic.rx_kib_s), rate(traffic.tx_kib_s)]));
+        Ok(())
+    }
+
+    /// The card's index in the metrics.
+    fn gpu(&self) -> usize {
+        usize::try_from(self.card).unwrap_or(usize::MAX)
     }
 }

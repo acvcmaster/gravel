@@ -141,7 +141,8 @@ pub struct GpuMetrics {
     pub memory_total: Family<GpuId, Gauge>,
 }
 
-/// One reading of a GPU's telemetry, filled in by the caller from NVML.
+/// One reading of a GPU's telemetry, filled in by the caller from NVML. The `PCIe` throughput is not part of it, because
+/// reading it takes tens of milliseconds: [`Registry::record_pcie`] stores it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GpuSnapshot {
     /// The GPU index.
@@ -160,10 +161,6 @@ pub struct GpuSnapshot {
     pub memory_clock_mhz: f64,
     /// Temperature in degrees Celsius.
     pub temperature_celsius: f64,
-    /// `PCIe` receive throughput in bytes per second.
-    pub pcie_rx_bytes_per_second: f64,
-    /// `PCIe` transmit throughput in bytes per second.
-    pub pcie_tx_bytes_per_second: f64,
     /// Video memory in use in bytes.
     pub memory_used_bytes: i64,
     /// Video memory in total in bytes.
@@ -279,14 +276,16 @@ impl Registry {
         gpu.graphics_clock.get(id).set(snapshot.graphics_clock_mhz);
         gpu.memory_clock.get(id).set(snapshot.memory_clock_mhz);
         gpu.temperature.get(id).set(snapshot.temperature_celsius);
-        gpu.pcie
-            .get((id, Direction::Rx))
-            .set(snapshot.pcie_rx_bytes_per_second);
-        gpu.pcie
-            .get((id, Direction::Tx))
-            .set(snapshot.pcie_tx_bytes_per_second);
         gpu.memory_used.get(id).set(snapshot.memory_used_bytes);
         gpu.memory_total.get(id).set(snapshot.memory_total_bytes);
+    }
+
+    /// Stores one GPU's `PCIe` throughput in bytes per second, received and transmitted. It is shown with the GPU's other
+    /// series, once [`Self::record_gpu`] has made them visible.
+    pub fn record_pcie(&self, (gpu, [rx, tx]): (usize, [f64; 2])) {
+        let id = GpuId::new(gpu);
+        self.gpu.pcie.get((id, Direction::Rx)).set(rx);
+        self.gpu.pcie.get((id, Direction::Tx)).set(tx);
     }
 
     /// Stores the video memory one GPU uses for one purpose and makes its VRAM series visible.
@@ -333,7 +332,6 @@ mod tests {
                 power_limit_watts: 250.0,
                 sampled_seconds: 1_797_000_000.5,
                 memory_used_bytes: 42,
-                pcie_tx_bytes_per_second: 7.0,
                 ..GpuSnapshot::default()
             });
             assert!(registry.gpu_seen(1));
@@ -343,8 +341,34 @@ mod tests {
             assert!((registry.gpu.power_limit.get(id).get() - 250.0).abs() < f64::EPSILON);
             assert!((registry.gpu.sampled.get(id).get() - 1_797_000_000.5).abs() < f64::EPSILON);
             assert_eq!(registry.gpu.memory_used.get(id).get(), 42);
-            let tx = registry.gpu.pcie.get((id, Direction::Tx)).get();
-            assert!((tx - 7.0).abs() < f64::EPSILON);
+        }
+
+        #[test]
+        fn keeps_the_pcie_throughput_that_was_read_last() {
+            let registry = Registry::new();
+            registry.record_pcie((1, [5.0, 7.0]));
+            registry.record_gpu(&GpuSnapshot {
+                gpu: 1,
+                ..GpuSnapshot::default()
+            });
+            let id = GpuId::new(1);
+            let read = |direction| registry.gpu.pcie.get((id, direction)).get();
+            assert!((read(Direction::Rx) - 5.0).abs() < f64::EPSILON);
+            assert!((read(Direction::Tx) - 7.0).abs() < f64::EPSILON);
+        }
+    }
+
+    mod record_pcie {
+        use super::*;
+
+        #[test]
+        fn stores_both_directions_without_making_the_gpu_visible() {
+            let registry = Registry::new();
+            registry.record_pcie((2, [1e9, 3e8]));
+            assert!(!registry.gpu_seen(2));
+            let id = GpuId::new(2);
+            assert!((registry.gpu.pcie.get((id, Direction::Rx)).get() - 1e9).abs() < f64::EPSILON);
+            assert!((registry.gpu.pcie.get((id, Direction::Tx)).get() - 3e8).abs() < f64::EPSILON);
         }
     }
 
