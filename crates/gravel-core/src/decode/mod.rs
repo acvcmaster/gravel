@@ -41,6 +41,7 @@ pub use engine::{
     probe_card,
 };
 pub use error::{DecodeError, Result};
+pub(crate) use generation::uniform;
 pub use generation::{Finish, Generation, GenerationOptions, Step};
 pub use plan::{MemoryPlan, PlanError, PlanRequest};
 pub use prompt::{MAX_CHUNK, PassTimes, PromptSize};

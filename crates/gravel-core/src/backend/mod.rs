@@ -36,6 +36,7 @@ pub use probe::GpuProbe;
 pub use requests::RequestSettings;
 pub use worker::Runner;
 
+use crate::cpu::CpuRunner;
 use crate::decode::DecodeError;
 pub use crate::decode::Step;
 use crate::vision::ImageFile;
@@ -113,7 +114,8 @@ pub struct EngineBackend {
 }
 
 impl EngineBackend {
-    /// Loads the model on a card and returns when it can answer. It pins 18 GB of RAM.
+    /// Loads the model on a card, or on the CPU alone without one (`crate::cpu`), and returns when it can answer. On a
+    /// card it pins 18 GB of RAM.
     ///
     /// # Errors
     ///
@@ -125,6 +127,16 @@ impl EngineBackend {
         let settings = options.requests.clone();
         let model = served_name((pack.model_name(), settings.model_id.as_deref()))?;
         let counters = Arc::clone(&metrics);
+        if options.card.is_none() {
+            let make = move || {
+                let runner = CpuRunner::load((&options, &pack))?;
+                runner.publish_plan(&counters);
+                let context = runner.context();
+                Ok((runner, context))
+            };
+            return Self::start((tokenizer, metrics, settings, model), make);
+        }
+
         let make = move || {
             let runner = CardRunner::load((&options, &pack))?;
             runner.publish_plan(&counters);

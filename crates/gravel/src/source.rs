@@ -190,7 +190,7 @@ mod tests {
             let Ok(Selection::Local(options)) = choose(&line) else {
                 panic!("not the engine in this process");
             };
-            assert_eq!((options.card, options.engine.context), (1, 4096));
+            assert_eq!((options.card, options.engine.context), (Some(1), 4096));
             assert_eq!(options.peer.map(|peer| peer.card), Some(0));
             assert_eq!(options.engine.sequences, 1);
         }
