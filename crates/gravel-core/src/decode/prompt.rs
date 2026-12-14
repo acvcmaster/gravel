@@ -14,8 +14,10 @@ use gravel_kernels::gdn::{GdnForward, GdnScratch, GdnWindow};
 use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
-use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideWindow};
+use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideStage, WideWindow};
 use gravel_kernels::moe::{MoeKernels, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::params::EXPERT_HIDDEN;
+use gravel_kernels::params::moe::MoeParams;
 use gravel_kernels::ple::{PleCommit, PleForward, PleWindow, RowMailbox};
 use gravel_kernels::qsa;
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
@@ -561,8 +563,28 @@ impl PromptPath {
         let layer = &card.weights.layers[index].experts;
         let mut params = WideKernels::params((layer, &wide.scratch, &tier, &window))?;
         params.block.mailbox = self.layout.addresses((mailboxes, 0));
-        wide.kernels
-            .forward((&card.stream, &card.kernels.moe, &params))?;
+        // The shared expert runs on the wide dense tiles chunk by chunk, as in `run_experts`, so its bits do not depend
+        // on the group; the combine reads its output whoever wrote it.
+        for stage in WideStage::ALL {
+            if stage != WideStage::Shared {
+                wide.kernels
+                    .stage((&card.stream, &card.kernels.moe, &params, stage))?;
+                continue;
+            }
+
+            for chunk in self.chunks(pass).filter(|chunk| group.holds(*chunk)) {
+                let row = (chunk.first - group.first) as u64;
+                let block = MoeParams {
+                    x: params.block.x + row * HIDDEN as u64 * 2,
+                    shared_hidden: params.block.shared_hidden + row * EXPERT_HIDDEN as u64 * 2,
+                    shared_output: params.block.shared_output + row * HIDDEN as u64 * 4,
+                    rows: small(chunk.rows),
+                    ..params.block
+                };
+                card.kernels.wide.shared_expert((&card.stream, &block))?;
+            }
+        }
+
         self.mark((&card.stream, Family::Experts))
     }
 
