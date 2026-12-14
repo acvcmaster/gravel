@@ -9,6 +9,10 @@
 //!
 //! Cell `i` belongs to the target's streams at position `i` and the token at `i + 1`. A step writes its cell like any QSA
 //! window, and a later write replaces it. Every expert is on the card, rounded to NVFP4, so a step never waits for the host.
+//!
+//! Cells are rotated by the rotary positions that the caller gives, in time, rows and columns, as the target's are with
+//! images. The embedding of the token after a row can be replaced by a row of the caller's, which is what an image's tokens
+//! have in the target's input.
 
 use gravel_sys::cuda::{
     Context, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Module, Stream,
@@ -26,7 +30,7 @@ use crate::moe::{
 };
 use crate::params::moe::{MoeParams, MoeTileParams};
 use crate::params::mtp::{MtpFuseParams, MtpKeepParams, MtpNormParams};
-use crate::qsa::{self, QsaKernels, Stage};
+use crate::qsa::{self, NO_PLACE, QsaKernels, Stage};
 use crate::{KernelError, Result};
 
 /// The compiled kernels.
@@ -376,6 +380,9 @@ impl MtpState {
 pub struct MtpWorkspace {
     /// `u32`: the window number 1, then each step's cell, then the cell of the first row followed.
     words: DeviceBuffer,
+    /// Rotary positions: those of a chain's cells from [`PLACES_BEFORE`] before its first, then those of the rows followed
+    /// from [`PLACES_BEFORE`] before the first.
+    places: DeviceBuffer,
     /// The tokens followed, `u32 [256]`.
     followed: DeviceBuffer,
     /// Normalized embeddings, then their projections, BF16 `[rows, 2048]` each.
@@ -410,6 +417,26 @@ pub struct MtpWorkspace {
 const STEP_WORD: usize = 1;
 /// Place of the followed rows' first cell.
 const FOLLOW_WORD: usize = STEP_WORD + MAX_STEPS;
+/// Cells before a window whose rotary positions it needs: an indexer group that it completes is rotated by the position of its
+/// first cell.
+pub const PLACES_BEFORE: usize = 3;
+/// Rotary positions of a chain: [`PLACES_BEFORE`] cells, then one for each step.
+pub const CHAIN_PLACES: usize = PLACES_BEFORE + MAX_STEPS;
+/// Bytes of one [`Place`].
+const PLACE_BYTES: usize = size_of::<Place>();
+
+/// A cell's rotary position in time, rows and columns, which are equal for text, or [`NO_PLACE`] for a cell before the
+/// first. Only differences of positions matter, so any amount that is the same on all three axes may be taken off.
+pub type Place = [u32; 3];
+
+/// Rows that stand in for the embeddings of the tokens after some of the rows followed: those of an image's tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct InputRows<'a> {
+    /// The first row followed whose next token they stand for.
+    pub first: usize,
+    /// BF16 bits, `[rows, 2048]`.
+    pub rows: &'a [u16],
+}
 
 impl MtpWorkspace {
     /// Device bytes of one, for sequences of up to `context` tokens and `rows` rows followed at once.
@@ -420,6 +447,7 @@ impl MtpWorkspace {
         // Attention's scratch, as the engine's plan counts it.
         let attention = 4_230_000 + rows * 39_300 + rows.min(64) * capacity;
         rows * row
+            + (CHAIN_PLACES + PLACES_BEFORE + rows) * PLACE_BYTES
             + scratch_bytes(small(rows))
             + attention
             + 100_000
@@ -447,6 +475,7 @@ impl MtpWorkspace {
         let capacity = MtpState::capacity(tokens);
         Ok(Self {
             words,
+            places: context.alloc((CHAIN_PLACES + PLACES_BEFORE + rows) * PLACE_BYTES)?,
             followed: context.alloc(rows * 4)?,
             tokens: context.alloc(rows * 2 * HIDDEN * 2)?,
             normed: context.alloc(rows * STREAM_BYTES)?,
@@ -476,14 +505,28 @@ impl MtpWorkspace {
         self.logits.ptr()
     }
 
-    /// Queues the cells that the steps of a chain belong to: `first` and those after it.
+    /// Queues the cells that the steps of a chain belong to, `first` and those after it, and their rotary positions: those of
+    /// the [`PLACES_BEFORE`] cells before `first`, then one for each step.
     ///
     /// # Errors
     ///
     /// Fails if the driver refuses.
-    pub fn begin((stream, workspace, first): (&Stream, &Self, u32)) -> Result<()> {
+    pub fn begin(
+        (stream, workspace, (first, places)): (&Stream, &Self, (u32, &[Place; CHAIN_PLACES])),
+    ) -> Result<()> {
         let cells: Vec<u32> = (0..small(MAX_STEPS)).map(|step| first + step).collect();
-        Ok(stream.write((&workspace.words, STEP_WORD * 4, cells.as_slice()))?)
+        stream.write((&workspace.words, STEP_WORD * 4, cells.as_slice()))?;
+        Ok(stream.write((&workspace.places, 0, places.as_slice()))?)
+    }
+
+    /// The rotary positions of a chain's step `index` and the cells before it.
+    fn step_places(&self, index: usize) -> DevicePtr {
+        self.places.ptr().offset(index * PLACE_BYTES)
+    }
+
+    /// The rotary positions of the rows followed and the cells before them.
+    fn follow_places(&self) -> DevicePtr {
+        self.places.ptr().offset(CHAIN_PLACES * PLACE_BYTES)
     }
 
     /// Reads the streams that the last step left and what the head read, BF16 bits `[8192]` and `[2048]`, for checks. The
@@ -515,19 +558,25 @@ pub struct Follow<'a> {
     pub streams: DevicePtr,
     /// The token after each row.
     pub next: &'a [u32],
+    /// What stands in for the embeddings of some of those tokens, in order and within the rows.
+    pub images: &'a [InputRows<'a>],
+    /// The rotary positions of the [`PLACES_BEFORE`] cells before the first row's and of each row's: `rows + 3`.
+    pub places: &'a [Place],
     /// The first row's cell.
     pub cell: u32,
 }
 
 /// What the layer's input is made of.
 #[derive(Clone, Copy, Debug)]
-struct Input {
+struct Input<'a> {
     /// The target's embedding.
     embedding: DevicePtr,
     /// BF16 streams, `[rows, 4, 2048]`.
     streams: DevicePtr,
     /// The tokens after them, `u32 [rows]`.
     ids: DevicePtr,
+    /// What stands in for the embeddings of some of those tokens.
+    images: &'a [InputRows<'a>],
     /// Rows.
     rows: usize,
 }
@@ -628,12 +677,13 @@ impl MtpKernels {
     /// Queues the layer's input from streams and the tokens after them, into the workspace's streams.
     fn fuse(
         &self,
-        (stream, (weights, workspace), input): (&Stream, (&MtpWeights, &MtpWorkspace), Input),
+        (stream, (weights, workspace), input): (&Stream, (&MtpWeights, &MtpWorkspace), Input<'_>),
     ) -> Result<()> {
         let Input {
             embedding,
             streams,
             ids,
+            images,
             rows,
         } = input;
         let tokens = workspace.tokens.ptr();
@@ -647,6 +697,22 @@ impl MtpKernels {
             reserved: 0,
         };
         stream.launch((&self.norm, dims(rows), &params))?;
+        // An image's rows replace what its tokens' embeddings gave. They wait where the projections go next.
+        for image in images {
+            let at = image.first * HIDDEN * 2;
+            let staged = workspace.rows * HIDDEN * 2 + at;
+            stream.write((&workspace.tokens, staged, image.rows))?;
+            let params = MtpNormParams {
+                input: projected.offset(at).0,
+                ids: 0,
+                weight: weights.token_norm().0,
+                output: tokens.offset(at).0,
+                groups: 1,
+                reserved: 0,
+            };
+            stream.launch((&self.norm, dims(image.rows.len() / HIDDEN), &params))?;
+        }
+
         self.product((stream, weights.token_projection, (tokens, projected), rows))?;
         let normed = workspace.normed.ptr();
         let params = MtpNormParams {
@@ -722,6 +788,8 @@ impl MtpKernels {
             embedding,
             streams,
             next,
+            images,
+            places,
             cell,
         } = *follow;
         let rows = next.len();
@@ -732,19 +800,23 @@ impl MtpKernels {
             )));
         }
 
+        check_follow((rows, images, places))?;
         stream.write((&workspace.followed, 0, next))?;
         stream.write((&workspace.words, FOLLOW_WORD * 4, [cell].as_slice()))?;
+        stream.write((&workspace.places, CHAIN_PLACES * PLACE_BYTES, places))?;
         let ids = workspace.followed.ptr();
         let input = Input {
             embedding,
             streams,
             ids,
+            images,
             rows,
         };
         self.fuse((stream, (weights, workspace), input))?;
         self.read((stream, (weights, workspace), (0, rows)))?;
         let window = Self::window((weights, state, workspace), (FOLLOW_WORD, rows));
-        self.attention.rotations((stream, &window))?;
+        self.attention
+            .rotations_at((stream, &window, workspace.follow_places()))?;
         self.attention.stage((stream, &window, Stage::Project))?;
         self.attention.stage((stream, &window, Stage::Prepare))?;
         let params = MtpKeepParams {
@@ -804,12 +876,14 @@ impl MtpKernels {
             embedding,
             streams,
             ids: token,
+            images: &[],
             rows: 1,
         };
         self.fuse((stream, (weights, workspace), input))?;
         self.read((stream, (weights, workspace), (0, 1)))?;
         let window = Self::window((weights, state, workspace), (STEP_WORD + index, 1));
-        self.attention.rotations((stream, &window))?;
+        self.attention
+            .rotations_at((stream, &window, workspace.step_places(index)))?;
         self.attention.forward((stream, &window))?;
         self.read((stream, (weights, workspace), (1, 1)))?;
         let params = Self::expert_params((context, weights, workspace))?;
@@ -825,8 +899,86 @@ impl MtpKernels {
     }
 }
 
+/// Refuses rotary positions or rows of images that do not fit the rows followed.
+fn check_follow((rows, images, places): (usize, &[InputRows<'_>], &[Place])) -> Result<()> {
+    if places.len() != rows + PLACES_BEFORE {
+        return Err(invalid(format!(
+            "{} rotary positions for {rows} rows, expected {}",
+            places.len(),
+            rows + PLACES_BEFORE
+        )));
+    }
+
+    let mut end = 0;
+    for image in images {
+        let count = image.rows.len() / HIDDEN;
+        if image.first < end || count == 0 || image.rows.len() % HIDDEN != 0 {
+            return Err(invalid(
+                "rows of images overlap, are empty or are not whole".to_owned(),
+            ));
+        }
+
+        end = image.first + count;
+    }
+
+    if end > rows {
+        return Err(invalid(format!("rows of images reach row {end} of {rows}")));
+    }
+
+    Ok(())
+}
+
+/// The rotary positions that a window of `count` cells from cell `first` needs: those of cells `first - 3` to
+/// `first + count - 1`, from `place` of a cell. Those before cell 0 are [`NO_PLACE`].
+#[must_use]
+pub fn places_from((first, count, place): (usize, usize, &dyn Fn(usize) -> Place)) -> Vec<Place> {
+    (first..first + count + PLACES_BEFORE)
+        .map(|shifted| {
+            shifted
+                .checked_sub(PLACES_BEFORE)
+                .map_or([NO_PLACE; 3], place)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    mod check_follow {
+        use super::super::{HIDDEN, InputRows, check_follow};
+
+        #[test]
+        fn takes_whole_rows_of_images_in_order_and_within_the_rows() {
+            let row = vec![0u16; 2 * HIDDEN];
+            let places = vec![[0; 3]; 7];
+            let image = |first| InputRows { first, rows: &row };
+            assert!(check_follow((4, &[image(0), image(2)], &places)).is_ok());
+            assert!(check_follow((4, &[image(3)], &places)).is_err());
+            assert!(check_follow((4, &[image(2), image(1)], &places)).is_err());
+            assert!(check_follow((4, &[], &places[1..])).is_err());
+            let torn = InputRows {
+                first: 0,
+                rows: &row[1..],
+            };
+            assert!(check_follow((4, &[torn], &places)).is_err());
+        }
+    }
+
+    mod places_from {
+        use super::super::{NO_PLACE, places_from};
+
+        #[test]
+        fn starts_three_cells_early_and_marks_those_before_the_first() {
+            let place = |cell: usize| [u32::try_from(cell).unwrap_or(0); 3];
+            let at_one = places_from((1, 2, &place));
+            assert_eq!(
+                at_one,
+                [[NO_PLACE; 3], [NO_PLACE; 3], [0; 3], [1; 3], [2; 3]]
+            );
+            let later = places_from((10, 1, &place));
+            assert_eq!(later, [[7; 3], [8; 3], [9; 3], [10; 3]]);
+        }
+    }
+
     mod bytes {
         use super::super::{MtpState, MtpWeights, MtpWorkspace, WeightFormat};
 

@@ -13,6 +13,7 @@ use gravel_model::geometry::HIDDEN;
 use super::Engine;
 use crate::decode::error::{DecodeError, Result};
 use crate::decode::window::{ImageRun, PLACES_BEFORE};
+use crate::draft::InputRows;
 use crate::vision::{CardVision, PreparedImage, PromptImages, Region};
 
 /// Rows of one sequence in a window or a pass.
@@ -28,7 +29,7 @@ pub(super) struct Placed {
 
 /// The images of the sequence in a slot.
 #[derive(Debug, Default)]
-pub(super) struct SequenceImages {
+pub(in crate::decode) struct SequenceImages {
     /// The images. After the sequence has ended, they are without their pixels.
     images: Arc<PromptImages>,
     /// The rows of images whose tokens have not all run, by their index.
@@ -59,6 +60,24 @@ impl SequenceImages {
                     .positions()
                     .at(index)
                     .map(|place| u32::try_from(place).unwrap_or(NO_PLACE)),
+            })
+            .collect()
+    }
+
+    /// The rows that images had in place of the embeddings of these tokens, as far as they are still kept, with `first`
+    /// counted from the range's start. Those of an image are kept from its encoding until a window or pass runs after its
+    /// last token, and an image is encoded when its first tokens run.
+    pub(in crate::decode) fn inputs(&self, range: &Range<usize>) -> Vec<InputRows<'_>> {
+        let placed = Placed {
+            slot: 0,
+            range: range.clone(),
+            first: 0,
+        };
+        self.runs(&placed)
+            .into_iter()
+            .map(|run| InputRows {
+                first: run.first,
+                rows: run.rows,
             })
             .collect()
     }

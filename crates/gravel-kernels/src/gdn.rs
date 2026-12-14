@@ -3,6 +3,9 @@
 //! A window is [`GdnKernels::forward`]: it reads the committed state, writes `y` and leaves in
 //! [`GdnWindow`] what a commit needs. [`GdnKernels::commit`] then applies the first rows to the
 //! committed state of every layer of a [`GdnCommitTable`] in one launch.
+//!
+//! A prompt chunk is always committed whole, so [`GdnKernels::forward_prompt`] writes the state at the chunk's end
+//! itself, with the bits that the commit would give, and needs no commit.
 
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
 
@@ -401,7 +404,7 @@ pub struct GdnBatch<'a> {
 pub struct GdnForward<'a> {
     /// The weights.
     pub layer: &'a GdnLayer,
-    /// The committed state, read only.
+    /// The committed state, read only, except by [`GdnKernels::forward_prompt`], which commits the window.
     pub state: &'a GdnState,
     /// Receives what the commit needs.
     pub window: &'a GdnWindow,
@@ -469,6 +472,10 @@ pub struct GdnKernels {
     delta_batch: Function,
     /// `gdn_commit_batch`.
     commit_batch: Function,
+    /// `gdn_delta_prompt`.
+    delta_prompt: Function,
+    /// `gdn_history`.
+    history: Function,
     /// The products.
     dense: DenseKernels,
 }
@@ -486,6 +493,8 @@ impl GdnKernels {
             commit: gdn.function("gdn_commit")?,
             delta_batch: gdn.function("gdn_delta_batch")?,
             commit_batch: gdn.function("gdn_commit_batch")?,
+            delta_prompt: gdn.function("gdn_delta_prompt")?,
+            history: gdn.function("gdn_history")?,
             dense: DenseKernels::load(context)?,
         })
     }
@@ -498,6 +507,8 @@ impl GdnKernels {
             (&self.commit, size_of::<GdnCommitParams>()),
             (&self.delta_batch, size_of::<GdnBatchParams>()),
             (&self.commit_batch, size_of::<GdnBatchCommitParams>()),
+            (&self.delta_prompt, size_of::<GdnDeltaParams>()),
+            (&self.history, size_of::<GdnDeltaParams>()),
         ]
     }
 
@@ -551,6 +562,33 @@ impl GdnKernels {
     pub fn forward(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
         self.project((stream, forward))?;
         self.recur((stream, forward))?;
+        self.project_out((stream, forward))
+    }
+
+    /// Queues the convolution, the recurrence and the gated norm of a prompt chunk, and commits all its rows: the
+    /// state is written at the chunk's end, then the convolution's history. Follows [`Self::project`]. The state and
+    /// every output have the bits of [`Self::recur`] followed by [`Self::commit`] of every row, but the window
+    /// buffers keep only the projections.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit its buffers or the driver refuses.
+    pub fn recur_prompt(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
+        forward.check()?;
+        let params = forward.delta();
+        stream.launch((&self.delta_prompt, head_dims(1), &params))?;
+        Ok(stream.launch((&self.history, head_dims(1), &params))?)
+    }
+
+    /// Queues the whole block for a prompt chunk and commits it, in four launches: [`Self::forward`] and the commit
+    /// of every row, without replaying the rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit its buffers or the driver refuses.
+    pub fn forward_prompt(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
+        self.project((stream, forward))?;
+        self.recur_prompt((stream, forward))?;
         self.project_out((stream, forward))
     }
 

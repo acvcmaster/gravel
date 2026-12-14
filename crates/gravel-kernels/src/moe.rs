@@ -774,21 +774,44 @@ impl MoeKernels {
             });
         }
 
+        for stage in [Stage::Logits, Stage::Route, Stage::Plan] {
+            self.stage((stream, params, stage))?;
+        }
+
+        self.experts((stream, params, true))?;
+        self.stage((stream, params, Stage::Combine))
+    }
+
+    /// Queues the experts of planned parameters, between the plan and the combine: gate+up and down, or with `fp4` the
+    /// rounding of the inputs and the FP4 kernels. A peer runs its share of a prompt pass with this too, so that both
+    /// cards compute an expert the same way.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `fp4` is asked for without an FP4 scratch attached, or the driver refuses a launch.
+    pub fn experts(&self, (stream, params, fp4): (&Stream, &MoeParams, bool)) -> Result<()> {
+        if !fp4 {
+            self.stage((stream, params, Stage::GateUp))?;
+            return self.stage((stream, params, Stage::Down));
+        }
+
+        if params.fp4_inputs == 0 || params.fp4_hidden == 0 {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: "the FP4 kernels need an FP4 scratch".to_owned(),
+            });
+        }
+
         let dims = |blocks| Dims {
             blocks,
             threads: 128,
             shared_bytes: 0,
         };
         let rows = params.rows;
-        for stage in [Stage::Logits, Stage::Route, Stage::Plan] {
-            self.stage((stream, params, stage))?;
-        }
-
         let runs = (rows * 8).min(self.blocks);
         stream.launch((&self.quantize_fp4, dims(runs), params))?;
         stream.launch((&self.gate_up_fp4, dims(self.expert_blocks(rows)), params))?;
-        stream.launch((&self.down_fp4, dims(self.expert_blocks(rows)), params))?;
-        self.stage((stream, params, Stage::Combine))
+        Ok(stream.launch((&self.down_fp4, dims(self.expert_blocks(rows)), params))?)
     }
 
     /// The grid of an expert kernel: enough for every unit the window could have, but no more than fit

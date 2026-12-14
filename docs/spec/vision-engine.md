@@ -105,8 +105,9 @@ has to do the same.**
 
 ## With a drafter
 
-A request with an image anywhere in its conversation runs without drafts, because the drafters know neither its positions nor its rows. It gives the
-tokens and the state of an engine without a drafter. See "Images" in `drafting.md`, also for what drafting after images would need.
+Both drafters draft for requests with images, and the answers are the same, bit for bit, as without a drafter. MTP rotates its cells by the rotary
+positions above and takes an image's rows as the input of the token after each row; `DFlash` 2 rotates by the token's index, as `SGLang` does. See
+"Images" in `drafting.md`.
 
 ## Open question for the accuracy work
 

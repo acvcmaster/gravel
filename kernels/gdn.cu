@@ -4,6 +4,10 @@
 // through the rows, so S is read once per window and the committed copy is never written. `gdn_commit` replays the stored k, change and decay of each row
 // with the same operations on the same values, so it gives the same bits as single steps would.
 //
+// A prompt chunk is always committed whole, so `gdn_delta_prompt` writes the cells it holds at the chunk's end
+// instead, which are the bits the replay would give, and `gdn_history` then keeps the convolution's last rows. The
+// history is a launch of its own because two value heads read the same q and k channels of it.
+//
 // The products and sums that reach S are explicit `fmaf` calls: the compiler must not be free to
 // contract them differently in the two kernels.
 #include "gravel_params.h"
@@ -171,7 +175,9 @@ __device__ __forceinline__ void convolve(const GdnDeltaParams &p, unsigned chann
   }
 }
 
-/// Runs one sequence's window for one value head. Writes the gated output and what the commit needs.
+/// Runs one sequence's window for one value head and writes the gated output. A window (`PROMPT` false) leaves
+/// what the commit needs and does not change S; a prompt chunk (`PROMPT` true) writes S at its end instead.
+template <bool PROMPT>
 __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned head) {
   __shared__ __align__(16) float keys[GROUP][DIM];
   __shared__ __align__(16) float queries[GROUP][DIM];
@@ -186,7 +192,7 @@ __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned hea
   // This thread's part of S, and where its columns and its quarter of the keys start.
   const unsigned quarter = (c % 32) / 8;
   const unsigned columns = (c / 32) * 32 + (c % 8) * 4;
-  const float4 *state = reinterpret_cast<const float4 *>(
+  float4 *state = reinterpret_cast<float4 *>(
       p.memory.state + (head * DIM + quarter * (DIM / 4)) * DIM + columns);
   Part part;
 #pragma unroll
@@ -212,7 +218,9 @@ __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned hea
       const float decay = 1.0f + expm1f(log_decay);
       betas[c] = round_bf16(sigmoid(bf16_to_f32(projected[B_AT + head])));
       decays[c] = decay;
-      p.memory.decays[(first + c) * HEADS + head] = decay;
+      if (!PROMPT) {
+        p.memory.decays[(first + c) * HEADS + head] = decay;
+      }
     }
 
     __syncthreads();
@@ -226,7 +234,7 @@ __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned hea
       const float key = keys[t][c] * scales[0][t];
       keys[t][c] = key;
       queries[t][c] = queries[t][c] * scales[1][t] / ROOT_DIM;
-      if (head % 2 == 0) {
+      if (!PROMPT && head % 2 == 0) {
         p.memory.keys[((first + t) * (HEADS / 2) + key_head) * DIM + c] = key;
       }
     }
@@ -245,9 +253,11 @@ __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned hea
       if (quarter == 0) {
         *slot = make_float4(round_bf16(read.x), round_bf16(read.y), round_bf16(read.z),
                             round_bf16(read.w));
-        *reinterpret_cast<float4 *>(p.memory.changes + ((first + t) * HEADS + head) * DIM +
-                                    columns) =
-            make_float4(change[0], change[1], change[2], change[3]);
+        if (!PROMPT) {
+          *reinterpret_cast<float4 *>(p.memory.changes + ((first + t) * HEADS + head) * DIM +
+                                      columns) =
+              make_float4(change[0], change[1], change[2], change[3]);
+        }
       }
     }
 
@@ -278,10 +288,22 @@ __device__ __forceinline__ void delta_head(const GdnDeltaParams &p, unsigned hea
 
     __syncthreads();
   }
+
+  // Only this thread read these cells, at the start.
+  if (PROMPT) {
+#pragma unroll
+    for (unsigned i = 0; i < DIM / 4; ++i) {
+      state[i * (DIM / 4)] =
+          make_float4(part.cells[i][0], part.cells[i][1], part.cells[i][2], part.cells[i][3]);
+    }
+  }
 }
 
 /// One window of one sequence.
-extern "C" __global__ void gdn_delta(GdnDeltaParams p) { delta_head(p, blockIdx.x); }
+extern "C" __global__ void gdn_delta(GdnDeltaParams p) { delta_head<false>(p, blockIdx.x); }
+
+/// One prompt chunk of one sequence, committed whole: S is written at its end. `gdn_history` follows.
+extern "C" __global__ void gdn_delta_prompt(GdnDeltaParams p) { delta_head<true>(p, blockIdx.x); }
 
 /// Moves a layer's window buffers to the rows of a segment, and the state to its slot.
 __device__ __forceinline__ GdnLayerMemory segment_memory(GdnLayerMemory memory, const GdnSlotMemory &slot,
@@ -308,15 +330,13 @@ extern "C" __global__ void gdn_delta_batch(GdnBatchParams p) {
   window.memory = segment_memory(window.memory, p.slots[segment.slot], segment.first);
   window.gated += segment.first * HEADS * DIM;
   window.tokens = segment.rows;
-  delta_head(window, blockIdx.x % HEADS);
+  delta_head<false>(window, blockIdx.x % HEADS);
 }
 
-/// Applies the first rows of the last window to one value head of one layer, and to the 256
-/// convolution channels with the same index.
-__device__ __forceinline__ void commit_head(const GdnLayerMemory &memory, unsigned head, unsigned count) {
-  __shared__ __align__(16) float keys[GROUP][DIM];
+/// Keeps the last 3 of the first `count` rows of the window, after the history, as the history of the 256
+/// convolution channels with the index of one value head.
+__device__ __forceinline__ void keep_history(const GdnLayerMemory &memory, unsigned head, unsigned count) {
   const unsigned c = threadIdx.x;
-
 #pragma unroll
   for (unsigned half = 0; half < 2; ++half) {
     const unsigned channel = (head * 2 + half) * DIM + c;
@@ -333,6 +353,14 @@ __device__ __forceinline__ void commit_head(const GdnLayerMemory &memory, unsign
       memory.history[i * CHANNELS + channel] = kept[i];
     }
   }
+}
+
+/// Applies the first rows of the last window to one value head of one layer, and to the 256
+/// convolution channels with the same index.
+__device__ __forceinline__ void commit_head(const GdnLayerMemory &memory, unsigned head, unsigned count) {
+  __shared__ __align__(16) float keys[GROUP][DIM];
+  const unsigned c = threadIdx.x;
+  keep_history(memory, head, count);
 
   float column[DIM];
   float *cells = memory.state + head * DIM * DIM + c;
@@ -383,3 +411,6 @@ extern "C" __global__ void gdn_commit_batch(GdnBatchCommitParams p) {
       segment_memory(p.layers[layer], p.slots[layer * p.slot_count + segment.slot], segment.first);
   commit_head(memory, blockIdx.x % HEADS, segment.rows);
 }
+
+/// The history after a prompt chunk of one sequence, which `gdn_delta_prompt` read: its last 3 rows.
+extern "C" __global__ void gdn_history(GdnDeltaParams p) { keep_history(p.memory, blockIdx.x, p.tokens); }

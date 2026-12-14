@@ -32,7 +32,8 @@ use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
-use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerSetup};
+use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerRows, PeerSetup};
+use crate::experts::peer_pass::PassShape;
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
@@ -476,7 +477,7 @@ pub struct Engine {
     /// The sequence in each slot.
     sequences: Vec<Sequence>,
     /// The slot of the current one.
-    slot: usize,
+    pub(super) slot: usize,
     /// Sequences begun so far.
     begun: u64,
     /// The last window's number, never 0 once one ran.
@@ -486,7 +487,7 @@ pub struct Engine {
     /// The vision tower, if it is configured.
     vision: Option<CardVision>,
     /// The images of the sequence in each slot.
-    images: Vec<SequenceImages>,
+    pub(super) images: Vec<SequenceImages>,
     /// What can be reused in each slot, or nothing if prefix reuse is not configured.
     prefixes: Vec<Prefix>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
@@ -579,7 +580,10 @@ fn split(
         other: plan.free - plan.unused() - fits * SLOT_STRIDE,
         experts: fits,
     };
-    let rows = window_rows(request.sequences);
+    let rows = PeerRows {
+        window: window_rows(request.sequences),
+        passes: peer.passes(pass_shape((request.prompt, request.layers))),
+    };
     let free = free_bytes(&peer.context)?;
     let room = peer.room((free, rows, request.spares));
     let placement = Placement::new((total, peer.shares, [main, room]))?;
@@ -589,6 +593,15 @@ fn split(
     })?;
     let memory = peer.memory((free, rows, placement.peer + request.spares));
     Ok((plan, Some((placement, memory))))
+}
+
+/// The shape of the prompt passes that a second card would take part in, if there is a prompt path.
+fn pass_shape((prompt, layers): (Option<PromptSize>, usize)) -> Option<PassShape> {
+    prompt.map(|size| PassShape {
+        chunk: size.chunk,
+        exchanges: size.pass / size.chunk * layers,
+        fp4: size.fp4,
+    })
 }
 
 /// What [`load_tiers`] divides: the main card's plan, the experts of two cards, and the CPUs.
@@ -629,7 +642,12 @@ fn load_tiers(
         layers: config.layers,
         limit: (config.ngram.timeout + HOST_MARGIN) * 2,
     };
+    let passes = peer.passes(pass_shape((config.prompt, config.layers)));
     let mut peer = PeerCard::new((&setup, &main))?;
+    if let Some(shape) = passes {
+        peer.prepare_passes((context, shape))?;
+    }
+
     if config.graphs {
         peer.capture()?;
     }
@@ -1249,7 +1267,8 @@ impl Engine {
             let drained = self
                 .prompt
                 .as_ref()
-                .is_none_or(|prompt| prompt.drain(&self.card).is_ok());
+                .is_none_or(|prompt| prompt.drain(&self.card).is_ok())
+                && self.experts.end_pass(&self.card.stream).is_ok();
             self.note_failure(result.as_ref().err());
             if !drained {
                 self.health = Health::Broken;
@@ -1283,13 +1302,15 @@ impl Engine {
         let Some(prompt) = &mut self.prompt else {
             return Err(DecodeError::Misuse("the prompt path is not configured"));
         };
+        let (experts, peer) = self.experts.for_pass();
         let mut parts = PassParts {
             card: &self.card,
-            experts: self.experts.main(),
+            experts,
+            peer,
             store: &self.host.store,
             ngram: &mut self.ngram,
         };
-        prompt.launch((&mut parts, &pass))?;
+        let shared = prompt.launch((&mut parts, &pass))?;
         if request.choose.is_some() {
             prompt.mix_last((&self.card, rows))?;
             words.choose(&self.card)?;
@@ -1300,11 +1321,16 @@ impl Engine {
         }
 
         prompt.count_times()?;
+        let late = self.experts.end_pass(&self.card.stream)?;
+        if late > 0 {
+            return Err(DecodeError::PeerLate(late));
+        }
+
         if prompt.is_missing_rows(rows) {
             return Err(DecodeError::NgramFault);
         }
 
-        if prompt.fault(window).is_some() {
+        if prompt.fault((window, shared)).is_some() {
             return Err(DecodeError::Misuse("a prompt pass missed an expert"));
         }
 
