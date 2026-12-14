@@ -6,8 +6,8 @@
 use gravel_kernels::dense::{LinearShape, WeightFormat};
 use gravel_kernels::head::{HEAD_SHAPE, logits_bytes, scratch_bytes as head_scratch};
 use gravel_kernels::hyper::{HyperWeights, scratch_bytes as hyper_scratch};
+use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::wide::WideScratch;
-use gravel_kernels::moe::{MoeFp4Scratch, SLOT_STRIDE};
 use gravel_kernels::params::batch::BATCH_ROWS;
 use gravel_kernels::{gdn, ple};
 use gravel_metrics::units;
@@ -170,17 +170,11 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
         + prompt_expert_bytes(size)
 }
 
-/// Bytes of the prompt path's expert blocks: the wide kernels' scratch and the input, injection weights and output of a
-/// group of [`PromptSize::expert_rows`] rows, and the scratch of the experts of one chunk.
+/// Bytes of the prompt path's expert blocks: the wide kernels' scratch, which serves chunks too, and the input, injection
+/// weights and output of a group of [`PromptSize::expert_rows`] rows.
 fn prompt_expert_bytes(size: PromptSize) -> usize {
     let rows = size.expert_rows();
-    let chunk = size.chunk * MOE_ROW
-        + if size.fp4 {
-            MoeFp4Scratch::bytes(size.chunk)
-        } else {
-            0
-        };
-    WideScratch::bytes((rows, size.fp4)) + rows * (2 * HIDDEN * 2 + 8) + chunk
+    WideScratch::bytes((rows, size.fp4)) + rows * (2 * HIDDEN * 2 + 8)
 }
 
 /// The most rows of a window of an engine with this many sequences.

@@ -15,7 +15,7 @@ use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
 use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideWindow};
-use gravel_kernels::moe::{MoeFp4Scratch, MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::moe::{MoeKernels, MoeTier, MoeWindow, SLOT_STRIDE};
 use gravel_kernels::ple::{PleCommit, PleForward, PleWindow, RowMailbox};
 use gravel_kernels::qsa;
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
@@ -288,11 +288,8 @@ pub(super) struct PromptPath {
     ple_window: PleWindow,
     /// Where the host delivers each chunk's n-gram rows.
     rows: Vec<RowMailbox>,
-    /// Scratch of the expert blocks of chunks, when they run chunk by chunk.
-    moe_scratch: MoeScratch,
-    /// Scratch of the FP4 expert kernels of chunks, with [`PromptSize::fp4`].
-    fp4_scratch: Option<MoeFp4Scratch>,
-    /// The routed experts in wide tiles, once per group of rows.
+    /// The routed experts in wide tiles, once per group of rows. When they run chunk by chunk, its scratch, which has
+    /// room for at least a chunk, serves them too.
     wide: WidePass,
     /// Whether the routed experts run per chunk in 8-row jobs instead, as before the wide kernels. For checks and
     /// measurements.
@@ -369,11 +366,6 @@ impl PromptPath {
             rows: (0..chunks)
                 .map(|_| RowMailbox::new((context, chunk)))
                 .collect::<gravel_kernels::Result<Vec<_>>>()?,
-            moe_scratch: MoeScratch::new(context, chunk)?,
-            fp4_scratch: size
-                .fp4
-                .then(|| MoeFp4Scratch::new(context, chunk))
-                .transpose()?,
             wide: WidePass::new((context, size.expert_rows(), size.fp4))?,
             jobs: false,
             table: context.alloc(EXPERTS_TOTAL * 4)?,
@@ -881,13 +873,14 @@ impl PromptPath {
             partial: DevicePtr::NULL,
             rows: small(chunk.rows),
         };
-        let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
+        let scratch = &self.wide.scratch;
+        let mut params = MoeKernels::params((&layer.experts, scratch.block(), &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
         if let Some((link, exchange)) = exchange {
             link.attach((&mut params, exchange))?;
         }
 
-        match &self.fp4_scratch {
+        match scratch.fp4() {
             Some(fp4) => {
                 fp4.attach(&mut params)?;
                 card.kernels.moe.forward_fp4((&card.stream, &params))?;
