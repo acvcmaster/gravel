@@ -163,6 +163,8 @@ pub struct CpuTimes {
     pub hyper: Duration,
     /// The GDN blocks, their projections included.
     pub gdn: Duration,
+    /// Of those, the recurrence of the heads.
+    pub recurrence: Duration,
     /// The QSA blocks, their projections included.
     pub qsa: Duration,
     /// The routers and the shared experts.
@@ -477,7 +479,8 @@ impl CpuModel {
             Attention::Gdn(block) => {
                 // The GDN layers before this one: all but every fourth.
                 let gdn = layer - (layer + 1) / 4;
-                gdn_block((pool, simd), (block, sequence, gdn, scratch, count))?;
+                times.recurrence +=
+                    gdn_block((pool, simd), (block, sequence, gdn, scratch, count))?;
                 lap((&mut times.gdn, &mut start));
             }
             Attention::Qsa(block) => {
@@ -747,11 +750,11 @@ fn inject((pool, scratch, count): (&mut WorkerPool, &mut Scratch, usize)) {
     ));
 }
 
-/// A GDN block on `mixed`, into `output`.
+/// A GDN block on `mixed`, into `output`. Returns the time of its recurrence.
 fn gdn_block(
     (pool, simd): (&mut WorkerPool, Simd),
     (gdn, sequence, index, scratch, count): (&Gdn, &mut Sequence, usize, &mut Scratch, usize),
-) -> Result<(), DecodeError> {
+) -> Result<Duration, DecodeError> {
     let input = &scratch.mixed[..count * HIDDEN];
     let projected = &mut scratch.wide[..count * GDN_QKV];
     rounded_linear(pool, (&gdn.qkv, input, projected))?;
@@ -797,7 +800,9 @@ fn gdn_block(
     shift_history((history, projected, GDN_HISTORY));
     gates_of_heads((gdn, [betas, decays, raw_b, raw_a], count));
 
+    let start = Instant::now();
     recurrence((pool, simd), (sequence, index, scratch, count))?;
+    let recurrent = start.elapsed();
 
     // The gated norm of each head, by token.
     let (by_head, gates) = (&scratch.by_head, &scratch.half);
@@ -824,7 +829,8 @@ fn gdn_block(
             &scratch.other_half[..count * GDN_VALUES],
             &mut scratch.output[..count * HIDDEN],
         ),
-    )
+    )?;
+    Ok(recurrent)
 }
 
 /// `β = sigmoid(b)` and `exp(g) = exp(-exp(A_log) softplus(a + dt_bias))` of every head and token.

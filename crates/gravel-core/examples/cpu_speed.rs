@@ -69,12 +69,13 @@ fn parts((after, before): (CpuTimes, CpuTimes)) -> String {
     let ms =
         |after: Duration, before: Duration| after.saturating_sub(before).as_secs_f64() * 1000.0;
     format!(
-        "input {:.0}, n-gram block {:.0}, hyper-connections {:.0}, GDN {:.0}, QSA {:.0}, routers and shared experts \
-         {:.0}, routed experts {:.0}, head {:.0} ms",
+        "input {:.0}, n-gram block {:.0}, hyper-connections {:.0}, GDN {:.0} (recurrence {:.0}), QSA {:.0}, routers \
+         and shared experts {:.0}, routed experts {:.0}, head {:.0} ms",
         ms(after.input, before.input),
         ms(after.ple, before.ple),
         ms(after.hyper, before.hyper),
         ms(after.gdn, before.gdn),
+        ms(after.recurrence, before.recurrence),
         ms(after.qsa, before.qsa),
         ms(after.shared, before.shared),
         ms(after.experts, before.experts),
