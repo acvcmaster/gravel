@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gravel_metrics::{Api, CONTENT_TYPE, Outcome, RequestLine, TokenKind};
+use gravel_metrics::{Api, CONTENT_TYPE, HistoryView, Outcome, RequestLine, TokenKind};
 use serde_json::{Value, json};
 
 use crate::anthropic;
@@ -42,6 +42,8 @@ enum Route<'a> {
     Healthz,
     /// `GET /metrics`.
     Metrics,
+    /// `GET /metrics/history`.
+    MetricsHistory,
     /// `GET` of a file of the web page.
     Page(&'static Asset),
     /// `GET /web/config`.
@@ -80,6 +82,7 @@ impl<'a> Route<'a> {
             "/v1/models" => pick(get, Self::Models, "GET, HEAD"),
             "/healthz" => pick(get, Self::Healthz, "GET, HEAD"),
             "/metrics" => pick(get, Self::Metrics, "GET, HEAD"),
+            "/metrics/history" => pick(get, Self::MetricsHistory, "GET, HEAD"),
             path if path.starts_with("/v1/streams/") => {
                 let id = &path["/v1/streams/".len()..];
                 match head.method.as_str() {
@@ -110,6 +113,7 @@ impl<'a> Route<'a> {
             | Self::StopStream(_)
             | Self::Healthz
             | Self::Metrics
+            | Self::MetricsHistory
             | Self::Page(_)
             | Self::WebConfig
             | Self::WebSearch
@@ -299,7 +303,11 @@ fn serve_one(
     // Health, metrics and the web page are not API traffic and stay out of the request metrics.
     if matches!(
         route,
-        Route::Healthz | Route::Metrics | Route::Page(_) | Route::WebConfig
+        Route::Healthz
+            | Route::Metrics
+            | Route::MetricsHistory
+            | Route::Page(_)
+            | Route::WebConfig
     ) {
         if read_ignored_body(&exchange, (conn, limits)).is_err() {
             return false;
@@ -347,7 +355,7 @@ fn serve_page(exchange: &Exchange<'_>, asset: &Asset) {
     }
 }
 
-/// Serves `/healthz`, `/metrics`, the web page or its settings.
+/// Serves `/healthz`, `/metrics`, `/metrics/history`, the web page or its settings.
 fn serve_public(exchange: &Exchange<'_>, route: Route<'_>) {
     if let Route::Page(asset) = route {
         serve_page(exchange, asset);
@@ -366,8 +374,48 @@ fn serve_public(exchange: &Exchange<'_>, route: Route<'_>) {
         return;
     }
 
+    if route == Route::MetricsHistory {
+        serve_history(exchange);
+        return;
+    }
+
     let model = exchange.shared.backend.model_info().id;
     exchange.send_json((200, &json!({"status": "ok", "model": model})));
+}
+
+/// Serves the samples of the history after `since`, seconds since the server was bound. Without it, all of them.
+fn serve_history(exchange: &Exchange<'_>) {
+    let Some(since) = since_of(&exchange.head.query) else {
+        let error = ApiError::new(
+            ErrorKind::Invalid,
+            "since must be a number of seconds since the server's start",
+        );
+        exchange.send_error(&error);
+        return;
+    };
+    let shared = exchange.shared;
+    let json = shared.history.to_json(HistoryView {
+        since,
+        now: shared.started.elapsed().as_secs_f64(),
+        start: shared.boot_seconds(),
+    });
+    let head = exchange.response_head((200, "application/json"));
+    exchange.send((&head, json.as_bytes()));
+}
+
+/// The value of `since` in a query: 0 without one, and `None` if it is not a number of seconds.
+fn since_of(query: &str) -> Option<f64> {
+    let given = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == "since");
+    let Some((_, value)) = given else {
+        return Some(0.0);
+    };
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
 }
 
 /// Checks the API key of a request, by either header.
@@ -450,7 +498,12 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
             exchange.send((&head, text.as_bytes()));
             Finished::plain(status, error.outcome())
         }
-        Route::Unknown | Route::Healthz | Route::Metrics | Route::Page(_) | Route::WebConfig => {
+        Route::Unknown
+        | Route::Healthz
+        | Route::Metrics
+        | Route::MetricsHistory
+        | Route::Page(_)
+        | Route::WebConfig => {
             exchange.send_error(&ApiError::new(
                 ErrorKind::NotFound,
                 format!("no such endpoint: {}", exchange.head.path),
@@ -502,6 +555,7 @@ mod tests {
         Head {
             method: method.to_owned(),
             path: path.to_owned(),
+            query: String::new(),
             minor: 1,
             headers: Vec::new(),
             keep_alive: true,
@@ -523,6 +577,7 @@ mod tests {
             assert_eq!(of("GET", "/v1/streams/a"), "ResumeStream(\"a\")");
             assert_eq!(of("DELETE", "/v1/streams/a"), "StopStream(\"a\")");
             assert_eq!(of("GET", "/metrics"), "Metrics");
+            assert_eq!(of("GET", "/metrics/history"), "MetricsHistory");
             assert_eq!(of("HEAD", "/healthz"), "Healthz");
         }
 
@@ -534,6 +589,21 @@ mod tests {
             assert_eq!(Route::of(&unknown, true), Route::Unknown);
             let nested = head("GET", "/v1/models/a/b");
             assert_eq!(Route::of(&nested, true), Route::Unknown);
+        }
+    }
+
+    mod since_of {
+        use super::*;
+
+        #[test]
+        fn reads_seconds_and_refuses_what_is_not_a_time() {
+            assert_eq!(since_of(""), Some(0.0));
+            assert_eq!(since_of("other=1"), Some(0.0));
+            assert_eq!(since_of("since=12.5"), Some(12.5));
+            assert_eq!(since_of("a=b&since=3"), Some(3.0));
+            for wrong in ["since=", "since=x", "since=-1", "since=NaN", "since=inf"] {
+                assert_eq!(since_of(wrong), None, "{wrong}");
+            }
         }
     }
 
