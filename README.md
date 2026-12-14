@@ -13,7 +13,8 @@
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux-lightgrey">
 </p>
 
-Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), and fine-tunes of exactly its shape and quantization. Every
+Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), and fine-tunes of exactly its shape and quantization such as
+[Swift](#models). Every
 dimension is a compile-time constant and every kernel is written for its exact shape. The most used experts stay in VRAM, the rest go
 to a second card or to system RAM, and the 20 GB n-gram table is read from the SSD as it is needed.
 
@@ -49,9 +50,22 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
 | RAM | About 22.5 GB free, so 32 GB in total. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
-| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints while you convert them. Any disk will do for the pack with `--ngram-table ram` |
+| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram` |
 | System | Linux, with a recent NVIDIA driver |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
+
+## Models
+
+Ready packs are on Hugging Face. Each is one file of 44.4 GiB that only Gravel reads, with a model card that names its sources,
+licences and checksum.
+
+| Model | Pack | Built from | Served as |
+|---|---|---|---|
+| Qwen4-35B-A3B | [`acvcmaster/Qwen4-35B-A3B-Gravel`](https://huggingface.co/acvcmaster/Qwen4-35B-A3B-Gravel) | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and its DFlash 2 drafter | `qwen4-35b-a3b-nvfp4` |
+| Swift Qwen4-35B-A3B, UkisAI's fine-tune that thinks in about half the tokens | [`acvcmaster/Swift-Qwen4-35B-A3B-Gravel`](https://huggingface.co/acvcmaster/Swift-Qwen4-35B-A3B-Gravel) | [`TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`](https://huggingface.co/TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4) and the same drafter | `swift-qwen4-35b-a3b-nvfp4` |
+
+Both packs are format version 2, which this version of Gravel reads. Swift was checked against the CPU reference on its own weights,
+as the base model is; its model card has the figures and what was not measured.
 
 ## Quick start
 
@@ -60,22 +74,33 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 git clone https://github.com/acvcmaster/gravel && cd gravel
 cargo build --release
 
-# 2. Download both checkpoints (about 48 GB)
+# 2. Download a pack (44.4 GiB) and check it: the base model here, or acvcmaster/Swift-Qwen4-35B-A3B-Gravel
+hf download acvcmaster/Qwen4-35B-A3B-Gravel --local-dir models
+(cd models && sha256sum -c SHA256SUMS)
+
+# 3. See what your machine can do
+./target/release/gravel doctor --pack models/qwen4-35b-a3b.gravel
+
+# 4. Run it, and open http://127.0.0.1:8080
+./target/release/gravel serve --pack models/qwen4-35b-a3b.gravel
+```
+
+### Building a pack yourself
+
+`gravel convert` makes the same pack from the checkpoints, about 48 GB to download. It refuses any checkpoint whose tensors do not
+match the model's shape, and changes no value.
+
+```sh
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
-
-# 3. Build the pack, once
 ./target/release/gravel convert \
   --checkpoint models/Qwen4-35B-A3B-NVFP4 \
   --dflash models/Qwen4-35B-A3B-Dflash2 \
+  --model-id qwen4-35b-a3b-nvfp4 --owned-by RadixArk \
   --output models/qwen4-35b-a3b.gravel
-
-# 4. See what your machine can do
-./target/release/gravel doctor --pack models/qwen4-35b-a3b.gravel
-
-# 5. Run it, and open http://127.0.0.1:8080
-./target/release/gravel serve --pack models/qwen4-35b-a3b.gravel
 ```
+
+For Swift, download `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4` and give it with `--model-id swift-qwen4-35b-a3b-nvfp4 --owned-by TheUnderscore`.
 
 ## Usage
 
