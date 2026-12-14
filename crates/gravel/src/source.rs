@@ -12,6 +12,10 @@ use crate::cli::ServerArgs;
 use crate::failure::Failure;
 use crate::remote::{Endpoint, Key, Link, RemoteBackend, RemoteError};
 
+/// What is said when a card's sensors cannot be read, which is the first thing that needs the driver.
+pub const NO_SENSORS: &str = "cannot read the card's sensors. Without a usable card the model can run on the CPU alone, \
+                              much more slowly: --gpu none (docs/spec/cpu-mode.md)";
+
 /// The environment variable with the server's API key.
 const KEY_VARIABLE: &str = "GRAVEL_API_KEY";
 

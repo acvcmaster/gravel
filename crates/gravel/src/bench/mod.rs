@@ -99,7 +99,7 @@ impl Machine for Local<'_> {
         let Some(card) = setting.resolved.settings.gpu.main else {
             return Ok(Box::new(|| None));
         };
-        let probe = GpuProbe::open(card).context("cannot read the card's sensors")?;
+        let probe = GpuProbe::open(card).context(crate::source::NO_SENSORS)?;
         Ok(Box::new(move || probe.sample().ok()))
     }
 }

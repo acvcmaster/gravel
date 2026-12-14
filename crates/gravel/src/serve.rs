@@ -66,7 +66,7 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         .chain(options.peer.map(|peer| peer.card))
         .map(GpuProbe::open)
         .collect::<Result<Vec<_>, _>>()
-        .context("cannot read the card's sensors")?;
+        .context(crate::source::NO_SENSORS)?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
     let model = backend.model_info();
     tracing::info!("serving the model {} of {}", model.id, model.owned_by);
