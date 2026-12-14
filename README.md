@@ -196,6 +196,9 @@ holds it and prints the commands. [How it works and what it refuses](docs/spec/c
 ./target/release/gravel chat --pack models/qwen4-35b-a3b.gravel --gpu none --dense int8
 ```
 
+On an i9-12900KS limited to 120 W (provisional): about 70 tokens/s reading a prompt, and 4.5 (BF16) or 7 (`--dense int8`) tokens/s
+answering, bound by the RAM's bandwidth.
+
 ## Speed
 
 Decoding, in tokens per second, with `--dense int8`. Each figure is the median of six answers of up to 512 tokens, from `gravel bench` in the order

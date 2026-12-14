@@ -149,3 +149,29 @@ choice and rounding, ties to the lowest index; sampling as `head_sample`; and a 
   first used (`gravel-sys` `dynamic`), so it starts without them; `ldd` shows neither. It was not run on such a machine.
 - **Cancelling a long prompt** waits for the chunk that runs, up to a few seconds.
 - **Not compared:** another CPU engine on the same machine, and AVX-512 or AMX, which this CPU lacks.
+
+## Speed
+
+**Provisional.** `cpu_speed` (`crates/gravel-core/examples/cpu_speed.rs`), A-B-B-A: A is commit 4adccd8, B is 6fc0176 (QSA heads of a
+KV head attend together in prompts, narrow matrices split their tokens, one-token weights prefetched). i9-12900KS, CPU power limit 120 W,
+mean core clocks 1.8 to 3.7 GHz during the runs (hot), 78 GB RAM, 7 threads on the P-cores but that of CPU 0, context 8,192, the n-gram
+table on the SSD, cold prompts from the KLD baseline's texts, then 63 greedy tokens. One run per side and engine, so each cell has two
+runs; the range is the two. `models/artifacts/2026-12-14/cpu-mode/speed-abba-1.txt`.
+
+| | A, BF16 | B, BF16 | A, int8 | B, int8 |
+|---|---|---|---|---|
+| Prompt of 1,000, tok/s | 67.4 (64.8, 69.9) | 70.9 (69.8, 72.0) | 70.3 (69.8, 70.7) | 72.3 (70.1, 74.5) |
+| Prompt of 4,096, tok/s | 61.3 (59.7, 62.9) | 66.5 (66.1, 66.9) | 62.9 (61.6, 64.1) | 69.7 (69.6, 69.8) |
+| Answer after 1,000, tok/s | 4.32 (4.14, 4.49) | 4.59 (4.54, 4.64) | 7.15 (7.06, 7.24) | 6.70 (6.31, 7.09) |
+| Answer after 4,096, tok/s | 4.29 (4.22, 4.36) | 4.51 (4.44, 4.57) | 6.72 (6.27, 7.16) | 6.97 (6.97, 6.97) |
+
+B is faster on prompts of 4,096 (8 to 11%, from attention); answers are within the spread. An earlier run while another 40 GB engine
+started on the machine gave similar numbers and is not used.
+
+**Where the time goes** (B, from the engine's own clocks). *Answers* are bound by reading weights from RAM: per token BF16 reads about 5.1 GB
+(4.6 of dense weights, 0.5 of experts) and int8 about 2.9 GB, at about 21 GB/s either way, which is what `dense_bench` measured for the
+1 GB output head alone (head with one token: 21 GB/s BF16 and int8, with and without prefetch). GDN's projections take the largest share
+(about 40%), then the head, the experts, attention and the hyper-connections. Whether this machine can read faster than 21 GB/s with
+these threads (a plain read test, and the second hardware threads) was queued and not run. *Prompts* are bound by arithmetic: at 4,096
+tokens GDN about 31% (its recurrence little), routed experts 30%, QSA 17%, hyper-connections 15%. The dense kernel reaches about 330 GMAC/s
+on 512 tokens. A card is 40 to 50 times faster.
