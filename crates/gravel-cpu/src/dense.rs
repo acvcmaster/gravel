@@ -24,6 +24,12 @@ use crate::pool::{Item, WorkerPool};
 const LANES: usize = 8;
 /// Rows that share the inputs while they are in the first cache.
 const SUB_ROWS: usize = 16;
+/// Loads between a weight that is read and the one that is prefetched, with one token: 1 KiB of BF16.
+const PREFETCH_STEPS: usize = 64;
+/// Loads between two prefetches of a row: one cache line of BF16.
+const PREFETCH_EVERY: usize = 4;
+/// Tokens that share the loads of a block of weights.
+const TOKEN_STEP: usize = 4;
 /// The most rows of one pool item.
 const MAX_ITEM_ROWS: usize = 512;
 /// Pool items per thread that a matrix is split into, at least, so that threads that start late still get work.
@@ -182,19 +188,25 @@ impl DenseMatrix {
             return Ok(());
         }
 
-        let threads = pool.threads();
-        let item_rows = (self.rows.div_ceil(threads * ITEMS_PER_THREAD))
+        let wanted = pool.threads() * ITEMS_PER_THREAD;
+        let item_rows = (self.rows.div_ceil(wanted))
             .next_multiple_of(SUB_ROWS)
             .min(MAX_ITEM_ROWS);
-        let items = self.rows.div_ceil(item_rows);
+        let row_items = self.rows.div_ceil(item_rows);
+        // A matrix with few rows splits its tokens too, in fours, so that every thread has work.
+        let item_tokens = match wanted.div_ceil(row_items) {
+            0 | 1 => tokens,
+            split => tokens.div_ceil(split).next_multiple_of(TOKEN_STEP),
+        };
+        let token_items = tokens.div_ceil(item_tokens);
         let output = Shared::new(job.output);
         let input = job.input;
-        pool.run((items, &|item: Item| {
-            let first = item.index * item_rows;
-            let rows = first..(first + item_rows).min(self.rows);
+        pool.run((row_items * token_items, &|item: Item| {
+            let first = item.index / token_items * item_rows;
+            let first_token = item.index % token_items * item_tokens;
             let part = Part {
-                rows,
-                tokens,
+                rows: first..(first + item_rows).min(self.rows),
+                tokens: first_token..(first_token + item_tokens).min(tokens),
                 input,
                 output: &output,
             };
@@ -259,8 +271,8 @@ impl<'a, C: Code> View<'a, C> {
 struct Part<'a> {
     /// Its rows.
     rows: std::ops::Range<usize>,
-    /// The tokens.
-    tokens: usize,
+    /// Its tokens.
+    tokens: std::ops::Range<usize>,
     /// `[tokens, cols]`.
     input: &'a [f32],
     /// `[tokens, rows of the matrix]`.
@@ -329,6 +341,15 @@ fn block<C: Code, const R: usize, const T: usize>(
     let steps = rows[0].len();
     let mut weights = [_mm256_setzero_ps(); R];
     for step in 0..steps {
+        // With one token the weights stream from RAM, and a row is often one page, where the hardware's prefetch starts
+        // over: ask for each row's line some steps ahead, which runs into the next rows at the end.
+        if T == 1 && step.is_multiple_of(PREFETCH_EVERY) {
+            for row in &rows {
+                let ahead = row.as_ptr().wrapping_add(step + PREFETCH_STEPS);
+                _mm_prefetch::<_MM_HINT_T0>(ahead.cast());
+            }
+        }
+
         for (weight, row) in zip(&mut weights, &rows) {
             // SAFETY: every row has `steps` loads, which `run_part` made sure of.
             let chunk = unsafe { row.get_unchecked(step) };
@@ -370,8 +391,8 @@ fn store_block<C: Code, const R: usize, const T: usize>(
     });
     let sums = block::<C, R, T>((rows, inputs));
     for index in 0..T {
-        // SAFETY: the rows of a part belong to it alone, so the range is written by this item only, and the output stays
-        // borrowed until the pool is done.
+        // SAFETY: the rows and tokens of a part belong to it alone, so the range is written by this item only, and the
+        // output stays borrowed until the pool is done.
         let out = unsafe { part.output.range(((token + index) * view.rows + first, R)) };
         for (row, (value, sums)) in zip(out, &sums).enumerate() {
             *value = sums[index] * view.scale(first + row);
@@ -385,8 +406,8 @@ fn run_part<C: Code>((view, part): (View<'_, C>, Part<'_>)) {
     let mut first = part.rows.start;
     while first < part.rows.end {
         let end = (first + SUB_ROWS).min(part.rows.end);
-        let mut token = 0;
-        while token + 4 <= part.tokens {
+        let mut token = part.tokens.start;
+        while token + TOKEN_STEP <= part.tokens.end {
             let mut row = first;
             while row + 2 <= end {
                 store_block::<C, 2, 4>((&view, &part), (row, token));
@@ -397,10 +418,10 @@ fn run_part<C: Code>((view, part): (View<'_, C>, Part<'_>)) {
                 store_block::<C, 1, 4>((&view, &part), (row, token));
             }
 
-            token += 4;
+            token += TOKEN_STEP;
         }
 
-        while token < part.tokens {
+        while token < part.tokens.end {
             let mut row = first;
             while row + 4 <= end {
                 store_block::<C, 4, 1>((&view, &part), (row, token));
