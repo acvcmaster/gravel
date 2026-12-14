@@ -501,8 +501,7 @@ mod tests {
         #[test]
         fn offers_the_largest_context_if_the_asked_one_does_not_fit() {
             let mut cards = cards();
-            // Room for 262,144 tokens with int8 and the prompt path's wide expert buffers (about 0.4 GiB).
-            cards[1].free = 9 * GIB + GIB / 2;
+            cards[1].free = 9 * GIB;
             let large = Wish {
                 card: Some(1),
                 context: Asked::or_default((Some(262_144), 32_768)),

@@ -40,8 +40,10 @@ use crate::ngram::{NgramContext, NgramStore, NgramWindow};
 /// The most rows that the kernels take at once.
 pub const MAX_CHUNK: usize = 1024;
 /// The most rows whose routed experts run together, in wide tiles. A pass's experts run once per this many rows,
-/// rounded down to whole chunks, and its expert blocks need about 92 KiB of card memory per row.
-pub const EXPERT_ROWS: usize = 4096;
+/// rounded down to whole chunks, and its expert blocks need about 92 KiB of card memory per row. 2,048 rows cost the
+/// 5070 82 expert slots and gave prompts of 4,096 to 16,384 tokens 11 to 12%; 4,096 rows cost 188 slots, about 3% of
+/// decode speed, for 14 to 16% (`docs/spec/prompt-path.md`).
+pub const EXPERT_ROWS: usize = 2048;
 /// How long the card waits for a miss to be answered. Nobody answers: a miss in a pass is a bug.
 const MISS_LIMIT: Duration = Duration::from_millis(1);
 
@@ -90,7 +92,7 @@ impl PromptSize {
         Ok(())
     }
 
-    /// The rows whose routed experts run together on the 16-bit path: the pass, but at most [`EXPERT_ROWS`] rounded
+    /// The rows whose routed experts run together: the pass, but at most [`EXPERT_ROWS`] rounded
     /// down to whole chunks, and at least one chunk.
     #[must_use]
     pub fn expert_rows(&self) -> usize {
