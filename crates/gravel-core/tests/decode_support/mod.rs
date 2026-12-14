@@ -27,9 +27,19 @@ pub fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
-/// The checkpoint.
-fn checkpoint() -> PathBuf {
-    models().join("Qwen4-35B-A3B-NVFP4")
+/// The checkpoint: `GRAVEL_TEST_CHECKPOINT`, a directory in `models/`, or the `RadixArk` one.
+pub fn checkpoint() -> PathBuf {
+    models().join(
+        std::env::var("GRAVEL_TEST_CHECKPOINT")
+            .unwrap_or_else(|_| "Qwen4-35B-A3B-NVFP4".to_owned()),
+    )
+}
+
+/// The pack: `GRAVEL_TEST_PACK`, a file in `models/`, or the one made from the `RadixArk` checkpoint.
+pub fn pack_path() -> PathBuf {
+    models().join(
+        std::env::var("GRAVEL_TEST_PACK").unwrap_or_else(|_| "qwen4-35b-a3b.gravel".to_owned()),
+    )
 }
 
 /// The tokenizer.

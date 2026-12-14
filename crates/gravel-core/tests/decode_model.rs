@@ -27,7 +27,9 @@
 
 mod decode_support;
 
-use decode_support::{Reference, TOKENS, WIDTH, distance, models, tokenizer, tokens};
+use decode_support::{
+    Reference, TOKENS, WIDTH, checkpoint, distance, models, pack_path, tokenizer, tokens,
+};
 use gravel_core::decode::{
     Choose, Engine, EngineConfig, HostRequest, HostWeights, WindowRequest, open_card,
 };
@@ -53,7 +55,7 @@ fn setup() -> &'static Setup {
     SETUP.get_or_init(|| {
         let card = std::env::var("GRAVEL_TEST_CARD").map_or(1, |text| text.parse().unwrap());
         let context = open_card(card).unwrap();
-        let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+        let pack = Pack::open(&pack_path()).unwrap();
         let start = std::time::Instant::now();
         let host = HostWeights::load(&HostRequest {
             pack: &pack,
@@ -498,7 +500,7 @@ fn the_reference_on_the_engines_answer() {
         .collect();
     let (prompt, tokens) = (ids[0] as usize, &ids[1..]);
     let logits = std::fs::read(logits_file).unwrap();
-    let root = models().join("Qwen4-35B-A3B-NVFP4");
+    let root = checkpoint();
     let shape = gravel_model::reference::Shape::from_dir(&root).unwrap();
     let weights = gravel_model::reference::Nvfp4Weights::open((&root, &shape)).unwrap();
     let model = gravel_model::reference::ReferenceModel::load((Box::new(weights), shape)).unwrap();
