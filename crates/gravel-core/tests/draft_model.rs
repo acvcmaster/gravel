@@ -26,7 +26,7 @@
 
 mod decode_support;
 
-use decode_support::{models, tokenizer};
+use decode_support::pack_path;
 use gravel_core::decode::{
     Choose, Engine, EngineConfig, Finish, Generation, GenerationOptions, HostRequest, HostWeights,
     PromptSize, WindowRequest, open_card,
@@ -39,10 +39,13 @@ use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::fixture::bf16_bits_to_f32;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
-use gravel_model::pack::Pack;
+use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::Context;
 use gravel_sys::nvml::Nvml;
-use gravel_tokenizer::{Conversation, Message, ReasoningEffort, Role, ids};
+use gravel_tokenizer::{
+    Content, ContentPart, Conversation, MediaGrids, Message, ReasoningEffort, Role, Tokenizer,
+    TokenizerAssets, ids,
+};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -88,7 +91,7 @@ fn setup() -> &'static Setup {
     static SETUP: OnceLock<Setup> = OnceLock::new();
     SETUP.get_or_init(|| {
         let context = open_card(0).unwrap();
-        let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+        let pack = Pack::open(&pack_path()).unwrap();
         let host = HostWeights::load(&HostRequest {
             pack: &pack,
             context: &context,
@@ -105,6 +108,22 @@ fn setup() -> &'static Setup {
             host: Arc::new(host),
         }
     })
+}
+
+/// The tokenizer, out of the pack.
+fn tokenizer() -> Tokenizer {
+    let pack = &setup().pack;
+    let read = |name: &str| {
+        let location = pack.tensor((SectionKind::Blobs, name)).unwrap();
+        let mut bytes = vec![0; usize::try_from(location.range.length).unwrap()];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
+    Tokenizer::load(TokenizerAssets {
+        tiktoken_model: &read("tiktoken.model"),
+        tokenizer_config: &read("tokenizer_config.json"),
+    })
+    .unwrap()
 }
 
 /// Snapshots for the test of prefix reuse. The others turn it off.
@@ -504,8 +523,87 @@ fn drafts_change_no_greedy_token_in_peer_mode() {
     }
 }
 
-/// Tokens of a pass in the test with images, small so that there are snapshots between passes.
+/// Tokens of a pass in the tests with images, small so that there are snapshots between passes.
 const IMAGE_PASS: usize = 512;
+
+/// Loads an engine for images: with the vision tower, prefix reuse and a frozen placement.
+fn vision_engine(drafter: Option<DraftConfig>) -> Engine {
+    let setup = setup();
+    let config = EngineConfig {
+        format: WeightFormat::Int8Rows,
+        prompt: Some(PromptSize {
+            chunk: 256,
+            pass: IMAGE_PASS,
+            ring: 288,
+            shortest: 320,
+        }),
+        vision: true,
+        slots: Some(SLOTS),
+        copies_per_window: 0,
+        drafter,
+        snapshots: SNAPSHOTS,
+        ..EngineConfig::new(4096)
+    };
+    Engine::load((&setup.context, &setup.pack, &setup.host, &config)).unwrap()
+}
+
+/// An image of the golden set.
+fn golden(name: &str) -> ImageFile {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/golden/vision")
+        .join(name);
+    ImageFile::new(std::fs::read(path).unwrap()).unwrap()
+}
+
+/// A conversation as the server renders it: its messages, with images where they are given, and the image of each. Returns the
+/// prompt and its images.
+fn render(
+    (messages, files, effort): (&[Said], &[&str], ReasoningEffort),
+) -> (Vec<u32>, Arc<PromptImages>) {
+    let messages = messages
+        .iter()
+        .map(|(role, parts)| Message {
+            content: Content::Parts(parts.clone()),
+            ..Message::text(*role, "")
+        })
+        .collect();
+    let conversation = Conversation {
+        messages,
+        reasoning_effort: Some(effort),
+        ..Conversation::default()
+    };
+    let tokenizer = tokenizer();
+    let ids = tokenizer.render_prompt(&conversation).unwrap().ids;
+    let files: Vec<ImageFile> = files.iter().map(|name| golden(name)).collect();
+    let grids: Vec<[u32; 3]> = files.iter().map(|file| file.grid().thw()).collect();
+    let media = MediaGrids {
+        images: &grids,
+        videos: &[],
+    };
+    let prompt = tokenizer.expand_media((&ids, media)).unwrap();
+    let prepared = files
+        .iter()
+        .map(|file| Arc::new(PreparedImage::new(file).unwrap()))
+        .collect();
+    let images = PromptImages::new((&prompt, prepared)).unwrap();
+    (prompt, Arc::new(images))
+}
+
+/// A message: who says it, and its parts.
+type Said = (Role, Vec<ContentPart>);
+
+/// A user's message of an image and a question.
+fn shown(question: &str) -> Said {
+    (
+        Role::User,
+        vec![ContentPart::Image, ContentPart::Text(question.to_owned())],
+    )
+}
+
+/// A message of text alone.
+fn said((role, text): (Role, &str)) -> Said {
+    (role, vec![ContentPart::Text(text.to_owned())])
+}
 
 /// A prompt, its images, and how much of it the last turn left to reuse.
 struct Turn {
@@ -517,10 +615,7 @@ struct Turn {
 /// Three turns in one slot: text, the start of it with other text and an image, and the start of that with more text. The last one
 /// starts where the drafter followed the first turn, whose text was another.
 fn turns_with_an_image() -> [Turn; 3] {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/golden/vision/alpha.png");
-    let file = ImageFile::new(std::fs::read(path).unwrap()).unwrap();
-    let image = Arc::new(PreparedImage::new(&file).unwrap());
+    let image = Arc::new(PreparedImage::new(&golden("alpha.png")).unwrap());
     let tokenizer = tokenizer();
     let document = tokenizer.encode_text(include_str!("../../../docs/spec/text-decoder.md"));
     let before = [&document[..600], &document[2200..2900]].concat();
@@ -539,6 +634,39 @@ fn turns_with_an_image() -> [Turn; 3] {
         images: images.next().unwrap(),
         reused: reused.next().unwrap(),
     })
+}
+
+/// The question of the chat with an image in its first turn.
+const PHOTO_QUESTION: &str = "Describe this picture in detail.";
+
+/// The first turn of a chat with an image.
+fn chat_with_an_image() -> Turn {
+    let (prompt, images) = render((
+        &[shown(PHOTO_QUESTION)],
+        &["photo.jpg"],
+        ReasoningEffort::Off,
+    ));
+    Turn {
+        prompt,
+        images,
+        reused: 0,
+    }
+}
+
+/// The second turn of that chat, text that goes on from the first answer. How much it reuses depends on that answer.
+fn follow_up(answer: &[u32]) -> Turn {
+    let reply = tokenizer().decode(answer).unwrap_or_default();
+    let messages = [
+        shown(PHOTO_QUESTION),
+        said((Role::Assistant, &reply)),
+        said((Role::User, "Now say the same in three short sentences.")),
+    ];
+    let (prompt, images) = render((&messages, &["photo.jpg"], ReasoningEffort::Off));
+    Turn {
+        prompt,
+        images,
+        reused: 0,
+    }
 }
 
 /// Runs a turn. Returns the answer, the tokens reused, and what was drafted.
@@ -564,73 +692,190 @@ fn run_turn((engine, turn): (&mut Engine, &Turn)) -> (Answer, usize, DraftCounte
     (answer, generation.reused(), counters)
 }
 
-/// A request with an image runs without drafts, and gives the tokens and the state of an engine without a drafter. So do the
-/// requests before and after it, which draft, and the drafter then has nothing of a text that the one with the image replaced.
+/// What one engine gives for the conversations with images: the three turns of [`turns_with_an_image`] in one slot, then the
+/// chat of [`chat_with_an_image`] from a new sequence. Returns each turn's answer, the tokens it reused, and what was drafted.
+fn image_conversations(engine: &mut Engine) -> Vec<(Answer, usize, DraftCounters)> {
+    let mut turns: Vec<(Answer, usize, DraftCounters)> = turns_with_an_image()
+        .iter()
+        .map(|turn| {
+            let done = run_turn((engine, turn));
+            assert_eq!(done.1, turn.reused);
+            done
+        })
+        .collect();
+    engine.begin_sequence().unwrap();
+    let first = chat_with_an_image();
+    let done = run_turn((engine, &first));
+    let next = follow_up(&done.0.tokens);
+    turns.push(done);
+    let done = run_turn((engine, &next));
+    // The image is not run again.
+    let image_end = first.images.images()[0].span.end();
+    assert!(done.1 > image_end, "the second turn reused {}", done.1);
+    turns.push(done);
+    turns
+}
+
+/// Requests with images give the tokens and the state of an engine without a drafter, with drafts in windows of every size: an
+/// image in a later turn after text that it partly reuses, text after it that reuses its start, and an image in the first turn of
+/// a chat that goes on.
 #[test]
 #[ignore = "needs a card, 19 GB of RAM and some minutes"]
-fn images_run_without_drafts_and_the_next_text_drafts_again() {
-    let load = |drafter| {
-        let setup = setup();
-        let config = EngineConfig {
-            format: WeightFormat::Int8Rows,
-            prompt: Some(PromptSize {
-                chunk: 256,
-                pass: IMAGE_PASS,
-                ring: 288,
-                shortest: 320,
-            }),
-            vision: true,
-            slots: Some(SLOTS),
-            copies_per_window: 0,
-            drafter,
-            snapshots: SNAPSHOTS,
-            ..EngineConfig::new(4096)
-        };
-        Engine::load((&setup.context, &setup.pack, &setup.host, &config)).unwrap()
-    };
-    let turns = turns_with_an_image();
-    let expected: Vec<Answer> = {
-        let mut plain = load(None);
-        turns
-            .iter()
-            .map(|turn| {
-                let (answer, reused, _) = run_turn((&mut plain, turn));
-                assert_eq!(reused, turn.reused);
-                answer
-            })
-            .collect()
-    };
+fn images_change_no_greedy_token() {
+    let expected = image_conversations(&mut vision_engine(None));
+    let with_images = [false, true, false, true, true];
     for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
-        let drafts = Some(7);
-        let mut engine = load(Some(DraftConfig { kind, drafts }));
-        let mut last = DraftCounters::default();
-        for (number, (turn, expected)) in turns.iter().zip(&expected).enumerate() {
-            let (answer, reused, counters) = run_turn((&mut engine, turn));
-            println!(
-                "{kind:?}, turn {number}: {reused} tokens reused, {} draft windows, {:?} of {:?} kept",
-                counters.windows, counters.kept, counters.proposed
-            );
-            if &answer != expected {
-                report_changed_experts();
+        for drafts in [Some(7), Some(3), Some(1), None] {
+            let mut engine = vision_engine(Some(DraftConfig { kind, drafts }));
+            let found = image_conversations(&mut engine);
+            for (number, ((answer, reused, counters), (expected, expected_reused, _))) in
+                found.iter().zip(&expected).enumerate()
+            {
+                println!(
+                    "{kind:?}, {drafts:?} drafts, turn {number}, images {}: {reused} tokens reused, {} windows, {:.2} per window, \
+                     {:?} of {:?} kept",
+                    with_images[number],
+                    counters.windows,
+                    counters.acceptance_length(),
+                    counters.kept,
+                    counters.proposed
+                );
+                if answer != expected {
+                    report_changed_experts();
+                }
+
+                assert_eq!(answer, expected, "{kind:?} {drafts:?} turn {number}");
+                assert_eq!(reused, expected_reused);
+                if drafts.is_some() {
+                    assert!(
+                        counters.proposed[0] > 0,
+                        "{kind:?} {drafts:?} turn {number} drafted nothing"
+                    );
+                }
             }
-
-            assert_eq!((&answer, reused), (expected, turn.reused));
-            assert_eq!(counters.windows > 0, turn.images.is_empty());
-            last = counters;
         }
+    }
+}
 
-        // The last two turns again, on an engine that forgot the first. If its drafter kept anything of that one, then it drafts
-        // otherwise now.
+/// The drafter keeps nothing of a text that a request with an image replaced: the last two turns of [`turns_with_an_image`]
+/// draft the same on an engine that forgot the first.
+#[test]
+#[ignore = "needs a card, 19 GB of RAM and some minutes"]
+fn the_drafter_forgets_text_that_an_image_replaced() {
+    let turns = turns_with_an_image();
+    for kind in [DrafterKind::Dflash2, DrafterKind::Mtp] {
+        let mut engine = vision_engine(Some(DraftConfig {
+            kind,
+            drafts: Some(7),
+        }));
+        let last = turns
+            .iter()
+            .map(|turn| run_turn((&mut engine, turn)))
+            .last()
+            .unwrap();
         engine.begin_sequence().unwrap();
         run_turn((&mut engine, &turns[1]));
-        let (answer, reused, counters) = run_turn((&mut engine, &turns[2]));
-        assert_eq!((&answer, reused), (&expected[2], turns[2].reused));
+        let again = run_turn((&mut engine, &turns[2]));
+        assert_eq!((&again.0, again.1), (&last.0, last.1));
         assert_eq!(
-            (counters.kept, counters.windows),
-            (last.kept, last.windows),
+            (again.2.kept, again.2.windows),
+            (last.2.kept, last.2.windows),
             "{kind:?} drafted from a text that was replaced"
         );
     }
+}
+
+/// Image prompts for measuring acceptance: an image and what is asked about it.
+const IMAGE_QUESTIONS: [(&str, &str); 5] = [
+    ("photo.jpg", "Describe this picture in detail."),
+    (
+        "alpha.png",
+        "What do you see in this image? Answer with a list.",
+    ),
+    (
+        "wide.png",
+        "Describe this image, then write a short poem about it.",
+    ),
+    (
+        "tall.png",
+        "Write a JSON object with the fields colors, shapes and mood for this image.",
+    ),
+    (
+        "grey.png",
+        "Write a Python function that could draw something like this image.",
+    ),
+];
+
+/// Prints how many tokens a window gives after images, and on the text questions in the same engine, greedy and at T=1, in
+/// windows of a fixed size.
+fn acceptance_after_images(kind: DrafterKind) {
+    let config = DraftConfig {
+        kind,
+        drafts: Some(kind.most_drafts()),
+    };
+    let mut engine = vision_engine(Some(config));
+    for (sampling, how) in [(Sampling::GREEDY, "greedy"), (OFFICIAL, "T=1")] {
+        let mut pooled = [DraftCounters::default(); 2];
+        for (index, with_image) in [true, false].into_iter().enumerate() {
+            let start = engine.draft_counters();
+            let prompts: Vec<(String, Vec<u32>, Arc<PromptImages>)> = if with_image {
+                IMAGE_QUESTIONS
+                    .iter()
+                    .map(|(file, question)| {
+                        let (prompt, images) =
+                            render((&[shown(question)], &[file], ReasoningEffort::Off));
+                        ((*file).to_owned(), prompt, images)
+                    })
+                    .collect()
+            } else {
+                QUESTIONS
+                    .iter()
+                    .map(|(name, question)| {
+                        let prompt = chat((question, ReasoningEffort::Off));
+                        ((*name).to_owned(), prompt, Arc::default())
+                    })
+                    .collect()
+            };
+            for (name, prompt, images) in prompts {
+                engine.begin_sequence().unwrap();
+                let before = engine.draft_counters();
+                let options = GenerationOptions {
+                    images,
+                    ..options((sampling, 300, &ids::STOP_TOKENS))
+                };
+                let found = answer((&mut engine, &prompt, &options, &[]));
+                let counters = since((engine.draft_counters(), before));
+                println!(
+                    "{kind:?}, {how}, {name}: {} prompt tokens, {} tokens, {:.2} per window, {:?} of {:?} kept",
+                    prompt.len(),
+                    found.tokens.len(),
+                    counters.acceptance_length(),
+                    counters.kept,
+                    counters.proposed
+                );
+            }
+
+            pooled[index] = since((engine.draft_counters(), start));
+        }
+
+        println!(
+            "{kind:?}, {how}: {:.2} tokens per window after images, {:.2} on text",
+            pooled[0].acceptance_length(),
+            pooled[1].acceptance_length()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a card, 19 GB of RAM and some minutes"]
+fn dflash_acceptance_after_images() {
+    acceptance_after_images(DrafterKind::Dflash2);
+}
+
+#[test]
+#[ignore = "needs a card, 19 GB of RAM and some minutes"]
+fn mtp_acceptance_after_images() {
+    acceptance_after_images(DrafterKind::Mtp);
 }
 
 /// Bytes in use on the 5070.
@@ -701,9 +946,10 @@ fn distribution((logits, sampling): (&[u16], Sampling)) -> Vec<(u32, f64)> {
         .collect()
 }
 
-/// The distribution after `tokens` that the engine gives in windows of its own.
-fn exact((engine, tokens): (&mut Engine, &[u32])) -> Vec<(u32, f64)> {
+/// The distribution after `tokens` with these images that the engine gives in windows of its own.
+fn exact((engine, tokens, images): (&mut Engine, &[u32], &Arc<PromptImages>)) -> Vec<(u32, f64)> {
     engine.begin_sequence().unwrap();
+    engine.set_images(Arc::clone(images)).unwrap();
     for window in tokens.chunks(8) {
         engine
             .window(&WindowRequest {
@@ -764,39 +1010,64 @@ fn limit(freedom: usize) -> f64 {
 #[test]
 #[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
 fn sampled_dflash_drafts_in_full_windows_keep_the_models_distribution() {
-    sampled((DrafterKind::Dflash2, Some(7)));
+    sampled((DrafterKind::Dflash2, Some(7), false));
 }
 
 #[test]
 #[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
 fn sampled_dflash_drafts_in_windows_of_the_policy_keep_the_models_distribution() {
-    sampled((DrafterKind::Dflash2, None));
+    sampled((DrafterKind::Dflash2, None, false));
 }
 
 #[test]
 #[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
 fn sampled_mtp_drafts_in_full_windows_keep_the_models_distribution() {
-    sampled((DrafterKind::Mtp, Some(7)));
+    sampled((DrafterKind::Mtp, Some(7), false));
 }
 
 #[test]
 #[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
 fn sampled_mtp_drafts_in_windows_of_the_policy_keep_the_models_distribution() {
-    sampled((DrafterKind::Mtp, None));
+    sampled((DrafterKind::Mtp, None, false));
 }
 
-/// Samples the same two positions many times and compares them with the model's own probabilities.
-fn sampled((kind, drafts): (DrafterKind, Option<usize>)) {
+#[test]
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_dflash_drafts_after_an_image_keep_the_models_distribution() {
+    sampled((DrafterKind::Dflash2, Some(7), true));
+}
+
+#[test]
+#[ignore = "needs one card, 19 GB of RAM and 10 to 20 minutes"]
+fn sampled_mtp_drafts_after_an_image_keep_the_models_distribution() {
+    sampled((DrafterKind::Mtp, Some(7), true));
+}
+
+/// Samples the same two positions many times, after an image if `with_image`, and compares them with the model's own
+/// probabilities.
+fn sampled((kind, drafts, with_image): (DrafterKind, Option<usize>, bool)) {
     const RUNS: u32 = 4000;
-    let text = "The old man opened the door and saw";
-    let prompt = tokenizer().encode_text(text);
-    let anchor = tokenizer().encode_text(" a")[0];
-    let after_anchor = [prompt.as_slice(), &[anchor]].concat();
+    let tokenizer = tokenizer();
+    let text = tokenizer.encode_text("The old man opened the door and saw");
     let config = DraftConfig { kind, drafts };
-    let mut engine = engine((Some(config), true));
-    let first = exact((&mut engine, &after_anchor));
+    let (prompt, images, mut engine) = if with_image {
+        let image = Arc::new(PreparedImage::new(&golden("alpha.png")).unwrap());
+        let pads = vec![ids::IMAGE_PAD; image.grid().tokens()];
+        let prompt = [&tokenizer.encode_text("A picture:\n")[..], &pads, &text].concat();
+        let images = PromptImages::new((&prompt, vec![image])).unwrap();
+        (prompt, Arc::new(images), vision_engine(Some(config)))
+    } else {
+        (text, Arc::default(), engine((Some(config), true)))
+    };
+    let anchor = tokenizer.encode_text(" a")[0];
+    let after_anchor = [prompt.as_slice(), &[anchor]].concat();
+    let first = exact((&mut engine, &after_anchor, &images));
     let common = first[0].0;
-    let second = exact((&mut engine, &[after_anchor.as_slice(), &[common]].concat()));
+    let second = exact((
+        &mut engine,
+        &[after_anchor.as_slice(), &[common]].concat(),
+        &images,
+    ));
     println!("{} and {} possible tokens", first.len(), second.len());
     let before = engine.draft_counters();
     let (mut firsts, mut seconds) = (Counts::new(), Counts::new());
@@ -810,6 +1081,7 @@ fn sampled((kind, drafts): (DrafterKind, Option<usize>)) {
     for seed in 0..RUNS {
         let options = GenerationOptions {
             seed: u64::from(seed),
+            images: Arc::clone(&images),
             ..options((OFFICIAL, 9, &[]))
         };
         let mut generation = Generation::start((&mut engine, &prompt, options)).unwrap();
