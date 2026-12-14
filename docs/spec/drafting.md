@@ -12,6 +12,11 @@ below, **inferred** that no source states it, and **decision** that Gravel does 
 - **The selector's formula, a second time:** SpecForge at `5178ebce1699f5e9c5cb821f485c6a5bd127edd4`, `modeling/draft/heads/candidate_selector.py`.
 - **MTP:** Transformers at the commit of `text-decoder.md`, `modeling_layers.py` (`MtpLayerHC`), and SGLang's `srt/models/qwen4_exp_mtp.py`.
 - **Checkpoint:** names and shapes of the 81 tensors of `Qwen4-35B-A3B-Dflash2`, its `config.json` and model card.
+- **Drafting with images:** SGLang `main` at `d8fff3be2bd7e8d2b58f71791d0d00aee77fb01d`: `srt/models/qwen4_exp_mtp.py` (`_prepare_input_embeds`),
+  `srt/speculative/eagle_worker_v2.py` (`_draft_extend_for_prefill`, `draft_forward`), `srt/speculative/eagle_utils.py`
+  (`should_split_prefill_draft_extend`), `srt/model_executor/forward_batch_info.py` (`mrope_positions` in `init_new`), `srt/managers/mm_utils.py`
+  (`mm_input_embeds`), and for DFlash 2 `srt/models/dflash.py` (`DFlashAttention`) and `srt/speculative/dflash_worker_v2.py` (the positions of
+  context and block). See "Images".
 
 No code was copied. Gravel's kernels and reference are written from the maths below.
 
@@ -115,7 +120,8 @@ selector in higher precision.
   drafted and the **streams that the layer left** (8,192 values, before its mixer) in place of the target's (read, `_set_hc_logits_hidden_states`).
 - **Cells:** cell `i` is made from the target's streams at position `i` and the token at `i + 1`. Cells that a chain made from its own streams are made
   again from the target's once their tokens are accepted. Transformers rotates by `i + 1`. Only differences of positions matter
-  in both attention and indexer, so Gravel uses `i`. Measured with Transformers in fp32: the two differ by 3.7e-7.
+  in both attention and indexer, so Gravel uses `i`. Measured with Transformers in fp32: the two differ by 3.7e-7. With images the cell is rotated
+  by the target's position of token `i` in time, rows and columns instead, as SGLang does; see "Images".
 - **The sources disagree on `pre_fc_norm_hidden`.** Transformers normalizes each of the four streams on its own, SGLang all 8,192 values together. The
   target's own norms of streams are per stream. Gravel follows Transformers unless measured acceptance says otherwise.
 - **Experts:** the layer has 256 of its own, stored in BF16 as `[256, 1024, 2048]` and `[256, 2048, 512]`, 1.5 GiB. No NVFP4 version of them was published.
@@ -159,7 +165,7 @@ position `i + 1` depends on `d[i]`.
 | Several slots | **Refused at startup** (`EngineConfig::check_drafter`). A batch would need a `DraftSequence` per slot, taps and reported distributions for 16 rows, a `Rounds` that drafts and verifies in separate steps, and a rule for dividing the rows |
 | A second card | Built. The drafter is on the main card, and only the target's experts are on two |
 | The prompt path, prefix reuse, forced and replaced tokens | Built |
-| Images | A request that has one runs without drafts. See below |
+| Images | Built for both drafters: MTP at the target's image positions and with the images' rows, DFlash 2 by token index, as SGLang does. See below |
 | Block verification | Not built |
 
 **The window policy** (`draft::policy`) is described in "The window policy" below.
@@ -258,6 +264,7 @@ The spread of the four passes over all tokens: two cards 309 to 349 at 8 and 284
 | Acceptance against the published figures | Reached for DFlash 2 (below) | Does not depend on it |
 | Engine without a drafter against `m4/prompt` (cc26070) | Same tokens and state | Not repeated, the code without a drafter did not change |
 | Kernel tests `parity_dflash`, `parity_mtp` and `batch` after the merge of batching | Passed on the 5060 Ti (2026-12-14, at 4cfe4f0). `parity_head` failed once on 2026-12-13 and passed 6 of 6 | The same |
+| With images (abc180d): greedy, sampled, MTP's text gates again | | See "Gate with images" under "Images" |
 
 The tests fail when they should: with one token too many accepted, the greedy test fails at the fourth token, and with a wrong rest after a rejected draft the
 distribution test gives 292 instead of at most 42.9.
@@ -335,17 +342,101 @@ for MTP. `cargo run --release -p gravel-core --example draft_acceptance`.
 
 ## Images
 
-**A request with an image anywhere in its conversation runs without drafts,** from its first token on (`Generation::begin`). The help of `--drafter` says so, the
-log says it once at start if a drafter is on, and once for each such request. The next request without images drafts again.
+**Both drafters draft for requests with images,** in every turn, also after the image. Before abc180d such a request ran without drafts.
 
-- **Beginning such a request still brings the drafter to where `Engine::resume` left the engine,** and the drafter follows nothing after that. So the next request
-  either goes back to tokens that the drafter followed, or starts beyond them, and then the drafter starts anew. It never keeps cells of a text
-  that the request with the image replaced. `draft_model` checks this, with prefix reuse between text, image and text.
+### What SGLang does (read)
+
+The sources are the files of SGLang `main` named in "Sources".
+
+- **MTP takes the target's input rows.** `Qwen4ExpForCausalLMMTP._prepare_input_embeds` takes `forward_batch.mm_input_embeds`, which
+  `mm_utils.py` sets to the target's input embeddings after the images' rows were put in. `_draft_extend_for_prefill` shifts them by one row,
+  as it shifts the tokens, so row `i` takes the target's input of token `i + 1`: an image's row where that token is an image's. Only the last row of
+  each part of a prompt, whose next token is not in the part, takes `embed_tokens` of that token. `should_split_prefill_draft_extend` says why a
+  path that embeds token ids alone is not taken for images: "The KV-only pass embeds token ids, which do not cover image tokens."
+- **MTP is at the target's rotary positions.** The draft runner is an M-RoPE model like the target, and `ForwardBatch.init_new` gives a draft
+  extend the request's own `mrope_positions`: row `i` at the target's position of token `i`, in time, rows and columns. Each step of a chain adds 1
+  to all three (`draft_forward`, `mrope_positions.add_(1)`).
+- **DFlash 2 rotates by the token's index, also with images.** `DFlashAttention` drops the target's M-RoPE fields ("drafts only see 1-D
+  positions"), the worker refuses positions that are not 1-D, and both the context cells and the block take `compute_position` and
+  `prefix_lens + offsets`: the token's index. The context cells come from the target's hidden states at every position, an image's included. No
+  code in the DFlash worker or model checks for images or refuses them.
+- So SGLang drafts across images with both. Gravel does the same.
+
+### MTP
+
+- **Rotation:** cell `c` of a sequence whose cell 0 is token `f` is rotated by `at(f + c) - at(f)[0]` on each axis, where `at` is
+  `ImagePositions::at`, the target's position. The kernels take these through `QsaKernels::rotations_at`, as the target's windows do: for the
+  three cells before a window too, because the indexer rotates a group it completes by its first cell, and `NO_PLACE` before cell 0.
+- **Why the shift is allowed, and what holds instead of "only differences of positions matter":** the rotation of each pair of dimensions takes
+  the angle of one axis, so a query and a key see, pair by pair, the difference of their positions on that pair's axis. A shift by the same amount
+  on all three axes changes no difference. Across an image the three axes differ and the time falls behind the token count, so the cell's number
+  is no longer the right position; a common shift still is. `at(f)[0]` is the least of all axes of every token from `f` on, so no place is
+  negative. For text it leaves the cell's number, so a sequence without images rotates exactly as before, bit for bit (`rotations_at` gives the
+  bits of `rotations` where all three are the index).
+- **Input:** the token after row `i` is embedded as before, and where it is an image's token the image's row replaces it
+  (`InputRows`, normalized by `pre_fc_norm_embedding` like an embedding). The engine keeps an image's rows from its encoding until a window or pass
+  runs after its last token, so they are there when the drafter follows the part of the prompt that ran. The last row of a part takes the pad
+  token's embedding if its next token is the first of an image that the next part encodes: as SGLang does for the last row of a part.
+- **Not checked against the reference on the card:** `parity_mtp::cells_take_the_positions_and_rows_of_an_image` compares the kernels with
+  `Mtp::step_at` at image positions and with image rows, but needs the checkpoint, which is not on this machine now. The greedy gate and the
+  acceptance below show that the drafts after an image are kept about as often as on text.
+
+### DFlash 2
+
+Nothing changed: it rotates by the token's index and reads the target's taps at every position, as SGLang does. Its block's own rows are the anchor
+and mask tokens, never an image's.
+
+### State that is kept between requests
+
+- **The drafter follows a request with images as any other.** What `Engine::resume` reuses has the same tokens and images, so the cells that the
+  drafter keeps are of the same text. `the_drafter_forgets_text_that_an_image_replaced` checks that the turn after an image drafts the same on an engine
+  that never saw the first turn.
 - **Nothing compares tokens but `History::start`,** which tells images apart. `Waiting` compares positions only, and that is enough.
 
-What drafting after images would need (not built):
+### Gate with images
 
-- **MTP and DFlash 2 rotate by token index.** After an image the target's rotary positions are behind the token count, and an image's rows have three different
-  ones. The cells need `ImagePositions`, and MTP's argument about differences of positions does not hold across an image.
-- **MTP's `follow` embeds the token after each row.** For an image that is the pad token, and not the image's row.
-- The target is ready for it: a window has the right positions for every row, drafts included, and one with rows of an image queues the taps too.
+`draft_model`, frozen placement, against an engine without a drafter, at fixed sizes 7, 3 and 1 and with the policy, for each drafter:
+`images_change_no_greedy_token` (text, then an image in a later turn that reuses part of the text, then text that reuses the start of that, then a
+chat whose first turn has an image and whose second turn goes on from its answer), `the_drafter_forgets_text_that_an_image_replaced`, and the
+sampled distribution after an image (`sampled_*_drafts_after_an_image_keep_the_models_distribution`).
+
+All on the 5070 at abc180d, memory 16,801 MHz (overclocked), core about 2,880 MHz under load, 250 W, int8, the pack `qwen4-35b-a3b.v2.gravel`,
+2026-12-14. Evidence: `models/artifacts/2026-12-14/draft-images/`.
+
+| Part | DFlash 2 | MTP |
+|---|---|---|
+| `images_change_no_greedy_token`, sizes 7, 3, 1 and the policy | Passed twice (`gate-images-1-5070.txt`, `gate-images-2-5070.txt`) | Passed twice (the same files) |
+| `the_drafter_forgets_text_that_an_image_replaced` | Passed once | Passed once |
+| Sampled distribution after an image, 7 drafts, 4,000 runs (limits 47.9 and 41.2) | 20.7 and 10.8 (`sampled-images-5070.txt`) | 14.3 and 12.3, the same file (3 drafts, the most of MTP) |
+| Text gates again after the change of MTP: `mtp_changes_no_greedy_token`, `reused_prefixes_change_no_greedy_token` | Not repeated, nothing of it changed | Passed once |
+
+- **Both runs of the greedy gate drafted alike:** every turn kept the same drafts at every position in both, so the drafters are deterministic here.
+- **Drafts were made and kept in every turn with an image,** at every fixed size: for example 17, 12 and 7 of 22 at the first three positions for MTP in the
+  second turn of the chat with the photo. The test asserts that a turn with a fixed size drafted.
+- `cargo test` on the whole workspace: 1,175 passed, 0 failed, 197 ignored.
+
+### Acceptance after images
+
+`dflash_acceptance_after_images` and `mtp_acceptance_after_images`: each of five images of `tests/golden/vision` with a question (describe, list,
+poem, JSON, Python), then the three text questions of the gate, in the same engine, each from a new sequence, up to 300 tokens, thinking off, windows of
+fixed size (7 drafts for DFlash 2, 3 for MTP). The conditions of the gate above; one run each, so the figures are provisional. Tokens per window, pooled:
+
+| | DFlash 2 greedy | DFlash 2 T=1 | MTP greedy | MTP T=1 |
+|---|---|---|---|---|
+| After an image (5 prompts of 106 to 121 tokens) | 2.64 | 2.66 | 2.68 | 2.72 |
+| Text (prose, code, JSON) | 3.50 | 3.31 | 2.88 | 2.83 |
+| Prose alone | 2.06 | 1.83 | 2.08 | 1.99 |
+
+- **Drafting after an image pays:** well above 1 token per window, and above prose, which is what the descriptions are most like. Pooled text is higher
+  because code and JSON are easy to draft (5.25 and 5.54 for DFlash 2 greedy).
+- **By prompt** the range is wide: DFlash 2 greedy 1.86 (a poem about a wide image) to 5.79 (JSON about a tall one); MTP 2.18 to 3.52.
+- **Not measured:** the acceptance of MTP after an image with the old positions and pad embeddings, which would show how much the positions and rows are
+  worth. The engine has no switch for it.
+
+### Open with images
+
+- `parity_mtp::cells_take_the_positions_and_rows_of_an_image`, and the other tests of `parity_mtp`, need the checkpoint, which is not on this machine now. Not run.
+- The gate with images ran on the 5070 only, not on the 5060 Ti or with a second card.
+- The acceptance of MTP after an image without its positions and rows, for comparison (see above).
+- The last row of a part of the prompt takes the pad token's embedding when the next part begins with an image, as in SGLang. Encoding the image one part
+  earlier would give it its row; not measured whether it matters.
