@@ -341,14 +341,14 @@ impl Worker {
         } = &self.setup;
         let now = self.windows;
         for load in &loads {
+            // `learn` only wants experts that the store holds. Only a real copy counts as one.
+            let Some(source) = store.slot(load.expert) else {
+                continue;
+            };
+            stream.copy_frozen((slots, load.slot as usize * SLOT_STRIDE, &source))?;
             let last = self.copied_at[load.expert.index()].replace(now);
             if last.is_some_and(|last| now - last <= BACK_SOON) {
                 self.shared.repeated.fetch_add(1, Ordering::Relaxed);
-            }
-
-            // `learn` only wants experts that the store holds.
-            if let Some(source) = store.slot(load.expert) {
-                stream.copy_frozen((slots, load.slot as usize * SLOT_STRIDE, &source))?;
             }
         }
 
