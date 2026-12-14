@@ -12,6 +12,8 @@ mod exposition;
 mod labels;
 mod primitives;
 mod registry;
+mod table;
+pub mod units;
 
 pub use console::{RequestLine, Summary, SummaryTracker, TierPlacement, format_placement};
 pub use exposition::CONTENT_TYPE;
@@ -24,3 +26,4 @@ pub use registry::{
     DraftingMetrics, ExpertMetrics, GpuMetrics, GpuSnapshot, MemoryMetrics, NgramMetrics,
     PipelineMetrics, Registry, RequestMetrics,
 };
+pub use table::{Align, Table};
