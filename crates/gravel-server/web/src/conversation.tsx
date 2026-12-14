@@ -9,21 +9,39 @@ import {Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useStat
 import type {RefObject} from "react";
 
 import {AnswerText} from "./answer-text.tsx";
-import {contextUse, continued, ending, figureList} from "./history.ts";
+import {cannotCompact, contextUse, continued, earlierCount, ending, figureList} from "./history.ts";
 import {watch} from "./ime.ts";
 import {safeUrl} from "./markdown.ts";
 import {CopyButton, Icon, IconButton, Select} from "./parts.tsx";
 import {AttachButton, Attachments, Pictures, useDrop} from "./pictures.tsx";
 import {EFFORTS, activeTools} from "./session.ts";
-import type {Session, State} from "./session.ts";
+import type {Compacting, Session, State} from "./session.ts";
 import {providerName, providerNote, readArguments} from "./tools.ts";
 import type {Answer, Message, Question, ToolCall} from "./types.ts";
 
-function QuestionView({message, index, session, busy}: {message: Question; index: number; session: Session; busy: boolean}) {
-  // What the page wrote for Continue is in the conversation, so it is shown, but it is no question of the reader.
-  if (message.auto) return <p className="message went-on" title={message.text}><span>Continued</span></p>;
+const count = (number: number) => number.toLocaleString("en");
+
+// The line where a compaction cut the conversation, and the summary that the model continues from, which is closed.
+function SummaryView({message, earlier}: {message: Question; earlier: boolean}) {
+  const {before, after} = message.summary ?? {};
+  const counts = before !== undefined && after !== undefined ? `: ${count(before)} → ${count(after)} tokens` : "";
   return (
-    <article className="message user">
+    <section className={`message compacted ${earlier ? "earlier" : ""}`} aria-label="Summary of the earlier conversation">
+      <p className="went-on"><span>Earlier conversation compacted{counts}</span></p>
+      <details className="reasoning summary-text">
+        <summary><Icon name="chevron"/><span>The summary that the model continues from</span></summary>
+        <div className="answer"><AnswerText text={message.text}/></div>
+      </details>
+    </section>
+  );
+}
+
+function QuestionView({message, index, session, busy, earlier}: {message: Question; index: number; session: Session; busy: boolean; earlier: boolean}) {
+  if (message.summary) return <SummaryView message={message} earlier={earlier}/>;
+  // What the page wrote for Continue is in the conversation, so it is shown, but it is no question of the reader.
+  if (message.auto) return <p className={`message went-on ${earlier ? "earlier" : ""}`} title={message.text}><span>Continued</span></p>;
+  return (
+    <article className={`message user ${earlier ? "earlier" : ""}`}>
       <div className="question">
         {!!message.images?.length && <Pictures store={session.images} images={message.images}/>}
         {message.text && <div className="text">{message.text}</div>}
@@ -138,13 +156,15 @@ interface AnswerProps {
   step: string | null;
   opens: boolean;
   letGo: () => void;
+  /** Whether a compaction after it took it out of what is sent. */
+  earlier: boolean;
 }
 
-function AnswerView({message, index, session, running, continues, continued: goesOn, isEnd, searched, step, opens, letGo}: AnswerProps) {
+function AnswerView({message, index, session, running, continues, continued: goesOn, isEnd, searched, step, opens, letGo, earlier}: AnswerProps) {
   const calls = message.calls ?? [], thinking = running && !message.text && !calls.length;
   const remark = goesOn || running ? "" : ending(message, searched);
   return (
-    <article className={`message assistant ${continues ? "continues" : ""}`}>
+    <article className={`message assistant ${continues ? "continues" : ""} ${earlier ? "earlier" : ""}`}>
       <Reasoning message={message} thinking={thinking} opens={opens} onOpen={letGo}/>
       <div className={`answer ${running && !calls.length && !(thinking && message.reasoning) ? "writing" : ""}`}><AnswerText text={message.text}/></div>
       {calls.map((call, at) => <Call key={at} call={call} step={call.state === "running" ? step : null} letGo={letGo}/>)}
@@ -179,12 +199,27 @@ function hadSearches(messages: Message[], index: number): boolean {
 const MemoQuestion = memo(QuestionView), MemoAnswer = memo(AnswerView);
 
 // A message is only drawn again if it changed, so that a long conversation does not slow down the answer that is written.
-const Messages = memo(({messages, session, busy, step, opens, letGo}: MessagesProps) => messages.map((message, index) => (
-  message.role === "user"
-    ? <MemoQuestion key={index} message={message} index={index} session={session} busy={busy}/>
-    : <MemoAnswer key={index} message={message} index={index} session={session} running={busy && index === messages.length - 1}
-      continues={messages[index - 1]?.role === "assistant"} continued={messages[index + 1]?.role === "assistant"}
-      isEnd={index === messages.length - 1} searched={hadSearches(messages, index)} step={index === messages.length - 1 ? step : null} opens={opens} letGo={letGo}/>)));
+const Messages = memo(({messages, session, busy, step, opens, letGo}: MessagesProps) => {
+  const earlier = earlierCount(messages);
+  return messages.map((message, index) => (
+    message.role === "user"
+      ? <MemoQuestion key={index} message={message} index={index} session={session} busy={busy} earlier={index < earlier}/>
+      : <MemoAnswer key={index} message={message} index={index} session={session} running={busy && index === messages.length - 1}
+        continues={messages[index - 1]?.role === "assistant"} continued={messages[index + 1]?.role === "assistant"}
+        isEnd={index === messages.length - 1} searched={hadSearches(messages, index)} step={index === messages.length - 1 ? step : null} opens={opens} letGo={letGo}
+        earlier={index < earlier}/>));
+});
+
+// The summary while it is written for a compaction, or why the chat was not compacted. It is not part of the chat.
+function CompactingView({compaction, running}: {compaction: Compacting; running: boolean}) {
+  return (
+    <article className="message assistant compacting" aria-label="Compaction">
+      <p className="remark">{running ? <>Summarizing the conversation to compact it <Stones/></> : "The conversation was not compacted."}</p>
+      {running && compaction.text && <div className="reasoning-text">{compaction.text}</div>}
+      <p className="problem" hidden={!compaction.error}>{compaction.error}</p>
+    </article>
+  );
+}
 
 interface Follow {
   area: RefObject<HTMLDivElement | null>;
@@ -254,25 +289,47 @@ const NEARLY_FULL = 0.8;
 // The smallest slice, so that the circle is never empty once something is used.
 const LEAST_SLICE = 0.06;
 
-// `attached` is what the images at the text field will take, and `length` the size of the context before anything was counted.
-function ContextPie({messages, attached, length}: {messages: Message[]; attached: number; length: number}) {
-  const [open, setOpen] = useState(false), counted = contextUse(messages);
+interface PieProps {
+  messages: Message[];
+  /** What the images at the text field will take. */
+  attached: number;
+  /** The size of the context before anything was counted. */
+  length: number;
+  busy: boolean;
+  session: Session;
+}
+
+// A click, Enter or Space on it compacts the chat, after a question. A tap shows the numbers instead, as hovering does, with a button to compact.
+function ContextPie({messages, attached, length, busy, session}: PieProps) {
+  const [open, setOpen] = useState<"" | "note" | "touch">(""), pointer = useRef(""), counted = contextUse(messages);
   if (!counted && !(attached && length)) return null;
   const use = {used: (counted?.used ?? 0) + attached, whole: counted?.whole ?? length};
   const share = Math.min(1, use.used / use.whole), percent = Math.floor(share * 100), isFull = share >= NEARLY_FULL;
   const slice = Math.max(LEAST_SLICE, share), [x, y] = [10 + 7 * Math.sin(2 * Math.PI * slice), 10 - 7 * Math.cos(2 * Math.PI * slice)];
-  const exact = `${use.used.toLocaleString("en")} of ${use.whole.toLocaleString("en")} tokens`;
+  const exact = `${count(use.used)} of ${count(use.whole)} tokens`;
+  const why = busy ? "It can be compacted once the answer is written." : cannotCompact(messages);
+  const action = why || "Click the pie, or press Enter, to compact the chat: the model then continues from a summary of it.";
   return (
-    <button type="button" id="context" className={isFull ? "full" : ""} aria-label={`Context: ${exact} used, ${percent}%${isFull ? ", nearly full" : ""}`}
-      onPointerEnter={(event) => { if (event.pointerType !== "touch") setOpen(true); }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setOpen(false); }}
-      onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(true)}>
-      <svg viewBox="0 0 20 20" aria-hidden="true"><circle className="pie-whole" cx="10" cy="10" r="8.5"/>
-        {share >= 1 ? <circle className="pie-part" cx="10" cy="10" r="7"/>
-          : <path className="pie-part" d={`M10 10V3A7 7 0 ${share > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`}/>}</svg>
-      {isFull && <span>{percent}%</span>}
-      {open && <span className="context-note" role="tooltip"><strong>{exact}</strong> of the context are used by this chat{attached ? `, with ${attached.toLocaleString("en")} for the attached images` : ""}, {percent}%.
-        {isFull ? " It is nearly full: the model cannot go on when it is. Start a new chat for another subject." : ""}</span>}
-    </button>
+    <span className="context-box" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(""); }}>
+      <button type="button" id="context" className={isFull ? "full" : ""} aria-label={`Context: ${exact} used, ${percent}%${isFull ? ", nearly full" : ""}`}
+        aria-describedby="context-action" aria-disabled={why ? true : undefined} onPointerDown={(event) => { pointer.current = event.pointerType; }}
+        onPointerEnter={(event) => { if (event.pointerType !== "touch") setOpen("note"); }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setOpen(""); }}
+        onFocus={() => setOpen((was) => was || "note")} onClick={(event) => {
+          // Enter and Space make a click without a pointer.
+          if (event.detail > 0 && pointer.current === "touch") { setOpen("touch"); return; }
+          if (!why) session.askCompact();
+        }}>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle className="pie-whole" cx="10" cy="10" r="8.5"/>
+          {share >= 1 ? <circle className="pie-part" cx="10" cy="10" r="7"/>
+            : <path className="pie-part" d={`M10 10V3A7 7 0 ${share > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`}/>}</svg>
+        {isFull && <span>{percent}%</span>}
+      </button>
+      <span id="context-action" hidden>{action}</span>
+      {open && <span className="context-note" role="tooltip"><strong>{exact}</strong> of the context are used by this chat{attached ? `, with ${count(attached)} for the attached images` : ""}, {percent}%.
+        {isFull ? " It is nearly full: the model cannot go on when it is. Compact it, or start a new chat for another subject." : ""}
+        <span className="context-action">{open === "touch" && !why ? "Compacting has the model continue from a summary of this chat." : action}</span>
+        {open === "touch" && !why && <button type="button" className="button primary" id="compact-touch" onClick={() => { setOpen(""); session.askCompact(); }}>Compact</button>}</span>}
+    </span>
   );
 }
 
@@ -339,7 +396,7 @@ function Composer({state, session, area, hidden, narrow}: ComposerProps) {
         {state.provider !== null && <ToolSwitch name="web_search" icon="globe" on={tools.web_search} session={session}
           title={`Let the model search the web. The search words ${providerNote(state.provider)}`}/>}
         <span className="spacer"/>
-        <ContextPie messages={state.chat.messages} attached={attached} length={state.model?.context_length ?? 0}/>
+        <ContextPie messages={state.chat.messages} attached={attached} length={state.model?.context_length ?? 0} busy={busy} session={session}/>
         <button className="round-button" id="stop-button" type="button" title="Stop" aria-label="Stop" hidden={!busy} onClick={session.stop}><Icon name="stop"/></button>
         <button className="round-button" id="send-button" type="submit" title="Send" aria-label="Send" hidden={busy} disabled={(!draft.trim() && !attachments.length) || isPreparing}><Icon name="send"/></button>
       </div>
@@ -378,6 +435,7 @@ export function Conversation({state, session, hidden, narrow}: {state: State; se
         {/* Another chat gets new elements, so that nothing that was opened or chosen stays. */}
         <div id="messages" ref={content}>
           <Messages key={state.chat.id} messages={messages} session={session} busy={state.busy} step={state.step} opens={state.settings.show_reasoning} letGo={letGo}/>
+          {state.compaction?.chat === state.chat.id && <CompactingView compaction={state.compaction} running={state.busy}/>}
         </div>
         <Empty state={state} session={session}/>
       </div>

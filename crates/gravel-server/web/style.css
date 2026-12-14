@@ -218,6 +218,13 @@ main { position: relative; display: flex; flex: 1; min-height: 0; }
 .went-on { display: flex; align-items: center; gap: 12px; margin-bottom: 0; color: var(--soft); font-size: 13px; }
 .went-on::before, .went-on::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .step { flex: none; color: var(--soft); font-size: 13px; }
+/* What a compaction took out of what is sent. Dimmed by the colour of the text, which keeps its contrast, and not by opacity */
+.message.earlier { color: var(--soft); }
+.earlier .picture { opacity: .6; }
+.compacted .went-on { margin-top: 0; }
+.summary-text { margin: 8px 0 0; }
+.summary-text .answer { margin-top: 6px; padding: 12px 16px; border-radius: var(--r-panel); background: var(--sunken); }
+.compacting .remark { display: flex; align-items: center; gap: 8px; margin-top: 0; }
 
 /* What can be opened: the reasoning and the calls of tools */
 .reasoning { margin-bottom: 12px; }
@@ -334,6 +341,9 @@ summary::-webkit-details-marker { display: none; }
 .full .pie-whole { stroke: var(--warn); }
 .context-note { position: absolute; right: -44px; bottom: calc(100% + 10px); z-index: 2; width: 236px; padding: 10px 14px; border-radius: var(--r-control); background: var(--ink); color: var(--sheet);
   box-shadow: var(--lift-high); font-size: 13px; font-weight: 400; line-height: 1.5; text-align: left; }
+.context-box { position: relative; display: flex; flex: none; }
+.context-action { display: block; margin-top: 6px; }
+.context-note .button { min-height: 34px; margin-top: 8px; }
 
 /* Dialogs and notices */
 dialog { width: min(480px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; border: 0; border-radius: var(--r-large); background: var(--raised); color: var(--ink);

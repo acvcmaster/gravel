@@ -6,14 +6,14 @@
 // `chats-ui.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel: one state that is replaced and
 // never changed in place, so that React sees what is new, and only what this server can do.
 
-import {continued, figuresOf, imagesOf, newChat, readChat, requestBody, retry} from "./history.ts";
+import {cannotCompact, contextUse, continued, figuresOf, imagesOf, newChat, readChat, requestBody, retry, summaryBody} from "./history.ts";
 import type {ImageUrl, Timing} from "./history.ts";
 import {ImageProblem, MOST_IMAGES, MOST_IMAGES_SENT, MOST_SENT} from "./images.ts";
 import {dataUrl, prepare} from "./prepare.ts";
 import {createChatStore, createImageStore, key, values} from "./store.ts";
 import {ServerError, startAnswer} from "./stream.ts";
 import {MOST_FULL, MOST_ROUNDS, noMoreCalls, runCall} from "./tools.ts";
-import type {Answer, Chat, Delta, Figures, ImageInfo, Message, Model, Settings, ToolCall, ToolName, Tools} from "./types.ts";
+import type {Answer, Chat, Delta, Figures, ImageInfo, Message, Model, Question, Settings, ToolCall, ToolName, Tools, Usage} from "./types.ts";
 
 export const EFFORTS = [["none", "Off"], ["low", "Low"], ["high", "High"], ["xhigh", "Extra high"]] as const;
 const DEFAULTS: Settings = {effort: "high", temperature: null, top_p: null, top_k: null, max_tokens: null, show_reasoning: true};
@@ -67,6 +67,18 @@ export interface State {
   jump: number;
   /** Goes up when the text field has to get the focus. `always` means on a phone too. */
   focus: {turn: number; always: boolean};
+  /** The context that a compaction would start from, while the reader is asked whether to compact. */
+  compactAsk: {used: number; whole: number} | null;
+  /** A summary that is being written for a compaction, or why the last one changed nothing. It is not kept. */
+  compaction: Compacting | null;
+}
+
+/** A compaction of a chat, as it goes. */
+export interface Compacting {
+  chat: string;
+  /** The summary so far. */
+  text: string;
+  error: string | null;
 }
 
 function firstSettings(): Settings {
@@ -105,7 +117,7 @@ interface Running {
 export class Session {
   private state: State = {
     chats: [], chat: newChat(), busy: false, step: null, draft: "", attachments: [], attachProblem: null, model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
-    tools: firstTools(), provider: null, keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false},
+    tools: firstTools(), provider: null, keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false}, compactAsk: null, compaction: null,
   };
   private listeners = new Set<() => void>();
   private store = createChatStore({onProblem: (kind) => this.toast({
@@ -243,7 +255,7 @@ export class Session {
 
   private show(chat: Chat) {
     values.set("chat", chat.id);
-    this.set({chat, jump: this.state.jump + 1});
+    this.set({chat, jump: this.state.jump + 1, compaction: null});
     this.focusInput();
   }
   /** Opens a chat. Returns whether it could. */
@@ -415,7 +427,7 @@ export class Session {
     };
     let part = start(), refused: number | null = null, figures: Figures | null = null, noCalls: Answer["noCalls"];
     write();
-    this.set({busy: true, jump: this.state.jump + 1});
+    this.set({busy: true, jump: this.state.jump + 1, compaction: null});
     const halt = () => { part.stopped = true; write(); };
     this.running = {stop: halt, abandon: halt};
     const imageUrl = await this.loadImages(messages);
@@ -540,6 +552,74 @@ export class Session {
     }
     this.set({step: null});
   }
+
+  // -------------------------------------------------------------- compaction
+
+  /** Asks the reader whether to compact the open chat, because the details are gone for the model once it is. */
+  askCompact = () => {
+    if (this.isWriting() || cannotCompact(this.state.chat.messages)) return;
+    const use = contextUse(this.state.chat.messages);
+    if (use) this.set({compactAsk: use});
+  };
+  closeCompact = () => { this.set({compactAsk: null}); };
+
+  /** Has the model write a summary of the open chat, which then stands for everything before it. Nothing changes if that fails or is stopped. */
+  compact = async () => {
+    const asked = this.state.compactAsk;
+    this.set({compactAsk: null});
+    if (!asked || this.isWriting() || cannotCompact(this.state.chat.messages)) return;
+    const {id, messages} = this.state.chat, {model, settings} = this.state;
+    const got = {text: "", usage: null as Usage | null, limited: false, stopped: false};
+    const show = (error: string | null = null) => this.set({compaction: {chat: id, text: got.text, error}});
+    let frame = 0;
+    const paint = () => { frame = 0; show(); };
+    this.set({busy: true, jump: this.state.jump + 1, status: {state: "busy", text: "Summarizing"}});
+    show();
+    const request = startAnswer({
+      body: summaryBody(messages, {model: model?.id ?? "gravel", settings}),
+      headers: this.headers,
+      onChunk(chunk) {
+        const choice = chunk.choices?.[0];
+        if (choice?.delta?.content) got.text += choice.delta.content;
+        if (choice?.finish_reason === "length") got.limited = true;
+        if (chunk.usage) got.usage = chunk.usage;
+        frame ||= requestAnimationFrame(paint);
+      },
+    });
+    const halt = (end: () => unknown) => () => { got.stopped = true; void end(); };
+    this.running = {stop: halt(request.stop), abandon: halt(request.abandon)};
+    let error: string | null = null, refused: number | null = null;
+    try { await request.done; } catch (failure) {
+      error = (failure as Error).message;
+      refused = failure instanceof ServerError ? failure.status : null;
+    }
+    if (frame) cancelAnimationFrame(frame);
+    this.running = null;
+    const text = got.text.trim();
+    error ??= got.stopped ? "Stopped." : got.limited ? "The token limit ended the summary before it was complete." : text ? null : "The model wrote no summary.";
+    this.set({busy: false, step: null});
+    this.showReady();
+    if (error) {
+      show(`${error} Nothing was changed.`);
+      if (refused === 401) this.askForKey();
+      if (!got.stopped && !refused) void this.connect();
+      return;
+    }
+    const after = got.usage ? got.usage.completion_tokens - (got.usage.completion_tokens_details?.reasoning_tokens ?? 0) : undefined;
+    const summary: Question = {role: "user", text, time: Date.now(), summary: {before: asked.used, ...(after === undefined ? {} : {after}), whole: asked.whole}};
+    const chat = this.state.chats.find((item) => item.id === id) ?? this.state.chat, compacted = {...chat, messages: [...chat.messages, summary]};
+    this.replace(compacted);
+    this.save(compacted);
+    this.set({compaction: null, jump: this.state.jump + 1});
+    this.toast("The earlier conversation was compacted.", {label: "Undo", run: () => {
+      const now = this.state.chats.find((item) => item.id === id);
+      // Only as long as nothing came after the summary.
+      if (this.isWriting() || now?.messages.at(-1) !== summary) return;
+      const back = {...now, messages: now.messages.slice(0, -1)};
+      this.replace(back);
+      this.save(back);
+    }});
+  };
 
   stop = () => { this.running?.stop(); };
   /** Stops while the page closes. The server would go on for minutes and keep others waiting, for a page that is gone. */

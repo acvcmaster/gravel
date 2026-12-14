@@ -26,6 +26,18 @@ export interface Question {
   time?: number;
   /** Whether the page wrote it for the reader, who pressed Continue. */
   auto?: boolean;
+  /** If it is the model's summary of the conversation before it, which is sent from then on instead of that: the counts. */
+  summary?: Compaction;
+}
+
+/** What a compaction made of the context. A count that the server did not give is missing. */
+export interface Compaction {
+  /** Tokens that the conversation took before, as the pie showed them. */
+  before?: number;
+  /** Tokens of the summary. */
+  after?: number;
+  /** The most that the model takes. */
+  whole?: number;
 }
 
 export type ToolName = "date_time" | "web_search";

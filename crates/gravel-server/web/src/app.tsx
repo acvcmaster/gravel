@@ -9,7 +9,7 @@ import {useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore}
 
 import {Conversation} from "./conversation.tsx";
 import {Dashboard} from "./dashboard.tsx";
-import {AboutDialog, KeyDialog, SettingsDialog} from "./dialogs.tsx";
+import {AboutDialog, CompactDialog, KeyDialog, SettingsDialog} from "./dialogs.tsx";
 import {IconButton, useMedia} from "./parts.tsx";
 import {Enlarge, Viewer} from "./pictures.tsx";
 import type {Session} from "./session.ts";
@@ -90,6 +90,7 @@ export function App({session}: {session: Session}) {
       <AboutDialog open={dialog === "about"} onClose={closeDialog} model={model}/>
       <Viewer store={session.images} image={enlarged} onClose={() => setEnlarged(null)}/>
       <KeyDialog note={state.keyNote} session={session}/>
+      <CompactDialog ask={state.compactAsk} session={session}/>
       <div id="toasts" aria-live="polite">
         {toasts.map(({id, text, action}) => (
           <div className="toast" key={id}><span>{text}</span>

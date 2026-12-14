@@ -68,9 +68,36 @@ tooltip that says what it is.
 - **Cache** is the share of the prompt that was still there from before. `usage.prompt_tokens_details.cached_tokens` counts, and `timings.cache_n` only without it.
 - **An answer with tools has several requests.** The figures are the sums over all of them, and the speeds are tokens over time of all of them. The time to the first
   token is that of the first request. The line says how many requests there were. Each sent the conversation again, so "prompt" counts it several times.
-- **The context** is a pie beside the text field, from the last request that was counted. From 80% on it has a colour and a number and says what to do.
+- **The context** is a pie beside the text field, from the last request that was counted. From 80% on it has a colour and a number and says what to do. A click on
+  it compacts the chat (below).
 
 They are stored as numbers (`figures`). Chats from before have the line as a text (`stats`), which is shown as it is.
+
+## Compaction
+
+A click on the pie, or Enter or Space on it, compacts the open chat: the model writes a summary of it, and the chat continues from that. On touch, a tap shows
+the numbers as before, with a Compact button in them. The details that the summary leaves out are gone for the model, so the page asks first, with the tokens
+used now. While something is written, and with fewer than two turns, the pie does nothing, and its note says why.
+
+- **The summary is one more request to the same server,** with what the chat sends now and a last question that asks for a concise summary that keeps what is needed
+  to go on: facts, decisions, open questions, and the code, names and words that the reader cares about (`SUMMARIZE` in `history.ts`). Its reasoning effort is
+  `none`, it offers no tools, and the other settings are the reader's. It streams under the conversation, and Stop ends it like an answer.
+- **Images are not sent with it.** Each says in its place that it was there. Another reasoning effort changes the start of the prompt, so nothing of the
+  conversation is cached, and the engine would read every image again, which can take seconds each, for a summary that is mostly of the text.
+- **The summary becomes a question of the reader** (`summary` on a `Question`, with the counts), which is sent as a user message that says that it summarizes the
+  earlier conversation. From then on, a request sends only it and what came after it. The page has no system prompt, which would come first. It is no system message, because it is
+  no instruction but what was said, and no answer, because the model would read it as words that it said without being asked. A question that says what it is,
+  is what a reader would write to give a model an earlier conversation, and the model's format does not need turns that alternate.
+- **Nothing is lost on the page.** The earlier messages stay in the chat, are stored with it and shown above a line such as "Earlier conversation compacted:
+  23,104 → 1,312 tokens", in the soft colour of the text, which keeps the contrast that opacity would lose. The summary itself is below the line, closed. A later compaction summarizes the summary and what
+  came after it. Asking an earlier question again or changing it cuts the chat back to before the summary, which is then gone, with Undo like any other cut. The notice
+  after a compaction has an Undo too, while nothing came after the summary.
+- **The pie counts what is sent:** right after a compaction, the tokens of the summary (without the sentence before it and the template's few), then those of the
+  next answer as before. Images that went before the summary no longer count against the 100 images and 45 MiB of a request, but stay stored.
+- **If it fails, nothing changes.** An error, a refusal, Stop, a summary that the token limit cut, or no text at all is said under the conversation, with "Nothing
+  was changed", until the next question or another chat. It is not stored. A chat whose context is nearly full may have no room left for the summary, and
+  then that is the error.
+- **Chats from before have no summary** and send everything, as they did. An older page reads a summary as a long question and sends the whole chat again.
 
 ## Tools
 
@@ -237,6 +264,7 @@ break clients that reach the server through a name. An API key closes `/v1/model
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
 | `node --test crates/gravel-server/tests/web/images.test.mjs` | Headers of all kinds, hostile ones too, sizes and tokens, and the conversation with images |
+| `node --test crates/gravel-server/tests/web/compact.test.mjs` | Compaction without a page: what is sent before and after it, the request for the summary, the count, and older chats |
 | `node crates/gravel-server/tests/web/images.mjs target/debug/examples/mock_server [PICTURES]` | Images in Firefox: EXIF, sizes, refusals, paste, drop, a reload, a full store, Undo |
 | `node crates/gravel-server/tests/web/real-images.mjs PATH_OF_GRAVEL PACK [PICTURES]` | Images with the real engine, and the page's count of tokens against the engine's |
 | `node crates/gravel-server/tests/web/pictures.mjs target/debug/examples/mock_server DIRECTORY` | Nothing. It takes pictures of a made-up conversation |
