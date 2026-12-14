@@ -180,6 +180,11 @@ impl Settings {
             cpus: self.cpu_choice(),
             pass_limit: seconds(self.prompt_timeout_secs),
             image_limit: seconds(self.image_timeout_secs),
+            prediction: (self.expert_prediction == Switch::On).then(|| {
+                // At most 100, as the setting allows.
+                u8::try_from(self.expert_prediction_percent.get())
+                    .map_or(1.0, |percent| f64::from(percent) / 100.0)
+            }),
             ..EngineConfig::new(self.context.get())
         }
     }
@@ -276,6 +281,7 @@ mod tests {
             assert_eq!(ours.rows, theirs.rows);
             assert_eq!(ours.pass_limit, theirs.pass_limit);
             assert_eq!(ours.image_limit, theirs.image_limit);
+            assert_eq!(ours.prediction, theirs.prediction);
         }
 
         #[test]
@@ -403,7 +409,7 @@ mod tests {
             ("batch-rows", "9", "slots=2", "batch: 9,"),
             ("prompt-slice-tokens", "512", "slots=2", "slice: 512 }"),
             ("prompt-timeout-secs", "3", "", "pass_limit: 3s,"),
-            ("image-timeout-secs", "3", "", "image_limit: 3s }"),
+            ("image-timeout-secs", "3", "", "image_limit: 3s,"),
             (
                 "draft-tokens",
                 "2",
@@ -413,6 +419,13 @@ mod tests {
             ("swap-policy", "lru", "", "policy: Lru,"),
             ("swap-half-life-tokens", "32.5", "", "half_life: 32.5 }"),
             ("swap-copies-per-window", "3", "", "copies_per_window: 3,"),
+            ("expert-prediction", "on", "", "prediction: Some(0.75) }"),
+            (
+                "expert-prediction-percent",
+                "40",
+                "expert-prediction=on",
+                "prediction: Some(0.4) }",
+            ),
             ("peer-reply", "outputs", "gpu=0,1", "form: Outputs }"),
         ];
 

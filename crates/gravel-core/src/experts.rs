@@ -4,6 +4,7 @@
 //! - [`residency`]: which expert sits in which slot of one card, and the table the device reads.
 //! - [`ring`]: slots that a prompt streams the missing experts through.
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
+//! - [`predict`]: which experts a window will use, guessed from its tokens before it starts.
 //! - [`card`]: one card's slots, its swaps on their own thread and stream, and its table upload.
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
 //! - [`placement`]: how many experts each tier gets.
@@ -11,6 +12,7 @@
 //! - [`peer_pass`]: its share of prompt passes.
 //! - [`tiers`]: the main card and the peer behind the calls for one card.
 //! - [`counters`]: what happened, for the metrics.
+//! - [`trace`]: the routes of every window, recorded for offline replays.
 //!
 //! # With a second card
 //!
@@ -25,12 +27,14 @@ pub mod peer;
 pub mod peer_pass;
 pub mod placement;
 pub mod policy;
+pub mod predict;
 pub mod residency;
 pub mod ring;
 pub mod service;
 pub mod store;
 mod swapper;
 pub mod tiers;
+pub mod trace;
 
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_TOTAL, LAYERS};
 
