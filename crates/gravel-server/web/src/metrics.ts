@@ -6,16 +6,26 @@
 //
 // That the averages leave out idle time is an idea from the Monitor of Strata's web UI. The code is Gravel's.
 
-// How often to ask, in seconds.
-export const INTERVAL = 2;
-// Samples further apart than this, in seconds, are not connected: nobody knows what was between them.
-export const LONGEST_GAP = 3 * INTERVAL;
-// The most samples to keep: one hour.
-export const MOST_POINTS = 3600 / INTERVAL;
+// How often the reader can have the view ask, in seconds, and how often it asks at first. The server reads the cards every 250 ms. A
+// second is the default because the engine publishes the counters of experts, n-grams and drafts once a second, and because rates of
+// tokens over a quarter of a second jump with every window.
+export const INTERVALS = [0.25, 0.5, 1, 2, 5];
+export const INTERVAL = 1;
+// Samples further apart than so many intervals, and at least so many seconds, are not connected: nobody knows what was between them.
+const GAP_INTERVALS = 3, LEAST_GAP = 2;
+export const longestGap = (interval: number) => Math.max(GAP_INTERVALS * interval, LEAST_GAP);
+// The history keeps every point of the last FINE seconds, and before them one for every COARSE seconds, for an hour in all.
+export const FINE = 300, COARSE = 2, KEPT = 3600;
+// The most points that it can hold: those of the fastest interval and the coarse ones, and for each a point that ends the lines.
+const MOST_FINE = FINE / INTERVALS[0] + FINE / LEAST_GAP, MOST_COARSE = 2 * (KEPT / COARSE);
+export const MOST_POINTS = MOST_FINE + MOST_COARSE;
 // The engine publishes some counters once a second, so what comes from them is taken over a longer time, in seconds.
 const WIDE = 10, WIDE_LEAST = 4;
-// The server reads the cards every 5 seconds. With more than this between two readings, some are missing.
+// With more than this between two readings of the cards, in seconds, some are missing.
 const LONGEST_READING = 12;
+
+// The interval that was kept, if it is still one of the choices.
+export const readInterval = (kept: unknown): number => (INTERVALS.includes(kept as number) ? kept as number : INTERVAL);
 
 // More than any server of this kind sends. A longer text is refused and not cut, because a part of it would be wrong.
 export const MOST_TEXT = 2 * 1024 * 1024;
@@ -268,40 +278,77 @@ function energyMeter() {
   };
 }
 
-// Collects samples. Times are in seconds, of a clock that only goes forward.
+// Collects samples. Times are in seconds, of a clock that only goes forward. `interval` is how often the view asks now.
 export type History = ReturnType<typeof createHistory>;
 
 export function createHistory() {
-  let recent: {sample: Sample; time: number}[] = [], points: Point[] = [];
+  let recent: {sample: Sample; time: number; interval: number}[] = [], points: Point[] = [], older: Point[] = [];
   let stamp = "", stampAt = 0;
   const energy = energyMeter();
   return {
-    add(now: Sample, time: number) {
+    add(now: Sample, time: number, interval = INTERVAL) {
       const last = recent.at(-1);
-      if (last && (time - last.time > LONGEST_GAP || wasRestarted(last.sample, now))) {
+      // After a change of the interval, the longer one counts once.
+      if (last && (time - last.time > longestGap(Math.max(interval, last.interval)) || wasRestarted(last.sample, now))) {
         // A point without values ends the lines.
         points.push({time: last.time + 0.001, values: {}});
         recent = [];
         energy.pause();
       }
       const before = recent.at(-1) ?? null;
-      const wide = recent.find((entry) => time - entry.time <= WIDE + INTERVAL / 2 && time - entry.time >= WIDE_LEAST) ?? null;
+      const wide = recent.find((entry) => time - entry.time <= WIDE + interval / 2 && time - entry.time >= WIDE_LEAST) ?? null;
       const values = derive({now, before: before?.sample ?? null, seconds: before ? time - before.time : 0,
         wide: wide?.sample ?? null, wideSeconds: wide ? time - wide.time : 0});
-      recent = [...recent.filter((entry) => time - entry.time <= WIDE + INTERVAL), {sample: now, time}];
+      recent = [...recent.filter((entry) => time - entry.time <= WIDE + interval), {sample: now, time, interval}];
       const read = now.all("gravel_gpu_sampled_timestamp_seconds").map(({value}) => value).join();
       if (read !== stamp || !before) { stamp = read; stampAt = time; }
-      points = [...points, {time, values}].slice(-MOST_POINTS);
+      points.push({time, values});
+      // Whole groups of COARSE seconds that are older than FINE become one point each.
+      const edge = Math.floor((time - FINE) / COARSE) * COARSE, cut = points.findIndex((point) => point.time >= edge);
+      if (cut !== 0) {
+        older = [...older, ...thin(points.slice(0, cut < 0 ? points.length : cut), COARSE)];
+        points = cut < 0 ? [] : points.slice(cut);
+      }
+      older = older.filter((point) => point.time >= time - KEPT).slice(-MOST_COARSE);
+      points = points.slice(-MOST_FINE);
       energy.add(now);
     },
     // The points of the last so many seconds.
-    since: (time: number) => points.filter((point) => point.time >= time),
+    since: (time: number) => [...older, ...points].filter((point) => point.time >= time),
     latest: (): Values => points.at(-1)?.values ?? {},
     sample: () => recent.at(-1)?.sample ?? null,
     // For how long the cards were not read again.
     readingAge: (time: number) => time - stampAt,
     energy: energy.result,
   };
+}
+
+// One point for the points in each `step` seconds, at the time of the last of them, with the average of each value. The steps are counted
+// from 0, so that they stay where they are when points are added. A point without values, which ends the lines, stays as it is. With
+// `keys`, the points that are made have only these values.
+export function thin(points: Point[], step: number, keys?: string[]): Point[] {
+  const out: Point[] = [];
+  let group: Point[] = [], at = NaN;
+  const close = () => { if (group.length) out.push(merge(group, keys)); group = []; };
+  for (const point of points) {
+    const empty = Object.keys(point.values).length === 0, next = Math.floor(point.time / step);
+    if (empty || next !== at) close();
+    if (empty) { out.push(point); at = NaN; continue; }
+    at = next;
+    group.push(point);
+  }
+  close();
+  return out;
+}
+
+function merge(group: Point[], keys?: string[]): Point {
+  if (group.length === 1) return group[0];
+  const values: Values = {};
+  for (const key of keys ?? new Set(group.flatMap((point) => Object.keys(point.values)))) {
+    const found = group.map((point) => point.values[key]).filter((value) => typeof value === "number");
+    values[key] = found.length ? found.reduce((a, b) => a + b, 0) / found.length : null;
+  }
+  return {time: group.at(-1)!.time, values};
 }
 
 // The parts of a line: from one point without a value to the next.

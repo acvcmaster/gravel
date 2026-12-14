@@ -166,14 +166,29 @@ least 4.5:1 on every ground that it is on.
 
 ## The metrics view
 
-It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` every 2 s while it can be seen, keeps at most an hour, and has no
+It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` while it can be seen, keeps at most an hour, and has no
 history on the server. `/metrics` is public and holds nothing of any conversation.
+
+- **The reader chooses how often it asks:** every 250 ms, 500 ms, second, 2 s or 5 s, in a list beside the time shown. The browser keeps the
+  choice (`gravel.metricsInterval`), and a value that is not one of these is the default. **The default is a second.** It was 2 s. Not faster,
+  because the engine publishes the counters of experts, n-grams and drafts once a second (`PUBLISH_EVERY`), and because tokens are counted
+  as they come, so that a rate over a quarter of a second jumps with every window. If an answer takes longer than the interval, the next
+  request still waits a quarter of it.
+- **The server reads the cards every 250 ms,** so that the fastest choice gets a new reading each time. One reading of power, load, clocks,
+  temperature and memory took about 23 µs per card through NVML (2026-12-14, both cards idle, a ctypes program), which is 0.02% of a core
+  for two cards. It runs on the server's main thread, which is none of the engine's threads. The card averages some values itself: NVML says
+  that newer cards report the power over a second, and the load over 1/6 s to 1 s. **The PCIe traffic is still read every 5 s**, because
+  the driver counts it for 20 ms in each direction: 41 to 48 ms of waiting and 1 to 8 ms of CPU time per card.
+- **The charts keep their time,** 5 minutes, 15 minutes or an hour, at every interval. The view keeps every point of the last 5 minutes, and
+  before them one for every 2 s, with the average of the values in them, so that an hour at 250 ms is less than 3,000 points and not 14,400.
+  A chart draws at most one point for every 2 pixels, again with the averages, so that a fast update moves the end of a line and does not
+  draw noise. The table under the charts and the highest speed take the points as they are kept.
 
 - **What was not measured is a dash and never 0.** Some zeros that the server exports mean "does not exist", such as a second card without
   one. They are left out by the gauges that say what there is.
 - **Rates are differences of counters.** If one goes back, the server was started again, and the lines break there. They also break where nobody
-  looked for more than 6 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
-- **Energy is an estimate** from the power at each reading of a card, every 5 s, with straight lines between them. Nothing is added for time
+  looked for three intervals, and at least 2 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
+- **Energy is an estimate** from the power at each reading of a card that the view gets, with straight lines between them. Nothing is added for time
   that the view did not see. Energy per token only counts the time between readings in which tokens were generated.
 - **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
 - **The power of the CPU is missing,** because only root can read its counter.
@@ -259,7 +274,7 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
-| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval and the thinning of points |
 | `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |

@@ -135,10 +135,13 @@ try {
       assert.ok(pairs.length >= 10, `${pairs.length} readings`);
       assert.ok(Math.abs(ours - theirs) < 0.15 * theirs, "the power is another one");
       assert.equal(server[0].limit, readings[0].cards[place][1]);
-      // What the page shows is one of the readings of the server.
-      const known = new Set(server.map(({watts}) => `${watts < 10 ? Number(watts.toFixed(1)) : Math.round(watts)} W of ${server[0].limit} W`));
-      const seen = shown.slice(5, -3).map(({page}) => page[index]);
-      assert.ok(seen.filter((text) => known.has(text)).length > 0.9 * seen.length, `${seen.join()} and ${[...known].join()}`);
+      // What the page shows is near the readings of the server around that time. It reads every 250 ms, more often than this script looks.
+      const seen = shown.slice(5, -3).map(({page}, at) => {
+        const around = shown.slice(at + 4, at + 7).map(({cards}) => cards[index].watts), watts = parseFloat(page[index]);
+        return {text: page[index], near: watts >= 0.85 * Math.min(...around) - 3 && watts <= 1.15 * Math.max(...around) + 3, around};
+      });
+      assert.ok(seen.filter(({near}) => near).length > 0.9 * seen.length, JSON.stringify(seen.filter(({near}) => !near)));
+      assert.ok(seen.every(({text}) => text.endsWith(` W of ${server[0].limit} W`)), seen.map(({text}) => text).join());
     }
     const energy = places.reduce((sum, place) => sum + readings.slice(1).reduce((joules, {time, cards}, index) => joules + cards[place][0] * (time - readings[index].time), 0), 0);
     console.log(`energy by nvidia-smi in the ${(readings.at(-1).time - readings[0].time).toFixed(0)} s of this check: ${(energy / 3600).toFixed(2)} Wh`);

@@ -148,13 +148,38 @@ const checks = {
     await tab.run(() => { location.hash = "metrics"; });
     const reads = proxy.reads;
     await sleep(5000);
-    assert.ok(proxy.reads >= reads + 2 && proxy.reads <= reads + 4, `${proxy.reads - reads} reads in 5 s`);
+    // Once a second at first.
+    assert.ok(proxy.reads >= reads + 4 && proxy.reads <= reads + 7, `${proxy.reads - reads} reads in 5 s`);
     const hide = (hidden) => { Object.defineProperty(document, "hidden", {value: hidden, configurable: true}); document.dispatchEvent(new Event("visibilitychange")); };
     await tab.run(hide, true);
     await sleep(300);
     await quiet("with the tab hidden");
     await tab.run(hide, false);
     await later(tab);
+  },
+
+  async "asks as often as the reader chose, and keeps the choice"(tab) {
+    const choose = (seconds) => {
+      const select = document.querySelector('#metrics select[aria-label="How often to update"]');
+      select.value = String(seconds);
+      select.dispatchEvent(new Event("change", {bubbles: true}));
+    };
+    const chosen = () => document.querySelector('#metrics select[aria-label="How often to update"]')?.value;
+    await tab.run(choose, 0.25);
+    await sleep(300);
+    let reads = proxy.reads;
+    await sleep(3000);
+    assert.ok(proxy.reads >= reads + 8 && proxy.reads <= reads + 13, `${proxy.reads - reads} reads in 3 s, every 250 ms`);
+    await tab.run(choose, 5);
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    await tab.until("the kept choice", () => document.querySelector('#metrics select[aria-label="How often to update"]')?.value === "5");
+    await sleep(500);
+    reads = proxy.reads;
+    await sleep(6000);
+    assert.ok(proxy.reads >= reads + 1 && proxy.reads <= reads + 2, `${proxy.reads - reads} reads in 6 s, every 5 s`);
+    await tab.run(choose, 1);
+    assert.equal(await tab.run(chosen), "1");
   },
 
   async "has no jump over a restart of the server, and says when it is gone"(tab) {

@@ -10,8 +10,10 @@ import type {ReactNode} from "react";
 
 import {KeyFill, Meter, StackedBar, TimeChart} from "./charts.tsx";
 import type {Line, Part} from "./charts.tsx";
-import {INTERVAL, MOST_TEXT, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics, summary, tiersOf} from "./metrics.ts";
+import {INTERVAL, INTERVALS, MOST_TEXT, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics, readInterval, summary, tiersOf}
+  from "./metrics.ts";
 import {Select} from "./parts.tsx";
+import {values as kept} from "./store.ts";
 import type {Card, Drafter, Format, History, Labels, Point, Sample, Tier, Value, Values} from "./metrics.ts";
 
 const TIERS: Record<Tier, {label: string; look: string}> = {
@@ -25,6 +27,9 @@ const DRAFTERS: Record<Drafter, {label: string; look: string}> = {dflash2: {labe
 const OUTCOMES = [["ok", "Completed"], ["cancelled", "Stopped by the client"], ["invalid", "Invalid"], ["unauthorized", "Not allowed"],
   ["too_large", "Too large"], ["overloaded", "Refused, too busy"], ["tool_call_aborted", "Broken tool call"], ["error", "Failed"]];
 const RANGES: [number, string][] = [[300, "Last 5 minutes"], [900, "Last 15 minutes"], [3600, "Last hour"]];
+const EVERY: Record<number, string> = {0.25: "250 ms", 0.5: "500 ms", 1: "second", 2: "2 s", 5: "5 s"};
+// Where the browser keeps the interval.
+const KEPT_INTERVAL = "metricsInterval";
 
 // After so many seconds without a new reading of the cards, the view says so.
 const OLD_READING = 16;
@@ -54,23 +59,23 @@ type SectionName = "speed" | "cards" | "experts" | "ngram" | "drafts" | "memory"
 const hundred = () => 100;
 const CHARTS: Record<SectionName, Spec[]> = {
   speed: [
-    {title: "Generated tokens per second", note: "All requests together, over 2 s each", format: format.speed, series: one("decode", "Generated")},
-    {title: "Prompt tokens per second", note: "Only those that had to run, over 2 s each", format: format.speed, series: one("prefill", "Prompt")},
-    {title: "Time to the first token", note: "A point for each 2 s in which an answer started. Streams only", format: format.duration, dots: true,
+    {title: "Generated tokens per second", note: "All requests together, between two readings", format: format.speed, series: one("decode", "Generated")},
+    {title: "Prompt tokens per second", note: "Only those that had to run, between two readings", format: format.speed, series: one("prefill", "Prompt")},
+    {title: "Time to the first token", note: "A point where an answer started. Streams only", format: format.duration, dots: true,
       series: one("ttft", "Average")},
-    {title: "Time between tokens", note: "Within one answer, averaged over 2 s each. Streams only", format: format.duration, series: one("gap", "Average")},
+    {title: "Time between tokens", note: "Within one answer, averaged between two readings. Streams only", format: format.duration, series: one("gap", "Average")},
     {title: "Requests", note: "Those beyond the slots wait", format: format.count, whole: true, series: (sample) => [
       {key: "inFlight", label: "Being served or waiting", look: "s1"},
       ...(sample.get("gravel_slots_total") ? [{key: "slots", label: "In a slot", look: "s2"}] : [])]},
   ],
   cards: [
-    {title: "Power", note: "Read every 5 s by the server", format: format.watts, series: forCards("power"),
+    {title: "Power", note: "Read every 250 ms by the server, which the card averages over up to a second", format: format.watts, series: forCards("power"),
       max: (sample) => Math.max(0, ...cardsOf(sample).map(({gpu}) => sample.get("gravel_gpu_power_limit_watts", {gpu}) ?? 0)) || null},
     {title: "Busy", note: "Share of the time with any work, not of the compute in use", format: format.percent, max: hundred, series: forCards("busy")},
     {title: "Graphics clock", note: "The memory clock hardly changes and is above", format: format.gigahertz, series: forCards("clock")},
     {title: "Temperature", note: "Of the chip", format: format.celsius, series: forCards("heat")},
-    {title: "PCIe, to the card", note: "Over 20 ms at each reading", format: format.bytesPerSecond, series: forCards("rx")},
-    {title: "PCIe, from the card", note: "Over 20 ms at each reading", format: format.bytesPerSecond, series: forCards("tx")},
+    {title: "PCIe, to the card", note: "Over 20 ms, read every 5 s", format: format.bytesPerSecond, series: forCards("rx")},
+    {title: "PCIe, from the card", note: "Over 20 ms, read every 5 s", format: format.bytesPerSecond, series: forCards("tx")},
   ],
   experts: [
     {title: "Where experts ran", note: "Share of all that were needed, over 10 s each", format: format.percent, max: hundred, series: forTiers("hits")},
@@ -117,7 +122,7 @@ function Tiles({sample, values, points, history}: View) {
       <Tile label="Generating" value={format.speed(values.decode)}>{fastest?.high ? `Highest ${format.speed(fastest.high)}` : "Nothing generated yet"}</Tile>
       <Tile label={cards.length > 1 ? "Power of the cards" : "Power of the card"} value={cards.length && powers.length === cards.length ? format.watts(total(powers)) : "–"}>
         {!cards.length ? "Not read yet" : limits.length === cards.length ? `of a limit of ${format.watts(total(limits))}` : "The limit is not known"}</Tile>
-      <Tile label="Energy used, est." value={format.energy(joules)}>{joules === null ? "Needs two readings, 5 s apart" : `In ${format.duration(seconds)} of watching`}</Tile>
+      <Tile label="Energy used, est." value={format.energy(joules)}>{joules === null ? "Needs two readings" : `In ${format.duration(seconds)} of watching`}</Tile>
       <Tile label="Energy per token, est." value={format.energy(perToken)}>{perToken === null ? "Nothing generated while watching" : "With prompts, without idle time"}</Tile>
       <Tile label="Requests" value={format.count(inFlight)}>
         {slots ? `${format.count(used)} of ${format.count(slots)} slots, ${format.count(Math.max(0, (inFlight ?? 0) - (used ?? 0)))} waiting` : "The slots are not known"}</Tile>
@@ -266,6 +271,7 @@ async function load(): Promise<string> {
 /** The view. `visible` says whether it can be seen. What it collected stays while it cannot. */
 export function Dashboard({visible}: {visible: boolean}) {
   const [history] = useState(createHistory), [span, setSpan] = useState(RANGES[0][0]);
+  const [interval, setEvery] = useState(() => readInterval(kept.get<unknown>(KEPT_INTERVAL, INTERVAL)));
   const [reading, setReading] = useState<{time: number; text: string} | null>(null), [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     if (!visible) return undefined;
@@ -275,18 +281,19 @@ export function Dashboard({visible}: {visible: boolean}) {
       try {
         const sample = parseMetrics(await load());
         if (stopped) return;
-        history.add(sample, clock());
+        history.add(sample, clock(), interval);
         setReading({time: clock(), text: new Date().toLocaleTimeString("en-GB")});
         setProblem(null);
       } catch (error) {
         if (stopped) return;
         setProblem((error as Error).message);
       }
-      timer = setTimeout(poll, Math.max(250, INTERVAL * 1000 - (performance.now() - began)));
+      // A slow answer still leaves the server some time.
+      timer = setTimeout(poll, Math.max(250 * interval, 1000 * interval - (performance.now() - began)));
     };
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [visible, history]);
+  }, [visible, history, interval]);
 
   const sample = history.sample(), now = reading?.time ?? 0;
   const view = sample && {sample, history, values: history.latest(), points: history.since(now - span)};
@@ -296,7 +303,12 @@ export function Dashboard({visible}: {visible: boolean}) {
       <div className="metrics-bar">
         <Select aria-label="Time shown" value={span} onChange={(event) => setSpan(Number(event.currentTarget.value))}>
           {RANGES.map(([seconds, text]) => <option key={seconds} value={seconds}>{text}</option>)}</Select>
-        <span className="note">{reading && `Read at ${reading.text}, every ${INTERVAL} s`}</span></div>
+        <Select aria-label="How often to update" value={interval} onChange={(event) => {
+          const chosen = readInterval(Number(event.currentTarget.value));
+          kept.set(KEPT_INTERVAL, chosen);
+          setEvery(chosen);
+        }}>{INTERVALS.map((seconds) => <option key={seconds} value={seconds}>{`Update every ${EVERY[seconds]}`}</option>)}</Select>
+        <span className="note">{reading && `Read at ${reading.text}`}</span></div>
       <p className="problem" hidden={!problem}>{problem && `No new figures. ${problem} Trying again.`}</p>
       {view && <>
         <Tiles {...view}/>
