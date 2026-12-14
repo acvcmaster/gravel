@@ -1323,4 +1323,73 @@ mod tests {
             );
         }
     }
+
+    /// Awkward values of either sign, rounded to BF16 as block inputs are.
+    fn values((count, seed): (usize, u32)) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                round(f32::from(u16::try_from(state >> 16).unwrap()) / 8192.0 - 4.0)
+            })
+            .collect()
+    }
+
+    mod rms_norm_streams {
+        use super::*;
+        use gravel_model::reference::RmsNorm;
+
+        #[test]
+        fn matches_the_reference_within_one_bf16_step() {
+            let simd = Simd::detect().unwrap();
+            let weight: Vec<f32> = values((STREAM_WIDTH, 3))
+                .iter()
+                .map(|value| round(value / 16.0))
+                .collect();
+            let norm = RmsNorm {
+                weight: weight.clone(),
+                group: HIDDEN,
+                epsilon: EPSILON,
+                precision: Precision::Bf16,
+            };
+            let input = values((STREAM_WIDTH, 5));
+            let expected = norm.apply(&input);
+            let mut found = input.clone();
+            let plus_one: Vec<f32> = weight.iter().map(|value| 1.0 + value).collect();
+            rms_norm_streams((simd, &mut found, &plus_one));
+            let mut differing = 0;
+            for (found, expected) in found.iter().zip(&expected) {
+                // The sum of squares is `f32` here and `f64` there, so a value next to a midpoint may round the other way.
+                let step = expected.abs() / 128.0;
+                assert!((found - expected).abs() <= step, "{found} {expected}");
+                differing += usize::from(found.to_bits() != expected.to_bits());
+            }
+
+            assert!(differing * 100 < STREAM_WIDTH, "{differing} differ");
+        }
+    }
+
+    mod rotate {
+        use super::*;
+        use gravel_model::reference::Rope;
+
+        #[test]
+        fn gives_the_bits_of_the_reference() {
+            let rope = Rope::new((1e7, 64, Precision::Bf16));
+            for position in [0, 1, 7, 4096, 262_143] {
+                let head = values((QSA_HEAD_DIM, 9));
+                let mut expected = head.clone();
+                rope.at(position).rotate(&mut expected);
+                let mut found = head;
+                rotate((&mut found, &rotation((&frequencies(), position))));
+                let bits = |values: &[f32]| {
+                    values
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(&found), bits(&expected), "position {position}");
+            }
+        }
+    }
 }
