@@ -7,7 +7,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gravel_cpu::{DenseFormat, DenseMatrix};
+use gravel_cpu::topology::confine_current_thread;
+use gravel_cpu::{DenseFormat, DenseMatrix, Topology};
 use gravel_model::geometry::{
     CONV_KERNEL, EXPERT_INTERMEDIATE, EXPERTS_PER_LAYER, GDN_HEAD_DIM, GDN_VALUE_HEADS, HC_RANK,
     HC_STREAMS, HIDDEN, INDEXER_HEAD_DIM, INDEXER_QUERY_HEADS, LAYERS, PLE_LAYER, QSA_HEAD_DIM,
@@ -393,7 +394,13 @@ impl CpuWeights {
         let jobs = LAYERS + 3;
         let next = AtomicUsize::new(0);
         let pieces = Mutex::new(Vec::with_capacity(jobs));
+        // Nothing else runs yet, so loading may use every CPU, even if the caller was pinned before.
+        let everywhere = Topology::detect().map(|topology| topology.all());
         let run = || -> Result<(), DecodeError> {
+            if let Ok(cpus) = &everywhere {
+                drop(confine_current_thread(cpus));
+            }
+
             loop {
                 let job = next.fetch_add(1, Ordering::Relaxed);
                 let piece = match job {

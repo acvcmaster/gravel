@@ -9,6 +9,7 @@
 //! run token by token, heads and tokens in parallel.
 
 use std::iter::zip;
+use std::time::{Duration, Instant};
 
 use gravel_cpu::{DeltaStep, DenseMatrix, ExpertRows, PartialExecutor, PartialJob, Product, Simd};
 use gravel_cpu::{TokenInputs, WorkerPool};
@@ -149,6 +150,34 @@ fn buffer(length: usize) -> Vec<f32> {
     vec![0.0; length]
 }
 
+/// Where the time of the forward passes went, summed since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    /// Reading the n-gram rows and the embedding.
+    pub input: Duration,
+    /// The n-gram block of layer 1.
+    pub ple: Duration,
+    /// The hyper-connections, their injections included.
+    pub hyper: Duration,
+    /// The GDN blocks, their projections included.
+    pub gdn: Duration,
+    /// The QSA blocks, their projections included.
+    pub qsa: Duration,
+    /// The routers and the shared experts.
+    pub shared: Duration,
+    /// The routed experts.
+    pub experts: Duration,
+    /// The final mixer and the output head.
+    pub head: Duration,
+}
+
+/// Adds the time since `start` to a sum, and restarts it.
+fn lap((sum, start): (&mut Duration, &mut Instant)) {
+    let now = Instant::now();
+    *sum += now - *start;
+    *start = now;
+}
+
 /// Working memory for chunks of up to some tokens.
 struct Scratch {
     /// The streams, `[T, 8192]`.
@@ -278,6 +307,8 @@ pub(super) struct CpuModel {
     ngram_scale: f32,
     /// Routed expert evaluations so far.
     pub evaluations: u64,
+    /// Where the time went.
+    pub times: CpuTimes,
 }
 
 /// The parts that a model is made of.
@@ -334,6 +365,7 @@ impl CpuModel {
             fp8: std::array::from_fn(|byte| decode_e4m3(u8::try_from(byte).unwrap_or(0))),
             ngram_scale,
             evaluations: 0,
+            times: CpuTimes::default(),
         })
     }
 
@@ -378,6 +410,7 @@ impl CpuModel {
             return Err(DecodeError::Misuse("a token outside the vocabulary"));
         }
 
+        let mut start = Instant::now();
         let window = NgramWindow {
             context: NgramContext::after(&sequence.tokens),
             tokens,
@@ -386,9 +419,11 @@ impl CpuModel {
             .collect_bytes((window, &mut self.scratch.rows[..count * TOKEN_BYTES]))?;
         sequence.live = false;
         self.embed(tokens);
+        lap((&mut self.times.input, &mut start));
         for layer in 0..self.weights.layers.len() {
             if layer == PLE_LAYER {
                 self.ple((&mut *sequence, count))?;
+                lap((&mut self.times.ple, &mut start));
             }
 
             self.layer((&mut *sequence, (layer, count)))?;
@@ -396,9 +431,12 @@ impl CpuModel {
 
         sequence.tokens.extend_from_slice(tokens);
         sequence.live = true;
+        let mut start = Instant::now();
         if let Some(logits) = logits {
             self.head((count, logits))?;
         }
+
+        lap((&mut self.times.head, &mut start));
 
         Ok(())
     }
@@ -429,12 +467,16 @@ impl CpuModel {
     ) -> Result<(), DecodeError> {
         let weights = &self.weights.layers[layer];
         let (pool, scratch, simd) = (self.executor.pool_mut(), &mut self.scratch, self.simd);
+        let times = &mut self.times;
+        let mut start = Instant::now();
         hyper((pool, simd), (&weights.attention_mix, scratch, count))?;
+        lap((&mut times.hyper, &mut start));
         match &weights.attention {
             Attention::Gdn(block) => {
                 // The GDN layers before this one: all but every fourth.
                 let gdn = layer - (layer + 1) / 4;
                 gdn_block((pool, simd), (block, sequence, gdn, scratch, count))?;
+                lap((&mut times.gdn, &mut start));
             }
             Attention::Qsa(block) => {
                 let rotations = Rotations {
@@ -445,11 +487,13 @@ impl CpuModel {
                     (pool, simd),
                     (block, sequence, layer / 4, scratch, (count, rotations)),
                 )?;
+                lap((&mut times.qsa, &mut start));
             }
         }
 
         inject((pool, scratch, count));
         hyper((pool, simd), (&weights.moe_mix, scratch, count))?;
+        lap((&mut times.hyper, &mut start));
         let job = MoeJob {
             moe: &weights.moe,
             experts: &self.experts,
@@ -457,8 +501,12 @@ impl CpuModel {
             count,
         };
         self.evaluations += (count * EXPERTS_PER_TOKEN) as u64;
-        moe_block((&mut self.executor, job), scratch)?;
+        let experts = moe_block((&mut self.executor, job), scratch)?;
+        times.experts += experts;
+        lap((&mut times.shared, &mut start));
+        times.shared = times.shared.saturating_sub(experts);
         inject((self.executor.pool_mut(), scratch, count));
+        lap((&mut times.hyper, &mut start));
         Ok(())
     }
 
@@ -1154,11 +1202,11 @@ fn shared_expert(
     Ok(())
 }
 
-/// The experts block on `mixed`, into `output`.
+/// The experts block on `mixed`, into `output`. Returns the time of the routed experts.
 fn moe_block(
     (executor, job): (&mut PartialExecutor, MoeJob<'_>),
     scratch: &mut Scratch,
-) -> Result<(), DecodeError> {
+) -> Result<Duration, DecodeError> {
     let MoeJob {
         moe,
         experts,
@@ -1225,11 +1273,13 @@ fn moe_block(
             })
         })
         .collect::<Result<Vec<ExpertRows<'_>>, DecodeError>>()?;
+    let start = Instant::now();
     executor.run(PartialJob {
         experts: &groups,
         inputs: TokenInputs::F32(&scratch.mixed[..count * HIDDEN]),
         partial: &mut scratch.output[..count * HIDDEN],
     })?;
+    let experts = start.elapsed();
     let (shared, switch) = (&scratch.narrow, &scratch.switch);
     for (token, row) in scratch.output[..count * HIDDEN]
         .as_chunks_mut::<HIDDEN>()
@@ -1243,7 +1293,7 @@ fn moe_block(
         }
     }
 
-    Ok(())
+    Ok(experts)
 }
 
 #[cfg(test)]

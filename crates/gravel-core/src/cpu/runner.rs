@@ -12,7 +12,7 @@ use gravel_model::pack::Pack;
 use gravel_sys::direct_io::ensure_not_rotational;
 
 use super::experts::CpuExperts;
-use super::model::{CpuModel, Parts};
+use super::model::{CpuModel, CpuTimes, Parts};
 use super::plan::{CpuError, CpuPlan, CpuRequest};
 use super::sample::choose;
 use super::state::Sequence;
@@ -198,6 +198,12 @@ impl CpuRunner {
             .kv_cells_total
             .set(self.sequence.context() as i64);
         metrics.pipeline.slots_total.set(1);
+    }
+
+    /// Where the time of the forward passes went so far.
+    #[must_use]
+    pub fn times(&self) -> CpuTimes {
+        self.model.times
     }
 
     /// The logits of the last token that chose one, for comparisons.

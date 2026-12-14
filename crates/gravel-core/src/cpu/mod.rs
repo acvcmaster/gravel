@@ -18,5 +18,6 @@ mod sample;
 mod state;
 mod weights;
 
+pub use model::CpuTimes;
 pub use plan::{CpuError, CpuPlan, CpuRequest};
 pub use runner::{CpuRunner, plan};
