@@ -6,6 +6,8 @@
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-record OUT [--pack PATH] [--int8] [--card N]
 //!     [--texts TEXT,...] [--prompt TOKENS] [--tokens COUNT]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-compare OUT [--pack PATH] [--int8]
+//! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-positions REFERENCE_DIR [--pack PATH] [--int8]
+//!     [--card N] [--positions TEXT:COUNT,...]
 //! ```
 //!
 //! `reference`: `REFERENCE_DIR` holds the reference's logits of every position of the texts of
@@ -16,7 +18,8 @@
 //!
 //! `gpu-record` runs on a card: for each text, its first `--prompt` tokens as a prompt and `--tokens` greedy tokens after
 //! it, and writes the tokens and the logits that chose each of them to `OUT`. `gpu-compare` feeds the same prompts and
-//! tokens to the CPU mode, each token forced, and compares the logits that choose each one.
+//! tokens to the CPU mode, each token forced, and compares the logits that choose each one. `gpu-positions` does what
+//! `reference --positions` does, on a card, as the yardstick for the CPU mode's figures.
 //!
 //! Figures: agreement of the top token, and the mean Kullback-Leibler divergence `KL(reference || CPU)` or
 //! `KL(card || CPU)` in nats, with softmax in `f64`.
@@ -321,11 +324,8 @@ fn recorded(arguments: &[String]) -> (Vec<String>, usize, usize) {
     (texts, prompt, tokens)
 }
 
-/// Records greedy answers and their logits on a card.
-fn gpu_record((arguments, pack_path, format): (&[String], &Path, WeightFormat)) {
-    let out = PathBuf::from(&arguments[1]);
-    std::fs::create_dir_all(&out).unwrap();
-    let (texts, prompt_length, count) = recorded(arguments);
+/// The engine on a card, with chunks of 512 and passes of 4,096.
+fn card_engine((arguments, pack_path, format): (&[String], &Path, WeightFormat)) -> Engine {
     let pack = Pack::open(pack_path).unwrap();
     let card = option((arguments, "--card")).map_or(0, |card| card.parse().unwrap());
     let context = open_card(card).unwrap();
@@ -351,11 +351,57 @@ fn gpu_record((arguments, pack_path, format): (&[String], &Path, WeightFormat)) 
         }),
         ..EngineConfig::new(8192)
     };
-    let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();
+    let engine = Engine::load((&context, &pack, &host, &config)).unwrap();
     say!(
         "{}, {format:?} dense weights",
         context.device().name().unwrap()
     );
+    engine
+}
+
+/// The logits of a card's last window, widened.
+fn card_logits(engine: &Engine) -> Vec<f32> {
+    engine
+        .logits(0)
+        .unwrap()
+        .iter()
+        .map(|half| f32::from_bits(u32::from(*half) << 16))
+        .collect()
+}
+
+/// Compares the card's logits of every position with the reference's, each token forced, as `reference` does for the CPU
+/// mode.
+fn gpu_positions((arguments, pack_path, format): (&[String], &Path, WeightFormat)) {
+    let directory = PathBuf::from(&arguments[1]);
+    let positions = pairs(option((arguments, "--positions")).unwrap_or("prose:128,code:128"));
+    let mut engine = card_engine((arguments, pack_path, format));
+    for (text, count) in &positions {
+        let tokens = text_tokens((text, count + 1));
+        let mut tally = Tally::default();
+        let mut generation =
+            Generation::start((&mut engine, &tokens[..1], greedy(*count))).unwrap();
+        for index in 0..*count {
+            generation.force(tokens[index + 1]);
+            let token = generation.next_token(&mut engine).unwrap().unwrap();
+            assert_eq!(token, tokens[index + 1]);
+            let expected = reference_row((&directory, text, index));
+            tally.add((&expected, &card_logits(&engine)));
+        }
+
+        say!(
+            "{text}, positions 0 to {}, on the card: {}",
+            count - 1,
+            tally.line()
+        );
+    }
+}
+
+/// Records greedy answers and their logits on a card.
+fn gpu_record((arguments, pack_path, format): (&[String], &Path, WeightFormat)) {
+    let out = PathBuf::from(&arguments[1]);
+    std::fs::create_dir_all(&out).unwrap();
+    let (texts, prompt_length, count) = recorded(arguments);
+    let mut engine = card_engine((arguments, pack_path, format));
     for text in &texts {
         let prompt = text_tokens((text, prompt_length));
         let mut generation = Generation::start((&mut engine, &prompt, greedy(count))).unwrap();
@@ -443,6 +489,7 @@ fn main() {
         "reference" => reference((&arguments, &pack, format)),
         "gpu-record" => gpu_record((&arguments, &pack, format)),
         "gpu-compare" => gpu_compare((&arguments, &pack, format)),
+        "gpu-positions" => gpu_positions((&arguments, &pack, format)),
         other => panic!("unknown mode {other}"),
     }
 }
