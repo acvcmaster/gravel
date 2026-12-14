@@ -7,24 +7,6 @@
 #include "gravel_params.h"
 #include "expert_loaders.cuh"
 
-/// Quantizes this thread's block of 16 activations, already divided by input_scale.
-__device__ __forceinline__ void quantize_block(const float y[16], unsigned char *codes,
-                                               unsigned char *scale) {
-  float largest = 0.0f;
-  for (unsigned i = 0; i < 16; ++i) {
-    largest = fmaxf(largest, fabsf(y[i]));
-  }
-
-  const unsigned char byte = f32_to_e4m3(largest * (1.0f / 6.0f));
-  const float decoded = f16_to_f32(static_cast<unsigned short>(e4m3x2_to_f16x2(byte) & 0xffffu));
-  *scale = byte;
-  for (unsigned i = 0; i < 8; ++i) {
-    const float low = decoded > 0.0f ? y[i * 2] / decoded : 0.0f;
-    const float high = decoded > 0.0f ? y[i * 2 + 1] / decoded : 0.0f;
-    codes[i] = f32x2_to_e2m1x2(low, high);
-  }
-}
-
 /// Quantizes FP16 activations. One warp covers 512 values of one token.
 extern "C" __global__ void fp4_quantize_f16(QuantizeF16Params p) {
   const unsigned chunks = p.values / 512;

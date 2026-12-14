@@ -440,6 +440,129 @@ __device__ __forceinline__ void gate_up_slice(Tile &gate, Tile &up, const unsign
   }
 }
 
+/// k64 steps of the tensor core in a gate+up slice.
+#define GATE_UP_FP4_STEPS (GATE_UP_STEPS / 4)
+/// k64 steps of a down tile.
+#define DOWN_FP4_STEPS (GRAVEL_EXPERT_HIDDEN / 64)
+/// Bytes of NVFP4 codes of one run's input.
+#define FP4_INPUT_BYTES (GRAVEL_EXPERT_INPUT / 2)
+/// Block scales of one run's input.
+#define FP4_INPUT_SCALES (GRAVEL_EXPERT_INPUT / 16)
+/// Bytes of NVFP4 codes of one run's hidden values.
+#define FP4_HIDDEN_BYTES (GRAVEL_EXPERT_HIDDEN / 2)
+/// Block scales of one run's hidden values.
+#define FP4_HIDDEN_SCALES (GRAVEL_EXPERT_HIDDEN / 16)
+/// Every lane of a warp.
+#define FULL_WARP 0xffffffffu
+
+/// Loads one k64 step of tile-major NVFP4 weights (`expert::tile_weights`) into the A registers of `mma_fp4`, and
+/// returns the scale word this thread supplies. `tile` is the first k16 step of the tile's 16 rows; k64 step `step`
+/// is its k16 steps `4 * step` to `4 * step + 3`.
+///
+/// In a k16 step, thread `4g + x` holds 2 bytes of row 2g and then 2 of row 2g+1, from k = 4x. The k64 form wants 4
+/// bytes of a row from k = 8x, so a thread takes the words of two neighbours and joins their halves.
+__device__ __forceinline__ unsigned load_fp4_tiled(unsigned a[4], const unsigned char *tile,
+                                                   unsigned step, unsigned t) {
+  const unsigned g = t / 4;
+  const unsigned x = t % 4;
+  const unsigned char *first = tile + (step * 4 + x / 2) * MOE_STEP_BYTES + g * 16 + (x % 2) * 8;
+  const uint2 low = *reinterpret_cast<const uint2 *>(first);
+  const uint2 high = *reinterpret_cast<const uint2 *>(first + 2 * MOE_STEP_BYTES);
+  a[0] = __byte_perm(low.x, low.y, 0x5410);
+  a[1] = __byte_perm(low.x, low.y, 0x7632);
+  a[2] = __byte_perm(high.x, high.y, 0x5410);
+  a[3] = __byte_perm(high.x, high.y, 0x7632);
+  // Threads x=0 and x=1 carry rows 2g and 2g+1; byte i scales the k16 step 4 * step + i.
+  const unsigned char *scales = tile + step * 4 * MOE_STEP_BYTES + 128 + g * 2 + (x & 1);
+  return static_cast<unsigned>(scales[0]) | static_cast<unsigned>(scales[MOE_STEP_BYTES]) << 8 |
+         static_cast<unsigned>(scales[2 * MOE_STEP_BYTES]) << 16 |
+         static_cast<unsigned>(scales[3 * MOE_STEP_BYTES]) << 24;
+}
+
+/// Loads one k64 step of B, a run's NVFP4 values, and its scale word. `codes` is the run's codes from k = 8x and
+/// `scales` its block scales from the first.
+__device__ __forceinline__ unsigned load_fp4_input(unsigned b[2], const unsigned char *codes,
+                                                   const unsigned char *scales, unsigned step,
+                                                   bool valid) {
+  if (!valid) {
+    b[0] = 0;
+    b[1] = 0;
+    return 0;
+  }
+
+  b[0] = *reinterpret_cast<const unsigned *>(codes + step * 32);
+  b[1] = *reinterpret_cast<const unsigned *>(codes + step * 32 + 16);
+  return *reinterpret_cast<const unsigned *>(scales + step * 4);
+}
+
+/// Runs this warp's share of the columns for one tile of both matrices on the FP4 tensor core. `codes` and `scales`
+/// are the run's quantized input from this slice's first column.
+__device__ __forceinline__ void gate_up_slice_fp4(Tile &gate, Tile &up,
+                                                  const unsigned char *gate_base,
+                                                  const unsigned char *up_base,
+                                                  const unsigned char *codes,
+                                                  const unsigned char *scales, bool valid,
+                                                  unsigned t) {
+#pragma unroll
+  for (unsigned step = 0; step < GATE_UP_FP4_STEPS; ++step) {
+    unsigned b[2];
+    const unsigned scale_b = load_fp4_input(b, codes, scales, step, valid);
+    unsigned a[4];
+    unsigned scale_a = load_fp4_tiled(a, gate_base, step, t);
+    mma_fp4(gate, a, b, scale_a, scale_b);
+    scale_a = load_fp4_tiled(a, up_base, step, t);
+    mma_fp4(up, a, b, scale_a, scale_b);
+  }
+}
+
+/// Runs one tile of a routed down projection on the FP4 tensor core.
+__device__ __forceinline__ void down_tile_fp4(Tile &out, const unsigned char *base,
+                                              const unsigned char *codes,
+                                              const unsigned char *scales, bool valid,
+                                              unsigned t) {
+#pragma unroll
+  for (unsigned step = 0; step < DOWN_FP4_STEPS; ++step) {
+    unsigned b[2];
+    const unsigned scale_b = load_fp4_input(b, codes, scales, step, valid);
+    unsigned a[4];
+    const unsigned scale_a = load_fp4_tiled(a, base, step, t);
+    mma_fp4(out, a, b, scale_a, scale_b);
+  }
+}
+
+/// Rounds each run's input on this card to NVFP4 with its expert's gate `input_scale`, for the FP4 kernels. One run
+/// per block and one block of 16 values per thread, so 128 threads. Gate and up have to share the scale, which the
+/// host checks before it runs these kernels.
+extern "C" __global__ void moe_quantize_fp4(MoeParams p) {
+  const unsigned units = p.plan->jobs * MOE_JOB_ROWS;
+  for (unsigned unit = blockIdx.x; unit < units; unit += gridDim.x) {
+    const MoeJob job = p.jobs[unit / MOE_JOB_ROWS];
+    const unsigned index = unit % MOE_JOB_ROWS;
+    if (index >= job.rows) {
+      continue;
+    }
+
+    const unsigned run = job.first + index;
+    const float *scalars =
+        reinterpret_cast<const float *>(p.slots + job.slot * MOE_SLOT_STRIDE + 3 * MOE_MATRIX_BYTES);
+    const float inverse = 1.0f / scalars[1];
+    const unsigned block = threadIdx.x;
+    unsigned words[2][4];
+    const unsigned short *source = p.x + p.runs[run].row * GRAVEL_EXPERT_INPUT + block * 16;
+    load_words(words[0], source);
+    load_words(words[1], source + 8);
+    float y[16];
+    for (unsigned i = 0; i < 16; ++i) {
+      const unsigned word = words[i / 8][i % 8 / 2];
+      const unsigned short half = static_cast<unsigned short>(i % 2 == 0 ? word : word >> 16);
+      y[i] = bf16_to_f32(half) * inverse;
+    }
+
+    quantize_block(y, p.fp4_inputs + run * FP4_INPUT_BYTES + block * 8,
+                   p.fp4_input_scales + run * FP4_INPUT_SCALES + block);
+  }
+}
+
 /// Reads this thread's 4 activations of a row from column `k` on, or zeros for a missing row.
 struct RowInput {
   /// The row.
@@ -458,9 +581,43 @@ __device__ __forceinline__ unsigned hidden_value(float gate, float up) {
   return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
 }
 
+/// Rounds the hidden values of this thread's rows of a gate+up tile to NVFP4 for the FP4 down projection, with the
+/// expert's down `input_scale`. A tile's 16 rows are one block, so the warp has every value of a block: the largest
+/// is found across the 8 groups. Every lane of the warp has to call this.
+__device__ __forceinline__ void quantize_hidden(const MoeParams &p, const Work &work,
+                                                const unsigned hidden[2][2], float inverse,
+                                                unsigned t) {
+  const unsigned g = t / 4;
+  const unsigned x = t % 4;
+  for (unsigned i = 0; i < 2; ++i) {
+    const float low = bf16_to_f32(static_cast<unsigned short>(hidden[i][0])) * inverse;
+    const float high = bf16_to_f32(static_cast<unsigned short>(hidden[i][1])) * inverse;
+    float largest = fmaxf(fabsf(low), fabsf(high));
+    for (unsigned lanes = 4; lanes < GRAVEL_WARP; lanes *= 2) {
+      largest = fmaxf(largest, __shfl_xor_sync(FULL_WARP, largest, lanes));
+    }
+
+    const unsigned char scale = f32_to_e4m3(largest * (1.0f / 6.0f));
+    const float decoded =
+        f16_to_f32(static_cast<unsigned short>(e4m3x2_to_f16x2(scale) & 0xffffu));
+    const unsigned char codes = f32x2_to_e2m1x2(decoded > 0.0f ? low / decoded : 0.0f,
+                                                decoded > 0.0f ? high / decoded : 0.0f);
+    const unsigned column = x * 2 + i;
+    if (column < work.rows) {
+      const unsigned run = work.job.first + column;
+      p.fp4_hidden[run * FP4_HIDDEN_BYTES + work.part * 8 + g] = codes;
+      if (g == 0) {
+        p.fp4_hidden_scales[run * FP4_HIDDEN_SCALES + work.part] = scale;
+      }
+    }
+  }
+}
+
 /// Gate, up and the gated unit. One block of 4 warps computes one tile of 16 hidden rows, each warp a
-/// quarter of the columns, so a block waits for a quarter as many loads in sequence.
-extern "C" __global__ void moe_gate_up(MoeParams p) {
+/// quarter of the columns, so a block waits for a quarter as many loads in sequence. With `Fp4`, routed experts run
+/// on the FP4 tensor core and their hidden values are also rounded to NVFP4 for the down projection.
+template <bool Fp4>
+__device__ __forceinline__ void gate_up_units(const MoeParams &p) {
   __shared__ float parts[GATE_UP_SLICES][GRAVEL_WARP][8];
   const unsigned t = threadIdx.x % GRAVEL_WARP;
   const unsigned slice = threadIdx.x / GRAVEL_WARP;
@@ -490,6 +647,13 @@ extern "C" __global__ void moe_gate_up(MoeParams p) {
       const unsigned offset = (work.part * 128 + slice * GATE_UP_STEPS) * MOE_BF16_STEP_BYTES;
       gate_up_slice<true>(gate, up, p.shared_gate_weights + offset, p.shared_up_weights + offset,
                           input, valid, t);
+    } else if (Fp4) {
+      const unsigned offset = (work.part * 128 + slice * GATE_UP_STEPS) * MOE_STEP_BYTES;
+      const unsigned run = valid ? work.job.first + g : 0;
+      const unsigned first = slice * GATE_UP_FP4_STEPS;
+      gate_up_slice_fp4(gate, up, slot + offset, slot + MOE_MATRIX_BYTES + offset,
+                        p.fp4_inputs + run * FP4_INPUT_BYTES + first * 32 + x * 4,
+                        p.fp4_input_scales + run * FP4_INPUT_SCALES + first * 4, valid, t);
     } else {
       const unsigned offset = (work.part * 128 + slice * GATE_UP_STEPS) * MOE_STEP_BYTES;
       gate_up_slice<false>(gate, up, slot + offset, slot + MOE_MATRIX_BYTES + offset, input, valid,
@@ -517,8 +681,9 @@ extern "C" __global__ void moe_gate_up(MoeParams p) {
           gate_factor[i] = p.shared_gate_scales[r0 + i];
           up_factor[i] = p.shared_up_scales[r0 + i];
         } else if (!work.shared) {
-          gate_factor[i] = scalars[0];
-          up_factor[i] = scalars[2];
+          // The FP4 tensor core leaves out the activations' global scale too.
+          gate_factor[i] = Fp4 ? scalars[0] * scalars[1] : scalars[0];
+          up_factor[i] = Fp4 ? scalars[2] * scalars[3] : scalars[2];
         }
       }
 
@@ -540,11 +705,27 @@ extern "C" __global__ void moe_gate_up(MoeParams p) {
                                      : p.hidden + (work.job.first + column) * GRAVEL_EXPERT_HIDDEN;
         *reinterpret_cast<unsigned *>(hidden + r0) = low | (high << 16);
       }
+
+      if (Fp4 && !work.shared) {
+        unsigned values[2][2];
+        for (unsigned i = 0; i < 2; ++i) {
+          values[i][0] = hidden_value(sum[i] * gate_factor[0], sum[4 + i] * up_factor[0]);
+          values[i][1] = hidden_value(sum[2 + i] * gate_factor[1], sum[6 + i] * up_factor[1]);
+        }
+
+        quantize_hidden(p, work, values, 1.0f / scalars[5], t);
+      }
     }
 
     BARRIER();
   }
 }
+
+/// Gate+up of the decode path and of prompts by default.
+extern "C" __global__ void moe_gate_up(MoeParams p) { gate_up_units<false>(p); }
+
+/// Gate+up with routed experts on the FP4 tensor core (W4A4), after `moe_quantize_fp4`.
+extern "C" __global__ void moe_gate_up_fp4(MoeParams p) { gate_up_units<true>(p); }
 
 /// Down steps loaded ahead of the tensor core.
 #define DOWN_BATCH 8u
@@ -585,8 +766,9 @@ __device__ __forceinline__ void down_tile(Tile &out, const unsigned char *base,
 }
 
 /// Down. One block of 4 warps computes 4 tiles of 16 outputs. A routed expert's output is stored
-/// multiplied by its weight.
-extern "C" __global__ void moe_down(MoeParams p) {
+/// multiplied by its weight. With `Fp4`, routed experts take the NVFP4 hidden values of `moe_gate_up_fp4`.
+template <bool Fp4>
+__device__ __forceinline__ void down_units(const MoeParams &p) {
   const unsigned t = threadIdx.x % GRAVEL_WARP;
   const unsigned g = t / 4;
   const unsigned x = t % 4;
@@ -608,6 +790,11 @@ extern "C" __global__ void moe_down(MoeParams p) {
     } else if (work.shared) {
       down_tile<true>(out, p.shared_down_weights + tile * 32 * MOE_BF16_STEP_BYTES, hidden + x * 4,
                       valid, t);
+    } else if (Fp4) {
+      const unsigned run = valid ? work.job.first + g : 0;
+      down_tile_fp4(out, slot + 2 * MOE_MATRIX_BYTES + tile * 32 * MOE_STEP_BYTES,
+                    p.fp4_hidden + run * FP4_HIDDEN_BYTES + x * 4,
+                    p.fp4_hidden_scales + run * FP4_HIDDEN_SCALES, valid, t);
     } else {
       down_tile<false>(out, slot + 2 * MOE_MATRIX_BYTES + tile * 32 * MOE_STEP_BYTES, hidden + x * 4,
                        valid, t);
@@ -619,7 +806,8 @@ extern "C" __global__ void moe_down(MoeParams p) {
       factor[0] = p.shared_down_scales[r0];
       factor[1] = p.shared_down_scales[r0 + 1];
     } else if (!work.shared) {
-      factor[0] = reinterpret_cast<const float *>(slot + 3 * MOE_MATRIX_BYTES)[4];
+      const float *scalars = reinterpret_cast<const float *>(slot + 3 * MOE_MATRIX_BYTES);
+      factor[0] = Fp4 ? scalars[4] * scalars[5] : scalars[4];
       factor[1] = factor[0];
     }
 
@@ -646,6 +834,12 @@ extern "C" __global__ void moe_down(MoeParams p) {
     }
   }
 }
+
+/// Down of the decode path and of prompts by default.
+extern "C" __global__ void moe_down(MoeParams p) { down_units<false>(p); }
+
+/// Down with routed experts on the FP4 tensor core (W4A4), after `moe_gate_up_fp4`.
+extern "C" __global__ void moe_down_fp4(MoeParams p) { down_units<true>(p); }
 
 /// Waits until a word of mapped memory holds the window, for at most `limit` nanoseconds. Returns whether it
 /// did.

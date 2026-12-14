@@ -124,6 +124,26 @@ __device__ __forceinline__ unsigned char f32_to_e4m3(float value) {
   return static_cast<unsigned char>(bytes);
 }
 
+/// Rounds a block of 16 activations, already multiplied by 1 / input_scale, to NVFP4: an E4M3 scale of
+/// max|y| / 6 and E2M1 codes relative to it, low nibble first. The rule is inferred; see
+/// `gravel_model::nvfp4::quantize_activations`, which computes the same.
+__device__ __forceinline__ void quantize_block(const float y[16], unsigned char *codes,
+                                               unsigned char *scale) {
+  float largest = 0.0f;
+  for (unsigned i = 0; i < 16; ++i) {
+    largest = fmaxf(largest, fabsf(y[i]));
+  }
+
+  const unsigned char byte = f32_to_e4m3(largest * (1.0f / 6.0f));
+  const float decoded = f16_to_f32(static_cast<unsigned short>(e4m3x2_to_f16x2(byte) & 0xffffu));
+  *scale = byte;
+  for (unsigned i = 0; i < 8; ++i) {
+    const float low = decoded > 0.0f ? y[i * 2] / decoded : 0.0f;
+    const float high = decoded > 0.0f ? y[i * 2 + 1] / decoded : 0.0f;
+    codes[i] = f32x2_to_e2m1x2(low, high);
+  }
+}
+
 /// Reinterprets the bits of an accumulator.
 __device__ __forceinline__ float acc_to_f32(unsigned bits) {
   union {

@@ -13,6 +13,18 @@
 //! - **End to end:** the distance to a scalar model of the decode contract, and of that model to the
 //!   reference's block, which rounds after every product and addition. Both are printed.
 //!
+//! # The FP4 path
+//!
+//! `MoeKernels::forward_fp4` rounds each routed expert's inputs to NVFP4 (W4A4) by the inferred rule of
+//! `gravel_model::nvfp4::quantize_activations`. Its check follows the same steps:
+//!
+//! - **Rounded inputs:** byte for byte against the rule, for every run.
+//! - **Hidden values:** against the reference's operations on the rounded inputs, in the same FP32 range.
+//! - **Rounded hidden values:** byte for byte against the rule applied to the kernel's own hidden values.
+//! - **Block output:** against the exact sum over the kernel's own rounded hidden values, with the bound above.
+//! - **End to end:** the distance to the reference's block with `ExpertActivations::W4a4`, and to the 16-bit
+//!   contract, both printed.
+//!
 //! # Inputs
 //!
 //! Tokens of the traced prose run through the reference model. Each layer's stream input then goes
@@ -27,14 +39,15 @@ use gravel_kernels::dense::{DenseKernels, Uploader, WeightFormat};
 use gravel_kernels::expert::{WeightShape, tile_weights};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout, MissEntry};
 use gravel_kernels::moe::{
-    MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeTrace, MoeUpload, MoeWeights, MoeWindow,
-    NOT_RESIDENT, SLOT_SCALARS, SLOT_STRIDE, Stage,
+    MoeFp4Scratch, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeTrace, MoeUpload, MoeWeights,
+    MoeWindow, NOT_RESIDENT, SLOT_SCALARS, SLOT_STRIDE, Stage,
 };
 use gravel_kernels::params::moe::{MoeParams, MoeTileParams};
+use gravel_model::nvfp4::quantize_activations;
 use gravel_model::pack::{Pack, Projection, SectionKind};
 use gravel_model::reference::{
-    ExpertWeights, GatedResidual, Matrix, Moe, Nvfp4Weights, Precision, ReferenceModel, Shape,
-    Weights,
+    ExpertActivations, ExpertWeights, GatedResidual, Matrix, Moe, Nvfp4Weights, Precision,
+    ReferenceModel, Shape, Weights,
 };
 use gravel_sys::cuda::{Context, Device, DeviceBuffer, DevicePtr, MappedHost, Stream};
 use std::collections::BTreeMap;
@@ -839,6 +852,285 @@ fn the_block_matches_the_contract_on_real_weights() {
 #[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
 fn the_block_matches_the_contract_with_an_int8_shared_expert() {
     check_block(WeightFormat::Int8Rows);
+}
+
+/// Bytes of NVFP4 codes of a run's input.
+const INPUT_CODES: usize = HIDDEN / 2;
+/// Block scales of a run's input.
+const INPUT_SCALES: usize = HIDDEN / 16;
+/// Bytes of NVFP4 codes of a run's hidden values.
+const HIDDEN_CODES: usize = WIDTH / 2;
+/// Block scales of a run's hidden values.
+const HIDDEN_SCALES: usize = WIDTH / 16;
+
+/// How many bytes of two equally long slices differ.
+fn differing((actual, expected): (&[u8], &[u8])) -> usize {
+    assert_eq!(actual.len(), expected.len());
+    actual.iter().zip(expected).filter(|(a, b)| a != b).count()
+}
+
+/// One evaluation of a routed expert on the FP4 path.
+struct Fp4Run<'a> {
+    /// The expert's decoded weights.
+    expert: &'a ExpertWeights,
+    /// Its `input_scale` of gate, up and down.
+    scales: [f32; 3],
+    /// The row's input.
+    input: &'a [f32],
+    /// The run's index in the scratch.
+    index: usize,
+    /// The router's weight.
+    weight: f32,
+}
+
+/// What an FP4 window left.
+#[derive(Clone, Copy)]
+struct Fp4Window<'a> {
+    /// The 16-bit trace: runs and hidden values.
+    trace: &'a MoeTrace,
+    /// The rounded inputs and hidden values.
+    fp4: &'a [Vec<u8>; 4],
+    /// The window's inputs.
+    inputs: &'a [u16],
+    /// Its output.
+    output: &'a [u16],
+}
+
+/// What the FP4 checks of a layer found.
+#[derive(Default)]
+struct Fp4Stages {
+    /// Bytes of rounded inputs, codes and scales, that differ from the rule.
+    inputs_differing: usize,
+    /// Bytes of rounded hidden values that differ from the rule on the kernel's own hidden values.
+    hidden_bytes_differing: usize,
+    /// Hidden values against the scalar W4A4 ones.
+    hidden: Distance,
+    /// Hidden values outside the range of [`hidden_range`].
+    hidden_outside: usize,
+    /// The shared expert's hidden values and the output, as on the 16-bit path.
+    stages: Stages,
+}
+
+impl Fp4Stages {
+    /// Checks one routed evaluation and returns its contribution.
+    fn evaluate(
+        &mut self,
+        (run, trace, fp4): (&Fp4Run<'_>, &MoeTrace, &[Vec<u8>; 4]),
+    ) -> Contribution {
+        let [codes, scales, hidden_codes, hidden_scales] = fp4;
+        let index = run.index;
+        let rounded = quantize_activations((run.input, run.scales[0]));
+        self.inputs_differing +=
+            differing((&codes[index * INPUT_CODES..][..INPUT_CODES], &rounded.codes));
+        self.inputs_differing += differing((
+            &scales[index * INPUT_SCALES..][..INPUT_SCALES],
+            &rounded.scales,
+        ));
+        let input = rounded.dequantized(run.scales[0]);
+        let halves = &trace.hidden[index * WIDTH..(index + 1) * WIDTH];
+        let scalar: Vec<u16> = hidden_of(run.expert, &input)
+            .iter()
+            .map(|v| bits(*v))
+            .collect();
+        self.hidden.add((halves, &scalar));
+        let lines = run.expert.gate.rows_iter().zip(run.expert.up.rows_iter());
+        for (at, (gate, up)) in lines.enumerate() {
+            if halves[at] != scalar[at] {
+                let (low, high) = hidden_range((gate, up, &input));
+                self.hidden_outside += usize::from(!(low..=high).contains(&value(halves[at])));
+            }
+        }
+
+        let hidden: Vec<f32> = halves.iter().map(|half| value(*half)).collect();
+        let rounded = quantize_activations((&hidden, run.scales[2]));
+        self.hidden_bytes_differing += differing((
+            &hidden_codes[index * HIDDEN_CODES..][..HIDDEN_CODES],
+            &rounded.codes,
+        ));
+        self.hidden_bytes_differing += differing((
+            &hidden_scales[index * HIDDEN_SCALES..][..HIDDEN_SCALES],
+            &rounded.scales,
+        ));
+        let down_input = rounded.dequantized(run.scales[2]);
+        let factor = f64::from(run.weight);
+        run.expert
+            .down
+            .rows_iter()
+            .map(|line| {
+                line.iter()
+                    .zip(&down_input)
+                    .fold((0.0, 0.0), |(sum, mass), (w, h)| {
+                        let product = f64::from(*w) * f64::from(*h) * factor;
+                        (sum + product, mass + product.abs())
+                    })
+            })
+            .unzip()
+    }
+
+    /// Checks every value of a window in which every expert was resident, and its output.
+    fn check(&mut self, (scalar, weights, window): (&mut Scalar, &Nvfp4Weights, &Fp4Window<'_>)) {
+        let Fp4Window {
+            trace,
+            fp4,
+            inputs,
+            output,
+        } = *window;
+        let mut all = BTreeMap::new();
+        let rows = inputs.len() / HIDDEN;
+        let rows_f32: Vec<Vec<f32>> = inputs
+            .as_chunks::<HIDDEN>()
+            .0
+            .iter()
+            .map(|row| row.iter().map(|half| value(*half)).collect())
+            .collect();
+        for (index, (row, rank, weight)) in trace.runs.iter().take(rows * 8).enumerate() {
+            let input = &rows_f32[*row as usize];
+            let (expert, expected) = scalar.moe.route(input).selected[*rank as usize];
+            assert_eq!(weight.to_bits(), expected.to_bits());
+            let scales = weights.input_scales((scalar.layer, expert)).unwrap();
+            let run = Fp4Run {
+                expert: scalar.decoded((weights, expert)),
+                scales,
+                input,
+                index,
+                weight: *weight,
+            };
+            all.insert((*row as usize, expert), self.evaluate((&run, trace, fp4)));
+        }
+
+        for (row, input) in rows_f32.iter().enumerate() {
+            let halves = &trace.shared_hidden[row * WIDTH..(row + 1) * WIDTH];
+            let switch = f64::from(scalar.switch_of(input));
+            let one = self
+                .stages
+                .evaluate((&scalar.shared, halves, input, switch));
+            all.insert((row, 256), one);
+        }
+
+        self.stages.check((&all, output));
+    }
+}
+
+/// Checks the FP4 block on every window size from 1 to 8 and one larger one, with every expert resident.
+#[test]
+#[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
+fn the_fp4_block_follows_the_w4a4_rule_on_real_weights() {
+    let inputs = real_inputs();
+    let pack = open_pack();
+    let shape = Shape::from_dir(&checkpoint()).unwrap();
+    let rounded_shape = Shape {
+        expert_activations: ExpertActivations::W4a4,
+        ..shape.clone()
+    };
+    let weights = Nvfp4Weights::open((&checkpoint(), &shape)).unwrap();
+    let rigs: Vec<Rig> = (0..2).map(Rig::open).collect();
+    let mut failures = 0;
+    for layer in LAYERS {
+        let mut expected = expect((&weights, &shape, layer, &inputs, WeightFormat::Bf16));
+        let reference = w4a4_reference((&weights, &rounded_shape, layer, &expected.inputs));
+        for rig in &rigs {
+            rig.load_layer((&pack, layer));
+            let block = rig.load_dense((&pack, layer));
+            rig.reside((layer, &[]));
+            let fp4 = MoeFp4Scratch::new(&rig.context, ROWS).unwrap();
+            let mut checks = Fp4Stages::default();
+            let (mut to_reference, mut to_contract) = (Distance::default(), Distance::default());
+            for (number, rows) in (1..=8).chain([ROWS]).enumerate() {
+                let first = if rows == ROWS { 0 } else { number };
+                let range = first * HIDDEN..(first + rows) * HIDDEN;
+                let mut params = rig.window((
+                    &block,
+                    &expected.inputs[range.clone()],
+                    u32::try_from(number + 1).unwrap(),
+                    PATIENT_NS,
+                ));
+                fp4.attach(&mut params).unwrap();
+                rig.y
+                    .write((0, vec![0x7fc0u16; ROWS * HIDDEN].as_slice()))
+                    .unwrap();
+                rig.kernels.forward_fp4((&rig.stream, &params)).unwrap();
+                rig.stream.sync().unwrap();
+                let output = rig.output(rows);
+                to_reference.add((&output, &reference[range.clone()]));
+                to_contract.add((&output, &expected.contract[range.clone()]));
+                let trace = rig.scratch.read_trace().unwrap();
+                let quantized = fp4.read(rows * 8).unwrap();
+                let window = Fp4Window {
+                    trace: &trace,
+                    fp4: &quantized,
+                    inputs: &expected.inputs[range],
+                    output: &output,
+                };
+                checks.check((&mut expected.scalar, &weights, &window));
+            }
+
+            println!("{} layer {layer} FP4:", rig.name);
+            checks.print((&to_reference, &to_contract));
+            failures += checks.inputs_differing
+                + checks.hidden_bytes_differing
+                + checks.hidden_outside
+                + checks.stages.hidden_outside
+                + checks.stages.outside;
+        }
+    }
+
+    assert_eq!(
+        failures, 0,
+        "rounded bytes, hidden values or outputs off the rule or outside their bounds"
+    );
+}
+
+/// The reference block's outputs with W4A4 experts, BF16 `[rows, 2048]`.
+fn w4a4_reference(
+    (weights, shape, layer, inputs): (&Nvfp4Weights, &Shape, usize, &[u16]),
+) -> Vec<u16> {
+    let name = format!("model.language_model.layers.{layer}.mlp");
+    let block = Moe::load((weights, &name, layer, shape)).unwrap();
+    inputs
+        .as_chunks::<HIDDEN>()
+        .0
+        .iter()
+        .flat_map(|row| {
+            let row: Vec<f32> = row.iter().map(|half| value(*half)).collect();
+            let routing = block.route(&row);
+            let output = block.forward((weights, &routing, &row)).unwrap();
+            output.into_iter().map(bits).collect::<Vec<u16>>()
+        })
+        .collect()
+}
+
+impl Fp4Stages {
+    /// Prints what the checks of a layer found, with the distances of its outputs to the W4A4 reference and to the
+    /// 16-bit contract.
+    fn print(&self, (to_reference, to_contract): (&Distance, &Distance)) {
+        let checks = self;
+        println!(
+            "  rounded bytes differing from the rule: inputs {}, hidden {}",
+            checks.inputs_differing, checks.hidden_bytes_differing
+        );
+        println!(
+            "  routed hidden: {}; {} outside their FP32 range",
+            checks.hidden.describe(),
+            checks.hidden_outside
+        );
+        println!(
+            "  shared hidden: {}; {} outside",
+            checks.stages.hidden.describe(),
+            checks.stages.hidden_outside
+        );
+        println!(
+            "  output on its own rounded hidden values: {} values, worst {:.2} of the bound, {} outside",
+            checks.stages.outputs, checks.stages.worst, checks.stages.outside
+        );
+        println!(
+            "  end to end against the W4A4 reference block: {}",
+            to_reference.describe()
+        );
+        println!(
+            "  end to end against the 16-bit contract: {}",
+            to_contract.describe()
+        );
+    }
 }
 
 /// Orders logits as the router does: larger first, then the lowest expert. Both zeros are equal.

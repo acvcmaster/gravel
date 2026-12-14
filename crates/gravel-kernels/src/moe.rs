@@ -8,6 +8,13 @@
 //!
 //! With a second card, parameters that a [`peer::PeerLink`] was attached to make the plan and the combine use it.
 //!
+//! # FP4
+//!
+//! [`MoeKernels::forward_fp4`] runs the routed experts on the FP4 tensor core instead (W4A4): each run's input and
+//! hidden values are rounded to NVFP4 with the expert's `input_scale`, by the rule of
+//! [`gravel_model::nvfp4::quantize_activations`], which is inferred. The shared expert stays as it is. It needs a
+//! [`MoeFp4Scratch`] and experts whose gate and up share their `input_scale`.
+//!
 //! # Rounding
 //!
 //! Router logits and weights, the gated hidden value, the shared expert's switch and the block output
@@ -373,6 +380,112 @@ impl MoeScratch {
     }
 }
 
+/// The device memory of the FP4 kernels for windows of up to some number of rows: each run's input and hidden values
+/// as NVFP4 codes and block scales.
+#[derive(Debug)]
+pub struct MoeFp4Scratch {
+    /// Every array, one after the other.
+    buffer: DeviceBuffer,
+    /// Rows it has room for.
+    rows: usize,
+}
+
+impl MoeFp4Scratch {
+    /// The size of each array for a number of rows, in the order of the `fp4_` fields of [`MoeParams`].
+    fn sizes(rows: usize) -> [usize; 4] {
+        let runs = rows * PER_ROW;
+        [
+            runs * EXPERT_INPUT / 2,
+            runs * EXPERT_INPUT / 16,
+            runs * EXPERT_HIDDEN / 2,
+            runs * EXPERT_HIDDEN / 16,
+        ]
+    }
+
+    /// Bytes of the scratch for windows of up to `rows` rows: 11.8 MB for 1,024.
+    #[must_use]
+    pub fn bytes(rows: usize) -> usize {
+        Self::sizes(rows)
+            .iter()
+            .map(|size| size.next_multiple_of(128))
+            .sum()
+    }
+
+    /// Allocates scratch for windows of up to `rows` rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `rows` is 0 or above [`MAX_ROWS`], or the card has no room.
+    pub fn new(context: &Context, rows: usize) -> Result<Self> {
+        if rows == 0 || rows > MAX_ROWS {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("{rows} rows is not between 1 and {MAX_ROWS}"),
+            });
+        }
+
+        Ok(Self {
+            buffer: context.alloc(Self::bytes(rows))?,
+            rows,
+        })
+    }
+
+    /// Points the `fp4_` fields of a layer's parameters at this scratch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the parameters are for more rows than the scratch has room for.
+    pub fn attach(&self, params: &mut MoeParams) -> Result<()> {
+        if params.rows as usize > self.rows {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!(
+                    "{} rows are more than the FP4 scratch's {}",
+                    params.rows, self.rows
+                ),
+            });
+        }
+
+        let mut next = self.buffer.ptr().0;
+        let [inputs, input_scales, hidden, hidden_scales] = Self::sizes(self.rows).map(|size| {
+            let at = next;
+            next += size.next_multiple_of(128) as u64;
+            at
+        });
+        params.fp4_inputs = inputs;
+        params.fp4_input_scales = input_scales;
+        params.fp4_hidden = hidden;
+        params.fp4_hidden_scales = hidden_scales;
+        Ok(())
+    }
+
+    /// Copies the quantized input and hidden values of the first `runs` runs of the last window, for checks:
+    /// `(input codes, input scales, hidden codes, hidden scales)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there are more runs than room, or a copy fails.
+    pub fn read(&self, runs: usize) -> Result<[Vec<u8>; 4]> {
+        if runs > self.rows * PER_ROW {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!("{runs} runs of {} rows", self.rows),
+            });
+        }
+
+        let mut offset = 0;
+        let mut out = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (size, part) in Self::sizes(self.rows).into_iter().zip(&mut out) {
+            let wanted = size / (self.rows * PER_ROW) * runs;
+            *part = vec![0u8; wanted];
+            self.buffer.read((offset, part.as_mut_slice()))?;
+            offset += size.next_multiple_of(128);
+        }
+
+        Ok(out)
+    }
+}
+
 /// Intermediate values of the last window.
 #[derive(Clone, Debug)]
 pub struct MoeTrace {
@@ -466,6 +579,12 @@ pub struct MoeKernels {
     combine_peer: Function,
     /// `moe_tile_expert`.
     tile: Function,
+    /// `moe_quantize_fp4`.
+    quantize_fp4: Function,
+    /// `moe_gate_up_fp4`.
+    gate_up_fp4: Function,
+    /// `moe_down_fp4`.
+    down_fp4: Function,
     /// Most blocks of an expert kernel.
     blocks: u32,
 }
@@ -489,6 +608,9 @@ impl MoeKernels {
             plan_peer: moe.function("moe_plan_peer")?,
             combine_peer: moe.function("moe_combine_peer")?,
             tile: slots.function("moe_tile_expert")?,
+            quantize_fp4: moe.function("moe_quantize_fp4")?,
+            gate_up_fp4: moe.function("moe_gate_up_fp4")?,
+            down_fp4: moe.function("moe_down_fp4")?,
             blocks: context.device().sm_count()?.max(1) * BLOCKS_PER_SM,
         })
     }
@@ -507,6 +629,9 @@ impl MoeKernels {
             (&self.plan_peer, block),
             (&self.combine_peer, block),
             (&self.tile, size_of::<MoeTileParams>()),
+            (&self.quantize_fp4, block),
+            (&self.gate_up_fp4, block),
+            (&self.down_fp4, block),
         ]
     }
 
@@ -579,6 +704,10 @@ impl MoeKernels {
             shared_hidden,
             shared_output,
             logits,
+            fp4_inputs: 0,
+            fp4_input_scales: 0,
+            fp4_hidden: 0,
+            fp4_hidden_scales: 0,
             mailbox: tier.layout.addresses((tier.mailboxes, index)),
             peer: PeerAddresses::default(),
             timeout_ns: tier.timeout_ns,
@@ -627,6 +756,38 @@ impl MoeKernels {
             shared_bytes: 0,
         };
         Ok(stream.launch((function, dims, params))?)
+    }
+
+    /// Queues the whole block with the routed experts on the FP4 tensor core: logits, route, plan, the rounding of
+    /// the inputs, gate+up, down, combine. The parameters need a [`MoeFp4Scratch`] attached, and every expert of the
+    /// layer the same `input_scale` for gate and up.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no FP4 scratch is attached, or the driver refuses a launch.
+    pub fn forward_fp4(&self, (stream, params): (&Stream, &MoeParams)) -> Result<()> {
+        if params.fp4_inputs == 0 || params.fp4_hidden == 0 {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: "the FP4 kernels need an FP4 scratch".to_owned(),
+            });
+        }
+
+        let dims = |blocks| Dims {
+            blocks,
+            threads: 128,
+            shared_bytes: 0,
+        };
+        let rows = params.rows;
+        for stage in [Stage::Logits, Stage::Route, Stage::Plan] {
+            self.stage((stream, params, stage))?;
+        }
+
+        let runs = (rows * 8).min(self.blocks);
+        stream.launch((&self.quantize_fp4, dims(runs), params))?;
+        stream.launch((&self.gate_up_fp4, dims(self.expert_blocks(rows)), params))?;
+        stream.launch((&self.down_fp4, dims(self.expert_blocks(rows)), params))?;
+        self.stage((stream, params, Stage::Combine))
     }
 
     /// The grid of an expert kernel: enough for every unit the window could have, but no more than fit
