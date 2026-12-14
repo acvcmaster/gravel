@@ -1,12 +1,12 @@
 // Copyright (c) 2026 The Gravel Engine contributors
 // MIT licence.
 //
-// The settings, the API key and About.
+// The settings, the API key, About, and the question before a compaction.
 
 import {useRef, useState} from "react";
 
-import {Dialog, DialogHead} from "./parts.tsx";
-import type {Session} from "./session.ts";
+import {Dialog, DialogHead, IconButton} from "./parts.tsx";
+import type {Session, State} from "./session.ts";
 import {key} from "./store.ts";
 import type {Model, Settings} from "./types.ts";
 
@@ -83,6 +83,25 @@ export function KeyDialog({note, session}: {note: string | null; session: Sessio
         <div className="dialog-actions"><span className="spacer"/>
           <button className="button" id="key-forget" type="button" onClick={() => session.useKey("", false)}>Forget the key</button>
           <button className="button primary">Use this key</button></div>
+      </form>
+    </Dialog>
+  );
+}
+
+// Asks before a compaction, because what the summary leaves out is gone for the model.
+export function CompactDialog({ask, session}: {ask: State["compactAsk"]; session: Session}) {
+  const count = (number = 0) => number.toLocaleString("en");
+  return (
+    <Dialog id="compact-dialog" title="Compact this chat" open={ask !== null} onClose={session.closeCompact}>
+      <form onSubmit={(event) => { event.preventDefault(); void session.compact(); }}>
+        <div className="dialog-head"><h2>Compact this chat</h2>
+          <IconButton icon="close" title="Close" onClick={session.closeCompact}/></div>
+        <p>This chat now uses <strong>{count(ask?.used)} of {count(ask?.whole)} tokens</strong> of the context. The model will write a summary of it,
+          and from then on continues from the summary alone.</p>
+        <p className="note">What the summary leaves out is gone for the model. The earlier messages stay here, dimmed, and so does the summary.</p>
+        <div className="dialog-actions"><span className="spacer"/>
+          <button className="button" type="button" onClick={session.closeCompact}>Cancel</button>
+          <button className="button primary" id="compact-button">Compact</button></div>
       </form>
     </Dialog>
   );
