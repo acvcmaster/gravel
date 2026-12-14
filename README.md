@@ -177,9 +177,8 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 
 | | |
 |---|---|
-| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with a metrics view, tools for the time and web search, a config file, the n-gram table in RAM |
+| ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with images, a metrics view and tools for the time and web search, a config file, the n-gram table in RAM |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
-| 🚧 In progress | Images in the web page |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
 
 ## How it works

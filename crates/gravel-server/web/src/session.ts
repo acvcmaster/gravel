@@ -6,12 +6,14 @@
 // `chats-ui.js` of Strata (https://github.com/Niko1221/Strata, commit 7db50583). Changed for Gravel: one state that is replaced and
 // never changed in place, so that React sees what is new, and only what this server can do.
 
-import {continued, figuresOf, newChat, readChat, requestBody, retry} from "./history.ts";
-import type {Timing} from "./history.ts";
-import {createChatStore, key, values} from "./store.ts";
+import {continued, figuresOf, imagesOf, newChat, readChat, requestBody, retry} from "./history.ts";
+import type {ImageUrl, Timing} from "./history.ts";
+import {ImageProblem, MOST_IMAGES, MOST_IMAGES_SENT, MOST_SENT} from "./images.ts";
+import {dataUrl, prepare} from "./prepare.ts";
+import {createChatStore, createImageStore, key, values} from "./store.ts";
 import {ServerError, startAnswer} from "./stream.ts";
 import {MOST_FULL, MOST_ROUNDS, noMoreCalls, runCall} from "./tools.ts";
-import type {Answer, Chat, Delta, Figures, Message, Model, Settings, ToolCall, ToolName, Tools} from "./types.ts";
+import type {Answer, Chat, Delta, Figures, ImageInfo, Message, Model, Settings, ToolCall, ToolName, Tools} from "./types.ts";
 
 export const EFFORTS = [["none", "Off"], ["low", "Low"], ["high", "High"], ["xhigh", "Extra high"]] as const;
 const DEFAULTS: Settings = {effort: "high", temperature: null, top_p: null, top_k: null, max_tokens: null, show_reasoning: true};
@@ -28,6 +30,18 @@ export interface Toast {
   action?: {label: string; run: () => void};
 }
 
+/** An image at the text field, which is not sent yet. */
+export interface Attachment {
+  key: number;
+  /** Null while it is being prepared for the first time. */
+  image: ImageInfo | null;
+  isWorking: boolean;
+  /** Whether it is taken in its original size. */
+  original: boolean;
+  /** Whether the file that the reader chose is still there, so that the size can be changed. */
+  canSwitch: boolean;
+}
+
 export interface State {
   chats: Chat[];
   /** The open chat. It joins the others with its first question. */
@@ -37,6 +51,9 @@ export interface State {
   /** Where the answer is, while a call of a tool runs. */
   step: string | null;
   draft: string;
+  attachments: Attachment[];
+  /** Why something could not be attached or sent. */
+  attachProblem: string | null;
   model: Model | null;
   status: {state: "waiting" | "ready" | "busy" | "problem"; text: string};
   settings: Settings;
@@ -87,7 +104,7 @@ interface Running {
 
 export class Session {
   private state: State = {
-    chats: [], chat: newChat(), busy: false, step: null, draft: "", model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
+    chats: [], chat: newChat(), busy: false, step: null, draft: "", attachments: [], attachProblem: null, model: null, status: {state: "waiting", text: "Connecting"}, settings: firstSettings(),
     tools: firstTools(), provider: null, keyNote: null, toasts: [], jump: 0, focus: {turn: 0, always: false},
   };
   private listeners = new Set<() => void>();
@@ -96,6 +113,17 @@ export class Session {
     full: "This browser has no more room, so this chat is not kept.",
     failed: "This browser could not keep the chat.",
   }[kind])});
+  readonly images = createImageStore({onProblem: (kind) => this.toast({
+    memory: "This browser keeps no images. They are gone when you close the page.",
+    full: "This browser has no more room, so the image is not kept. It is gone when you close the page.",
+    failed: "This browser could not keep the image. It is gone when you close the page.",
+  }[kind])});
+  /** The files that the reader chose, by the key of their attachment. */
+  private sources = new Map<number, Blob>();
+  private preparing = Promise.resolve();
+  private lastAttachment = 0;
+  /** Chats that can still come back with Undo. */
+  private held = new Set<Chat>();
   private running: Running | null = null;
   private checks = 0;
   private lastToast = 0;
@@ -122,6 +150,7 @@ export class Session {
     const opens = last && !this.state.busy && !this.state.chat.messages.length;
     this.set({chats, ...(opens ? {chat: last, jump: this.state.jump + 1} : {})});
     this.focusInput();
+    void this.sweepImages();
   }
 
   // -------------------------------------------------------------- notices
@@ -225,10 +254,24 @@ export class Session {
   };
   newChat = (): boolean => this.openChat(this.state.chat.messages.length ? newChat() : this.state.chat);
 
+  // Deletes the images that no chat has any more. The chats of other tabs are in the store only.
+  private async sweepImages() {
+    const stored = (await this.store.all()).map(readChat).filter((chat) => chat !== null);
+    const chats = [...stored, ...this.state.chats, ...this.held, this.state.chat];
+    const used = chats.flatMap(({messages}) => messages.flatMap((message) => (message.role === "user" ? message.images ?? [] : [])));
+    await this.images.sweep(new Set([...used, ...this.state.attachments.map(({image}) => image)].flatMap((image) => image?.id ?? [])));
+  }
+  // Keeps the images of a chat as long as it can come back.
+  private hold(chat: Chat) {
+    this.held.add(chat);
+    setTimeout(() => { this.held.delete(chat); void this.sweepImages(); }, TOAST_MS + 1000);
+  }
+
   deleteChat = (chat: Chat) => {
     if (this.isWriting()) return;
     this.set({chats: this.state.chats.filter((item) => item.id !== chat.id)});
     this.store.remove(chat.id);
+    this.hold(chat);
     if (chat.id === this.state.chat.id) this.show(newChat());
     this.toast("Chat deleted.", {label: "Undo", run: () => { this.keep(chat); this.save(chat); }});
   };
@@ -246,13 +289,67 @@ export class Session {
   /** Puts a text into the field for the reader to change or send. */
   startDraft = (draft: string) => { this.set({draft}); this.focusInput(true); };
 
+  /** Attaches files. Each is prepared by itself, one after the other, because a large photo needs much memory. */
+  attach = (files: Iterable<Blob>) => {
+    this.set({attachProblem: null});
+    for (const file of files) {
+      if (this.state.attachments.length >= MOST_IMAGES) { this.set({attachProblem: `At most ${MOST_IMAGES} images go with one question.`}); return; }
+      const key = ++this.lastAttachment;
+      this.sources.set(key, file);
+      this.set({attachments: [...this.state.attachments, {key, image: null, isWorking: true, original: false, canSwitch: true}]});
+      this.prepareLater(key);
+    }
+  };
+  detach = (key: number) => {
+    this.sources.delete(key);
+    this.set({attachments: this.state.attachments.filter((attachment) => attachment.key !== key), attachProblem: null});
+  };
+  /** Takes an image in its original size, or shrinks it. */
+  switchSize = (key: number) => {
+    this.changeAttachment(key, (attachment) => ({...attachment, original: !attachment.original, isWorking: true}));
+    this.prepareLater(key);
+  };
+  private changeAttachment(key: number, change: (attachment: Attachment) => Attachment) {
+    this.set({attachments: this.state.attachments.map((attachment) => (attachment.key === key ? change(attachment) : attachment))});
+  }
+  private prepareLater(key: number) {
+    this.preparing = this.preparing.then(async () => {
+      const file = this.sources.get(key), attachment = this.state.attachments.find((item) => item.key === key);
+      if (!file || !attachment) return;
+      try {
+        const {blob, image} = await prepare(file, attachment.original), id = crypto.randomUUID?.() ?? `i${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+        // It was removed or switched again meanwhile.
+        if (this.state.attachments.find((item) => item.key === key)?.original !== attachment.original) return;
+        this.images.hold(id, blob);
+        this.changeAttachment(key, (item) => ({...item, image: {id, ...image}, isWorking: false}));
+      } catch (error) {
+        const why = error instanceof ImageProblem ? error.message : "The image could not be prepared.";
+        this.detach(key);
+        this.set({attachProblem: why});
+      }
+    });
+  }
+
   send = () => {
-    const text = this.state.draft.trim();
-    if (!text || this.state.busy) return;
-    const chat: Chat = {...this.state.chat, messages: [...this.state.chat.messages, {role: "user", text, time: Date.now()}]};
-    this.set({draft: ""});
+    const text = this.state.draft.trim(), {attachments} = this.state;
+    if ((!text && !attachments.length) || this.state.busy || attachments.some(({isWorking}) => isWorking)) return;
+    const images = attachments.flatMap(({image}) => image ?? []), before = imagesOf(this.state.chat.messages);
+    const bytes = [...before, ...images].reduce((sum, image) => sum + image.bytes, 0);
+    // The server would refuse all of it. What was typed and attached stays where it is.
+    if (images.length && (bytes > MOST_SENT || before.length + images.length > MOST_IMAGES_SENT)) {
+      this.set({attachProblem: "The images of this chat are too much for one request. Every question sends all of them again. Start a new chat, or take fewer or smaller ones."});
+      return;
+    }
+    const chat: Chat = {...this.state.chat, messages: [...this.state.chat.messages, {role: "user", text, time: Date.now(), ...(images.length ? {images} : {})}]};
+    for (const {key} of attachments) this.sources.delete(key);
+    this.set({draft: "", attachments: [], attachProblem: null});
     this.keep(chat);
     this.replace(chat);
+    if (images.length) {
+      // The chat first, because another tab deletes images that no chat has.
+      this.save(chat);
+      void this.images.keep(images.map(({id}) => id));
+    }
     void this.answer();
   };
 
@@ -276,22 +373,25 @@ export class Session {
   /** Puts a question back into the text field, without it and what came after it in the chat. */
   editQuestion = (index: number) => {
     if (this.isWriting()) return;
-    const {messages} = this.state.chat;
+    const {messages} = this.state.chat, question = messages[index];
+    if (question.role !== "user") return;
     this.cut(messages.slice(0, index), "Change the question below and send it.");
-    this.set({draft: messages[index].text, jump: this.state.jump + 1});
+    const attachments = (question.images ?? []).map((image): Attachment => ({key: ++this.lastAttachment, image, isWorking: false, original: !image.from, canSwitch: false}));
+    this.set({draft: question.text, attachments, attachProblem: null, jump: this.state.jump + 1});
     this.focusInput(true);
   };
 
   // Changes the messages, with a way back.
   private cut(messages: Message[], text: string) {
-    const before = this.state.chat;
+    const before = this.state.chat, {draft, attachments} = this.state;
+    this.hold(before);
     this.replace({...before, messages});
     this.toast(text, {label: "Undo", run: () => {
       if (this.isWriting()) return;
       this.keep(before);
       this.replace(before);
       this.save(before);
-      if (before.id === this.state.chat.id) this.set({draft: "", jump: this.state.jump + 1});
+      if (before.id === this.state.chat.id) this.set({draft, attachments, attachProblem: null, jump: this.state.jump + 1});
     }});
   }
 
@@ -316,10 +416,13 @@ export class Session {
     let part = start(), refused: number | null = null, figures: Figures | null = null, noCalls: Answer["noCalls"];
     write();
     this.set({busy: true, jump: this.state.jump + 1});
+    const halt = () => { part.stopped = true; write(); };
+    this.running = {stop: halt, abandon: halt};
+    const imageUrl = await this.loadImages(messages);
     // How often the model was told that no more calls are possible.
     let told = 0;
-    for (let round = 1;; round++) {
-      const around = {part, tools, write, save, figures};
+    for (let round = 1; !part.stopped; round++) {
+      const around = {part, tools, imageUrl, write, save, figures};
       ({refused, figures} = await this.ask([...messages, ...parts.slice(0, -1)], around));
       if (part.error || part.stopped || part.limited || !part.calls?.length || told > 1) break;
       const isFull = !!figures?.contextLength && figures.context >= MOST_FULL * figures.contextLength;
@@ -346,8 +449,18 @@ export class Session {
     if (part.error && !refused) void this.connect();
   }
 
+  // Reads the images of a conversation, for all requests of one answer.
+  private async loadImages(messages: Message[]): Promise<ImageUrl> {
+    const urls = new Map<string, string>();
+    for (const {id} of imagesOf(messages)) {
+      const blob = urls.has(id) ? null : await this.images.get(id);
+      if (blob) urls.set(id, await dataUrl(blob));
+    }
+    return ({id}) => urls.get(id) ?? null;
+  }
+
   // Sends one request and reads its answer into a part.
-  private async ask(messages: Message[], {part, tools, write, save, figures: before}: Around): Promise<{refused: number | null; figures: Figures | null}> {
+  private async ask(messages: Message[], {part, tools, imageUrl, write, save, figures: before}: Around): Promise<{refused: number | null; figures: Figures | null}> {
     const {model, settings} = this.state;
     const timing: Timing = {startedAt: performance.now(), firstAt: 0, countedAt: 0, usage: null, timings: null, resumed: false};
     const measure = () => {
@@ -365,7 +478,7 @@ export class Session {
     };
     const repaint = () => { frame ||= requestAnimationFrame(paint); };
     const request = startAnswer({
-      body: requestBody(messages, {model: model?.id ?? "gravel", settings, tools}),
+      body: requestBody(messages, {model: model?.id ?? "gravel", settings, tools, imageUrl}),
       headers: this.headers,
       onConnection(is) { connected = is; timing.resumed = true; repaint(); },
       onChunk(chunk) {
@@ -441,6 +554,7 @@ export class Session {
 interface Around {
   part: Answer;
   tools: Tools;
+  imageUrl: ImageUrl;
   write: () => void;
   save: () => void;
   /** Those of the requests before. */

@@ -45,6 +45,8 @@ fn assert_protected(response: &Response) {
         "default-src 'none'",
         "script-src 'self';",
         "style-src 'self';",
+        // The reader's own images are shown from memory. Nothing else is allowed.
+        "img-src 'self' blob:;",
         "connect-src 'self';",
         "base-uri 'none'",
         "form-action 'none'",
@@ -286,6 +288,7 @@ fn the_scripts_of_the_page_pass_their_tests() {
         "page.test.mjs",
         "metrics.test.mjs",
         "tools.test.mjs",
+        "images.test.mjs",
     ]);
 }
 
@@ -342,4 +345,5 @@ fn the_page_works_in_a_browser() {
     node(&["browser.mjs", server]);
     node(&["dashboard.mjs", server]);
     node(&["tools.mjs", server]);
+    node(&["images.mjs", server]);
 }

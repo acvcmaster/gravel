@@ -109,7 +109,13 @@ jobs:
             echo "::notice::The disk is rotational or unknown, so the tests that read from it are left out"
             skip=(-- --skip direct_io:: --skip ngram::)
           fi
-          cargo test --locked --no-fail-fast "${skip[@]}"
+          # The log can only be read by those who are signed in, so what failed goes into the summary of the run.
+          if ! cargo test --locked --no-fail-fast "${skip[@]}" 2>&1 | tee /tmp/test.log; then
+            failed=$(sed 's/\x1b\[[0-9;]*m//g' /tmp/test.log | grep -aE -A4 '^test .* FAILED$|panicked at|^error' | head -60 | cut -c1-300)
+            failed=${failed//'%'/'%25'}
+            echo "::error title=Failed tests::${failed//$'\n'/'%0A'}"
+            exit 1
+          fi
 
       - name: Build
         run: cargo build --locked --release -p gravel

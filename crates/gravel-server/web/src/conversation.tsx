@@ -13,6 +13,7 @@ import {contextUse, continued, ending, figureList} from "./history.ts";
 import {watch} from "./ime.ts";
 import {safeUrl} from "./markdown.ts";
 import {CopyButton, Icon, IconButton, Select} from "./parts.tsx";
+import {AttachButton, Attachments, Pictures, useDrop} from "./pictures.tsx";
 import {EFFORTS, activeTools} from "./session.ts";
 import type {Session, State} from "./session.ts";
 import {providerName, providerNote, readArguments} from "./tools.ts";
@@ -23,7 +24,10 @@ function QuestionView({message, index, session, busy}: {message: Question; index
   if (message.auto) return <p className="message went-on" title={message.text}><span>Continued</span></p>;
   return (
     <article className="message user">
-      <div className="text">{message.text}</div>
+      <div className="question">
+        {!!message.images?.length && <Pictures store={session.images} images={message.images}/>}
+        {message.text && <div className="text">{message.text}</div>}
+      </div>
       <div className="actions"><IconButton icon="edit" title="Edit and ask again" disabled={busy} onClick={() => session.editQuestion(index)}/></div>
     </article>
   );
@@ -191,13 +195,15 @@ interface Follow {
 
 // Follows the end of the conversation until the reader scrolls up, and again once they are back there.
 function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
-  const state = useRef({following: true, lastTop: 0, readAt: 0});
+  const state = useRef({following: true, lastTop: 0, readAt: 0, height: 0, view: 0});
   const scrollDown = useCallback((force = false) => {
-    const area = areaRef.current!;
-    if (force) state.current.following = true;
-    if (!state.current.following) return;
+    const area = areaRef.current!, at = state.current;
+    if (force) at.following = true;
+    at.height = area.scrollHeight;
+    at.view = area.clientHeight;
+    if (!at.following) return;
     area.scrollTop = area.scrollHeight;
-    state.current.lastTop = area.scrollTop;
+    at.lastTop = area.scrollTop;
   }, [areaRef]);
 
   useEffect(() => {
@@ -209,8 +215,11 @@ function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
       const top = area.scrollTop, distance = area.scrollHeight - top - area.clientHeight;
       at.readAt = top;
       const up = at.lastTop - top;
-      // Text that gets shorter also moves the view up, but leaves it at the end. Positions are rounded, hence the 2.
-      if (at.following && up > 2 && distance > 2) at.following = false;
+      // Text that gets shorter also moves the view up, and by the time this is told, it can be longer again. So this is the reader only if
+      // the sizes are still those of the last time that the page went to the end. Otherwise the observer below is about to go there again.
+      // Positions are rounded, hence the 2.
+      const isSettled = area.scrollHeight === at.height && area.clientHeight === at.view;
+      if (at.following && isSettled && up > 2 && distance > 2) at.following = false;
       // An event without a movement can still come from before the reader turned the wheel.
       if (!at.following && up < 0 && distance <= 24) at.following = true;
       if (!at.following || distance <= 2) at.lastTop = top;
@@ -242,12 +251,16 @@ function useFollow({area: areaRef, content, jump, hidden}: Follow): () => void {
 
 // How full the context is, as a pie: the share by its shape and the exact numbers on hover, focus and touch.
 const NEARLY_FULL = 0.8;
+// The smallest slice, so that the circle is never empty once something is used.
+const LEAST_SLICE = 0.06;
 
-function ContextPie({messages}: {messages: Message[]}) {
-  const [open, setOpen] = useState(false), use = contextUse(messages);
-  if (!use) return null;
+// `attached` is what the images at the text field will take, and `length` the size of the context before anything was counted.
+function ContextPie({messages, attached, length}: {messages: Message[]; attached: number; length: number}) {
+  const [open, setOpen] = useState(false), counted = contextUse(messages);
+  if (!counted && !(attached && length)) return null;
+  const use = {used: (counted?.used ?? 0) + attached, whole: counted?.whole ?? length};
   const share = Math.min(1, use.used / use.whole), percent = Math.floor(share * 100), isFull = share >= NEARLY_FULL;
-  const [x, y] = [10 + 7 * Math.sin(2 * Math.PI * share), 10 - 7 * Math.cos(2 * Math.PI * share)];
+  const slice = Math.max(LEAST_SLICE, share), [x, y] = [10 + 7 * Math.sin(2 * Math.PI * slice), 10 - 7 * Math.cos(2 * Math.PI * slice)];
   const exact = `${use.used.toLocaleString("en")} of ${use.whole.toLocaleString("en")} tokens`;
   return (
     <button type="button" id="context" className={isFull ? "full" : ""} aria-label={`Context: ${exact} used, ${percent}%${isFull ? ", nearly full" : ""}`}
@@ -257,7 +270,7 @@ function ContextPie({messages}: {messages: Message[]}) {
         {share >= 1 ? <circle className="pie-part" cx="10" cy="10" r="7"/>
           : <path className="pie-part" d={`M10 10V3A7 7 0 ${share > 0.5 ? 1 : 0} 1 ${x.toFixed(3)} ${y.toFixed(3)}Z`}/>}</svg>
       {isFull && <span>{percent}%</span>}
-      {open && <span className="context-note" role="tooltip"><strong>{exact}</strong> of the context are used by this chat, {percent}%.
+      {open && <span className="context-note" role="tooltip"><strong>{exact}</strong> of the context are used by this chat{attached ? `, with ${attached.toLocaleString("en")} for the attached images` : ""}, {percent}%.
         {isFull ? " It is nearly full: the model cannot go on when it is. Start a new chat for another subject." : ""}</span>}
     </button>
   );
@@ -280,7 +293,8 @@ interface ComposerProps {
 
 function Composer({state, session, area, hidden, narrow}: ComposerProps) {
   const input = useRef<HTMLTextAreaElement>(null), forIme = useRef<(event: KeyboardEvent) => boolean>(() => false);
-  const {draft, busy, settings, focus, tools} = state;
+  const {draft, busy, settings, focus, tools, attachments} = state;
+  const attached = attachments.reduce((sum, {image}) => sum + (image?.tokens ?? 0), 0), isPreparing = attachments.some(({isWorking}) => isWorking);
   useEffect(() => { forIme.current = watch(input.current!); }, []);
   useLayoutEffect(() => {
     if (hidden) return;
@@ -298,9 +312,16 @@ function Composer({state, session, area, hidden, narrow}: ComposerProps) {
   }, [focus]);
   return (
     <form id="composer" onSubmit={(event) => { event.preventDefault(); session.send(); }}>
-      {/* Attachments go above the text, once the server takes images. */}
+      <Attachments attachments={attachments} problem={state.attachProblem} session={session}/>
       <textarea id="input" ref={input} rows={1} placeholder="Message" aria-label="Message" enterKeyHint="send" value={draft}
         onInput={(event) => session.setDraft(event.currentTarget.value)}
+        onPaste={(event) => {
+          // Office programs put a picture of the text beside the text.
+          const files = [...event.clipboardData.files];
+          if (!files.length || event.clipboardData.getData("text/plain")) return;
+          event.preventDefault();
+          session.attach(files);
+        }}
         onKeyDown={(event) => {
           if (forIme.current(event.nativeEvent) || event.key !== "Enter" || event.shiftKey) return;
           // On a phone, Enter makes a new line, because there is no Shift+Enter.
@@ -309,6 +330,7 @@ function Composer({state, session, area, hidden, narrow}: ComposerProps) {
           session.send();
         }}/>
       <div className="composer-bar">
+        <AttachButton session={session}/>
         <label className="effort"><span>Reasoning</span>
           <Select id="effort" value={settings.effort} onChange={(event) => session.changeSettings({effort: event.currentTarget.value})}>
             {EFFORTS.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
@@ -317,9 +339,9 @@ function Composer({state, session, area, hidden, narrow}: ComposerProps) {
         {state.provider !== null && <ToolSwitch name="web_search" icon="globe" on={tools.web_search} session={session}
           title={`Let the model search the web. The search words ${providerNote(state.provider)}`}/>}
         <span className="spacer"/>
-        <ContextPie messages={state.chat.messages}/>
+        <ContextPie messages={state.chat.messages} attached={attached} length={state.model?.context_length ?? 0}/>
         <button className="round-button" id="stop-button" type="button" title="Stop" aria-label="Stop" hidden={!busy} onClick={session.stop}><Icon name="stop"/></button>
-        <button className="round-button" id="send-button" type="submit" title="Send" aria-label="Send" hidden={busy} disabled={!draft.trim()}><Icon name="send"/></button>
+        <button className="round-button" id="send-button" type="submit" title="Send" aria-label="Send" hidden={busy} disabled={(!draft.trim() && !attachments.length) || isPreparing}><Icon name="send"/></button>
       </div>
       {activeTools(state).web_search && <p className="note" id="search-note">Web search is on: the model's search words, which can come from this chat, {providerNote(state.provider)}</p>}
     </form>
@@ -348,9 +370,10 @@ function Empty({state, session}: {state: State; session: Session}) {
 export function Conversation({state, session, hidden, narrow}: {state: State; session: Session; hidden: boolean; narrow: boolean}) {
   const area = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null);
   const letGo = useFollow({area, content, jump: state.jump, hidden});
-  const {messages} = state.chat;
+  const {messages} = state.chat, isOver = useDrop(hidden ? null : session.attach);
   return (
     <section className="conversation" aria-label="Conversation">
+      {isOver && <div className="drop"><Icon name="image"/>Drop images here</div>}
       <div id="scroll" tabIndex={-1} ref={area}>
         {/* Another chat gets new elements, so that nothing that was opened or chosen stays. */}
         <div id="messages" ref={content}>
