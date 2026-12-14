@@ -4,6 +4,7 @@
 use super::card::{CardError, CardTier};
 use super::counters::PeerCounters;
 use super::peer::PeerCard;
+use super::predict::RouterAhead;
 use super::trace::{Ended, RouteTrace, WindowRecord};
 use gravel_kernels::moe::peer::PeerLink;
 use gravel_sys::cuda::{HostView, Stream};
@@ -154,8 +155,18 @@ impl Tiers {
     /// # Errors
     ///
     /// Reports a failure of the main card.
-    pub fn begin_tokens(&mut self, tokens: &[u32]) -> Result<(), CardError> {
-        self.main.begin_tokens(tokens)
+    pub fn begin_tokens(&mut self, (tokens, window): (&[u32], u32)) -> Result<(), CardError> {
+        self.main.begin_tokens((tokens, window))
+    }
+
+    /// Follows the router ahead on the main card: see [`CardTier::predict_ahead`]. The second card predicts nothing, as
+    /// with [`Self::predict`].
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card.
+    pub fn predict_ahead(&mut self, ahead: Option<(RouterAhead, usize)>) -> Result<(), CardError> {
+        self.main.predict_ahead(ahead)
     }
 
     /// Predicts the main card's windows: see [`CardTier::predict`]. The second card holds what the main card does

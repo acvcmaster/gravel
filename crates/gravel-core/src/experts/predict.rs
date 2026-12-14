@@ -12,6 +12,32 @@
 use super::ExpertId;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, LAYERS};
 use std::collections::HashMap;
+use std::time::Duration;
+
+/// How the main card guesses the experts that a window will use, and copies them in before they are needed. See
+/// `docs/spec/expert-prediction.md`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExpertPrediction {
+    /// From the experts that each token of the window took before ([`TokenExperts`]), before the window starts: those
+    /// with at least this chance of being used.
+    TokenIds {
+        /// The least chance worth a copy, above 0 and at most 1.
+        least: f64,
+    },
+    /// From the next layer's router on each layer's expert input, while the window runs.
+    Router(RouterAhead),
+}
+
+/// How the router ahead guesses and copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterAhead {
+    /// The best experts of each row that a layer lists for the next one, 1 to 32.
+    pub best: usize,
+    /// How much before the estimated plan of its layer a copy has to land.
+    pub margin: Duration,
+    /// Slots kept free for its copies on top of those for the swaps, out of the slots for experts.
+    pub spares: usize,
+}
 
 /// Experts kept for each token and layer. A row takes 8 in each layer, so 16 keeps every expert with a chance of
 /// at least one in 16.

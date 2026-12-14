@@ -12,6 +12,14 @@
 //!   that left the table, so the slots become free only after as many windows have finished.
 //! - Finished windows arrive in order through the channel, so this thread can only be late in learning that
 //!   a slot is free, never early.
+//!
+//! # The router ahead
+//!
+//! With [`Message::Ahead`], each layer of a window but the last writes the experts that the next layer's router ranks best
+//! on its input to a record in mapped memory (`gravel_kernels::moe::ahead`). While a window runs, this thread watches those
+//! records without sleeping, layer by layer, and copies in the listed experts that are not on the card and can land before
+//! the next layer plans, each followed by its table entry as a predicted copy is. The swaps of finished windows then wait
+//! in a queue and go to the link one at a time, so that a predicted copy never waits behind more than one of them.
 
 use super::ExpertId;
 use super::card::CardError;
@@ -21,11 +29,12 @@ use super::residency::{Load, Residency};
 use super::store::HostStore;
 use gravel_cpu::topology::pin_current_thread;
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::ahead::AheadRecords;
 use gravel_model::geometry::{EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
-use gravel_sys::cuda::{Context, DeviceBuffer, Event, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, Event, MappedHost, Stream};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,6 +44,11 @@ const BACK_SOON: u64 = 200;
 /// How often the thread looks whether copies have landed or a table was adopted, while it waits for either.
 /// A window takes milliseconds, so this delays no table by a window except at its very end.
 const POLL: Duration = Duration::from_micros(200);
+/// How often the thread looks whether copies have landed while it watches the records of the router ahead. Each look is a
+/// driver call.
+const WATCH_COLLECT: Duration = Duration::from_micros(20);
+/// The weight of the newest time between two records of the router ahead in their running mean.
+const GAP_WEIGHT: f64 = 0.125;
 
 /// A finished window.
 pub struct Finished {
@@ -57,14 +71,34 @@ pub struct Prediction {
     pub layers: usize,
 }
 
+/// How the thread copies in the experts that the router ahead lists while a window runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AheadPrediction {
+    /// How long one copy takes on the link.
+    pub copy: Duration,
+    /// How much before the estimated plan of its layer a copy has to land.
+    pub margin: Duration,
+    /// The layers that a window runs. Every one but the last has a record.
+    pub layers: usize,
+    /// Slots kept free for these copies on top of those for the swaps. The caller checks that experts keep some.
+    pub spares: usize,
+}
+
 /// What the window thread tells the swap thread.
 pub enum Message {
-    /// A window was launched with these tokens, one per row.
-    Begin(Vec<u32>),
+    /// A window was launched.
+    Begin {
+        /// Its tokens, one per row.
+        tokens: Vec<u32>,
+        /// Its number, which the records of the router ahead carry.
+        window: u32,
+    },
     /// The oldest running window finished.
     Finished(Finished),
     /// Predict from now on, or stop copying with `None`. What was learned stays, and learning goes on while stopped.
     Predict(Option<Prediction>),
+    /// Follow the router ahead from now on, or stop with `None`.
+    Ahead(Option<AheadPrediction>),
 }
 
 /// A table ready for the next boundary.
@@ -98,6 +132,14 @@ struct Shared {
     predicted: AtomicU64,
     /// Those of them that the window used.
     predicted_used: AtomicU64,
+    /// Experts that the router ahead listed and that were neither on the card nor on their way.
+    ahead_wanted: AtomicU64,
+    /// Those of them that could not land before their layer planned.
+    ahead_late: AtomicU64,
+    /// Those of them for which no slot was free.
+    ahead_no_slot: AtomicU64,
+    /// Records of the router ahead read.
+    ahead_records: AtomicU64,
 }
 
 /// Locks a mutex whose content stays valid even if a holder panicked.
@@ -125,6 +167,8 @@ pub struct SwapSetup {
     pub cpu: Option<usize>,
     /// The table that the card's kernels read, written for a predicted copy as soon as it landed.
     pub table: Arc<DeviceBuffer>,
+    /// The records of the router ahead, which the window's kernels write.
+    pub ahead: Arc<MappedHost>,
 }
 
 /// The window thread's end of the swap thread.
@@ -160,6 +204,10 @@ impl Swapper {
             windows: 0,
             copied_at: vec![None; EXPERTS_TOTAL],
             guess: None,
+            ahead: None,
+            queued: VecDeque::new(),
+            link_free: Instant::now(),
+            collected: Instant::now(),
         };
         let thread = std::thread::Builder::new()
             .name(format!("gravel-swap-{ordinal}"))
@@ -194,6 +242,18 @@ impl Swapper {
             self.shared.predicted.load(Ordering::Relaxed),
             self.shared.predicted_used.load(Ordering::Relaxed),
         )
+    }
+
+    /// What the router ahead did so far: records read, experts listed that were not on the card, and of those the ones that
+    /// would have landed late and the ones that found no free slot.
+    pub fn ahead(&self) -> [u64; 4] {
+        [
+            &self.shared.ahead_records,
+            &self.shared.ahead_wanted,
+            &self.shared.ahead_late,
+            &self.shared.ahead_no_slot,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
     }
 
     /// Reports the thread's failure, once. After one, nothing is copied any more.
@@ -256,23 +316,26 @@ impl Drop for Swapper {
     }
 }
 
+/// Whether a finished window routed any row to an expert.
+fn uses((window, id): (&Finished, ExpertId)) -> bool {
+    let per_layer = window.rows * EXPERTS_PER_TOKEN;
+    window
+        .routes
+        .get(id.layer() * per_layer..(id.layer() + 1) * per_layer)
+        .is_some_and(|picks| {
+            picks
+                .iter()
+                .any(|expert| usize::from(*expert) == id.expert())
+        })
+}
+
 impl Guess {
     /// Learns from a finished window, and counts the predicted copies that it used.
     fn learn(&mut self, (window, shared): (&Finished, &Shared)) {
-        let per_layer = window.rows * EXPERTS_PER_TOKEN;
         let used = self
             .copied
             .drain(..)
-            .filter(|id| {
-                window
-                    .routes
-                    .get(id.layer() * per_layer..(id.layer() + 1) * per_layer)
-                    .is_some_and(|picks| {
-                        picks
-                            .iter()
-                            .any(|expert| usize::from(*expert) == id.expert())
-                    })
-            })
+            .filter(|id| uses((window, *id)))
             .count();
         shared
             .predicted_used
@@ -326,6 +389,70 @@ struct Worker {
     copied_at: Vec<Option<u64>>,
     /// The prediction, if it is on.
     guess: Option<Guess>,
+    /// The router ahead, once it was turned on.
+    ahead: Option<Ahead>,
+    /// Swaps waiting for the link while the router ahead is on, oldest first.
+    queued: VecDeque<Load>,
+    /// When the link will have moved every copy started so far, as estimated while the router ahead is on.
+    link_free: Instant,
+    /// When the thread last looked whether copies had landed.
+    collected: Instant,
+}
+
+/// What the thread needs to follow the router ahead.
+struct Ahead {
+    /// How.
+    prediction: AheadPrediction,
+    /// Whether it copies.
+    is_on: bool,
+    /// The number of the window that runs, or 0 between windows.
+    window: u32,
+    /// The next layer whose record is awaited.
+    next: usize,
+    /// When each record of the running window was seen.
+    seen: Vec<Option<Instant>>,
+    /// The time from each layer's record to the next one's, as a running mean in seconds, 0 before it was seen. The next
+    /// layer plans right after its record, which runs beside its plan.
+    gaps: Vec<f64>,
+    /// The experts of the record read last.
+    listed: Vec<u8>,
+    /// The experts copied for the window that runs now.
+    copied: Vec<ExpertId>,
+}
+
+impl Ahead {
+    /// The estimated time from a layer's record to the next layer's plan: its running mean, or for the last record the
+    /// one before it.
+    fn gap(&self, layer: usize) -> Option<Duration> {
+        let gap = match self.gaps.get(layer) {
+            Some(gap) if *gap > 0.0 => *gap,
+            _ => layer
+                .checked_sub(1)
+                .and_then(|before| self.gaps.get(before))
+                .copied()
+                .unwrap_or(0.0),
+        };
+        (gap > 0.0).then(|| Duration::from_secs_f64(gap))
+    }
+
+    /// Notes that a layer's record was seen now. The time since the one before it counts only if that one was seen before
+    /// `fresh`, at an earlier look, so that both times are real.
+    fn see(&mut self, (layer, now, fresh): (usize, Instant, Instant)) {
+        self.seen[layer] = Some(now);
+        let Some(before) = layer.checked_sub(1) else {
+            return;
+        };
+        let Some(then) = self.seen[before].filter(|then| *then < fresh) else {
+            return;
+        };
+        let seconds = (now - then).as_secs_f64();
+        let gap = &mut self.gaps[before];
+        *gap = if *gap > 0.0 {
+            (1.0 - GAP_WEIGHT) * *gap + GAP_WEIGHT * seconds
+        } else {
+            seconds
+        };
+    }
 }
 
 /// What the thread needs to predict.
@@ -359,27 +486,196 @@ impl Worker {
     /// [`Self::run`], up to the first failure.
     fn serve(&mut self, inbox: &Receiver<Message>) -> Result<(), CardError> {
         loop {
+            let is_watching = self.is_watching();
             let is_waiting = self.is_proposed || !self.in_flight.is_empty();
-            let received = if is_waiting {
-                inbox.recv_timeout(POLL)
-            } else {
-                inbox.recv().map_err(RecvTimeoutError::from)
+            let received = match (is_watching, is_waiting) {
+                (true, _) => inbox.try_recv().map_err(|error| match error {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                }),
+                (false, true) => inbox.recv_timeout(POLL),
+                (false, false) => inbox.recv().map_err(RecvTimeoutError::from),
             };
             self.note_adoption();
+            let is_idle = matches!(received, Err(RecvTimeoutError::Timeout));
             match received {
                 Ok(Message::Finished(window)) => self.learn(window)?,
-                Ok(Message::Begin(tokens)) => {
+                Ok(Message::Begin { tokens, window }) => {
                     self.collect()?;
+                    self.begin_ahead(window);
                     self.guess(tokens)?;
                 }
                 Ok(Message::Predict(prediction)) => self.set_prediction(prediction),
+                Ok(Message::Ahead(prediction)) => self.set_ahead(prediction)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
 
-            self.collect()?;
+            if is_watching {
+                self.watch()?;
+            }
+
+            if !is_watching || self.collected.elapsed() >= WATCH_COLLECT {
+                self.collect()?;
+            }
+
             self.propose();
+            if is_watching && is_idle {
+                std::hint::spin_loop();
+            }
         }
+    }
+
+    /// Whether the thread has to look at the records of the router ahead, or feed queued swaps to the link, without
+    /// sleeping.
+    fn is_watching(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| {
+            ahead.is_on
+                && (!self.queued.is_empty()
+                    || ahead.window != 0 && ahead.next + 1 < ahead.prediction.layers)
+        })
+    }
+
+    /// Starts or stops following the router ahead. Stopping sends the queued swaps to the link at once.
+    fn set_ahead(&mut self, prediction: Option<AheadPrediction>) -> Result<(), CardError> {
+        match (&mut self.ahead, prediction) {
+            (Some(ahead), Some(prediction)) => {
+                ahead.prediction = prediction;
+                ahead.is_on = true;
+            }
+            (Some(ahead), None) => ahead.is_on = false,
+            (None, Some(prediction)) => {
+                let records = prediction.layers.saturating_sub(1);
+                self.ahead = Some(Ahead {
+                    prediction,
+                    is_on: true,
+                    window: 0,
+                    next: 0,
+                    seen: vec![None; records],
+                    gaps: vec![0.0; records],
+                    listed: Vec::new(),
+                    copied: Vec::new(),
+                });
+            }
+            (None, None) => {}
+        }
+
+        let extra = prediction.map_or(0, |prediction| prediction.spares);
+        self.setup
+            .residency
+            .set_spares(2 * self.setup.copies_per_window + extra)?;
+        if prediction.is_none() {
+            let queued: Vec<Load> = self.queued.drain(..).collect();
+            return self.start((queued, false));
+        }
+
+        Ok(())
+    }
+
+    /// Notes the number of a window that was just launched, whose records are now awaited.
+    fn begin_ahead(&mut self, window: u32) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.window = window;
+            ahead.next = 0;
+            ahead.seen.fill(None);
+        }
+    }
+
+    /// Reads the records of the running window that have arrived, copies in what they list as long as it can land in time,
+    /// earliest layer first, and feeds queued swaps to the link.
+    fn watch(&mut self) -> Result<(), CardError> {
+        let Some(mut ahead) = self.ahead.take() else {
+            return Ok(());
+        };
+        let read = self.read_records(&mut ahead);
+        self.ahead = Some(ahead);
+        read?;
+        self.feed()
+    }
+
+    /// The records part of [`Self::watch`].
+    fn read_records(&mut self, ahead: &mut Ahead) -> Result<(), CardError> {
+        let fresh = Instant::now();
+        let memory = Arc::clone(&self.setup.ahead);
+        let records = AheadRecords {
+            view: memory.view(),
+        };
+        let copy = ahead.prediction.copy;
+        while ahead.window != 0 && ahead.next + 1 < ahead.prediction.layers {
+            let layer = ahead.next;
+            if !records.read((layer, ahead.window, &mut ahead.listed))? {
+                break;
+            }
+
+            let now = Instant::now();
+            ahead.see((layer, now, fresh));
+            ahead.next += 1;
+            self.shared.ahead_records.fetch_add(1, Ordering::Relaxed);
+            let Some(deadline) = ahead
+                .gap(layer)
+                .and_then(|gap| (now + gap).checked_sub(ahead.prediction.margin))
+            else {
+                continue;
+            };
+            let SwapSetup {
+                store,
+                residency,
+                heat,
+                ..
+            } = &mut self.setup;
+            let mut loads = Vec::new();
+            for expert in &ahead.listed {
+                let Some(id) = ExpertId::new((layer + 1, usize::from(*expert))) else {
+                    continue;
+                };
+                if residency.is_resident(id) || heat.is_above(id) || !store.holds(id) {
+                    continue;
+                }
+
+                self.shared.ahead_wanted.fetch_add(1, Ordering::Relaxed);
+                let lands = self.link_free.max(now) + copy;
+                if lands > deadline {
+                    self.shared.ahead_late.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+
+                // `None` is also an expert on its way, which needs nothing more.
+                let Some(load) = residency.start_load(id) else {
+                    if residency.free_slots() == 0 {
+                        self.shared.ahead_no_slot.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    continue;
+                };
+                self.link_free = lands;
+                ahead.copied.push(id);
+                loads.push(load);
+            }
+
+            self.start((loads, true))?;
+        }
+
+        Ok(())
+    }
+
+    /// Sends the next queued swap to the link once it has nothing else to move, so that a predicted copy waits behind one
+    /// swap at most.
+    fn feed(&mut self) -> Result<(), CardError> {
+        let Some(ahead) = &self.ahead else {
+            return Ok(());
+        };
+        let copy = ahead.prediction.copy;
+        let now = Instant::now();
+        let mut loads = Vec::new();
+        while self.link_free <= now {
+            let Some(load) = self.queued.pop_front() else {
+                break;
+            };
+            self.link_free = self.link_free.max(now) + copy;
+            loads.push(load);
+        }
+
+        self.start((loads, false))
     }
 
     /// Notes that the proposed table is in force, so that the slots that left it can become free.
@@ -391,10 +687,22 @@ impl Worker {
         }
     }
 
-    /// Takes in a finished window and starts the copies it makes worthwhile.
+    /// Takes in a finished window and starts the copies it makes worthwhile, or queues them while the router ahead is on.
     fn learn(&mut self, window: Finished) -> Result<(), CardError> {
         if let Some(guess) = &mut self.guess {
             guess.learn((&window, &self.shared));
+        }
+
+        if let Some(ahead) = &mut self.ahead {
+            ahead.window = 0;
+            let used = ahead
+                .copied
+                .drain(..)
+                .filter(|id| uses((&window, *id)))
+                .count();
+            self.shared
+                .predicted_used
+                .fetch_add(used as u64, Ordering::Relaxed);
         }
 
         let SwapSetup {
@@ -432,6 +740,11 @@ impl Worker {
         // Those that were not worth a copy now are judged again when a window uses them.
         if loads.len() < *copies_per_window && residency.free_slots() > 0 {
             self.displaced.clear();
+        }
+
+        if self.ahead.as_ref().is_some_and(|ahead| ahead.is_on) {
+            self.queued.extend(loads);
+            return self.feed();
         }
 
         self.start((loads, false))
@@ -560,9 +873,15 @@ impl Worker {
 
     /// Takes in the copies that have landed.
     fn collect(&mut self) -> Result<(), CardError> {
+        self.collected = Instant::now();
         while let Some(batch) = self.in_flight.front() {
             if !batch.event.is_done()? {
                 return Ok(());
+            }
+
+            if self.in_flight.len() == 1 {
+                // The link is idle once the last copy landed, whatever the estimate said.
+                self.link_free = self.link_free.min(Instant::now());
             }
 
             if let Some(Batch { loads, event }) = self.in_flight.pop_front() {
