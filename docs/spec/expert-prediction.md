@@ -181,6 +181,12 @@ after the first of each text, mean of four passes and their range. Log: `speed.l
   So the replay's small gains of the cheap ideas mean nothing, while its large ones (the router ahead, perfect knowledge) still stand out.
 - The setting stays **off**.
 
+## In the metrics
+
+`/metrics` has both counts of the main card, `gravel_expert_predicted_copies_total{gpu}` and `gravel_expert_predicted_copies_used_total{gpu}`,
+published once a second with the other expert counters (`api.md`). The metrics view of the page shows the share used over the time shown,
+and says "Off" while nothing was predicted (`web-ui.md`). "Used" is as in the table above: the window routed to the expert, in time or not.
+
 ## Not built
 
 - **The router ahead.** It needs, for each layer `l` below 39: the router of layer `l + 1` multiplied with the input of layer `l`'s experts

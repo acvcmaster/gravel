@@ -372,6 +372,7 @@ impl Registry {
     /// Renders the Experts group.
     fn render_experts(&self, w: &mut Writer) {
         let e = &self.experts;
+        w.gpu_mask = self.predicting_seen.load(Ordering::Relaxed);
         w.family((
             (
                 "gravel_expert_hits_total",
@@ -439,6 +440,24 @@ impl Registry {
             "gauge",
             &e.tier_bytes,
             level,
+        ));
+        w.family((
+            (
+                "gravel_expert_predicted_copies_total",
+                "Copies into a card started because a window was predicted to use them, by card.",
+            ),
+            "counter",
+            &e.predicted_copies,
+            count,
+        ));
+        w.family((
+            (
+                "gravel_expert_predicted_copies_used_total",
+                "Predicted copies whose window used the expert, by card.",
+            ),
+            "counter",
+            &e.predicted_copies_used,
+            count,
         ));
     }
 

@@ -182,7 +182,7 @@ We write our own code. Several Basalt kernels derive from Apache-2.0 projects (I
 | Requests | Counts by API and outcome, tokens, queue time, TTFT, inter-token latency |
 | Pipeline | Prompt and decode throughput, window duration by size, per-stage histograms |
 | Drafting | Proposed and accepted tokens, by position, by drafter |
-| Experts | Hits by tier (main, peer, RAM), swaps, bytes moved, deadline misses, peer round-trip time |
+| Experts | Hits by tier (main, peer, RAM), swaps, bytes moved, deadline misses, peer round-trip time, predicted copies and those used by card |
 | N-gram | Read latency, IOPS, queue depth, cache hit rate |
 | Memory | VRAM by purpose, pinned RAM, KV cells, prefix-cache hits |
 | GPU (NVML) | Utilization, power, clocks, temperature, PCIe throughput |

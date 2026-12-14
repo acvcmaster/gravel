@@ -80,6 +80,11 @@ pub struct ExpertMetrics {
     pub tier_count: Family<Tier, Gauge>,
     /// Bytes of routed experts placed in each tier.
     pub tier_bytes: Family<Tier, Gauge>,
+    /// Copies into a card started because a window was predicted to use them, by card. Add to it through
+    /// [`Registry::count_predictions`].
+    pub predicted_copies: Family<GpuId, Counter>,
+    /// Those of them whose window used the expert, by card.
+    pub predicted_copies_used: Family<GpuId, Counter>,
 }
 
 /// The N-gram group.
@@ -188,6 +193,8 @@ pub struct Registry {
     pub(crate) gpus_seen: AtomicU32,
     /// A bit for each GPU with a video memory figure, which decides the exposed VRAM series.
     pub(crate) vram_seen: AtomicU32,
+    /// A bit for each GPU that counts predicted copies, which decides the exposed series of them.
+    pub(crate) predicting_seen: AtomicU32,
 }
 
 impl Default for Registry {
@@ -235,6 +242,8 @@ impl Registry {
                 tier_percent: Family::default(),
                 tier_count: Family::default(),
                 tier_bytes: Family::default(),
+                predicted_copies: Family::default(),
+                predicted_copies_used: Family::default(),
             },
             ngram: NgramMetrics {
                 place: Family::default(),
@@ -255,6 +264,7 @@ impl Registry {
             gpu: GpuMetrics::default(),
             gpus_seen: AtomicU32::new(0),
             vram_seen: AtomicU32::new(0),
+            predicting_seen: AtomicU32::new(0),
         }
     }
 
@@ -292,6 +302,15 @@ impl Registry {
     pub fn record_vram(&self, ((gpu, purpose), bytes): ((GpuId, VramPurpose), i64)) {
         self.vram_seen.fetch_or(1 << gpu.index(), Ordering::Relaxed);
         self.memory.vram.get((gpu, purpose)).set(bytes);
+    }
+
+    /// Adds one card's predicted copies and those of them that its windows used, both since the last call, and makes its
+    /// series visible. Zeros make them visible too: a card that counts and has predicted nothing is not one without a count.
+    pub fn count_predictions(&self, (gpu, [predicted, used]): (GpuId, [u64; 2])) {
+        self.predicting_seen
+            .fetch_or(1 << gpu.index(), Ordering::Relaxed);
+        self.experts.predicted_copies.get(gpu).add(predicted);
+        self.experts.predicted_copies_used.get(gpu).add(used);
     }
 
     /// Stores where the n-gram table is. If it is in RAM, the series of SSD reads and of the row cache are not exposed,
@@ -383,6 +402,27 @@ mod tests {
             assert_eq!(registry.memory.vram.get(labels).get(), 1024);
             assert_eq!(registry.vram_seen.load(Ordering::Relaxed), 1 << 2);
             assert!(!registry.gpu_seen(2));
+        }
+    }
+
+    mod count_predictions {
+        use super::*;
+
+        #[test]
+        fn adds_to_the_card_and_exposes_only_its_series() {
+            let registry = Registry::new();
+            let gpu = GpuId::new(1);
+            registry.count_predictions((gpu, [0, 0]));
+            assert_eq!(registry.predicting_seen.load(Ordering::Relaxed), 1 << 1);
+            registry.count_predictions((gpu, [10, 4]));
+            registry.count_predictions((gpu, [5, 3]));
+            assert_eq!(registry.experts.predicted_copies.get(gpu).get(), 15);
+            assert_eq!(registry.experts.predicted_copies_used.get(gpu).get(), 7);
+            assert_eq!(
+                registry.experts.predicted_copies.get(GpuId::new(0)).get(),
+                0
+            );
+            assert!(!registry.gpu_seen(1));
         }
     }
 

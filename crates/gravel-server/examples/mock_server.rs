@@ -4,7 +4,8 @@
 //! `listening on ADDR`, flushed, once it accepts connections. It generates nothing real, and its
 //! GPU metrics are made-up values to exercise the exposition. The web search is made up too and uses no network. It
 //! claims to be `ddg`, or `exa` with the option. `GRAVEL_MOCK_LOAD`, 1 or 2, makes the metrics of so many cards move as
-//! under load, for the web page. With 2 cards there are drafts too.
+//! under load, for the web page. With 2 cards there are drafts too, and predicted experts, of which the main card uses about
+//! half; with 1 prediction is off, as by default.
 
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -52,6 +53,7 @@ fn place((metrics, cards): (&Registry, usize)) {
         metrics.record_vram(((GpuId::new(1), VramPurpose::Experts), 12 * GIB));
     }
 
+    metrics.count_predictions((GpuId::new(0), [0, 0]));
     metrics.memory.pinned_ram.set(18 * GIB);
     metrics.memory.kv_cells_total.set(4096);
     metrics.pipeline.slots_total.set(1);
@@ -82,6 +84,7 @@ fn advance((metrics, cards, step): (&Registry, usize, u32)) {
         metrics.drafting.proposed.get(labels).add(40);
         metrics.drafting.accepted.get(labels).add(30);
         metrics.drafting.windows.get(Drafter::Mtp).add(20);
+        metrics.count_predictions((GpuId::new(0), [4, u64::from(1 + step % 3)]));
     }
 
     let ngram = &metrics.ngram;

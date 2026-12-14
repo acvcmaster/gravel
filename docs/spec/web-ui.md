@@ -191,6 +191,13 @@ history on the server. `/metrics` is public and holds nothing of any conversatio
 - **Energy is an estimate** from the power at each reading of a card that the view gets, with straight lines between them. Nothing is added for time
   that the view did not see. Energy per token only counts the time between readings in which tokens were generated. Both are in kilowatt-hours,
   the unit of an electricity bill, with three significant digits; the energy per token is given per million tokens, which keeps it readable.
+- **Predicted experts used** is the share of the copies that expert prediction started (`expert-prediction.md`) that their window then
+  used, over the time shown, with both counts in its note. The page keeps the totals at each point and adds up how much they grew
+  within each line, so that a restart and the time that nobody looked add nothing; at the old end of the hour that is off by up to 2 s
+  of copies, because older points are averages. **"Off"** means that the server counts them and nothing was predicted since its
+  start. That is how prediction looks when it is off, its default, and also with 0 copies per window, which the server does not tell
+  apart. A server without the series has no tile. A chart beside the swaps has the share over 10 s, only once something was
+  predicted, and the facts since the start have both counts. Only the main card predicts.
 - **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
 - **The power of the CPU is missing,** because only root can read its counter.
 - **Colours** are by the role of a card, blue for the main one. Dashes and the names in the legend say the same. The order was checked for colour
@@ -203,7 +210,7 @@ Strata's Monitor (`index.html`, `app.js` at the commit in the notice) was the mo
 | Speed: decode and prompt, with a small line | Changed: charts with axes. Also time to the first token and between tokens |
 | GPU load, VRAM, temperature, power with its limit, PCIe | Changed: a panel for each card and charts with all cards. VRAM also by purpose |
 | Averages of power and temperature without idle time | Changed: energy used and energy per token |
-| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier |
+| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier, and the predicted experts used |
 | Conversation cache | Changed: hits and reused tokens of the prefix cache |
 | Context fill | Left out here: KV cells of all slots instead |
 | Model state, model card | Left out: the state is in the bar, the model in About |
@@ -275,7 +282,7 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
-| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval and the thinning of points |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval, the thinning of points and the predicted experts |
 | `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
