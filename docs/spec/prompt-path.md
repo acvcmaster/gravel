@@ -23,6 +23,30 @@ prompts are this repository's documents and sources. `cargo run --release -p gra
 - **Decoding is about 3% slower** (161.6 against 166.6 tok/s, means of 16 A-B-B-A runs), because the ring and the buffers take about 420 of 4,470
   expert slots.
 
+## With a second card
+
+With `--gpu MAIN,PEER`, a pass of at most 1,024 tokens (`PeerConfig::pass_tokens`) gives the peer the rows of the experts that it holds and
+the main card lacks, and copies only what neither card holds into the ring (`RingPlan::beside`); longer passes run as above. The design,
+its bits and the measurement behind the limit are in "Prompts" of `peer-mode.md`.
+
+**Measured, A-B-B-A:** `prompt_bench` with `--peer 1`, passes of 4,096 in chunks of 512, ring of 288, int8 dense weights, context 32,768, on
+`crates/gravel/bench/long.txt`. Before is 60af58c, after is ed309ad (same code as the branch head but for documents). CPU power limit 120 W,
+the 5070 at 250 W and the 5060 Ti at 180 W, both memories at 16,801 MHz in every sample under load; links `PCIe` 4 x16 and x4. LTO off. Each
+cell is four times: two runs on each of two engines. `models/artifacts/2026-12-14/peer-prompt/abba2`.
+
+| Prompt tokens | Before | After |
+|---|---|---|
+| 1,000 | 484 to 568 ms, about 1,950 tok/s | 396 to 437 ms, about 2,400 tok/s |
+| 2,300 | 736 to 772 ms | 739 to 769 ms |
+| 4,096 | 1,311 to 1,341 ms | 1,299 to 1,341 ms |
+| 16,384 | 5,374 to 5,716 ms | 5,390 to 5,676 ms |
+
+- **Only prompts with a pass of at most 1,024 tokens change,** by about 18% at 1,000 tokens. The others are one or more passes of 4,096 and
+  run as before, within the spread.
+- The second "before" engine was slower at 1,000 tokens (550 and 568 ms) than the first (484 and 507) and than a run before it (483 to 506,
+  `abba1`); the cause is not known. The first run on an engine is slower than the second in every pair, as in `prompt-fp4.md`.
+- With the peer in every pass (`abba1`), 4,096 and 16,384 tokens took about 1.2 times as long: see `peer-mode.md` for why.
+
 ## Why not wider windows
 
 Today a prompt goes through the decode window, 8 tokens at a time. Every kernel family already takes up to 1,024 rows, so a wider window
