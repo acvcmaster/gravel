@@ -58,6 +58,44 @@ pub fn mib(value: u64) -> String {
     format!("{} MiB", tenths(in_tenths((value, 2))))
 }
 
+/// A non-negative value rounded to a whole number of `1 / scale`, or 0 for anything else.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the cast saturates, and the value is for display"
+)]
+fn rounded((value, scale): (f64, f64)) -> u64 {
+    let scaled = (value * scale).round();
+    if scaled.is_nan() || scaled <= 0.0 {
+        return 0;
+    }
+
+    // A float cast saturates, so infinity is the largest u64.
+    scaled as u64
+}
+
+/// A rate or another measured value with one decimal and thousands separators: `1,234.5`. Negative values and NaN
+/// are 0.
+#[must_use]
+pub fn decimal(value: f64) -> String {
+    tenths(rounded((value, 10.0)))
+}
+
+/// A measured value rounded to a whole number, with thousands separators: `2,700`. Negative values and NaN are 0.
+#[must_use]
+pub fn whole(value: f64) -> String {
+    count(rounded((value, 1.0)))
+}
+
+/// A limit in bytes, in which `u64::MAX` stands for none: `8.0 MiB` or `unlimited`.
+#[must_use]
+pub fn limit(value: u64) -> String {
+    match value {
+        u64::MAX => "unlimited".to_owned(),
+        _ => bytes(value),
+    }
+}
+
 /// A share in percent with one decimal: `36.3%`.
 #[must_use]
 pub fn percent(value: f64) -> String {
@@ -79,7 +117,7 @@ pub fn cpus(numbers: &[usize]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes, count, cpus, mib, percent};
+    use super::{bytes, count, cpus, decimal, limit, mib, percent, whole};
 
     mod count {
         use super::count;
@@ -118,6 +156,39 @@ mod tests {
         #[test]
         fn separates_thousands_above_the_largest_unit() {
             assert_eq!(bytes(2000 << 40), "2,000.0 TiB");
+        }
+    }
+
+    mod decimal {
+        use super::decimal;
+
+        #[test]
+        fn rounds_to_tenths_with_separators() {
+            assert_eq!(decimal(1234.56), "1,234.6");
+            assert_eq!(decimal(0.04), "0.0");
+            assert_eq!(decimal(-3.0), "0.0");
+            assert_eq!(decimal(f64::NAN), "0.0");
+        }
+    }
+
+    mod whole {
+        use super::whole;
+
+        #[test]
+        fn rounds_with_separators() {
+            assert_eq!(whole(2699.6), "2,700");
+            assert_eq!(whole(180.0), "180");
+            assert_eq!(whole(f64::INFINITY), "18,446,744,073,709,551,615");
+        }
+    }
+
+    mod limit {
+        use super::limit;
+
+        #[test]
+        fn says_unlimited_for_the_largest_value() {
+            assert_eq!(limit(u64::MAX), "unlimited");
+            assert_eq!(limit(8 << 20), "8.0 MiB");
         }
     }
 

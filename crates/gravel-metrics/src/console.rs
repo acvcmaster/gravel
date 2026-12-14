@@ -38,15 +38,6 @@ impl Registry {
     }
 }
 
-/// Converts bytes to GiB for display.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "a display value with one decimal digit"
-)]
-fn gib(bytes: i64) -> f64 {
-    bytes as f64 / f64::from(1u32 << 30)
-}
-
 /// Formats the placement chosen at start: the experts, their share and their bytes on each tier, which `tiers` name.
 #[must_use]
 pub fn format_placement(tiers: &[(String, TierPlacement)]) -> Table {
@@ -279,28 +270,28 @@ impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "decode {:.1} tok/s | prefill {:.1} tok/s | ttft p50 {} | draft accept {:.1}% {:.2}/window \
+            "decode {} tok/s | prefill {} tok/s | ttft p50 {} | draft accept {:.1}% {:.2}/window \
              | experts main {:.1}% peer {:.1}% ram {:.1}% swaps {} misses {} | ngram ",
-            self.decode_tokens_per_second,
-            self.prefill_tokens_per_second,
+            units::decimal(self.decode_tokens_per_second),
+            units::decimal(self.prefill_tokens_per_second),
             millis(self.ttft_p50),
             self.acceptance_percent,
             self.accepted_per_window,
             self.main_hit_percent,
             self.peer_hit_percent,
             self.ram_hit_percent,
-            self.swaps,
-            self.deadline_misses,
+            units::count(self.swaps),
+            units::count(self.deadline_misses),
         )?;
         if self.ngram_in_ram {
             f.write_str("in ram")?;
         } else {
             write!(
                 f,
-                "p50 {} p99 {} {:.0} iops cache {:.1}%",
+                "p50 {} p99 {} {} iops cache {:.1}%",
                 millis(self.ngram_read_p50),
                 millis(self.ngram_read_p99),
-                self.ngram_iops,
+                units::whole(self.ngram_iops),
                 self.ngram_cache_hit_percent,
             )?;
         }
@@ -309,13 +300,13 @@ impl fmt::Display for Summary {
         self.gpus.iter().try_for_each(|gpu| {
             write!(
                 f,
-                " | gpu{} {:.0}% {:.0}W {:.0}MHz {:.1}/{:.1}GiB",
+                " | gpu{} {:.0}% {} W {} MHz {} of {}",
                 gpu.gpu,
                 gpu.utilization,
-                gpu.power,
-                gpu.clock,
-                gib(gpu.used),
-                gib(gpu.total)
+                units::whole(gpu.power),
+                units::whole(gpu.clock),
+                units::bytes(u64::try_from(gpu.used).unwrap_or(0)),
+                units::bytes(u64::try_from(gpu.total).unwrap_or(0))
             )
         })
     }
@@ -569,6 +560,7 @@ mod tests {
             let text = SummaryTracker::new()
                 .tick((&registry, Duration::from_secs(1)))
                 .to_string();
+            println!("{text}");
             [
                 "decode 0.0 tok/s",
                 "prefill",
@@ -581,7 +573,7 @@ mod tests {
                 "ngram p50",
                 "iops",
                 "slots 1/4",
-                "gpu1 98% 180W 2700MHz 1.0/16.0GiB",
+                "gpu1 98% 180 W 2,700 MHz 1.0 GiB of 16.0 GiB",
             ])
             .for_each(|part| assert!(text.contains(part), "{part} missing from {text}"));
             assert!(!text.contains("gpu0"));
