@@ -37,6 +37,11 @@ __device__ __forceinline__ unsigned long long now_ns() {
 /// Rounds to BF16 and back.
 __device__ __forceinline__ float round_bf16(float value) { return bf16_to_f32(f32_to_bf16(value)); }
 
+/// The hidden value as the reference rounds it: gate, up, silu and the product each to BF16.
+__device__ __forceinline__ unsigned hidden_value(float gate, float up) {
+  return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
+}
+
 /// Decodes one byte of two E2M1 codes to BF16, low nibble to the low lane.
 __device__ __forceinline__ unsigned e2m1x2_to_bf16x2(unsigned short byte) {
   unsigned lanes;
@@ -106,4 +111,55 @@ __device__ __forceinline__ void decode_packed(unsigned a[4], PackedStep step) {
   a[1] = mul_bf16x2(e2m1x2_to_bf16x2((step.codes >> 16) & 0xffu), scale1);
   a[2] = mul_bf16x2(e2m1x2_to_bf16x2((step.codes >> 8) & 0xffu), scale0);
   a[3] = mul_bf16x2(e2m1x2_to_bf16x2(step.codes >> 24), scale1);
+}
+
+/// Bytes of NVFP4 codes of one run's input.
+#define FP4_INPUT_BYTES (GRAVEL_EXPERT_INPUT / 2)
+/// Block scales of one run's input.
+#define FP4_INPUT_SCALES (GRAVEL_EXPERT_INPUT / 16)
+/// Bytes of NVFP4 codes of one run's hidden values.
+#define FP4_HIDDEN_BYTES (GRAVEL_EXPERT_HIDDEN / 2)
+/// Block scales of one run's hidden values.
+#define FP4_HIDDEN_SCALES (GRAVEL_EXPERT_HIDDEN / 16)
+/// Every lane of a warp.
+#define FULL_WARP 0xffffffffu
+
+/// Loads one k64 step of tile-major NVFP4 weights (`expert::tile_weights`) into the A registers of `mma_fp4`, and
+/// returns the scale word this thread supplies. `tile` is the first k16 step of the tile's 16 rows; k64 step `step`
+/// is its k16 steps `4 * step` to `4 * step + 3`.
+///
+/// In a k16 step, thread `4g + x` holds 2 bytes of row 2g and then 2 of row 2g+1, from k = 4x. The k64 form wants 4
+/// bytes of a row from k = 8x, so a thread takes the words of two neighbours and joins their halves.
+__device__ __forceinline__ unsigned load_fp4_tiled(unsigned a[4], const unsigned char *tile,
+                                                   unsigned step, unsigned t) {
+  const unsigned g = t / 4;
+  const unsigned x = t % 4;
+  const unsigned char *first = tile + (step * 4 + x / 2) * MOE_STEP_BYTES + g * 16 + (x % 2) * 8;
+  const uint2 low = *reinterpret_cast<const uint2 *>(first);
+  const uint2 high = *reinterpret_cast<const uint2 *>(first + 2 * MOE_STEP_BYTES);
+  a[0] = __byte_perm(low.x, low.y, 0x5410);
+  a[1] = __byte_perm(low.x, low.y, 0x7632);
+  a[2] = __byte_perm(high.x, high.y, 0x5410);
+  a[3] = __byte_perm(high.x, high.y, 0x7632);
+  // Threads x=0 and x=1 carry rows 2g and 2g+1; byte i scales the k16 step 4 * step + i.
+  const unsigned char *scales = tile + step * 4 * MOE_STEP_BYTES + 128 + g * 2 + (x & 1);
+  return static_cast<unsigned>(scales[0]) | static_cast<unsigned>(scales[MOE_STEP_BYTES]) << 8 |
+         static_cast<unsigned>(scales[2 * MOE_STEP_BYTES]) << 16 |
+         static_cast<unsigned>(scales[3 * MOE_STEP_BYTES]) << 24;
+}
+
+/// Loads one k64 step of B, a run's NVFP4 values, and its scale word. `codes` is the run's codes from k = 8x and
+/// `scales` its block scales from the first.
+__device__ __forceinline__ unsigned load_fp4_input(unsigned b[2], const unsigned char *codes,
+                                                   const unsigned char *scales, unsigned step,
+                                                   bool valid) {
+  if (!valid) {
+    b[0] = 0;
+    b[1] = 0;
+    return 0;
+  }
+
+  b[0] = *reinterpret_cast<const unsigned *>(codes + step * 32);
+  b[1] = *reinterpret_cast<const unsigned *>(codes + step * 32 + 16);
+  return *reinterpret_cast<const unsigned *>(scales + step * 4);
 }

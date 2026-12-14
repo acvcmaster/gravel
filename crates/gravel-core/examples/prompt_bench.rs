@@ -6,7 +6,8 @@
 //! ```
 //!
 //! TEXT is a file to take the tokens from. A size is CHUNK:PASS:RING, with `:fp4` for the FP4 experts of
-//! `--prompt-fp4`, or `windows` for no prompt path, and each gets a new engine, in the order given, so A-B-B-A is
+//! `--prompt-fp4` or `:jobs` for the 16-bit experts per chunk in 8-row jobs, as before the wide kernels, or `windows`
+//! for no prompt path, and each gets a new engine, in the order given, so A-B-B-A is
 //! possible. Every length is timed twice in a row. `windows` feeds at most 1,024 tokens, because it is slow.
 //! `--decode` also times that many tokens after each prompt. `--peer-pass-tokens` sets
 //! `PeerConfig::pass_tokens`, 0 to keep the peer out of passes. `--peer` adds a second card with the defaults of
@@ -125,11 +126,13 @@ fn main() {
         context.device().name().unwrap(),
         tokens.len()
     );
-    let prompts = sizes.split(',').map(prompt_size);
+    let prompts = sizes
+        .split(',')
+        .map(|size| (prompt_size(size), size.ends_with(":jobs")));
     let peer = get("--peer").map(|card| open_card(card.parse().unwrap()).unwrap());
     let pass_tokens =
         get("--peer-pass-tokens").map_or(PeerConfig::PASS_TOKENS, |text| text.parse().unwrap());
-    for prompt in prompts {
+    for (prompt, jobs) in prompts {
         let config = EngineConfig {
             format: if arguments.iter().any(|argument| argument == "--bf16") {
                 WeightFormat::Bf16
@@ -144,9 +147,14 @@ fn main() {
             ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
         };
         let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();
+        if jobs {
+            engine.prompt_experts_in_jobs(true).unwrap();
+        }
+
         say!(
-            "{}, {} expert slots",
+            "{}{}, {} expert slots",
             prompt.map_or("windows".to_owned(), |size| format!("{size:?}")),
+            if jobs { ", experts in 8-row jobs" } else { "" },
             engine.plan().slots
         );
         for length in &lengths {
@@ -182,10 +190,11 @@ fn main() {
     }
 }
 
-/// Reads a size: CHUNK:PASS:RING, with `:fp4` at the end for the FP4 experts, or `windows` for none.
+/// Reads a size: CHUNK:PASS:RING, with `:fp4` or `:jobs` at the end, or `windows` for none.
 fn prompt_size(size: &str) -> Option<PromptSize> {
     let fp4 = size.ends_with(":fp4");
-    let parts = (size != "windows").then(|| numbers((size.trim_end_matches(":fp4"), ':')))?;
+    let bare = size.trim_end_matches(":fp4").trim_end_matches(":jobs");
+    let parts = (size != "windows").then(|| numbers((bare, ':')))?;
     Some(PromptSize {
         chunk: parts[0],
         pass: parts[1],
