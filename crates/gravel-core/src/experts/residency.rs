@@ -126,6 +126,22 @@ impl Residency {
         self.capacity
     }
 
+    /// Keeps `spares` slots free for copies from now on, as [`Self::new`] does. With more than before, the next proposal
+    /// evicts the coldest residents until the table fits.
+    ///
+    /// # Errors
+    ///
+    /// Fails, and changes nothing, if no slot would be left for an expert.
+    pub fn set_spares(&mut self, spares: usize) -> Result<(), SlotCountError> {
+        let slots = self.slots.len();
+        if spares >= slots {
+            return Err(SlotCountError { slots, spares });
+        }
+
+        self.capacity = (slots - spares).min(EXPERTS_TOTAL);
+        Ok(())
+    }
+
     /// Slots that a copy could start into now.
     #[must_use]
     pub fn free_slots(&self) -> usize {
@@ -354,6 +370,30 @@ mod tests {
             assert!(Residency::new((4, 4)).is_err());
             assert!(Residency::new((0, 0)).is_err());
             assert_eq!(Residency::new((20_000, 4)).unwrap().capacity(), 10_240);
+        }
+    }
+
+    mod set_spares {
+        use super::{NOT_RESIDENT, full_card, id};
+
+        #[test]
+        fn evicts_the_coldest_at_the_next_proposal_and_keeps_the_slots_free() {
+            let (mut residency, mut heat) = full_card();
+            assert!(residency.set_spares(4).is_err());
+            assert_eq!(residency.capacity(), 3);
+            residency.set_spares(2).unwrap();
+            assert_eq!(residency.capacity(), 2);
+            heat.advance(1);
+            heat.touch(id(9));
+            let load = residency.start_load(id(9)).unwrap();
+            residency.finish_load(load);
+            // Expert 9 enters, and the two coldest leave to fit 2.
+            assert_eq!(residency.begin_window(&heat), 3);
+            assert_eq!(residency.resident(), 2);
+            assert_eq!(residency.table()[0], NOT_RESIDENT);
+            assert_eq!(residency.table()[1], NOT_RESIDENT);
+            residency.end_window();
+            assert_eq!(residency.free_slots(), 2);
         }
     }
 
