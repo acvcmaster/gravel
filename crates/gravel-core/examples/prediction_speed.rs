@@ -1,0 +1,225 @@
+//! Compares decoding with and without the prediction of experts, in one engine, on texts that change.
+//!
+//! ```text
+//! cargo run --release -p gravel-core --example prediction_speed -- [--drafter dflash2|none] [--peer N] [--tokens N]
+//!     [--percent P] [--rounds N] [--pack PATH] [--context N]
+//! ```
+//!
+//! A first pass over the texts warms the engine and counts for nobody. Then each round runs the texts without, with, with and
+//! without prediction (A-B-B-A). Prediction keeps learning while it is off, so every pass with it starts warm. Each pass prints
+//! the speed over all tokens after the first of each text, the CPU's share of the expert evaluations, and per window the
+//! copies, the predicted copies and those of them that the window used.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_precision_loss,
+    reason = "an example, which may stop on a bad argument"
+)]
+
+use gravel_core::decode::{
+    Engine, EngineConfig, Generation, GenerationOptions, HostRequest, HostWeights, PromptSize,
+    open_card,
+};
+use gravel_core::draft::{DraftConfig, DrafterKind};
+use gravel_core::experts::counters::ExpertSnapshot;
+use gravel_core::experts::peer::PeerConfig;
+use gravel_kernels::dense::WeightFormat;
+use gravel_kernels::head::Sampling;
+use gravel_model::geometry::LAYERS;
+use gravel_model::pack::{Pack, SectionKind};
+use gravel_tokenizer::{
+    Conversation, Message, ReasoningEffort, Role, Tokenizer, TokenizerAssets, ids,
+};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Writes one line to stdout.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        writeln!(std::io::stdout().lock(), $($arg)*).unwrap()
+    };
+}
+
+/// The texts of `draft_speed`: two whose tokens are hard to guess and two where they are easy.
+const TEXTS: [&str; 4] = [
+    "Write a surreal story about a clockmaker in a city where rain falls upwards. Use unusual images in every sentence.",
+    "Write a personal essay about what your grandmother's kitchen would say if it could talk. Avoid every cliche.",
+    "Give me a JSON array of the 40 largest countries by area, each with the fields name, capital, continent, area_km2 and population.",
+    "Write a Python class with a getter, a setter and a docstring for each of these fields: name, age, email, phone, street, city, \
+     country, zip_code, company, title.",
+];
+
+/// The official sampling.
+const OFFICIAL: Sampling = Sampling {
+    temperature: 1.0,
+    top_k: 20,
+    top_p: 0.95,
+};
+
+/// Reads the tokenizer out of the pack.
+fn tokenizer(pack: &Pack) -> Tokenizer {
+    let read = |name: &str| {
+        let location = pack.tensor((SectionKind::Blobs, name)).unwrap();
+        let mut bytes = vec![0; usize::try_from(location.range.length).unwrap()];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
+    Tokenizer::load(TokenizerAssets {
+        tiktoken_model: &read("tiktoken.model"),
+        tokenizer_config: &read("tokenizer_config.json"),
+    })
+    .unwrap()
+}
+
+/// Loads the engine that the arguments describe.
+fn load((arguments, pack): (&[String], &Pack)) -> Engine {
+    let get = |name: &str| {
+        let at = arguments.iter().position(|argument| argument == name)?;
+        arguments.get(at + 1).map(String::as_str)
+    };
+    let context = open_card(0).unwrap();
+    let host = Arc::new(
+        HostWeights::load(&HostRequest {
+            pack,
+            context: &context,
+            keep_free: 1 << 30,
+            threads: 6,
+            layers: LAYERS,
+            snapshots: 0,
+        })
+        .unwrap(),
+    );
+    let drafter = match get("--drafter").unwrap_or("dflash2") {
+        "dflash2" => Some(DrafterKind::Dflash2),
+        "mtp" => Some(DrafterKind::Mtp),
+        "none" => None,
+        other => panic!("{other} is not dflash2, mtp or none"),
+    };
+    let config = EngineConfig {
+        format: WeightFormat::Int8Rows,
+        prompt: Some(PromptSize {
+            chunk: 512,
+            pass: 4096,
+            ring: 288,
+            shortest: 320,
+            fp4: false,
+        }),
+        drafter: drafter.map(DraftConfig::new),
+        // The default of the settings: 8 with a second card, 32 with one.
+        copies_per_window: if get("--peer").is_some() { 8 } else { 32 },
+        peer: get("--peer").map(|card| PeerConfig::new(open_card(card.parse().unwrap()).unwrap())),
+        ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
+    };
+    let engine = Engine::load((&context, pack, &host, &config)).unwrap();
+    say!(
+        "{}, {arguments:?}, {} expert slots",
+        context.device().name().unwrap(),
+        engine.plan().slots
+    );
+    engine
+}
+
+/// What a pass over the texts gave.
+struct Pass {
+    /// Tokens after the first of each text.
+    tokens: usize,
+    /// Seconds they took.
+    seconds: f64,
+    /// The counters before and after.
+    counters: [ExpertSnapshot; 2],
+}
+
+/// Runs every text once and times everything after the first token of each.
+fn pass((engine, tokenizer, max_tokens): (&mut Engine, &Tokenizer, usize)) -> Pass {
+    let before = engine.expert_counters();
+    let mut tokens = 0;
+    let mut seconds = 0.0;
+    for (seed, text) in TEXTS.iter().enumerate() {
+        let conversation = Conversation {
+            messages: vec![Message::text(Role::User, *text)],
+            reasoning_effort: Some(ReasoningEffort::Off),
+            ..Conversation::default()
+        };
+        let prompt = tokenizer.render_prompt(&conversation).unwrap().ids;
+        let options = GenerationOptions {
+            sampling: OFFICIAL,
+            seed: seed as u64,
+            max_tokens,
+            stop: ids::STOP_TOKENS.to_vec(),
+            images: Arc::default(),
+        };
+        let mut generation = Generation::start((&mut *engine, &prompt, options)).unwrap();
+        generation.next_token(engine).unwrap();
+        let start = Instant::now();
+        while generation.next_token(engine).unwrap().is_some() {
+            tokens += 1;
+        }
+
+        seconds += start.elapsed().as_secs_f64();
+    }
+
+    Pass {
+        tokens,
+        seconds,
+        counters: [before, engine.expert_counters()],
+    }
+}
+
+/// Prints a pass and returns its speed.
+fn print((name, pass): (&str, &Pass)) -> f64 {
+    let [before, after] = pass.counters;
+    let windows = (after.card.windows - before.card.windows).max(1) as f64;
+    let per_window =
+        |value: fn(&ExpertSnapshot) -> u64| (value(&after) - value(&before)) as f64 / windows;
+    let evaluations = (after.card.evaluations - before.card.evaluations).max(1) as f64;
+    let speed = pass.tokens as f64 / pass.seconds;
+    say!(
+        "{name}\t{speed:.1} tok/s\t{} tokens\t{windows} windows\tCPU {:.2}%\t{:.2} distinct CPU experts per window\t{:.2} copies, {:.2} predicted, {:.2} used per window",
+        pass.tokens,
+        100.0 * (after.host.evaluations - before.host.evaluations) as f64 / evaluations,
+        per_window(|counters| counters.host.experts),
+        per_window(|counters| counters.card.copies_landed),
+        per_window(|counters| counters.card.copies_predicted),
+        per_window(|counters| counters.card.copies_predicted_used),
+    );
+    speed
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let get = |name: &str| {
+        let at = arguments.iter().position(|argument| argument == name)?;
+        arguments.get(at + 1).map(String::as_str)
+    };
+    let pack = Pack::open(
+        get("--pack")
+            .unwrap_or("models/qwen4-35b-a3b.v2.gravel")
+            .as_ref(),
+    )
+    .unwrap();
+    let tokenizer = tokenizer(&pack);
+    let mut engine = load((&arguments, &pack));
+    let max_tokens = get("--tokens").map_or(400, |text| text.parse().unwrap());
+    let least = f64::from(get("--percent").map_or(75, |text| text.parse::<u8>().unwrap())) / 100.0;
+    let rounds = get("--rounds").map_or(2, |text| text.parse().unwrap());
+    // Learns from the first pass already, without copying.
+    engine.set_prediction(Some(least)).unwrap();
+    engine.set_prediction(None).unwrap();
+    print(("warm-up", &pass((&mut engine, &tokenizer, max_tokens))));
+    let mut speeds: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for _ in 0..rounds {
+        for is_on in [false, true, true, false] {
+            engine.set_prediction(is_on.then_some(least)).unwrap();
+            let pass = pass((&mut engine, &tokenizer, max_tokens));
+            speeds[usize::from(is_on)].push(print((if is_on { "on" } else { "off" }, &pass)));
+        }
+    }
+
+    for (name, speeds) in ["off", "on"].iter().zip(&speeds) {
+        let mean = speeds.iter().sum::<f64>() / speeds.len().max(1) as f64;
+        let low = speeds.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = speeds.iter().copied().fold(0.0, f64::max);
+        say!("TOTAL\t{name}\t{mean:.1} tok/s, passes from {low:.1} to {high:.1}");
+    }
+}
