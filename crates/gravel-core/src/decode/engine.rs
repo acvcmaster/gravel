@@ -476,7 +476,7 @@ pub struct Engine {
     /// The sequence in each slot.
     sequences: Vec<Sequence>,
     /// The slot of the current one.
-    slot: usize,
+    pub(super) slot: usize,
     /// Sequences begun so far.
     begun: u64,
     /// The last window's number, never 0 once one ran.
@@ -486,7 +486,7 @@ pub struct Engine {
     /// The vision tower, if it is configured.
     vision: Option<CardVision>,
     /// The images of the sequence in each slot.
-    images: Vec<SequenceImages>,
+    pub(super) images: Vec<SequenceImages>,
     /// What can be reused in each slot, or nothing if prefix reuse is not configured.
     prefixes: Vec<Prefix>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
