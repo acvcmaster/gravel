@@ -134,7 +134,7 @@ row alone. **So a pass gives the bits of the chunk path,** and the order of sums
 ### Memory
 
 The group's expert scratch, input, injection weights and output take about 92 KiB a row, 377 MiB for 4,096 rows, against 43 MiB for a
-chunk of 512: the 5070's plan of `prompt_bench` (int8, 32K context, ring of 288) has 3,891 expert slots instead of 4,079. The
+chunk of 512: the 5070's plan of `prompt_bench` (int8, 32K context, ring of 288) had 3,891 expert slots instead of 4,079. The
 largest part is the FP32 output of every expert of every row (64 KiB a row), which the combine needs to add a row's experts in
 ascending order.
 
@@ -149,7 +149,49 @@ would save that work only where every expert of a layer shares the scale, which 
 ### Jobs for checks, and the peer
 
 `Engine::prompt_experts_in_jobs(true)` (`prompt_bench` size suffix `:jobs`) runs the experts chunk by chunk in 8-row jobs, as before,
-for comparisons. The scratch of one chunk's experts is therefore always allocated (43 MiB for chunks of 512) and in the plan.
+for comparisons. **A pass that the peer takes part in** (at most `PeerConfig::pass_tokens`, 1,024 by default) also runs its experts
+chunk by chunk, because its exchanges with the peer are per chunk; `plan_window<Peer>` and `MoeKernels::experts` are unchanged. The
+scratch of one chunk's experts is therefore always allocated (43 MiB for chunks of 512, more with FP4) and in the plan, so that the
+plan of `prompt_bench` has 3,837 slots with FP4 instead of 4,076 (measured), and on the 16-bit path about 3,867 instead of 4,079
+(calculated: 3,891 less the 43 MiB of one chunk).
+
+### Measured
+
+**A-B-B-A**, `prompt_bench` on `crates/gravel/bench/long.txt`, passes of 4,096 in chunks of 512, ring of 288, int8 dense weights, context
+32,768, v2 pack, LTO off. Before is `60af58c` (`main`), after is `170c76f` (16-bit) and `a1b8ffa` (FP4), both before the merge of the
+peer's share and of the GDN recurrence that runs once. CPU power limit 120 W, the 5070 at 250 W with its memory at 16,801 MHz in every
+sample over 100 W (SM 2,565 to 2,872 MHz); in the peer runs the 5060 Ti's memory was at 16,801 MHz, and it idles in passes of 4,096.
+Four times per cell (two runs on each of two engines): median as tokens per second and the range. `models/artifacts/2026-12-14/experts-wide/abba-*.log`,
+`smi-*.csv`.
+
+| Prompt tokens | 5070, before | 5070, after | 5070 + 5060 Ti, before | 5070 + 5060 Ti, after | 5070 FP4, before | 5070 FP4, after |
+|---|---|---|---|---|---|---|
+| 1,000 | 1,794 tok/s (536 to 591 ms) | 1,936 (493 to 531) | 1,755 (536 to 622) | 1,668 (557 to 621) | 1,844 (501 to 570) | 1,770 (539 to 642) |
+| 4,096 | 3,057 (1,283 to 1,397) | 3,375 (1,155 to 1,274) | 3,032 (1,294 to 1,400) | 3,360 (1,157 to 1,277) | 3,176 (1,236 to 1,354) | 3,626 (1,070 to 1,191) |
+| 16,384 | 3,012 (5,221 to 5,601) | 3,337 (4,732 to 5,081) | 2,992 (5,319 to 5,622) | 3,311 (4,760 to 5,113) | 3,157 (4,995 to 5,347) | 3,596 (4,365 to 4,737) |
+
+- **From 4,096 tokens on, 10 to 11% faster on the 16-bit path and 14% with FP4.** One pass of 1,000 tokens is bound by the ring's copies;
+  there the changes (+8%, -5%, -4%) are inside the spread, and the after engines have about 200 fewer slots, so they copy more.
+- The first run on an engine is slower than the second in 34 of 36 pairs (7 to 10% at 4,096 and 16,384 tokens), which makes most of the
+  spread.
+- With the peer in the bench the 5060 Ti does nothing in passes of 4,096, so the two-card columns repeat the 5070's.
+
+**By kind of work**, one 16,384-token prompt with `--times`, milliseconds of the card over its 4 passes (`times-*.log`):
+
+| | Expert blocks | GDN layers | QSA layers | Everything else | Sum |
+|---|---|---|---|---|---|
+| 16-bit, before | 1,981 | 2,142 | 620 | 646 | 5,389 |
+| 16-bit, after | 1,426 | 2,154 | 625 | 622 | 4,826 |
+| FP4, before | 1,715 | 2,122 | 613 | 670 | 5,120 |
+| FP4, after | 1,081 | 2,132 | 618 | 616 | 4,447 |
+
+**The expert block of one layer** on 4,096 random rows of layer 20, medians of 5, `stage_times` in `parity_moe_wide.rs` (5070, 16-bit):
+router 0.51 ms, grouping 0.02, shared expert 1.06, gate+up 4.22, down 2.64, combine 0.43, in all 8.9 ms, against 12.6 ms in 8-row
+jobs (of which the single-block plan 2.0, gate+up with the shared expert 6.4, down 3.2). The wide gate+up and down reach about 33 and
+26 TFLOPS of BF16 products; the shared expert, still in 8-row jobs, is now an eighth of the block.
+
+**Open:** the shared expert and the router in wide tiles (the dense agent's product), fewer slots lost to the FP32 outputs (a smaller
+`EXPERT_ROWS` halves them, untested), FP4 inputs staged in shared memory, and the peer's chunks in wide tiles.
 
 ## What it needs
 
@@ -227,5 +269,6 @@ is the three projections and the recurrence itself, which are not timed apart.
 2. A timing of each part. The sizes are chosen from whole passes so far.
 3. **Behind `--prompt-fp4`, off:** the FP4 tensor core for the routed experts. It rounds activations to 4 bits (W4A4), and that rule is
    inferred. It gains 4 to 5% from 4,096 tokens on and loses at 1,000; the expert blocks are 37% of a pass and GDN 40% (`prompt-fp4.md`).
+5. **Done:** a layer's routed experts once per pass in wide tiles, 16-bit and FP4, with the bits of before ("Experts once per pass").
 4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). What is equal bit
    for bit, and what is not, is in `prefix-reuse.md`.
