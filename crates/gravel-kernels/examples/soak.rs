@@ -47,6 +47,7 @@ use gravel_kernels::head::{HEAD_SHAPE, HeadKernels, Logits, VOCAB, logits_bytes}
 use gravel_kernels::moe::{MATRIX_BYTES, SLOT_STRIDE};
 use gravel_kernels::params::{TiledEntry, TiledGroupParams};
 use gravel_kernels::soak::{Region, SoakKernels};
+use gravel_model::geometry::{EXPERT_INTERMEDIATE, HIDDEN};
 use gravel_model::nvfp4::{decode_e2m1, decode_e4m3, split_codes};
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::{Context, Device, DeviceBuffer, Stream};
@@ -61,10 +62,8 @@ macro_rules! say {
     };
 }
 
-/// Values of a row.
-const HIDDEN: usize = 2048;
 /// Values of an expert's hidden layer.
-const WIDTH: usize = 512;
+const WIDTH: usize = EXPERT_INTERMEDIATE;
 /// Rows of every product.
 const ROWS: usize = 8;
 /// Ids of the vocabulary.
