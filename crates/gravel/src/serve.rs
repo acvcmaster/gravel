@@ -54,10 +54,12 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         tracing::info!("{line}");
     }
 
-    tracing::info!(
-        "swaps: at most {} experts copied to each card for each window",
-        settings.copies_per_window()
-    );
+    if !settings.gpu.is_cpu() {
+        tracing::info!(
+            "swaps: at most {} experts copied to each card for each window",
+            settings.copies_per_window()
+        );
+    }
 
     let options = settings.card((&args.pack, settings.slots.get()));
     let probes = options
