@@ -79,6 +79,7 @@ impl PeerOptions {
             reserve: self.reserve,
             deadline: self.deadline,
             form: self.form,
+            pass_tokens: PeerConfig::PASS_TOKENS,
         })
     }
 }

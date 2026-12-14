@@ -5,6 +5,9 @@
 //! layers before it, and events keep the two in order, so the host queues a whole pass without waiting for the
 //! card.
 //!
+//! With a second card that takes part in the pass, the experts that it holds and the main card lacks are not copied: the
+//! peer runs them on the rows of each chunk routed to them, while the main card runs its own (`experts::peer_pass`).
+//!
 //! The pass works on the decode path's weights and state, and has buffers of its own for everything else.
 
 use gravel_kernels::gdn::{GdnCommitTable, GdnForward, GdnScratch, GdnWindow};
@@ -25,6 +28,8 @@ use super::window::{AttentionMemory, CardWindow, ImageRun, PLACES_BEFORE, place_
 use crate::draft::PassRows;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardTier, RouteReport};
+use crate::experts::peer::PeerCard;
+use crate::experts::peer_pass::{PassLink, PassNumbers};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
 use crate::experts::store::HostStore;
 use crate::ngram::{NgramContext, NgramStore, NgramWindow};
@@ -33,6 +38,9 @@ use crate::ngram::{NgramContext, NgramStore, NgramWindow};
 pub const MAX_CHUNK: usize = 1024;
 /// How long the card waits for a miss to be answered. Nobody answers: a miss in a pass is a bug.
 const MISS_LIMIT: Duration = Duration::from_millis(1);
+
+/// An exchange with the peer: what the main card's kernels need, and the exchange's index in the pass.
+type Exchange = Option<(PassLink, usize)>;
 
 /// The sizes of the prompt path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +123,8 @@ pub(super) struct PassParts<'a> {
     pub card: &'a CardWindow,
     /// The card's experts.
     pub experts: &'a CardTier,
+    /// The second card, if there is one. A pass gives it the rows of its experts if it takes part.
+    pub peer: Option<&'a mut PeerCard>,
     /// Every expert, in RAM.
     pub store: &'a HostStore,
     /// The n-gram rows.
@@ -406,17 +416,25 @@ impl PromptPath {
     }
 
     /// Queues a whole pass. Its state is committed as it goes, so there is no window to commit. Everything
-    /// queued is finished only once the window stream is idle.
+    /// queued is finished only once the window stream is idle. Returns the numbers of the exchanges with the peer, if the
+    /// pass gives it work: they are the windows of its expert blocks, and the peer's pass has to be ended.
     ///
     /// If this fails, some layers are ahead of others and the sequence is lost. The caller then has to wait for
     /// both streams before anything else.
-    pub fn launch(&self, (parts, pass): (&mut PassParts<'_>, &Pass<'_>)) -> Result<()> {
-        let stream = &parts.card.stream;
+    pub fn launch(
+        &self,
+        (parts, pass): (&mut PassParts<'_>, &Pass<'_>),
+    ) -> Result<Option<PassNumbers>> {
         let layers = parts.card.layers();
-        let plan = RingPlan::new((
-            &parts.experts.published()[..layers * EXPERTS_TOTAL / LAYERS],
-            self.ring,
-        ));
+        let entries = layers * EXPERTS_TOTAL / LAYERS;
+        let chunks = pass.tokens.len().div_ceil(self.size.chunk);
+        let shared = Self::share((parts, (pass.tokens.len(), layers * chunks)))?;
+        let peer_table = shared
+            .and(parts.peer.as_deref())
+            .and_then(|peer| peer.pass_table(pass.tokens.len()))
+            .map(|table| &table[..entries]);
+        let plan = RingPlan::beside((&parts.experts.published()[..entries], peer_table, self.ring));
+        let stream = &parts.card.stream;
         let words: Vec<u32> = std::iter::once(pass.window)
             .chain(
                 self.chunks(pass)
@@ -453,14 +471,34 @@ impl PromptPath {
                     stream.wait_event(&self.events[layer].copied)?;
                 }
 
+                let exchange = shared.map(|(link, _)| (link, layer * chunks + chunk.index));
+                if let (Some((_, index)), Some(peer)) = (exchange, parts.peer.as_deref_mut()) {
+                    peer.queue_exchange((stream, index, chunk.rows, layer))?;
+                }
+
                 let is_last = chunk.first + chunk.rows == pass.tokens.len();
-                self.run_experts((parts, (layer, chunk, is_last)))?;
+                self.run_experts((parts, (layer, chunk, is_last, exchange)))?;
             }
 
             self.events[layer].done.record(stream)?;
         }
 
-        Ok(())
+        Ok(shared.map(|(_, numbers)| numbers))
+    }
+
+    /// Starts the peer's part of a pass of `tokens` tokens and `exchanges` exchanges, if it takes part, and returns what
+    /// the main card's kernels need.
+    fn share(
+        (parts, (tokens, exchanges)): (&mut PassParts<'_>, (usize, usize)),
+    ) -> Result<Option<(PassLink, PassNumbers)>> {
+        let Some(peer) = parts.peer.as_deref_mut() else {
+            return Ok(None);
+        };
+        if peer.pass_table(tokens).is_none() {
+            return Ok(None);
+        }
+
+        Ok(peer.begin_pass((&parts.card.stream, exchanges))?)
     }
 
     /// The memory of the ring: the buffer, the first byte and the bytes. It is free between passes.
@@ -628,10 +666,14 @@ impl PromptPath {
         Ok(())
     }
 
-    /// Queues a chunk's experts and adds their residual to the streams, as the next chunk needs the buffers.
+    /// Queues a chunk's experts and adds their residual to the streams, as the next chunk needs the buffers. With an
+    /// exchange, the peer runs its share of them.
     fn run_experts(
         &self,
-        (parts, (index, chunk, is_last)): (&PassParts<'_>, (usize, Chunk, bool)),
+        (parts, (index, chunk, is_last, exchange)): (
+            &PassParts<'_>,
+            (usize, Chunk, bool, Exchange),
+        ),
     ) -> Result<()> {
         let card = parts.card;
         let layer = &card.weights.layers[index];
@@ -663,6 +705,10 @@ impl PromptPath {
         };
         let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
+        if let Some((link, exchange)) = exchange {
+            link.attach((&mut params, exchange))?;
+        }
+
         match &self.fp4_scratch {
             Some(fp4) => {
                 fp4.attach(&mut params)?;
@@ -704,9 +750,13 @@ impl PromptPath {
         Ok(card.stream.sync()?)
     }
 
-    /// Whether an expert was missing after all, which makes the pass's results wrong.
-    pub fn fault(&self, window: u32) -> Option<Fault> {
-        Mailbox::new((self.misses.view(), self.layout, 0)).fault(window)
+    /// Whether an expert was missing after all, which makes the pass's results wrong. The expert blocks of a pass that
+    /// the peer takes part in have the numbers of its exchanges as their windows.
+    pub fn fault(&self, (window, numbers): (u32, Option<PassNumbers>)) -> Option<Fault> {
+        let mailbox = Mailbox::new((self.misses.view(), self.layout, 0));
+        let mut windows =
+            std::iter::once(window).chain(numbers.into_iter().flat_map(PassNumbers::each));
+        windows.find_map(|window| mailbox.fault(window))
     }
 
     /// Whether a kernel gave up on n-gram rows.

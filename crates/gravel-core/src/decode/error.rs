@@ -177,6 +177,12 @@ pub enum DecodeError {
         /// Up's.
         up: f32,
     },
+    /// The second card did not answer some exchanges of a prompt pass in time, so the pass is wrong. Passes run without
+    /// it from then on.
+    #[error(
+        "the second card missed the deadline in {0} exchanges of a prompt pass; prompt passes run without it from now on"
+    )]
+    PeerLate(usize),
 }
 
 impl DecodeError {
@@ -190,6 +196,7 @@ impl DecodeError {
                 | Self::NgramFault
                 | Self::Experts { .. }
                 | Self::Mailbox { .. }
+                | Self::PeerLate(_)
                 | Self::NotFinite { .. }
                 | Self::Vision(TowerError::Read(_) | TowerError::Tensor(..) | TowerError::Room(..))
         )

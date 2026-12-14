@@ -6,6 +6,7 @@
 
 use super::card::{CardError, CardSetup, CardTier};
 use super::counters::PeerCounters;
+use super::peer_pass::{PassLink, PassNumbers, PassSetup, PassShape, PassSide};
 use super::placement::{Room, Shares};
 use gravel_kernels::KernelError;
 use gravel_kernels::moe::mailbox::Mailbox;
@@ -50,9 +51,24 @@ pub struct PeerConfig {
     pub deadline: Duration,
     /// What the peer sends back.
     pub form: ReplyForm,
+    /// Prompt passes of at most this many tokens give the peer the rows of its experts. Longer ones copy those experts
+    /// into the main card's ring, as passes without a peer do. 0 keeps the peer out of passes.
+    pub pass_tokens: usize,
+}
+
+/// The rows that the peer's buffers are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRows {
+    /// Of a decode window.
+    pub window: usize,
+    /// The prompt passes that it takes part in, if any.
+    pub passes: Option<PassShape>,
 }
 
 impl PeerConfig {
+    /// The default of [`Self::pass_tokens`]: every pass.
+    pub const PASS_TOKENS: usize = usize::MAX;
+
     /// The defaults. The reserve and the deadline are starting points that were not tuned. A round trip takes well under
     /// a millisecond, so only a peer in trouble misses this deadline.
     #[must_use]
@@ -63,12 +79,19 @@ impl PeerConfig {
             reserve: 512 << 20,
             deadline: Duration::from_millis(20),
             form: ReplyForm::Sums,
+            pass_tokens: Self::PASS_TOKENS,
         }
     }
 
-    /// What the card has room for, given its free bytes, the rows of a window and the spare slots.
+    /// The passes that the peer takes part in, given those of the main card, if any.
     #[must_use]
-    pub fn room(&self, (free, rows, spares): (usize, usize, usize)) -> Room {
+    pub fn passes(&self, shape: Option<PassShape>) -> Option<PassShape> {
+        shape.filter(|_| self.pass_tokens > 0)
+    }
+
+    /// What the card has room for, given its free bytes, the rows of its buffers and the spare slots.
+    #[must_use]
+    pub fn room(&self, (free, rows, spares): (usize, PeerRows, usize)) -> Room {
         let other = buffer_bytes(rows) + self.reserve + spares * SLOT_STRIDE;
         Room {
             free,
@@ -78,21 +101,29 @@ impl PeerConfig {
     }
 
     /// What the card's memory holds once it has `slots` expert slots, spares included, given its free bytes and the rows
-    /// of a window.
+    /// of its buffers.
     #[must_use]
-    pub fn memory(&self, (free, rows, slots): (usize, usize, usize)) -> PeerMemory {
+    pub fn memory(&self, (free, rows, slots): (usize, PeerRows, usize)) -> PeerMemory {
         PeerMemory {
             free,
-            buffers: buffer_bytes(rows),
+            buffers: buffer_bytes(PeerRows {
+                passes: None,
+                ..rows
+            }),
+            passes: rows.passes.map_or(0, PassShape::bytes),
             reserve: self.reserve,
             slots,
         }
     }
 }
 
-/// Bytes of the peer's buffers for a window of `rows` rows: the scratch of the experts, the rows and its table.
-fn buffer_bytes(rows: usize) -> usize {
-    MoeScratch::bytes(rows) + rows * HIDDEN * 2 + EXPERTS_TOTAL * 4
+/// Bytes of the peer's buffers: for a window, the scratch of the experts, the rows and its table, and those of passes.
+fn buffer_bytes(rows: PeerRows) -> usize {
+    let window = rows.window;
+    MoeScratch::bytes(window)
+        + window * HIDDEN * 2
+        + EXPERTS_TOTAL * 4
+        + rows.passes.map_or(0, PassShape::bytes)
 }
 
 /// What goes where in a second card's memory, in bytes.
@@ -102,6 +133,8 @@ pub struct PeerMemory {
     pub free: usize,
     /// The buffers of a window.
     pub buffers: usize,
+    /// The buffers of prompt passes, or 0 if the peer takes no part in them.
+    pub passes: usize,
     /// Left free.
     pub reserve: usize,
     /// Expert slots, spares included.
@@ -113,7 +146,7 @@ impl PeerMemory {
     #[must_use]
     pub fn unused(&self) -> usize {
         self.free
-            .saturating_sub(self.buffers + self.reserve + self.slots * SLOT_STRIDE)
+            .saturating_sub(self.buffers + self.passes + self.reserve + self.slots * SLOT_STRIDE)
     }
 
     /// The plan as a table in MiB, in the form of the main card's. `card` names the card in the heading.
@@ -125,6 +158,10 @@ impl PeerMemory {
             &[Align::Left, Align::Right, Align::Left],
         ));
         table.row(["window buffers".to_owned(), mib(self.buffers)]);
+        if self.passes > 0 {
+            table.row(["prompt buffers".to_owned(), mib(self.passes)]);
+        }
+
         table.row(["reserve".to_owned(), mib(self.reserve)]);
         table.row([
             "expert slots".to_owned(),
@@ -170,6 +207,8 @@ struct MainSide {
 
 /// The second card.
 pub struct PeerCard {
+    /// The card.
+    context: Context,
     /// Its slots and swaps.
     tier: CardTier,
     /// Its windows.
@@ -206,6 +245,12 @@ pub struct PeerCard {
     counters: PeerCounters,
     /// The mean round trip of each window since they were last taken.
     samples: Vec<Duration>,
+    /// Its buffers for prompt passes, if it takes part in them.
+    pass: Option<PassSide>,
+    /// The pass that was launched last and not ended.
+    pass_open: Option<PassNumbers>,
+    /// Passes of at most this many tokens give it their rows. 0 once it was late in one.
+    pass_tokens: usize,
 }
 
 /// Zeroed memory on a card.
@@ -282,6 +327,7 @@ impl PeerCard {
             })
             .collect::<Result<Vec<_>, PeerError>>()?;
         Ok(Self {
+            context: context.clone(),
             stream: context.stream()?,
             kernels: PeerKernels::load(context)?,
             tier,
@@ -300,7 +346,123 @@ impl PeerCard {
             is_lost: false,
             counters: PeerCounters::default(),
             samples: Vec::new(),
+            pass: None,
+            pass_open: None,
+            pass_tokens: config.pass_tokens,
         })
+    }
+
+    /// Makes the card take part in prompt passes of this shape. `main` is the main card.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a card has too little memory or the driver refuses.
+    pub fn prepare_passes(
+        &mut self,
+        (main, shape): (&Context, PassShape),
+    ) -> Result<(), PeerError> {
+        self.pass = Some(PassSide::new(&PassSetup {
+            context: &self.context,
+            main,
+            shape,
+            form: self.layout.form(),
+            residency: self.main.table.ptr(),
+            deadline: self.deadline,
+            limit: self.limit / 2,
+        })?);
+        Ok(())
+    }
+
+    /// The table that a pass of `tokens` tokens should leave to this card, or `None` if the pass does not use it. It is
+    /// the table that the main card's kernels see after [`Self::begin_window`].
+    #[must_use]
+    pub fn pass_table(&self, tokens: usize) -> Option<&[u32]> {
+        let takes_part = self.pass.is_some() && !self.is_lost && tokens <= self.pass_tokens;
+        takes_part.then(|| self.tier.published())
+    }
+
+    /// Starts a pass of `exchanges` exchanges that uses this card, after [`Self::pass_table`] said that it does. Returns
+    /// what the main card's kernels need, or `None` if the card was lost meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card only.
+    pub fn begin_pass(
+        &mut self,
+        (main, exchanges): (&Stream, usize),
+    ) -> Result<Option<(PassLink, PassNumbers)>, CudaError> {
+        let Some(pass) = self.pass.as_mut().filter(|_| !self.is_lost) else {
+            return Ok(None);
+        };
+        match pass.begin((main, &self.stream, exchanges)) {
+            Ok(numbers) => {
+                self.pass_open = Some(numbers);
+                Ok(Some((pass.link(), numbers)))
+            }
+            Err(error) => self.lose((main, &error)).map(|()| None),
+        }
+    }
+
+    /// Queues the card's side of exchange `exchange` of the open pass: the experts of a chunk of `rows` rows of a layer.
+    /// Call it before the main card's launches of that chunk's experts.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card only.
+    pub fn queue_exchange(
+        &mut self,
+        (main, exchange, rows, layer): (&Stream, usize, usize, usize),
+    ) -> Result<(), CudaError> {
+        let Some(pass) = self.pass.as_ref().filter(|_| !self.is_lost) else {
+            return Ok(());
+        };
+        let work = (self.tier.slots(), exchange, rows, layer);
+        match pass.queue((&self.stream, &self.kernels, work)) {
+            Ok(()) => Ok(()),
+            Err(error) => self.lose((main, &error)),
+        }
+    }
+
+    /// Ends the open pass once the main card's stream is idle: waits for this card's, and returns how many of the pass's
+    /// exchanges the main card gave up on. If there were any, the pass is wrong, and passes do not use this card any more.
+    /// Without an open pass it returns 0.
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card only.
+    pub fn end_pass(&mut self, main: &Stream) -> Result<usize, CudaError> {
+        let Some(numbers) = self.pass_open.take() else {
+            return Ok(0);
+        };
+        if self.is_lost {
+            return Ok(0);
+        }
+
+        let start = Instant::now();
+        loop {
+            match self.stream.is_idle() {
+                Ok(true) => break,
+                Ok(false) if start.elapsed() < self.limit => std::hint::spin_loop(),
+                Ok(false) => {
+                    let reason = format!("it did not finish a prompt pass within {:?}", self.limit);
+                    return self.lose((main, &reason)).map(|()| 0);
+                }
+                Err(error) => return self.lose((main, &error)).map(|()| 0),
+            }
+        }
+
+        let late = self.pass.as_ref().map_or(0, |pass| pass.late(numbers));
+        self.counters.passes += 1;
+        self.counters.pass_exchanges += numbers.count as u64;
+        self.counters.pass_misses += late as u64;
+        if late > 0 && self.pass_tokens > 0 {
+            self.pass_tokens = 0;
+            tracing::warn!(
+                "the second card missed the deadline in {late} exchanges of a prompt pass, so passes run without it from now on"
+            );
+        }
+
+        Ok(late)
     }
 
     /// Captures a window of every size, so that each is one launch.
@@ -570,6 +732,7 @@ mod tests {
             let memory = PeerMemory {
                 free: buffers + reserve + slots * SLOT_STRIDE + (3 << 20),
                 buffers,
+                passes: 0,
                 reserve,
                 slots,
             };
