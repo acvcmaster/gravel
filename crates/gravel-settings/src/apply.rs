@@ -26,11 +26,12 @@ const SNAPSHOTS_OF_ONE: usize = 4;
 /// Snapshots of each of several slots with `auto`. Fewer, because every slot pins them.
 const SNAPSHOTS_OF_MANY: usize = 2;
 
-/// Experts copied to each card for each window with `auto` and one card. Measured on the 5070 alone with changing texts,
-/// A-B-B-A at a CPU limit of 95 W: 227 tok/s at 32 against 180 at 8, and nothing clearly better above 32.
+/// Experts copied to each card for each window with `auto` and one card. Measured on the 5070 alone with changing texts
+/// (`docs/spec/drafting.md`, "The limit of swaps per window"): 225 to 230 tok/s at 32 against 179 to 182 at 8. The 5060 Ti
+/// alone was not measured.
 const COPIES_ALONE: usize = 32;
-/// Experts copied to each card for each window with `auto` and a second card. Measured with both cards and changing texts,
-/// A-B-B-A at 95 W: 323 tok/s at 8 against 292 at 32, and 293 against 239 in the first 100 tokens of a text.
+/// Experts copied to each card for each window with `auto` and a second card. Measured with both cards and changing texts
+/// (same section): 309 to 349 tok/s at 8 against 284 to 299 at 32.
 const COPIES_WITH_PEER: usize = 8;
 
 /// Bytes in a MiB.
