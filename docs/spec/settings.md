@@ -189,7 +189,7 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `MISS_LIMIT` (1 ms) | A miss inside a pass is a bug, and nobody answers it |
 | `HOST_MARGIN` (5 s), the peer's and the host's waits as multiples of it | They only keep the order of the limits right, so that a slow drive is reported as one. `--ngram-timeout-secs` moves all of them |
 | Ways of the n-gram cache, histogram bounds, `PIN_STEP`, `STAGING_BYTES`, `EMBEDDING_STEP`, `DIRECT_ALIGN`, `PIECE` | Layouts and step sizes of code that runs once or is accounted for. Nobody could tell a difference, except that the plan would be wrong |
-| Spins and polls (`SPIN`, `NAP`, `POLL`, `IDLE_POLL`, `POLLS_PER_DONE_CHECK`, `CANCEL_POLL`, `poll_interval`), `PUBLISH_EVERY`, `TICK` | They trade CPU time for a reaction that is already far below what matters. The one of the workers (20 ms) has to be longer than a window, or they fall asleep in it |
+| Spins and polls (`SPIN`, `NAP`, `POLL`, `IDLE_POLL`, `POLLS_PER_DONE_CHECK`, `CANCEL_POLL`, `poll_interval`), `PUBLISH_EVERY`, `SENSOR_TICK`, `SUMMARY_TICK` | They trade CPU time for a reaction that is already far below what matters. The one of the workers (20 ms) has to be longer than a window, or they fall asleep in it |
 | `Policy::Mixed` | Two more numbers and a weight without a known good value. It stays in `policy_replay` |
 | The even split of time between prompts and decoding | A rule and not a number. `--prompt-slice-tokens` sets how coarse it is |
 | 20,000 pixels on a side of an image, and the formats | The decoders' own guard, and what was tested |

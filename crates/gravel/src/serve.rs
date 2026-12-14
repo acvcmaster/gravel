@@ -18,8 +18,13 @@ use crate::failure::Failure;
 use crate::interrupt::{self, Reaction};
 use crate::source::{api_key, load_engine, resolve, secret};
 
-/// How often to read the card and close an interval of the rates.
-const TICK: Duration = Duration::from_secs(5);
+/// How often to read the cards' sensors, without the `PCIe` traffic, so that the web page's fastest update has a new
+/// reading each time. One reading took about 23 µs per card on both of the owner's cards (2026-12-14, through NVML).
+const SENSOR_TICK: Duration = Duration::from_millis(250);
+
+/// How often to read the `PCIe` traffic and to close an interval of the rates in the log. The traffic is counted for
+/// 20 ms in each direction, so a reading waits about 40 ms per card and takes 1 to 8 ms of CPU time.
+const SUMMARY_TICK: Duration = Duration::from_secs(5);
 
 /// The environment variable with the key for Exa.
 const EXA_KEY_VARIABLE: &str = "GRAVEL_EXA_API_KEY";
@@ -83,9 +88,10 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
 
     let mut tracker = SummaryTracker::new();
     let mut last = Instant::now();
+    let mut schedule = Schedule::new(last);
     let mut tokens = 0;
     loop {
-        match asked.recv_timeout(TICK) {
+        match asked.recv_timeout(schedule.wait(Instant::now())) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(signal) => {
                 server.shutdown();
@@ -96,9 +102,20 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
             }
         }
 
+        let summarize = schedule.advance(Instant::now());
         for probe in &probes {
             if let Err(error) = probe.record(&metrics) {
                 tracing::debug!("cannot read the card's sensors: {error}");
+            }
+        }
+
+        if !summarize {
+            continue;
+        }
+
+        for probe in &probes {
+            if let Err(error) = probe.record_traffic(&metrics) {
+                tracing::debug!("cannot read the card's PCIe traffic: {error}");
             }
         }
 
@@ -112,6 +129,53 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
 
         tokens = now;
     }
+}
+
+/// When the loop of the server reads the sensors and closes a summary. It runs on the main thread, which is none of the
+/// engine's threads.
+#[derive(Debug)]
+struct Schedule {
+    /// When the sensors are read next.
+    reading: Instant,
+    /// When the next summary is closed.
+    summary: Instant,
+}
+
+impl Schedule {
+    /// Starts at `now`, with the first reading one tick later.
+    fn new(now: Instant) -> Self {
+        Self {
+            reading: now + SENSOR_TICK,
+            summary: now + SUMMARY_TICK,
+        }
+    }
+
+    /// How long to wait from `now` for the next reading.
+    fn wait(&self, now: Instant) -> Duration {
+        self.reading.saturating_duration_since(now)
+    }
+
+    /// Moves on after a wait that ended at `now`, and says whether a summary is due. A reading or a summary that is late
+    /// is not made up for, so that a stall is followed by no burst of them.
+    fn advance(&mut self, now: Instant) -> bool {
+        self.reading = next((self.reading, SENSOR_TICK), now);
+        if now < self.summary {
+            return false;
+        }
+
+        self.summary = next((self.summary, SUMMARY_TICK), now);
+        true
+    }
+}
+
+/// The time one `tick` after `due`, or after `now` if that has passed too.
+fn next((due, tick): (Instant, Duration), now: Instant) -> Instant {
+    let after = due + tick;
+    if after > now {
+        return after;
+    }
+
+    now + tick
 }
 
 /// The web search of the page, if one was chosen. `key` gives the key for Exa, and is only asked then.
@@ -196,6 +260,48 @@ mod tests {
                 assert!(message.contains(part), "{message}");
                 assert!(!message.contains("hunter2"));
             }
+        }
+    }
+
+    mod schedule {
+        use std::time::{Duration, Instant};
+
+        use super::super::{SENSOR_TICK, SUMMARY_TICK, Schedule};
+
+        #[test]
+        fn reads_every_tick_and_closes_a_summary_every_summary_tick() {
+            let start = Instant::now();
+            let mut schedule = Schedule::new(start);
+            let mut now = start;
+            let mut summaries = 0;
+            for _ in 0..40 {
+                now += schedule.wait(now);
+                summaries += u32::from(schedule.advance(now));
+            }
+
+            assert_eq!(now - start, SENSOR_TICK * 40);
+            assert_eq!(summaries, 2);
+            assert_eq!(SUMMARY_TICK, SENSOR_TICK * 20);
+        }
+
+        #[test]
+        fn keeps_its_beat_when_a_reading_takes_time() {
+            let start = Instant::now();
+            let mut schedule = Schedule::new(start);
+            let now = start + SENSOR_TICK + Duration::from_millis(90);
+            schedule.advance(now);
+            assert_eq!(schedule.wait(now), Duration::from_millis(160));
+        }
+
+        #[test]
+        fn makes_up_for_nothing_after_a_stall() {
+            let start = Instant::now();
+            let mut schedule = Schedule::new(start);
+            let now = start + Duration::from_secs(12);
+            assert!(schedule.advance(now));
+            assert_eq!(schedule.wait(now), SENSOR_TICK);
+            assert!(!schedule.advance(now + SENSOR_TICK));
+            assert!(schedule.advance(now + SUMMARY_TICK));
         }
     }
 

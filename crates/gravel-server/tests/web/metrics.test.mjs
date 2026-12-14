@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import {describe, it} from "node:test";
 
 import {
-  INTERVAL, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, observed, parseMetrics, summary, ticks, tiersOf,
-  wasRestarted,
+  COARSE, FINE, INTERVAL, INTERVALS, KEPT, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, longestGap, observed,
+  parseMetrics, readInterval, summary, thin, ticks, tiersOf, wasRestarted,
 } from "../../web/src/metrics.ts";
 import {runs} from "../../web/src/metrics.ts";
 
@@ -133,10 +133,42 @@ describe("the history", () => {
     assert.deepEqual(runs(history.since(0), "power/0").map((run) => run.length), [3, 2]);
     assert.deepEqual(runs(history.since(0), "decode").map((run) => run.length), [2, 1]);
   });
-  it("stays bounded", () => {
+  it("stays bounded at the fastest interval, and keeps an hour with every point of the last minutes", () => {
+    const history = createHistory(), fast = INTERVALS[0], end = 2 * KEPT;
+    for (let i = 0; i * fast <= end; i++) history.add(at({tokens: i, read: i}), i * fast);
+    const all = history.since(0), fine = history.since(end - FINE + COARSE);
+    assert.ok(all.length <= MOST_POINTS, `${all.length}`);
+    assert.ok(all[0].time >= end - KEPT && all[0].time <= end - KEPT + COARSE, `${all[0].time}`);
+    assert.equal(fine.length, (FINE - COARSE) / fast + 1);
+    const older = all.filter((point) => point.time < end - FINE - COARSE);
+    assert.ok(older.every((point, i) => i === 0 || point.time - older[i - 1].time === COARSE));
+    // A coarse point has the average rate of its time: 4 tokens a step.
+    assert.ok(older.every((point) => point.values.decode === 1 / fast));
+    assert.equal(all.filter((point) => !Object.keys(point.values).length).length, 0);
+  });
+  it("keeps the same time for every interval", () => {
+    for (const interval of INTERVALS) {
+      const history = createHistory();
+      for (let time = 0; time <= 2 * KEPT; time += interval) history.add(at({tokens: time, read: time}), time);
+      assert.ok(history.since(0)[0].time <= KEPT + COARSE + interval, `${interval}`);
+      assert.ok(history.since(0).length <= MOST_POINTS);
+    }
+  });
+  it("does not break the lines when the interval changes", () => {
     const history = createHistory();
-    for (let i = 0; i < MOST_POINTS + 500; i++) history.add(at({tokens: i, read: i}), i * INTERVAL);
-    assert.equal(history.since(0).length, MOST_POINTS);
+    let time = 0;
+    for (const [interval, steps] of [[5, 4], [0.25, 20], [2, 3], [5, 3], [0.25, 4]]) {
+      for (let i = 0; i < steps; i++) history.add(at({tokens: time, read: time}), time += interval, interval);
+    }
+    assert.equal(runs(history.since(0), "decode").length, 1);
+  });
+  it("breaks the lines after three intervals, and at least 2 s", () => {
+    const breaks = (interval, gap) => {
+      const history = createHistory();
+      for (const time of [0, interval, interval + gap]) history.add(at({tokens: time, read: time}), time, interval);
+      return runs(history.since(0), "power/0").length - 1;
+    };
+    assert.deepEqual([breaks(0.25, 1.9), breaks(0.25, 2.1), breaks(5, 14), breaks(5, 16)], [0, 1, 0, 1]);
   });
   it("adds up the energy between readings, for all cards", () => {
     const history = createHistory();
@@ -150,7 +182,7 @@ describe("the history", () => {
   });
   it("has no energy for the time that nobody watched", () => {
     const history = createHistory();
-    for (const time of [0, 5, 600, 605]) history.add(at({tokens: 1, read: time}), time);
+    for (const time of [0, 5, 600, 605]) history.add(at({tokens: 1, read: time}), time, 5);
     assert.deepEqual([history.energy().joules, history.energy().seconds, history.energy().perToken], [1000, 10, null]);
     assert.equal(createHistory().energy().joules, null);
   });
@@ -168,6 +200,45 @@ describe("the history", () => {
     const points = [1, null, 3, 8].map((decode, time) => ({time, values: {decode}}));
     assert.deepEqual(summary(points, "decode"), {low: 1, high: 8, average: 4});
     assert.equal(summary(points, "other"), null);
+  });
+});
+
+describe("the interval", () => {
+  it("is one of the choices, and the first is faster than the 2 s of before", () => {
+    assert.deepEqual(INTERVALS, [0.25, 0.5, 1, 2, 5]);
+    for (const interval of INTERVALS) assert.equal(readInterval(interval), interval);
+    assert.ok(INTERVAL < 2 && INTERVALS.includes(INTERVAL));
+  });
+  it("is the first one for what was kept wrongly or not at all", () => {
+    for (const kept of [null, undefined, "1", 0, 0.3, -1, NaN, Infinity, {}, [1], true]) assert.equal(readInterval(kept), INTERVAL, String(kept));
+  });
+  it("lets lines break after three of them, and never sooner than 2 s", () => {
+    assert.deepEqual(INTERVALS.map(longestGap), [2, 2, 3, 6, 15]);
+  });
+});
+
+describe("thin", () => {
+  const point = (time, values) => ({time, values});
+  it("averages each value over its step, at the time of the last point", () => {
+    const points = [point(0, {a: 1, b: 4}), point(0.5, {a: 3, b: null}), point(1, {a: 10, b: null}), point(1.5, {a: 20, b: null})];
+    assert.deepEqual(thin(points, 1), [point(0.5, {a: 2, b: 4}), point(1.5, {a: 15, b: null})]);
+  });
+  it("keeps its steps where they are when points are added", () => {
+    const points = Array.from({length: 9}, (_, i) => point(i * 0.25, {a: i}));
+    const before = thin(points.slice(0, 6), 1), after = thin(points, 1);
+    assert.deepEqual(after.slice(0, 1), before.slice(0, 1));
+    assert.deepEqual(after.map(({time}) => time), [0.75, 1.75, 2]);
+  });
+  it("keeps what ends a line, and nothing across it", () => {
+    const points = [point(0, {a: 1}), point(0.2, {}), point(0.4, {a: 3}), point(0.6, {a: 5})];
+    assert.deepEqual(thin(points, 1), [point(0, {a: 1}), point(0.2, {}), point(0.6, {a: 4})]);
+  });
+  it("averages only the values that it was asked for", () => {
+    assert.deepEqual(thin([point(0, {a: 1, b: 2}), point(0.5, {a: 3, b: 4})], 1, ["a"]), [point(0.5, {a: 2})]);
+  });
+  it("leaves points that are further apart than a step as they are", () => {
+    const points = [point(0, {a: 1}), point(2, {a: 2}), point(4, {a: 3})];
+    assert.deepEqual(thin(points, 1), points);
   });
 });
 

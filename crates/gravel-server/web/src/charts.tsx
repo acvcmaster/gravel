@@ -7,10 +7,12 @@
 import {useLayoutEffect, useRef, useState} from "react";
 import type {KeyboardEvent, PointerEvent} from "react";
 
-import {runs, ticks} from "./metrics.ts";
+import {runs, thin, ticks} from "./metrics.ts";
 import type {Format, Point, Value} from "./metrics.ts";
 
 const HEIGHT = 168, LEFT = 66, RIGHT = 12, TOP = 10, BOTTOM = 24;
+// A line has at most one point for so many pixels. Values closer than that are averaged, so that a fast update does not draw noise.
+const PIXELS = 2;
 
 export interface Line {
   key: string;
@@ -53,9 +55,10 @@ export function TimeChart({title, note, format, lines, points, from, now, max, d
     return () => observer.disconnect();
   }, []);
 
-  const parts = lines.map(({key}) => runs(points, key));
+  const drawn = width > 0 ? thin(points, (PIXELS * (now - from)) / Math.max(1, width - LEFT - RIGHT), lines.map(({key}) => key)) : points;
+  const parts = lines.map(({key}) => runs(drawn, key));
   const has = parts.some((part) => part.length > 0);
-  const measured = points.filter(({values}) => lines.some(({key}) => isValue(values[key])));
+  const measured = drawn.filter(({values}) => lines.some(({key}) => isValue(values[key])));
   const levels = ticks(max ?? Math.max(0, ...parts.flat(2).map(([, value]) => value)), {whole}), top = levels.at(-1)!;
   const x = (time: number) => LEFT + ((time - from) / (now - from)) * (width - LEFT - RIGHT);
   const y = (value: number) => HEIGHT - BOTTOM - (value / top) * (HEIGHT - TOP - BOTTOM);

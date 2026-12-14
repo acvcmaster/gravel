@@ -104,11 +104,10 @@ fn advance((metrics, cards, step): (&Registry, usize, u32)) {
             graphics_clock_mhz: 2700.0,
             memory_clock_mhz: 14_000.0,
             temperature_celsius: (50.0 + 10.0 * wave).round(),
-            pcie_rx_bytes_per_second: 2e9 * wave,
-            pcie_tx_bytes_per_second: 3e8 * wave,
             memory_used_bytes: 11 * GIB,
             memory_total_bytes: if gpu == 0 { 12 } else { 16 } * GIB,
         });
+        metrics.record_pcie((gpu, [2e9 * wave, 3e8 * wave]));
     }
 }
 
