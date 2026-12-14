@@ -4,6 +4,7 @@
 //! - [`residency`]: which expert sits in which slot of one card, and the table the device reads.
 //! - [`ring`]: slots that a prompt streams the missing experts through.
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
+//! - [`predict`]: which experts a window will use, guessed from its tokens before it starts.
 //! - [`card`]: one card's slots, its swaps on their own thread and stream, and its table upload.
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
 //! - [`placement`]: how many experts each tier gets.
@@ -24,6 +25,7 @@ pub mod counters;
 pub mod peer;
 pub mod placement;
 pub mod policy;
+pub mod predict;
 pub mod residency;
 pub mod ring;
 pub mod service;
