@@ -40,6 +40,9 @@ context = 32768
 # prompt-chunk-tokens = 512
 # prompt-pass-tokens = 4096
 
+# The routed experts of long prompts on the FP4 tensor core, with their inputs rounded to 4 bits. It changes the results.
+# prompt-fp4 = "off"
+
 # --- CPU ---------------------------------------------------------------------
 
 # Threads for experts that are not on a card. The default is one for each performance core but the first. This is not the

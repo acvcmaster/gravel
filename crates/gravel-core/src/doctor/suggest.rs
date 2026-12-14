@@ -374,6 +374,7 @@ mod tests {
                     pass: 4096,
                     ring: 288,
                     shortest: 320,
+                    fp4: false,
                 }),
                 ..EngineConfig::new(32_768)
             });

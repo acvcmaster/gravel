@@ -3,20 +3,35 @@
 use super::hyper::load_matrix;
 use super::math::{THREADS, normalize_weight, relative_exponentials, sigmoid, silu, total_weight};
 use super::variation::fingerprint;
-use super::{Error, ExpertWeights, Matrix, Precision, Shape, Variation, Weights};
+use super::{
+    Error, ExpertActivations, ExpertWeights, Matrix, Precision, Shape, Variation, Weights,
+};
+use crate::nvfp4::quantize_activations;
 
-/// `act(gate(x)) * up(x)` through `down`, the body of every expert.
-fn expert_forward((precision, weights, input): (Precision, &ExpertWeights, &[f32])) -> Vec<f32> {
-    let gate = precision.linear((&weights.gate, input));
+/// An expert projection's input: as it is, or rounded to NVFP4 with the projection's `input_scale` and expanded again.
+fn expert_input((values, scale): (&[f32], Option<f32>)) -> Vec<f32> {
+    match scale {
+        None => values.to_vec(),
+        Some(scale) => quantize_activations((values, scale)).dequantized(scale),
+    }
+}
+
+/// `act(gate(x)) * up(x)` through `down`, the body of every expert. With `input_scale`s of gate, up and down, each
+/// projection's input is rounded to NVFP4 first ([`ExpertActivations::W4a4`]).
+fn expert_forward(
+    (precision, weights, input, scales): (Precision, &ExpertWeights, &[f32], Option<[f32; 3]>),
+) -> Vec<f32> {
+    let [gate_scale, up_scale, down_scale] = scales.map_or([None; 3], |scales| scales.map(Some));
+    let gate = precision.linear((&weights.gate, &expert_input((input, gate_scale))));
     let gate = precision.map((&gate, silu));
-    let up = precision.linear((&weights.up, input));
+    let up = precision.linear((&weights.up, &expert_input((input, up_scale))));
     let product = precision.multiply((&gate, &up));
     let output = if Variation::current().partial_sums {
         Precision::F32
     } else {
         precision
     };
-    output.linear((&weights.down, &product))
+    output.linear((&weights.down, &expert_input((&product, down_scale))))
 }
 
 /// The experts chosen for one token.
@@ -50,6 +65,8 @@ pub struct Moe {
     normalize: bool,
     /// The graph's dtype.
     precision: Precision,
+    /// How the routed experts take their inputs.
+    activations: ExpertActivations,
 }
 
 impl Moe {
@@ -95,6 +112,7 @@ impl Moe {
             per_token: shape.experts_per_token,
             normalize: shape.normalize_routing,
             precision: shape.precision,
+            activations: shape.expert_activations,
         })
     }
 
@@ -152,7 +170,11 @@ impl Moe {
         let run = |expert: usize| {
             let _guard = variation.enter();
             let routed = weights.expert((self.layer, expert))?;
-            Ok(expert_forward((precision, &routed, input)))
+            let scales = match self.activations {
+                ExpertActivations::Exact => None,
+                ExpertActivations::W4a4 => Some(weights.input_scales((self.layer, expert))?),
+            };
+            Ok(expert_forward((precision, &routed, input, scales)))
         };
         let mut outputs = Vec::with_capacity(routing.selected.len());
         for group in routing.selected.chunks(THREADS) {
@@ -209,7 +231,7 @@ impl Moe {
         (weights, routing, input): (&dyn Weights, &Routing, &[f32]),
     ) -> Result<Vec<f32>, Error> {
         let precision = self.precision;
-        let shared = expert_forward((precision, &self.shared, input));
+        let shared = expert_forward((precision, &self.shared, input, None));
         let outputs = self.run_experts((weights, routing, input))?;
         let mut terms: Vec<ExpertTerm> = routing
             .selected
@@ -241,7 +263,10 @@ impl Moe {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, ExpertWeights, Matrix, Moe, Precision, Routing, Variation, Weights};
+    use super::{
+        Error, ExpertActivations, ExpertWeights, Matrix, Moe, Precision, Routing, Variation,
+        Weights,
+    };
     use crate::reference::Tensor;
 
     /// A block with a router that reads its logits directly from the input.
@@ -270,6 +295,7 @@ mod tests {
             per_token,
             normalize: true,
             precision: Precision::F32,
+            activations: ExpertActivations::Exact,
         }
     }
 
@@ -307,6 +333,42 @@ mod tests {
                 up: diagonal(scale),
                 down: diagonal(1.0),
             })
+        }
+    }
+
+    mod expert_forward_w4a4 {
+        use super::super::{expert_forward, silu};
+        use super::{ExpertWeights, Matrix, Precision};
+        use crate::nvfp4::quantize_activations;
+
+        /// The identity of a size.
+        fn identity(size: usize) -> Matrix {
+            Matrix {
+                rows: size,
+                cols: size,
+                data: (0..size * size)
+                    .map(|i| f32::from(u8::from(i % (size + 1) == 0)))
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn rounds_the_input_of_each_projection_with_its_own_scale() {
+            let input: Vec<f32> = (0..16u8).map(|i| f32::from(i) * 0.013 - 0.09).collect();
+            let expert = ExpertWeights {
+                gate: identity(16),
+                up: identity(16),
+                down: identity(16),
+            };
+            let scales = [0.0021, 0.0034, 0.0057];
+            let output = expert_forward((Precision::F32, &expert, &input, Some(scales)));
+            let gate = quantize_activations((&input, scales[0])).dequantized(scales[0]);
+            let up = quantize_activations((&input, scales[1])).dequantized(scales[1]);
+            let hidden: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+            let expected = quantize_activations((&hidden, scales[2])).dequantized(scales[2]);
+            assert_eq!(output, expected);
+            let exact = expert_forward((Precision::F32, &expert, &input, None));
+            assert_ne!(output, exact);
         }
     }
 

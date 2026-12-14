@@ -93,7 +93,7 @@ for each layer:
 
 1. **Done:** the pass with the existing FP16 expert kernels. In chunks of 8 it gives the same bits as decode windows (`tests/decode_prompt.rs`).
 2. A timing of each part. The sizes are chosen from whole passes so far.
-3. The FP4 tensor core for the experts. It rounds activations to 4 bits (W4A4), and that rule is inferred, so its accuracy is checked before
-   its speed counts.
+3. **Behind `--prompt-fp4`, off:** the FP4 tensor core for the routed experts. It rounds activations to 4 bits (W4A4), and that rule is
+   inferred. It gains 4 to 5% from 4,096 tokens on and loses at 1,000; the expert blocks are 37% of a pass and GDN 40% (`prompt-fp4.md`).
 4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). What is equal bit
    for bit, and what is not, is in `prefix-reuse.md`.

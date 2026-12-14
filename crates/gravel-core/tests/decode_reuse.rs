@@ -48,6 +48,7 @@ const SIZE: PromptSize = PromptSize {
     pass: 128,
     ring: 256,
     shortest: 40,
+    fp4: false,
 };
 
 struct Setup {
@@ -276,6 +277,7 @@ fn reports_the_distance_to_a_cold_run() {
             pass: 4096,
             ring: 288,
             shortest: 320,
+            fp4: false,
         };
         let mut engine = setup.engine(|config| config.prompt = Some(size));
         let question = text(length);

@@ -98,6 +98,7 @@ that it works and nothing better is known. No default was changed or tuned when 
 | `--prompt-chunk-tokens` | `512` | 1 to 1024 | Measured on the 5070: 1,024 was no faster. Every kernel family and the n-gram store take 1,024 rows at most |
 | `--prompt-ring-experts` | `288` | 256 to 10240 | Chosen with whole passes on the 5070, but no comparison of sizes is written down. A layer has 256 experts, and all of them may be missing |
 | `--prompt-min-tokens` | `320` | 1 to 262144 | Measured on the 5070 only. Behind a slower link a pass takes longer, so the 5060 Ti's best value is probably higher |
+| `--prompt-fp4` | `off` | on or off | Off until its accuracy is judged: the rounding of the inputs to 4 bits is inferred and changes the results (`prompt-fp4.md`) |
 
 ### CPU
 

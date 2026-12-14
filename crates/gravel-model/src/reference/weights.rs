@@ -84,6 +84,18 @@ pub trait Weights: Sync {
     ///
     /// Returns an error if the expert cannot be read.
     fn expert(&self, id: (usize, usize)) -> Result<ExpertWeights, Error>;
+
+    /// Reads one routed expert's `input_scale` of gate, up and down, which only NVFP4 checkpoints have.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint has none, or they cannot be read.
+    fn input_scales(&self, (layer, expert): (usize, usize)) -> Result<[f32; 3], Error> {
+        Err(Error::Tensor {
+            name: format!("layer {layer} expert {expert} input_scale"),
+            reason: "these weights have no activation scales".to_owned(),
+        })
+    }
 }
 
 /// Decodes little-endian floats of a supported dtype.
@@ -390,6 +402,22 @@ impl Weights for Nvfp4Weights {
         let up = self.projection((&format!("{module}.up_proj"), EXPERT_WIDTH, HIDDEN))?;
         let down = self.projection((&format!("{module}.down_proj"), HIDDEN, EXPERT_WIDTH))?;
         Ok(ExpertWeights { gate, up, down })
+    }
+
+    fn input_scales(&self, (layer, expert): (usize, usize)) -> Result<[f32; 3], Error> {
+        let module = format!("{TEXT_PREFIX}layers.{layer}.mlp.experts.{expert}");
+        let read = |projection: &str| {
+            let name = format!("{module}.{projection}.input_scale");
+            let tensor = read_tensor((&self.index, &name))?;
+            match tensor.data.as_slice() {
+                [scale] if scale.is_finite() && *scale > 0.0 => Ok(*scale),
+                other => Err(Error::Tensor {
+                    name,
+                    reason: format!("{other:?} is not one positive scale"),
+                }),
+            }
+        };
+        Ok([read("gate_proj")?, read("up_proj")?, read("down_proj")?])
     }
 }
 

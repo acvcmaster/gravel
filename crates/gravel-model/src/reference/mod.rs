@@ -45,6 +45,6 @@ pub use model::{ReferenceModel, State, StepRow, Trace};
 pub use moe::{Moe, Routing};
 pub use ngram::NgramHash;
 pub use ple::{Ple, PleState};
-pub use shape::Shape;
+pub use shape::{ExpertActivations, Shape};
 pub use variation::Variation;
 pub use weights::{ExpertWeights, Matrix, Nvfp4Weights, PlainWeights, Tensor, Weights};

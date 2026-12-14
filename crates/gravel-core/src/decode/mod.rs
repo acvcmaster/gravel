@@ -43,7 +43,7 @@ pub use engine::{
 pub use error::{DecodeError, Result};
 pub use generation::{Finish, Generation, GenerationOptions, Step};
 pub use plan::{MemoryPlan, PlanError, PlanRequest};
-pub use prompt::{MAX_CHUNK, PromptSize};
+pub use prompt::{MAX_CHUNK, PassTimes, PromptSize};
 
 /// The most tokens of a window.
 pub const WINDOW_ROWS: usize = 8;

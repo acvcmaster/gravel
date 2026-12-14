@@ -276,6 +276,7 @@ fn prompt_passes_give_the_bits_of_one_card() {
         pass: 64,
         ring: 256,
         shortest: 1,
+        fp4: false,
     });
     let run = |engine: &mut Engine| -> Vec<u16> {
         engine.begin_sequence().unwrap();

@@ -461,6 +461,7 @@ fn passes_of_one_slot_leave_the_others_alone() {
             pass: PASS,
             ring: 256,
             shortest: 1,
+            fp4: false,
         }),
         ..EngineConfig::new(4096)
     };
@@ -551,6 +552,7 @@ fn slices_of_a_pass_leave_the_bits_of_the_whole_pass() {
             pass: 2048,
             ring: 256,
             shortest: 320,
+            fp4: false,
         }),
         ..EngineConfig::new(4096)
     };
@@ -662,6 +664,7 @@ fn the_whole_model_answers_a_batch_as_it_answers_each_alone() {
             pass: 4096,
             ring: 288,
             shortest: 320,
+            fp4: false,
         }),
         ..EngineConfig::new(4096)
     };

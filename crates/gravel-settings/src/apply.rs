@@ -88,6 +88,7 @@ impl Settings {
             pass: self.prompt_pass_tokens.get(),
             ring: self.prompt_ring_experts.get(),
             shortest: self.prompt_min_tokens.get(),
+            fp4: self.prompt_fp4 == Switch::On,
         })
     }
 
@@ -286,6 +287,7 @@ mod tests {
                 pass: 4096,
                 ring: 288,
                 shortest: 320,
+                fp4: false,
             };
             assert_eq!(one.engine.prompt, Some(prompt));
             assert_eq!((one.card, one.keep_free, one.readers), (0, 2 << 30, 6));
@@ -353,7 +355,8 @@ mod tests {
             ("prompt-pass-tokens", "8192", "", "pass: 8192,"),
             ("prompt-chunk-tokens", "256", "", "chunk: 256,"),
             ("prompt-ring-experts", "300", "", "ring: 300,"),
-            ("prompt-min-tokens", "100", "", "shortest: 100 }"),
+            ("prompt-min-tokens", "100", "", "shortest: 100,"),
+            ("prompt-fp4", "on", "", "fp4: true }"),
             ("cpus", "2-4", "", "cpus: Some([2, 3, 4]),"),
             ("cpu-threads", "2", "", "threads: Some(2) }"),
             ("load-threads", "3", "", "readers: 3 }, graphs"),
@@ -489,6 +492,7 @@ mod tests {
                 ("prompt-chunk-tokens", "256"),
                 ("prompt-ring-experts", "300"),
                 ("prompt-min-tokens", "100"),
+                ("prompt-fp4", "on"),
                 ("snapshots", "7"),
             ])
             .settings;
@@ -505,6 +509,7 @@ mod tests {
                 pass: 2048,
                 ring: 300,
                 shortest: 100,
+                fp4: true,
             };
             assert_eq!((config.prompt, config.snapshots), (Some(size), 7));
             assert!(size.check().is_ok());
@@ -512,6 +517,41 @@ mod tests {
             let lru = resolve(&[("swap-policy", "lru"), ("prompt-path", "off")]).settings;
             assert_eq!(lru.engine(1).policy, Policy::Lru);
             assert_eq!(lru.engine(1).prompt, None);
+        }
+    }
+
+    mod prompt_fp4 {
+        use super::*;
+
+        #[test]
+        fn is_off_by_default_and_on_only_when_asked() {
+            let size = |given: &[(&str, &str)]| resolve(given).settings.engine(1).prompt;
+            assert_eq!(size(&[]).map(|size| size.fp4), Some(false));
+            assert_eq!(
+                size(&[("prompt-fp4", "off")]).map(|size| size.fp4),
+                Some(false)
+            );
+            assert_eq!(
+                size(&[("prompt-fp4", "on")]).map(|size| size.fp4),
+                Some(true)
+            );
+        }
+
+        #[test]
+        fn changes_nothing_else_of_the_prompt_path() {
+            let size = |given: &[(&str, &str)]| resolve(given).settings.engine(1).prompt;
+            let (off, on) = (size(&[]).unwrap(), size(&[("prompt-fp4", "on")]).unwrap());
+            assert_eq!(PromptSize { fp4: true, ..off }, on);
+        }
+
+        #[test]
+        fn has_no_prompt_path_without_one() {
+            let settings = resolve(&[
+                ("prompt-path", "off"),
+                ("vision", "off"),
+                ("prompt-fp4", "on"),
+            ]);
+            assert_eq!(settings.settings.engine(1).prompt, None);
         }
     }
 

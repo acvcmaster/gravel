@@ -11,17 +11,19 @@ use gravel_kernels::gdn::{GdnCommitTable, GdnForward, GdnScratch, GdnWindow};
 use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
-use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::moe::{MoeFp4Scratch, MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
 use gravel_kernels::ple::{PleCommit, PleForward, PleWindow, RowMailbox};
 use gravel_kernels::qsa;
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Event, MappedHost, Stream};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::error::{DecodeError, Result};
 use super::weights::{Attention, Hyper};
 use super::window::{AttentionMemory, CardWindow, ImageRun, PLACES_BEFORE, place_images};
 use crate::draft::PassRows;
+use crate::experts::ExpertId;
 use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
 use crate::experts::store::HostStore;
@@ -43,6 +45,9 @@ pub struct PromptSize {
     pub ring: usize,
     /// The fewest tokens worth a pass. [`super::Generation`] sends fewer through decode windows.
     pub shortest: usize,
+    /// Whether the routed experts of passes run on the FP4 tensor core, with their inputs rounded to NVFP4 (W4A4). Decode
+    /// windows never do. See `docs/spec/prompt-fp4.md`.
+    pub fp4: bool,
 }
 
 impl PromptSize {
@@ -116,6 +121,48 @@ pub(super) struct PassParts<'a> {
     pub ngram: &'a mut NgramStore,
 }
 
+/// What a stretch of a pass between two timing marks ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    /// A GDN layer's attention.
+    Gdn,
+    /// A QSA layer's attention.
+    Qsa,
+    /// An expert block.
+    Experts,
+    /// Anything else.
+    Other,
+}
+
+/// Milliseconds of the card in each kind of work of prompt passes, summed over the passes since timing was turned on
+/// with [`super::Engine::time_prompts`]. Each part runs between two events on the window stream, so the parts add up
+/// to the card's time of the passes, less the head.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PassTimes {
+    /// GDN layers: their projections, convolution, rule, output and commit.
+    pub gdn: f64,
+    /// QSA layers: their projections, indexer, rotations and attention.
+    pub qsa: f64,
+    /// Expert blocks: router, routed and shared experts and combine, and any wait for the ring's copies.
+    pub experts: f64,
+    /// Everything else: the embedding, the n-gram block, and the reads and injections of the hyper-connections.
+    pub other: f64,
+    /// Passes counted.
+    pub passes: usize,
+}
+
+/// The timing marks of a pass.
+struct Marks {
+    /// Makes events.
+    context: Context,
+    /// Events and what ran since the one before, reused from pass to pass.
+    events: Vec<(Event, Family)>,
+    /// Events recorded in this pass.
+    used: usize,
+    /// The sums so far.
+    times: PassTimes,
+}
+
 /// Events of a pass, one per layer.
 struct LayerEvents {
     /// The layer's experts are in the ring.
@@ -164,6 +211,8 @@ pub(super) struct PromptPath {
     rows: Vec<RowMailbox>,
     /// Scratch of the expert blocks.
     moe_scratch: MoeScratch,
+    /// Scratch of the FP4 expert kernels, with [`PromptSize::fp4`].
+    fp4_scratch: Option<MoeFp4Scratch>,
     /// The residency table of the pass.
     table: DeviceBuffer,
     /// Where misses would go. All layers share it, as there are none.
@@ -174,6 +223,8 @@ pub(super) struct PromptPath {
     routes: MappedHost,
     /// How they are read.
     report: RouteReport,
+    /// Timing marks, when the passes are timed.
+    marks: Mutex<Option<Marks>>,
 }
 
 /// A count far below the limit of `u32`.
@@ -247,17 +298,79 @@ impl PromptPath {
                 .map(|_| RowMailbox::new((context, chunk)))
                 .collect::<gravel_kernels::Result<Vec<_>>>()?,
             moe_scratch: MoeScratch::new(context, chunk)?,
+            fp4_scratch: size
+                .fp4
+                .then(|| MoeFp4Scratch::new(context, chunk))
+                .transpose()?,
             table: context.alloc(EXPERTS_TOTAL * 4)?,
             misses: zeroed(layout.stride())?,
             layout,
             routes: zeroed(report.bytes())?,
             report,
+            marks: Mutex::new(None),
         })
     }
 
     /// The sizes.
     pub fn size(&self) -> PromptSize {
         self.size
+    }
+
+    /// Starts timing the passes from zero, or stops it.
+    pub fn time(&self, context: Option<&Context>) {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        *marks = context.map(|context| Marks {
+            context: context.clone(),
+            events: Vec::new(),
+            used: 0,
+            times: PassTimes::default(),
+        });
+    }
+
+    /// The times so far, if the passes are timed.
+    pub fn times(&self) -> Option<PassTimes> {
+        let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        marks.as_ref().map(|marks| marks.times)
+    }
+
+    /// Records a timing mark after what ran since the last one, if the passes are timed.
+    fn mark(&self, (stream, family): (&Stream, Family)) -> Result<()> {
+        let mut guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(marks) = guard.as_mut() else {
+            return Ok(());
+        };
+        if marks.used == marks.events.len() {
+            let event = marks.context.event()?;
+            marks.events.push((event, family));
+        }
+
+        let (event, kind) = &mut marks.events[marks.used];
+        *kind = family;
+        event.record(stream)?;
+        marks.used += 1;
+        Ok(())
+    }
+
+    /// Adds the times of the pass that ran last to the sums. The window stream must be idle.
+    pub fn count_times(&self) -> Result<()> {
+        let mut guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(marks) = guard.as_mut() else {
+            return Ok(());
+        };
+        for pair in marks.events[..marks.used].windows(2) {
+            let milliseconds = f64::from(pair[1].0.elapsed_ms_since(&pair[0].0)?);
+            let sum = match pair[1].1 {
+                Family::Gdn => &mut marks.times.gdn,
+                Family::Qsa => &mut marks.times.qsa,
+                Family::Experts => &mut marks.times.experts,
+                Family::Other => &mut marks.times.other,
+            };
+            *sum += milliseconds;
+        }
+
+        marks.used = 0;
+        marks.times.passes += 1;
+        Ok(())
     }
 
     /// The chunks of a pass.
@@ -315,6 +428,7 @@ impl PromptPath {
         stream.write((&self.places, 0, pass.places))?;
         stream.write((&self.table, 0, plan.table.as_slice()))?;
         self.start_rows((parts, pass))?;
+        self.mark((stream, Family::Other))?;
         for chunk in self.chunks(pass) {
             let lookup = Lookup {
                 table: parts.card.embedding,
@@ -461,6 +575,7 @@ impl PromptPath {
         }
 
         self.read((card, &layer.attention_mix, chunk, None))?;
+        self.mark((stream, Family::Other))?;
         if let Some(taps) = &card.taps {
             let part = PassRows {
                 first: chunk.first,
@@ -485,6 +600,8 @@ impl PromptPath {
                 if let Some(commit) = &self.gdn_commits[card.current()][index] {
                     kernels.gdn.commit((stream, commit, small(chunk.rows)))?;
                 }
+
+                self.mark((stream, Family::Gdn))?;
             }
             (Attention::Qsa(weights), AttentionMemory::Qsa(state)) => {
                 let window = qsa::Window {
@@ -503,6 +620,7 @@ impl PromptPath {
                     .offset(chunk.first * size_of::<[u32; 3]>());
                 kernels.qsa.rotations_at((stream, &window, places))?;
                 kernels.qsa.forward((stream, &window))?;
+                self.mark((stream, Family::Qsa))?;
             }
             _ => return Err(DecodeError::Misuse("a layer has the other kind's state")),
         }
@@ -518,6 +636,7 @@ impl PromptPath {
         let card = parts.card;
         let layer = &card.weights.layers[index];
         self.read((card, &layer.expert_mix, chunk, Some(self.residual())))?;
+        self.mark((&card.stream, Family::Other))?;
         let context = card.context();
         let mailboxes = context.device_pointer(self.misses.view())?;
         let tier = MoeTier {
@@ -544,7 +663,16 @@ impl PromptPath {
         };
         let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
-        card.kernels.moe.forward((&card.stream, &params))?;
+        match &self.fp4_scratch {
+            Some(fp4) => {
+                fp4.attach(&mut params)?;
+                card.kernels.moe.forward_fp4((&card.stream, &params))?;
+            }
+            None => card.kernels.moe.forward((&card.stream, &params))?,
+        }
+
+        self.mark((&card.stream, Family::Experts))?;
+
         let residual = self.residual();
         let request = (
             &card.stream,
@@ -552,7 +680,8 @@ impl PromptPath {
             &residual,
             small(chunk.rows),
         );
-        Ok(card.kernels.hyper.inject(request)?)
+        card.kernels.hyper.inject(request)?;
+        self.mark((&card.stream, Family::Other))
     }
 
     /// Queues the final mixer for the last row of a pass, into the first row that the head reads.
@@ -600,6 +729,28 @@ impl PromptPath {
     }
 }
 
+/// Refuses `--prompt-fp4` if an expert of the loaded layers has different `input_scale`s for gate and up: the FP4
+/// kernels round a run's input once, for both.
+///
+/// # Errors
+///
+/// [`DecodeError::Fp4Scales`] with the first such expert.
+pub(super) fn check_fp4_scales((store, layers): (&HostStore, usize)) -> Result<()> {
+    let differing = ExpertId::all()
+        .take(layers * EXPERTS_TOTAL / LAYERS)
+        .filter_map(|id| Some((id, store.scalars(id)?)))
+        .find(|(_, scalars)| scalars[1].to_bits() != scalars[3].to_bits());
+    match differing {
+        Some((id, scalars)) => Err(DecodeError::Fp4Scales {
+            layer: id.layer(),
+            expert: id.expert(),
+            gate: scalars[1],
+            up: scalars[3],
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod check {
@@ -612,6 +763,7 @@ mod tests {
                 pass: 4096,
                 ring: 256,
                 shortest: 1,
+                fp4: false,
             };
             assert!(good.check().is_ok());
             for bad in [

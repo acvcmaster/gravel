@@ -137,6 +137,14 @@ param_structs! {
         shared_output: u64 => "float *",
         /// Scratch: router logits, BF16 `[rows, 256]`.
         logits: u64 => "unsigned short *",
+        /// FP4 scratch, only for the `_fp4` kernels, else 0: each run's input as NVFP4 codes, `[rows * 8, 1024]`.
+        fp4_inputs: u64 => "unsigned char *",
+        /// FP4 scratch: their block scales, E4M3 `[rows * 8, 128]`.
+        fp4_input_scales: u64 => "unsigned char *",
+        /// FP4 scratch: each run's gated hidden values as NVFP4 codes, `[rows * 8, 256]`.
+        fp4_hidden: u64 => "unsigned char *",
+        /// FP4 scratch: their block scales, E4M3 `[rows * 8, 32]`.
+        fp4_hidden_scales: u64 => "unsigned char *",
         /// The layer's miss mailbox.
         mailbox: MailboxAddresses => "MailboxAddresses",
         /// The layer's exchange with the other card, all 0 without one.

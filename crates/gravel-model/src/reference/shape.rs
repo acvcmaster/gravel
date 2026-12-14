@@ -79,6 +79,18 @@ pub struct Shape {
     pub ngram_divisor: u64,
     /// Seed of the n-gram multipliers.
     pub seed: u64,
+    /// How the routed experts take their inputs. A `config.json` gives [`ExpertActivations::Exact`].
+    pub expert_activations: ExpertActivations,
+}
+
+/// How the routed experts take their inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertActivations {
+    /// As they are, which is what the model's graph does.
+    Exact,
+    /// Rounded to NVFP4 with each projection's `input_scale`, as the FP4 tensor core takes them (W4A4). The rule is
+    /// [`crate::nvfp4::quantize_activations`], and it is inferred. Only NVFP4 checkpoints have the scales.
+    W4a4,
 }
 
 /// A JSON object from which required fields are read.
@@ -216,6 +228,7 @@ impl Shape {
             ngram_base: fields.integer("ngram_vocab_size_base")?,
             ngram_divisor: fields.integer("make_ngram_vocab_size_divisible_by")?,
             seed: json.get("seed").and_then(Value::as_u64).unwrap_or(1234),
+            expert_activations: ExpertActivations::Exact,
         })
     }
 
