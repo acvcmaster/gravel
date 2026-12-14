@@ -18,6 +18,8 @@ pub struct RequestSettings {
     pub images: Option<ImageLimits>,
     /// Requests that may wait for a slot, at least 1. Further ones are refused as overload.
     pub queue: usize,
+    /// The model id that the APIs report instead of the pack's, or `None` for the pack's.
+    pub model_id: Option<String>,
 }
 
 impl Default for RequestSettings {
@@ -29,6 +31,7 @@ impl Default for RequestSettings {
             effort: ReasoningEffort::High,
             images: Some(ImageLimits::DEFAULT),
             queue: 32,
+            model_id: None,
         }
     }
 }

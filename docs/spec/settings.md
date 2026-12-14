@@ -68,6 +68,7 @@ that it works and nothing better is known. No default was changed or tuned when 
 | `--slots` | `1` | 1 to 8 | One slot runs the kernels of before batching. 8 is `BATCH_SEGMENTS`, an array in the kernels' parameters |
 | `--listen` | `127.0.0.1:8080` | an IP address and a port | Only this machine |
 | `--web-ui` | `on` | on or off | `--no-web-ui` was released first and is still there, as the same as `--web-ui off` |
+| `--model-name` | `auto` | auto, or an id of 1 to 64 lowercase letters, digits, '-', '.' and '_' | The pack's id (`pack-format.md`), so that a fine-tune of the same shape answers under its own name. A model cannot be called auto here |
 | `--web-search` | `off` | off or ddg or exa | Nothing is sent anywhere unless the owner of the server asks for it (`web-search.md`). `exa` needs `GRAVEL_EXA_API_KEY`, or the server does not start |
 
 ### Memory

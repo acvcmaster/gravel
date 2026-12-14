@@ -11,8 +11,8 @@ use gravel_core::ngram::TablePlace;
 
 use super::SettingsError;
 use super::value::{
-    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, Experts, Ranking, Real, Reply, Switch,
-    Value, WebSearch,
+    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, Experts, ModelId, Ranking, Real, Reply,
+    Switch, Value, WebSearch,
 };
 
 /// A part of the help. The order is that of the help.
@@ -210,6 +210,12 @@ settings! {
         ///
         /// If the server has an API key, the page is public and asks for the key. --no-web-ui is the same as --web-ui off.
         web_ui: Switch, "web-ui" "on|off" = "on";
+
+        /// The model id that the APIs report, in `/v1/models` and in every answer.
+        ///
+        /// auto is the id that the pack holds, which `gravel convert --model-id` set. A pack converted before that is
+        /// qwen4-35b-a3b. The owner stays the pack's. A model cannot be called auto here.
+        model_name: Auto<ModelId>, "model-name" "ID" = "auto";
 
         /// Let the web page search the web, through this server.
         ///

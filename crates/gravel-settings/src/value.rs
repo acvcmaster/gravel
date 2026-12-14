@@ -9,6 +9,7 @@ use std::str::FromStr;
 use gravel_core::experts::placement::Shares;
 use gravel_core::ngram::TablePlace;
 use gravel_model::geometry::EXPERTS_TOTAL;
+use gravel_model::identity::check_id;
 
 /// The most logical CPUs that the kernel's affinity sets hold.
 const MAX_CPUS: usize = 1024;
@@ -429,6 +430,36 @@ impl Value for CpuList {
     }
 }
 
+/// A model id, as the APIs report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelId(String);
+
+impl ModelId {
+    /// The id.
+    #[must_use]
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Value for ModelId {
+    fn parse(text: &str) -> Result<Self, String> {
+        check_id(text)
+            .map(|()| Self(text.to_owned()))
+            .map_err(|error| error.to_string())
+    }
+
+    fn allowed() -> String {
+        "an id of 1 to 64 lowercase letters, digits, '-', '.' and '_'".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +558,27 @@ mod tests {
             refuses::<CpuList>(&["", "2-", "4-2", "2,,3", "x", "0-99999999999", "1024"]);
             let twice = CpuList::parse("2-4,3").unwrap_err();
             assert!(twice.contains("CPU 3"), "{twice}");
+        }
+    }
+
+    mod model_id {
+        use super::*;
+
+        #[test]
+        fn is_an_id_the_apis_can_report() {
+            accepts::<ModelId>(&[
+                ("swift-qwen4-35b-a3b", "swift-qwen4-35b-a3b"),
+                ("a.b_c", "a.b_c"),
+            ]);
+            refuses::<ModelId>(&["", "Swift", "a b", "a/b", &"x".repeat(65)]);
+            let error = ModelId::parse("Swift").unwrap_err();
+            assert!(error.contains("'S'"), "{error}");
+        }
+
+        #[test]
+        fn is_auto_or_an_id_as_a_setting() {
+            accepts::<Auto<ModelId>>(&[("auto", "auto"), ("swift", "swift")]);
+            refuses::<Auto<ModelId>>(&["Auto", ""]);
         }
     }
 }

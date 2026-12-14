@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gravel_metrics::Registry;
+use gravel_model::identity::{ModelName, NameError};
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, EventStream,
@@ -41,8 +42,6 @@ use crate::vision::ImageFile;
 use prompt::Room;
 use worker::{Job, work};
 
-/// The model id that responses report.
-pub const MODEL_ID: &str = "qwen4-35b-a3b";
 /// How often a waiting stream looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
@@ -55,6 +54,9 @@ pub enum LoadError {
     /// The pack lacks a file of the tokenizer.
     #[error("the pack has no {0}")]
     MissingFile(&'static str),
+    /// The model id to report is not a valid one.
+    #[error(transparent)]
+    ModelName(#[from] NameError),
     /// The tokenizer's files are not valid.
     #[error(transparent)]
     Tokenizer(#[from] TokenizerError),
@@ -67,6 +69,14 @@ pub enum LoadError {
     /// The engine's thread ended while it was loading.
     #[error("the engine's thread ended while it was loading")]
     Lost,
+}
+
+/// The name to report: the pack's, with the id that the settings give instead, if any.
+fn served_name((pack, id): (&ModelName, Option<&str>)) -> Result<ModelName, NameError> {
+    match id {
+        Some(id) => pack.with_id(id),
+        None => Ok(pack.clone()),
+    }
 }
 
 /// Loads the tokenizer from the pack's copy of the checkpoint's files.
@@ -94,6 +104,8 @@ pub struct EngineBackend {
     context: usize,
     /// How requests are treated.
     settings: RequestSettings,
+    /// The name that the APIs report.
+    model: ModelName,
     /// The queue. `None` only while dropping.
     jobs: Option<SyncSender<Job>>,
     /// The engine's thread. `None` only while dropping.
@@ -111,6 +123,7 @@ impl EngineBackend {
         let pack = Pack::open(&options.pack)?;
         let tokenizer = Arc::new(load_tokenizer(&pack)?);
         let settings = options.requests.clone();
+        let model = served_name((pack.model_name(), settings.model_id.as_deref()))?;
         let counters = Arc::clone(&metrics);
         let make = move || {
             let runner = CardRunner::load((&options, &pack))?;
@@ -118,10 +131,10 @@ impl EngineBackend {
             let context = runner.context();
             Ok((runner, context))
         };
-        Self::start((tokenizer, metrics, settings), make)
+        Self::start((tokenizer, metrics, settings, model), make)
     }
 
-    /// Starts a backend over any source of tokens, with the default settings for requests. `make` is that of
+    /// Starts a backend over any source of tokens, with the default settings for requests and name. `make` is that of
     /// [`Self::start`].
     ///
     /// # Errors
@@ -135,17 +148,23 @@ impl EngineBackend {
         R: Runner,
         F: FnOnce() -> Result<(R, usize), DecodeError> + Send + 'static,
     {
-        Self::start((tokenizer, metrics, RequestSettings::default()), make)
+        let settings = RequestSettings::default();
+        Self::start((tokenizer, metrics, settings, ModelName::default()), make)
     }
 
-    /// Starts a backend over any source of tokens. `make` runs on the engine's thread and returns the
-    /// source and its context.
+    /// Starts a backend over any source of tokens, which reports `model`. `make` runs on the engine's thread and
+    /// returns the source and its context.
     ///
     /// # Errors
     ///
     /// Fails if `make` does or the thread cannot start.
     pub fn start<R, F>(
-        (tokenizer, metrics, settings): (Arc<Tokenizer>, Arc<Registry>, RequestSettings),
+        (tokenizer, metrics, settings, model): (
+            Arc<Tokenizer>,
+            Arc<Registry>,
+            RequestSettings,
+            ModelName,
+        ),
         make: F,
     ) -> Result<Self, LoadError>
     where
@@ -174,6 +193,7 @@ impl EngineBackend {
             tokenizer,
             context,
             settings,
+            model,
             jobs: Some(jobs),
             thread: Some(thread),
         })
@@ -284,9 +304,9 @@ impl Backend for EngineBackend {
 
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
-            id: MODEL_ID.to_owned(),
+            id: self.model.id().to_owned(),
             created: 0,
-            owned_by: "Qwen".to_owned(),
+            owned_by: self.model.owned_by().to_owned(),
             context_length: self.context as u64,
             supports_response_format: false,
         }
@@ -345,6 +365,33 @@ impl Iterator for Events {
                     return (!self.cancel.is_cancelled()).then_some(BackendEvent::Error(lost));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod served_name {
+        use super::*;
+
+        #[test]
+        fn is_the_packs_without_an_id_of_its_own() {
+            let pack = ModelName::new(("swift-qwen4-35b-a3b", "UkisAI")).unwrap();
+            assert_eq!(served_name((&pack, None)), Ok(pack));
+        }
+
+        #[test]
+        fn takes_the_id_of_the_settings_and_keeps_the_owner() {
+            let pack = ModelName::new(("swift-qwen4-35b-a3b", "UkisAI")).unwrap();
+            let name = served_name((&pack, Some("swift"))).unwrap();
+            assert_eq!((name.id(), name.owned_by()), ("swift", "UkisAI"));
+        }
+
+        #[test]
+        fn refuses_a_bad_id() {
+            assert!(served_name((&ModelName::default(), Some("Not Valid"))).is_err());
         }
     }
 }

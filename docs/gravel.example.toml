@@ -62,5 +62,8 @@ listen = "127.0.0.1:8080"
 # web-ui = true
 # web-search = "off"
 
+# The model id that the APIs report. "auto" is the one in the pack, such as "qwen4-35b-a3b".
+# model-name = "auto"
+
 # Requests that may wait for a slot before others are refused.
 # queue-requests = 32

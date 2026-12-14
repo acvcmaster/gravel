@@ -106,6 +106,7 @@ impl Settings {
                 held_bytes: mebibytes(self.image_memory_mib),
             }),
             queue: self.queue_requests.get(),
+            model_id: self.model_name.get().map(|id| id.get().to_owned()),
         }
     }
 
@@ -320,6 +321,7 @@ mod tests {
             ("slots", "3", "", "sequences: 3,"),
             ("listen", "0.0.0.0:99", "", "addr: 0.0.0.0:99,"),
             ("web-ui", "off", "", "web_ui: false,"),
+            ("model-name", "swift", "", "model_id: Some(\"swift\") }"),
             ("web-search", "ddg", "", "search: Ddg"),
             ("gpu-experts", "50%", "", "slots: Some(5184),"),
             ("vram-free-mib", "3", "", "reserve: 3145728,"),
@@ -365,7 +367,7 @@ mod tests {
             ("default-top-k", "3", "", "top_k: 3,"),
             ("default-max-tokens", "3", "", "max_tokens: Some(3),"),
             ("default-effort", "low", "", "effort: Low,"),
-            ("queue-requests", "3", "", "queue: 3 }"),
+            ("queue-requests", "3", "", "queue: 3,"),
             ("max-connections", "3", "", "max_connections: 3,"),
             ("max-body-mib", "3", "", "max_body_bytes: 3145728,"),
             ("max-head-kib", "3", "", "max_head_bytes: 3072,"),

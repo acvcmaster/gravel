@@ -8,10 +8,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gravel_core::backend::{EngineBackend, Runner, Step};
+use gravel_core::backend::{EngineBackend, RequestSettings, Runner, Step};
 use gravel_core::decode::{DecodeError, Finish, GenerationOptions};
 use gravel_core::vision::PromptImages;
 use gravel_metrics::Registry;
+use gravel_model::identity::ModelName;
 use gravel_server::{
     Backend, BackendError, BackendEvent, CancelToken, ChatRequest, CompletionRequest, ContentPart,
     FinishReason, ImageSource, Message, ReasoningEffort, ResponseFormat, Role, Sampling,
@@ -227,6 +228,11 @@ impl Bench {
 
     /// Starts a backend, whose prompt windows may wait for the gate.
     fn build((answers, gated): (&[&[Piece<'_>]], bool)) -> Self {
+        Self::named((answers, gated, ModelName::default()))
+    }
+
+    /// Starts a backend that reports this name.
+    fn named((answers, gated, model): (&[&[Piece<'_>]], bool, ModelName)) -> Self {
         let tokenizer = tokenizer();
         let answers = answers
             .iter()
@@ -254,9 +260,9 @@ impl Bench {
             seen: Arc::clone(&seen),
         };
         let metrics = Arc::new(Registry::new());
-        let backend =
-            EngineBackend::with_runner((tokenizer, Arc::clone(&metrics)), || Ok((script, CONTEXT)))
-                .unwrap();
+        let settings = RequestSettings::default();
+        let parts = (tokenizer, Arc::clone(&metrics), settings, model);
+        let backend = EngineBackend::start(parts, || Ok((script, CONTEXT))).unwrap();
         Self {
             gate,
             backend,
@@ -1227,5 +1233,73 @@ mod images {
             panic!("a prompt of over 4,096 tokens was taken");
         };
         assert!(message.contains("4096"), "{message}");
+    }
+}
+
+mod model_info {
+    use super::*;
+    use gravel_server::{Server, ServerConfig, ServerParts};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    /// The name of a fine-tune, as a pack would hold it.
+    fn swift() -> ModelName {
+        ModelName::new(("swift-qwen4-35b-a3b", "UkisAI")).unwrap()
+    }
+
+    #[test]
+    fn is_the_radixark_checkpoint_by_default() {
+        let info = Bench::new(&[]).backend.model_info();
+        assert_eq!(
+            (info.id.as_str(), info.owned_by.as_str()),
+            ("qwen4-35b-a3b", "Qwen")
+        );
+    }
+
+    #[test]
+    fn reports_the_name_it_was_given() {
+        let info = Bench::named((&[], false, swift())).backend.model_info();
+        assert_eq!(
+            (info.id.as_str(), info.owned_by.as_str()),
+            ("swift-qwen4-35b-a3b", "UkisAI")
+        );
+    }
+
+    #[test]
+    fn reaches_the_models_endpoint_and_the_answers() {
+        let bench = Bench::named((&[&[THOUGHT, Piece::Text("Hi."), END]], false, swift()));
+        let server = Server::bind(ServerParts {
+            config: ServerConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                ..ServerConfig::default()
+            },
+            backend: Arc::new(bench.backend),
+            metrics: Arc::clone(&bench.metrics),
+        })
+        .unwrap()
+        .spawn()
+        .unwrap();
+        let send = |request: String| {
+            let mut socket = TcpStream::connect(server.addr()).unwrap();
+            socket.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        let models =
+            send("GET /v1/models HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n".to_owned());
+        assert!(models.contains(r#""id":"swift-qwen4-35b-a3b""#), "{models}");
+        assert!(models.contains(r#""owned_by":"UkisAI""#), "{models}");
+        let body =
+            json!({"model": "any", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+        let answer = send(format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(
+            answer.contains(r#""model":"swift-qwen4-35b-a3b""#),
+            "{answer}"
+        );
     }
 }
