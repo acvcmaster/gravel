@@ -81,10 +81,22 @@ pub struct MemoryPlan {
 /// A configuration that does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the card has {free} B free, but needs {needed} B: {dense} B of dense weights, {state} B of state, \
-     {kv} B of KV for {sequences} x {context} tokens, {window} B of window buffers, {prompt} B for the prompt path, \
-     {drafter} B for the drafter, {reserve} B of reserve and \
-     {slots} expert slots of {SLOT_STRIDE} B"
+    "the card has {} free, but needs {}, {} more: {} of dense weights, {} of state, {} of KV for {} x {} tokens, {} of \
+     window buffers, {} for the prompt path, {} for the drafter, {} of reserve and {} expert slots of {}",
+    units::mib(*free as u64),
+    units::mib(*needed as u64),
+    units::mib(needed.saturating_sub(*free) as u64),
+    units::mib(*dense as u64),
+    units::mib(*state as u64),
+    units::mib(*kv as u64),
+    sequences,
+    units::count(*context as u64),
+    units::mib(*window as u64),
+    units::mib(*prompt as u64),
+    units::mib(*drafter as u64),
+    units::mib(*reserve as u64),
+    units::count(*slots as u64),
+    units::mib(SLOT_STRIDE as u64)
 )]
 pub struct PlanError {
     /// Bytes free.
@@ -404,7 +416,10 @@ mod tests {
             })
             .unwrap_err();
             assert!(error.kv > 20_000_000_000);
-            assert!(error.to_string().contains("1 x 1048576 tokens"), "{error}");
+            assert!(
+                error.to_string().contains("1 x 1,048,576 tokens"),
+                "{error}"
+            );
         }
 
         #[test]
@@ -432,7 +447,7 @@ mod tests {
             })
             .unwrap_err();
             assert!(error.needed > error.free);
-            assert!(error.to_string().contains("8 x 65536 tokens"), "{error}");
+            assert!(error.to_string().contains("8 x 65,536 tokens"), "{error}");
         }
     }
 

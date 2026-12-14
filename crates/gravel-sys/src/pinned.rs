@@ -5,12 +5,21 @@
 //! nothing is ever pinned partially or shrunk silently.
 
 use crate::cuda::{Context, HostView, check, ffi};
+use gravel_metrics::units;
 use std::ffi::c_void;
 use std::fs;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// A limit in bytes for an error, in which 0 means that it could not be read.
+fn known(bytes: u64) -> String {
+    match bytes {
+        0 => "unknown".to_owned(),
+        _ => units::limit(bytes),
+    }
+}
 
 /// Alignment of pinned regions, so transparent huge pages can back them.
 const HUGE_PAGE: usize = 2 << 20;
@@ -20,7 +29,10 @@ const HUGE_PAGE: usize = 2 << 20;
 pub enum PinError {
     /// The request exceeds what this pool was allowed.
     #[error(
-        "pinning {requested} B refused: {pinned} B of the {budget} B budget are already pinned"
+        "pinning {} refused: {} of the {} budget are already pinned",
+        units::bytes(*requested as u64),
+        units::bytes(*pinned as u64),
+        units::bytes(*budget as u64)
     )]
     OverBudget {
         /// Bytes asked for.
@@ -31,7 +43,7 @@ pub enum PinError {
         budget: usize,
     },
     /// The host could not provide the address space.
-    #[error("mmap of {requested} B failed: {source}")]
+    #[error("mmap of {} failed: {source}", units::bytes(*requested as u64))]
     Map {
         /// Bytes asked for.
         requested: usize,
@@ -40,8 +52,12 @@ pub enum PinError {
     },
     /// The driver refused to pin the region.
     #[error(
-        "the driver could not pin {requested} B with {pinned} B already pinned by this pool, \
-         {available_kib} KiB of RAM available and {locked_limit} B RLIMIT_MEMLOCK: {source}"
+        "the driver could not pin {} with {} already pinned by this pool, {} of RAM available and {} \
+         RLIMIT_MEMLOCK: {source}",
+        units::bytes(*requested as u64),
+        units::bytes(*pinned as u64),
+        known(available_kib.saturating_mul(1024)),
+        known(*locked_limit)
     )]
     Register {
         /// Bytes asked for.
@@ -56,7 +72,7 @@ pub enum PinError {
         source: crate::cuda::CudaError,
     },
     /// A size calculation overflowed.
-    #[error("a pin of {0} B overflows when rounded to pages")]
+    #[error("a pin of {} overflows when rounded to pages", units::bytes(*.0 as u64))]
     TooLarge(usize),
 }
 

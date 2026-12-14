@@ -6,6 +6,7 @@
 use crate::decode::HostWeights;
 use crate::experts::store::available_bytes;
 use crate::ngram::{NgramConfig, TABLE_BYTES, TablePlace};
+use gravel_metrics::units;
 
 /// What the plan depends on.
 #[derive(Clone, Copy, Debug)]
@@ -48,18 +49,20 @@ pub struct RamPlan {
 pub enum RamError {
     /// It is too large.
     #[error(
-        "too little RAM: {weights} B for the experts and the embedding, {snapshots} B for the snapshots of prefix \
-         reuse, {table} B for the n-gram table, {cache} B of n-gram cache beyond the default, {drafter} B for the drafter, {images} B for the images of \
-         requests and {keep_free} B that \
-         must stay free are {needed} B, but only {available} B are available{advice}",
-        weights = plan.weights,
-        snapshots = plan.snapshots,
-        table = plan.table,
-        cache = plan.cache,
-        drafter = plan.drafter,
-        images = plan.images,
-        keep_free = plan.keep_free,
-        needed = plan.needed(),
+        "too little RAM: {weights} for the experts and the embedding, {snapshots} for the snapshots of prefix \
+         reuse, {table} for the n-gram table, {cache} of n-gram cache beyond the default, {drafter} for the drafter, \
+         {images} for the images of requests and {keep_free} that must stay free are {needed}, but only {available} \
+         are available, {short} short{advice}",
+        weights = units::bytes(plan.weights),
+        snapshots = units::bytes(plan.snapshots),
+        table = units::bytes(plan.table),
+        cache = units::bytes(plan.cache),
+        drafter = units::bytes(plan.drafter),
+        images = units::bytes(plan.images),
+        keep_free = units::bytes(plan.keep_free),
+        needed = units::bytes(plan.needed()),
+        available = units::bytes(*available),
+        short = units::bytes(plan.needed().saturating_sub(*available)),
         advice = plan.advice(*available)
     )]
     TooLittle {
@@ -190,6 +193,7 @@ mod tests {
             assert_eq!(plan.taken(), RamPlan::new(&REQUEST).taken() + 24);
             let error = plan.check_against(0).unwrap_err().to_string();
             assert!(error.contains(" 11 B for the drafter, 13 B for"), "{error}");
+            assert!(error.ends_with(" short"), "{error}");
         }
 
         #[test]
@@ -214,6 +218,8 @@ mod tests {
 
         #[test]
         fn refuses_one_byte_too_few_with_every_number() {
+            use gravel_metrics::units;
+
             let plan = with(NgramConfig {
                 table: TablePlace::Ram,
                 ..NgramConfig::DEFAULT
@@ -229,8 +235,11 @@ mod tests {
                 needed,
                 needed - 1,
             ] {
-                assert!(error.contains(&format!("{number} B")), "{number}: {error}");
+                let shown = units::bytes(number);
+                assert!(error.contains(&shown), "{shown}: {error}");
             }
+
+            assert!(error.contains(", 1 B short"), "{error}");
         }
 
         #[test]

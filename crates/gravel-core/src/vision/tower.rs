@@ -10,6 +10,7 @@ use gravel_kernels::vision::{
     BlockWeights, EmbedWeights, ImageRows, Load, MergerWeights, PATCHES_PER_TOKEN, Place, Rows,
     Space, VisionKernels, frequencies,
 };
+use gravel_metrics::units;
 use gravel_model::geometry::HIDDEN;
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_model::safetensors::Dtype;
@@ -37,7 +38,11 @@ pub enum TowerError {
     #[error("the pack has no {0} with {1} BF16 values")]
     Tensor(String, usize),
     /// An image is larger than the region takes.
-    #[error("an image of {0} patches does not fit the {1} B that the vision tower borrows")]
+    #[error(
+        "an image of {} patches does not fit the {} that the vision tower borrows",
+        units::count(*.0 as u64),
+        units::bytes(*.1 as u64)
+    )]
     Room(usize, usize),
 }
 

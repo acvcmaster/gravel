@@ -199,7 +199,7 @@ mod tests {
                 ..ImageLimits::DEFAULT
             };
             assert!(
-                file(&small).contains("9 bytes, more than 4"),
+                file(&small).contains("9 B, more than 4 B"),
                 "{}",
                 file(&small)
             );

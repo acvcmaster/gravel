@@ -1871,8 +1871,9 @@ mod tests {
             }));
             let error = result.unwrap_err().to_string();
             for part in [
-                format!("needs {needed} bytes"),
-                format!("has {free} available"),
+                format!("needs {}", gravel_metrics::units::bytes(needed)),
+                format!("has {} available", gravel_metrics::units::bytes(free)),
+                ", 1 B short".to_owned(),
                 fixture.output().display().to_string(),
             ] {
                 assert!(error.contains(&part), "wanted {part} in: {error}");

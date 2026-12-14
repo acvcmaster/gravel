@@ -6,6 +6,7 @@
 //!
 //! This module also holds the crate's [`Error`].
 
+use gravel_metrics::units;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -90,10 +91,14 @@ pub enum Error {
     ConversionRunning(PathBuf),
     /// The output's filesystem has no room for the pack.
     #[error(
-        "not enough disk space for {}: the pack needs {needed} bytes, but its filesystem has {} \
-         available ({free} free and {reclaimable} in the partial file of an interrupted conversion)",
+        "not enough disk space for {}: the pack needs {}, but its filesystem has {} available ({} free and {} in the \
+         partial file of an interrupted conversion), {} short",
         path.display(),
-        free.saturating_add(*reclaimable)
+        units::bytes(*needed),
+        units::bytes(free.saturating_add(*reclaimable)),
+        units::bytes(*free),
+        units::bytes(*reclaimable),
+        units::bytes(needed.saturating_sub(free.saturating_add(*reclaimable)))
     )]
     NoSpace {
         /// The pack to create.

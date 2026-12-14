@@ -73,8 +73,9 @@ pub fn load(source: &str) -> anyhow::Result<ImageSource> {
         .with_context(about)?;
     ensure!(
         bytes.len() as u64 <= MAX_IMAGE_BYTES,
-        "the image {} is over the limit of {MAX_IMAGE_BYTES} bytes",
-        path.display()
+        "the image {} is over the limit of {}",
+        path.display(),
+        gravel_metrics::units::bytes(MAX_IMAGE_BYTES)
     );
     let Some(media_type) = media_type(&bytes) else {
         bail!("{} is not a PNG, JPEG, GIF or WebP image", path.display());

@@ -11,6 +11,7 @@ use crate::vision::TowerError;
 use gravel_cpu::{ChoiceError, ExpertError, PoolError, TopologyError};
 use gravel_kernels::KernelError;
 use gravel_kernels::moe::mailbox::Fault;
+use gravel_metrics::units;
 use gravel_sys::cuda::CudaError;
 use gravel_sys::nvml::NvmlError;
 use gravel_sys::pinned::PinError;
@@ -41,8 +42,13 @@ pub enum DecodeError {
     Store(#[from] StoreError),
     /// The machine has too little free RAM. Nothing was pinned.
     #[error(
-        "too little RAM: {weights} B for the experts and the embedding, {snapshots} B for the snapshots of prefix \
-         reuse and {keep_free} B that must stay free, but only {available} B are available"
+        "too little RAM: {} for the experts and the embedding, {} for the snapshots of prefix reuse and {} that must \
+         stay free, but only {} are available, {} short",
+        units::bytes(*weights as u64),
+        units::bytes(*snapshots as u64),
+        units::bytes(*keep_free),
+        units::bytes(*available),
+        units::bytes((*weights as u64 + *snapshots as u64 + keep_free).saturating_sub(*available))
     )]
     NotEnoughRam {
         /// Bytes of the experts and the embedding.

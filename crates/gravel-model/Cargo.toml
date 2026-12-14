@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+gravel-metrics.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gravel_metrics::units;
 use gravel_model::pack::NGRAM_ROW_BYTES;
 use gravel_sys::direct_io::{
     Completion, DirectFile, PAGE_SIZE, PageRead, PageReader, ReadStatus, UringMode,
@@ -53,9 +54,9 @@ struct Pending {
 /// The error for a cache that cannot hold anything.
 fn too_small(config: NgramConfig) -> NgramError {
     NgramError::Config(format!(
-        "a cache of {} B is below the smallest, {} B",
-        config.cache_bytes,
-        GramCache::MIN_BYTES
+        "a cache of {} is below the smallest, {}",
+        units::bytes(config.cache_bytes as u64),
+        units::bytes(GramCache::MIN_BYTES as u64)
     ))
 }
 

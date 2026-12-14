@@ -1,6 +1,7 @@
 //! How many experts each tier gets. Which ones they are is for [`super::policy`], and changes all the time.
 
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_metrics::units;
 use std::fmt;
 use std::str::FromStr;
 
@@ -137,8 +138,13 @@ pub struct Room {
 pub enum PlacementError {
     /// A share is larger than its card.
     #[error(
-        "the share of the {role} is {wanted} experts ({} GiB), but it has {} GiB free and needs {} GiB of them for \
-         everything else, so {} experts fit", gib(wanted * SLOT_STRIDE), gib(room.free), gib(room.other), room.experts
+        "the share of the {role} is {} experts ({}), but it has {} free and needs {} of them for everything else, so \
+         {} experts fit",
+        units::count(*wanted as u64),
+        units::bytes((wanted * SLOT_STRIDE) as u64),
+        units::bytes(room.free as u64),
+        units::bytes(room.other as u64),
+        units::count(room.experts as u64)
     )]
     Share {
         /// The card.
@@ -150,7 +156,9 @@ pub enum PlacementError {
     },
     /// A card that would hold nothing.
     #[error(
-        "there is nothing to do for the {role}: {total} experts, and the main card has room for {main}"
+        "there is nothing to do for the {role}: {} experts, and the main card has room for {}",
+        units::count(*total as u64),
+        units::count(*main as u64)
     )]
     Idle {
         /// The card.
@@ -160,13 +168,6 @@ pub enum PlacementError {
         /// What the main card has room for.
         main: usize,
     },
-}
-
-/// Bytes as GiB with two decimals.
-fn gib(bytes: usize) -> String {
-    #[expect(clippy::cast_precision_loss, reason = "far below 2^53")]
-    let bytes = bytes as f64;
-    format!("{:.2}", bytes / f64::from(1 << 30))
 }
 
 /// The experts of each card. The others run in RAM, which holds a copy of all of them anyway.
@@ -310,7 +311,12 @@ mod tests {
                 })
             );
             let error = split("60,40").unwrap_err().to_string();
-            for part in ["main card", "6144 experts (10.15 GiB)", "12.00 GiB", "3100"] {
+            for part in [
+                "main card",
+                "6,144 experts (10.1 GiB)",
+                "12.0 GiB",
+                "3,100 experts fit",
+            ] {
                 assert!(error.contains(part), "{error}");
             }
 

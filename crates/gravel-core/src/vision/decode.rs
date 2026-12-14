@@ -4,6 +4,7 @@
 use std::io::Cursor;
 use std::sync::{Mutex, PoisonError};
 
+use gravel_metrics::units;
 use gravel_model::vision::{Grid, SizeError};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
@@ -24,16 +25,22 @@ pub enum ImageError {
     #[error("its base64 data is not valid")]
     Base64,
     /// The file is too large.
-    #[error("its file has {0} bytes, more than {1}")]
+    #[error("its file has {}, more than {}", units::bytes(*.0 as u64), units::bytes(*.1 as u64))]
     File(usize, usize),
     /// The file is none of the formats.
     #[error("it is not a PNG, JPEG, GIF or WebP image")]
     Format,
     /// It has too many pixels.
-    #[error("it has {0}x{1} pixels, but at most {MAX_SIDE} on a side and {2} in all are accepted")]
+    #[error(
+        "it has {}x{} pixels, but at most {} on a side and {} in all are accepted",
+        units::count(u64::from(*.0)),
+        units::count(u64::from(*.1)),
+        units::count(u64::from(MAX_SIDE)),
+        units::count(*.2)
+    )]
     Pixels(u32, u32, u64),
     /// It would take too much memory, because its pixels are wider than usual.
-    #[error("decoding it takes {0} bytes, more than {1}")]
+    #[error("decoding it takes {}, more than {}", units::bytes(*.0), units::bytes(*.1))]
     Memory(u64, u64),
     /// Its shape does not suit the model.
     #[error(transparent)]

@@ -1,5 +1,6 @@
 //! The n-gram table as the engine sees it, wherever its rows are.
 
+use gravel_metrics::units;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -51,7 +52,7 @@ pub enum NgramError {
     #[error("token {0} is outside the vocabulary")]
     Token(u32),
     /// A window that does not fit.
-    #[error("a window of {tokens} tokens, but at most {limit} fit")]
+    #[error("a window of {} tokens, but at most {} fit", units::count(*tokens as u64), units::count(*limit as u64))]
     WindowTooLong {
         /// The window's tokens.
         tokens: usize,
@@ -60,8 +61,10 @@ pub enum NgramError {
     },
     /// The reads could not be set up, most often because their buffers may not be locked.
     #[error(
-        "cannot set up {depth} reads of the n-gram table at the same time (--ngram-queue-depth). Their buffers take {bytes} B \
-         of locked memory, and the limit for all programs of this user together is {limit} B (`ulimit -l`)"
+        "cannot set up {depth} reads of the n-gram table at the same time (--ngram-queue-depth). Their buffers take {} \
+         of locked memory, and the limit for all programs of this user together is {} (`ulimit -l`)",
+        units::bytes(*bytes as u64),
+        units::limit(*limit)
     )]
     Reader {
         /// The queue depth.
@@ -75,7 +78,10 @@ pub enum NgramError {
     },
     /// The table does not fit into the RAM. Nothing was read.
     #[error(
-        "the n-gram table takes {needed} B of RAM with --ngram-table ram, but only {available} B are available"
+        "the n-gram table takes {} of RAM with --ngram-table ram, but only {} are available, {} short",
+        units::bytes(*needed),
+        units::bytes(*available),
+        units::bytes(needed.saturating_sub(*available))
     )]
     NotEnoughRam {
         /// Bytes of the table.

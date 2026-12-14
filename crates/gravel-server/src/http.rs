@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gravel_metrics::units;
+
 use crate::error::{ApiError, ErrorKind};
 
 /// The most headers a request can have.
@@ -379,7 +381,10 @@ fn head_too_large() -> ApiError {
 fn body_too_large(limit: usize) -> ApiError {
     ApiError::new(
         ErrorKind::TooLarge,
-        format!("the request body is over the limit of {limit} bytes"),
+        format!(
+            "the request body is over the limit of {}",
+            units::bytes(limit as u64)
+        ),
     )
 }
 
