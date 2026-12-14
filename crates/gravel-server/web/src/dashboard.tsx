@@ -10,8 +10,8 @@ import type {ReactNode} from "react";
 
 import {KeyFill, Meter, StackedBar, TimeChart} from "./charts.tsx";
 import type {Line, Part} from "./charts.tsx";
-import {INTERVAL, INTERVALS, MOST_TEXT, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics, readInterval, summary, tiersOf}
-  from "./metrics.ts";
+import {INTERVAL, INTERVALS, MOST_TEXT, PREDICTED, PREDICTED_USED, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics,
+  predictionOver, readInterval, summary, tiersOf} from "./metrics.ts";
 import {Select} from "./parts.tsx";
 import {values as kept} from "./store.ts";
 import type {Card, Drafter, Format, History, Labels, Point, Sample, Tier, Value, Values} from "./metrics.ts";
@@ -53,6 +53,8 @@ interface Spec {
   max?: (sample: Sample) => number | null;
   dots?: boolean;
   whole?: boolean;
+  /** Whether the chart has anything to say with what the server has. Without it, always. */
+  isThere?: (sample: Sample) => boolean;
 }
 type SectionName = "speed" | "cards" | "experts" | "ngram" | "drafts" | "memory";
 
@@ -80,6 +82,8 @@ const CHARTS: Record<SectionName, Spec[]> = {
   experts: [
     {title: "Where experts ran", note: "Share of all that were needed, over 10 s each", format: format.percent, max: hundred, series: forTiers("hits")},
     {title: "Experts moved to a card", note: "Bytes per second, over 10 s each", format: format.bytesPerSecond, series: forTiers("moved", "ram")},
+    {title: "Predicted experts used", note: "Share of the copies that prediction started that their window used, over 10 s each. Main card only",
+      format: format.percent, max: hundred, series: one("predictedUsed", "Used"), isThere: (sample) => isPositive(sample.sum(PREDICTED))},
   ],
   ngram: [
     {title: "Found in the row cache", note: "Share of the lookups, over 10 s each. The rest is read from the SSD", format: format.percent, max: hundred,
@@ -96,8 +100,21 @@ const CHARTS: Record<SectionName, Spec[]> = {
 const TITLES: Record<SectionName, string> = {speed: "Speed", cards: "Cards", experts: "Experts", ngram: "N-gram table", drafts: "Drafting", memory: "Memory and requests"};
 const SECTIONS = Object.keys(TITLES) as SectionName[];
 
-function Tile({label, value, children}: {label: string; value: string; children: ReactNode}) {
-  return <div className="tile card"><div className="note">{label}</div><div className="tile-value">{value}</div><div className="note">{children}</div></div>;
+function Tile({label, value, hint, children}: {label: string; value: string; hint?: string; children: ReactNode}) {
+  return <div className="tile card" title={hint}><div className="note">{label}</div><div className="tile-value">{value}</div><div className="note">{children}</div></div>;
+}
+
+// The share of the predicted copies that were used, over the time shown. Only if the server counts them.
+function PredictionTile({sample, points}: {sample: Sample; points: Point[]}) {
+  const {counted, off, predicted, used, share} = predictionOver(points, sample);
+  if (!counted) return null;
+  const hint = "Experts that the main card copied ahead because a window was predicted to use them, and the share of them that the window used. "
+    + "The server turns prediction on with --expert-prediction on";
+  const note = off ? "Nothing was predicted since the start. It is off by default"
+    : predicted === null ? "Needs two readings"
+      : !predicted ? "Nothing predicted in the time shown"
+        : `${format.count(Math.round(used ?? 0))} of ${format.count(Math.round(predicted))} predicted, in the time shown`;
+  return <Tile label="Predicted experts used" value={off ? "Off" : format.percent(share)} hint={hint}>{note}</Tile>;
 }
 
 type Row = [name: string, value: string];
@@ -127,6 +144,7 @@ function Tiles({sample, values, points, history}: View) {
       <Tile label="Requests" value={format.count(inFlight)}>
         {slots ? `${format.count(used)} of ${format.count(slots)} slots, ${format.count(Math.max(0, (inFlight ?? 0) - (used ?? 0)))} waiting` : "The slots are not known"}</Tile>
       <Tile label="First token" value={format.duration(first?.values.ttft)}>{first ? "The latest measured" : "No stream started yet"}</Tile>
+      <PredictionTile sample={sample} points={points}/>
     </div>
   );
 }
@@ -169,6 +187,11 @@ function ExpertPanels({sample}: {sample: Sample}) {
     ["Swaps", format.count(sample.get("gravel_expert_swaps_total"))],
     ...tiers.filter((tier) => tier !== "ram").map((tier): Row => [`Moved to the ${lower(tier)}`, format.bytes(get("gravel_expert_bytes_moved_total", tier))]),
   ];
+  const predicted = sample.sum(PREDICTED);
+  if (predicted !== null) {
+    rows.push(["Predicted copies used", predicted
+      ? `${format.count(sample.sum(PREDICTED_USED))} of ${format.count(predicted)} (${ratio(sample.sum(PREDICTED_USED), predicted)})` : "None, prediction is off"]);
+  }
   // Only the second card has a deadline.
   if (tiers.includes("peer")) {
     rows.push(["Missed deadlines", format.count(sample.get("gravel_expert_deadline_misses_total"))],
@@ -244,7 +267,7 @@ function Numbers({sample, values, points, shown}: View & {shown: SectionName[]})
     <details className="card numbers" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}><summary>The charts as a table</summary>
       {open && <div className="table-frame"><table>
         <thead><tr>{["", "Now", "Lowest", "Average", "Highest"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
-        <tbody>{shown.flatMap((name) => CHARTS[name]).flatMap((spec) => spec.series(sample).map(({key, label}, _, lines) => {
+        <tbody>{shown.flatMap((name) => CHARTS[name]).filter(({isThere}) => isThere?.(sample) ?? true).flatMap((spec) => spec.series(sample).map(({key, label}, _, lines) => {
           const found = summary(points, key);
           return (
             <tr key={key}><th>{lines.length > 1 ? `${spec.title}, ${label}` : spec.title}</th>
@@ -313,7 +336,7 @@ export function Dashboard({visible}: {visible: boolean}) {
       {view && <>
         <Tiles {...view}/>
         {shown.map((name) => {
-          const charts = CHARTS[name].map(({series, max, ...spec}) => (
+          const charts = CHARTS[name].filter(({isThere}) => isThere?.(view.sample) ?? true).map(({series, max, isThere: _, ...spec}) => (
             <TimeChart key={spec.title} {...spec} lines={series(view.sample)} max={max?.(view.sample)} points={view.points} from={now - span} now={now}/>));
           const panels = PANELS[name](view), apart = name === "cards" || name === "experts";
           return (
