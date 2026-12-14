@@ -1,4 +1,4 @@
-//! Wide-tile linear layers for prompt passes. See `docs/spec/dense-wide.md`.
+//! Wide-tile linear layers for prompt passes. See `docs/spec/prompt-path.md`, "Wide-tile dense products".
 //!
 //! The kernels of [`crate::dense`], [`crate::hyper`] and the shared expert of [`crate::moe`] compute 16 rows for 8 tokens
 //! a block, so a prompt chunk of 512 rows reads each tile of weights 64 times. These compute up to 256 rows for up to
