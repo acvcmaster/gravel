@@ -245,6 +245,7 @@ fn load((arguments, pack): (&[String], &Pack)) -> Engine {
             pass: 4096,
             ring: 288,
             shortest: 320,
+            fp4: false,
         }),
         drafter: kind.map(DraftConfig::new),
         // The default of the settings: 8 with a second card, 32 with one.

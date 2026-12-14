@@ -130,6 +130,7 @@ fn the_whole_model_gives_the_same_bits_from_either_place() {
                 pass: 1024,
                 ring: 288,
                 shortest: 320,
+                fp4: false,
             }),
             ..EngineConfig::new(4096)
         };

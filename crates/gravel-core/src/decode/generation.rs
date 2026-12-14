@@ -462,6 +462,7 @@ mod tests {
                 pass: 4096,
                 ring: 288,
                 shortest: 320,
+                fp4: false,
             };
             assert_eq!(slices((4096, size)), [1024; 4]);
             assert_eq!(slices((1300, size)), [1300]);
@@ -483,6 +484,7 @@ mod tests {
                 pass: 3000,
                 ring: 288,
                 shortest: 1,
+                fp4: false,
             };
             assert_eq!(slices((3000, size)), [1000; 3]);
         }
@@ -496,6 +498,7 @@ mod tests {
             pass: 4096,
             ring: 288,
             shortest: 320,
+            fp4: false,
         };
 
         /// Where a prompt is cut from a position on, with prefix reuse.
@@ -524,6 +527,7 @@ mod tests {
             assert_eq!(cut((4096, Some(SIZE), true), 2), Piece::Pass(4094));
             let any = PromptSize {
                 shortest: 1,
+                fp4: false,
                 ..SIZE
             };
             assert_eq!(cut((8, Some(any), true), 8), Piece::Window(8));

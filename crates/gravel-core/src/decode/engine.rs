@@ -692,6 +692,10 @@ impl Engine {
             card.capture()?;
         }
 
+        if config.prompt.is_some_and(|size| size.fp4) {
+            super::prompt::check_fp4_scales((&host.store, config.layers))?;
+        }
+
         let prompt = config
             .prompt
             .map(|size| PromptPath::new((context, &card, size, plan.slots)))

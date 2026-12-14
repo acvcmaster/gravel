@@ -279,6 +279,23 @@ impl HostStore {
         TiledExpert::new((weights, globals)).ok()
     }
 
+    /// An expert's six scalars, in the pack's order: gate global and input, up global and input, down global and input.
+    /// `None` if it was not loaded.
+    #[must_use]
+    pub fn scalars(&self, id: ExpertId) -> Option<[f32; 6]> {
+        if !self.holds(id) {
+            return None;
+        }
+
+        let bytes = &self.region.as_slice()[id.index() * SLOT_STRIDE + SLOT_SCALARS..][..24];
+        let mut scalars = [0.0f32; 6];
+        for (scalar, word) in scalars.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *scalar = f32::from_le_bytes(*word);
+        }
+
+        Some(scalars)
+    }
+
     /// An expert's slot, weights and scalars, as the source of a copy to a card.
     #[must_use]
     pub fn slot(&self, id: ExpertId) -> Option<FrozenRange> {

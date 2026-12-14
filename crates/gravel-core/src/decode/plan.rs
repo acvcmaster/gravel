@@ -6,7 +6,7 @@
 use gravel_kernels::dense::{LinearShape, WeightFormat};
 use gravel_kernels::head::{HEAD_SHAPE, logits_bytes, scratch_bytes as head_scratch};
 use gravel_kernels::hyper::{HyperWeights, scratch_bytes as hyper_scratch};
-use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::{MoeFp4Scratch, SLOT_STRIDE};
 use gravel_kernels::params::batch::BATCH_ROWS;
 use gravel_kernels::{gdn, ple};
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, STREAM_WIDTH};
@@ -152,6 +152,11 @@ fn prompt_bytes((size, context): (PromptSize, usize)) -> usize {
         + qsa_bytes((rows, context))
         + EXPERTS_TOTAL * 4
         + size.ring * SLOT_STRIDE
+        + if size.fp4 {
+            MoeFp4Scratch::bytes(rows)
+        } else {
+            0
+        }
 }
 
 /// The most rows of a window of an engine with this many sequences.

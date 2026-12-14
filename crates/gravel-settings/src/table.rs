@@ -313,6 +313,12 @@ settings! {
         /// A pass takes about as long however short it is. Shorter prompts, and what is left after the last pass, run in
         /// windows. Which of the two is faster depends on the card and its link.
         prompt_min_tokens: Count<1, 262_144>, "prompt-min-tokens" "TOKENS" = "320";
+
+        /// Whether the routed experts of long prompts run on the FP4 tensor core, with their inputs rounded to 4 bits.
+        ///
+        /// Answers and short prompts keep the 16-bit path either way. The rounding of the inputs is inferred, not documented
+        /// by the checkpoint's makers, and changes the results: see docs/spec/prompt-fp4.md before turning it on.
+        prompt_fp4: Switch, "prompt-fp4" "on|off" = "off";
     }
 
     Cpu {

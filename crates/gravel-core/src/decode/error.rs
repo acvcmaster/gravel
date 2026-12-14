@@ -156,6 +156,21 @@ pub enum DecodeError {
     /// An earlier failure left the engine's memory unknown.
     #[error("the engine failed earlier and has to be loaded again")]
     Broken,
+    /// An expert whose gate and up have different `input_scale`s, which the FP4 prompt kernels cannot take.
+    #[error(
+        "--prompt-fp4 needs one input_scale for gate and up of every expert, but expert {expert} of layer {layer} \
+         has {gate:e} and {up:e}: use --prompt-fp4 off"
+    )]
+    Fp4Scales {
+        /// The layer.
+        layer: usize,
+        /// The expert in it.
+        expert: usize,
+        /// Gate's `input_scale`.
+        gate: f32,
+        /// Up's.
+        up: f32,
+    },
 }
 
 impl DecodeError {

@@ -57,6 +57,7 @@ impl Resolved {
                     "prompt-chunk-tokens",
                     "prompt-ring-experts",
                     "prompt-min-tokens",
+                    "prompt-fp4",
                     "prompt-slice-tokens",
                     "prompt-timeout-secs",
                 ],
@@ -285,6 +286,10 @@ mod tests {
                 (
                     &[("prompt-path", "off"), ("prompt-min-tokens", "9")][..],
                     "--prompt-min-tokens",
+                ),
+                (
+                    &[("prompt-path", "off"), ("prompt-fp4", "on")],
+                    "--prompt-fp4",
                 ),
                 (
                     &[("ngram-table", "ram"), ("ngram-cache-mib", "9")],

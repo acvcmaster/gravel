@@ -11,7 +11,7 @@ use gravel_kernels::gdn::{GdnCommitTable, GdnForward, GdnScratch, GdnWindow};
 use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
-use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::moe::{MoeFp4Scratch, MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
 use gravel_kernels::ple::{PleCommit, PleForward, PleWindow, RowMailbox};
 use gravel_kernels::qsa;
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
@@ -22,6 +22,7 @@ use super::error::{DecodeError, Result};
 use super::weights::{Attention, Hyper};
 use super::window::{AttentionMemory, CardWindow, ImageRun, PLACES_BEFORE, place_images};
 use crate::draft::PassRows;
+use crate::experts::ExpertId;
 use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
 use crate::experts::store::HostStore;
@@ -43,6 +44,9 @@ pub struct PromptSize {
     pub ring: usize,
     /// The fewest tokens worth a pass. [`super::Generation`] sends fewer through decode windows.
     pub shortest: usize,
+    /// Whether the routed experts of passes run on the FP4 tensor core, with their inputs rounded to NVFP4 (W4A4). Decode
+    /// windows never do. See `docs/spec/prompt-fp4.md`.
+    pub fp4: bool,
 }
 
 impl PromptSize {
@@ -164,6 +168,8 @@ pub(super) struct PromptPath {
     rows: Vec<RowMailbox>,
     /// Scratch of the expert blocks.
     moe_scratch: MoeScratch,
+    /// Scratch of the FP4 expert kernels, with [`PromptSize::fp4`].
+    fp4_scratch: Option<MoeFp4Scratch>,
     /// The residency table of the pass.
     table: DeviceBuffer,
     /// Where misses would go. All layers share it, as there are none.
@@ -247,6 +253,10 @@ impl PromptPath {
                 .map(|_| RowMailbox::new((context, chunk)))
                 .collect::<gravel_kernels::Result<Vec<_>>>()?,
             moe_scratch: MoeScratch::new(context, chunk)?,
+            fp4_scratch: size
+                .fp4
+                .then(|| MoeFp4Scratch::new(context, chunk))
+                .transpose()?,
             table: context.alloc(EXPERTS_TOTAL * 4)?,
             misses: zeroed(layout.stride())?,
             layout,
@@ -544,7 +554,14 @@ impl PromptPath {
         };
         let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
-        card.kernels.moe.forward((&card.stream, &params))?;
+        match &self.fp4_scratch {
+            Some(fp4) => {
+                fp4.attach(&mut params)?;
+                card.kernels.moe.forward_fp4((&card.stream, &params))?;
+            }
+            None => card.kernels.moe.forward((&card.stream, &params))?,
+        }
+
         let residual = self.residual();
         let request = (
             &card.stream,
@@ -600,6 +617,28 @@ impl PromptPath {
     }
 }
 
+/// Refuses `--prompt-fp4` if an expert of the loaded layers has different `input_scale`s for gate and up: the FP4
+/// kernels round a run's input once, for both.
+///
+/// # Errors
+///
+/// [`DecodeError::Fp4Scales`] with the first such expert.
+pub(super) fn check_fp4_scales((store, layers): (&HostStore, usize)) -> Result<()> {
+    let differing = ExpertId::all()
+        .take(layers * EXPERTS_TOTAL / LAYERS)
+        .filter_map(|id| Some((id, store.scalars(id)?)))
+        .find(|(_, scalars)| scalars[1].to_bits() != scalars[3].to_bits());
+    match differing {
+        Some((id, scalars)) => Err(DecodeError::Fp4Scales {
+            layer: id.layer(),
+            expert: id.expert(),
+            gate: scalars[1],
+            up: scalars[3],
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod check {
@@ -612,6 +651,7 @@ mod tests {
                 pass: 4096,
                 ring: 256,
                 shortest: 1,
+                fp4: false,
             };
             assert!(good.check().is_ok());
             for bad in [

@@ -127,6 +127,7 @@ fn main() {
             pass: size[1],
             ring: size[2],
             shortest: 1,
+            fp4: false,
         })
     });
     for prompt in prompts {

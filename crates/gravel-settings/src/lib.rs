@@ -251,8 +251,9 @@ mod tests {
                 let name = setting.name;
                 let found = SETTINGS.iter().position(|other| other.name == name);
                 assert_eq!(found, Some(index), "{name}");
-                let plain = |c: char| c.is_ascii_lowercase() || c == '-';
+                let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
                 assert!(name.chars().all(plain), "{name}");
+                assert!(name.starts_with(|c: char| c.is_ascii_lowercase()), "{name}");
                 let canonical = (setting.canonical)(setting.default);
                 assert_eq!(canonical.as_deref(), Ok(setting.default), "{name}");
             }

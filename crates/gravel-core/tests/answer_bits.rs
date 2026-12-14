@@ -59,6 +59,7 @@ fn prints_the_hash_of_every_answer() {
             pass: 4096,
             ring: 288,
             shortest: 320,
+            fp4: false,
         }),
         slots: Some(3000),
         copies_per_window: 0,
