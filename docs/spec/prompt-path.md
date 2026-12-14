@@ -97,3 +97,71 @@ for each layer:
    inferred. It gains 4 to 5% from 4,096 tokens on and loses at 1,000; the expert blocks are 37% of a pass and GDN 40% (`prompt-fp4.md`).
 4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). What is equal bit
    for bit, and what is not, is in `prefix-reuse.md`.
+
+## Wide-tile dense products (2026-12-14)
+
+Prompt passes run the GDN and QSA projections and the shared expert on wide tiles (`kernels/dense_wide.cu`,
+`gravel_kernels::dense_wide`): a block computes up to 128 rows for 64 tokens from shared memory, fed by a ring of four
+`cp.async` stages, instead of 16 rows for 8 tokens with weights straight to registers. Decode windows keep the narrow
+kernels. Item 4 of `basalt-prefill.md`, "What Gravel should do", in its W8A16 form: int8 weights decoded to BF16 with
+`--dense int8`, BF16 with `--dense bf16`, BF16 activations, FP32 sums.
+
+### Same bits as the narrow kernels
+
+Each output is summed exactly as the narrow kernel sums it: in chains of columns, each from zero in rising columns one
+`m16n8k16` step at a time, and the chains added in order. The chain is what one warp of the narrow kernel sums: 256 columns
+for the products of 1,024 columns or more, 128 below, 512 for the shared expert's gate and up, and all of them for its down
+and for a hyper-connection's `up`. The finishes (scale, rounding, gated unit) repeat the narrow arithmetic. A tensor core step
+gives the same result for the same inputs whichever tile it is in, so the outputs have the same bits. With one chain over all
+columns instead, 85,673 of 172,928 FP32 outputs of the GDN input product changed their last bits (a test broken on purpose).
+
+- `gravel-kernels/tests/parity_dense_wide.rs`, on the 5060 Ti (`parity-*-5060ti.log`): every plain product shape of a pass
+  against exact `f64` sums within the FP32 bound of `parity_dense.rs`, the gated unit and the hyper-connection reads against
+  their arithmetic on exact sums, and every block shape against the narrow kernels at 1, 37, 512 and 1,024 tokens, with random
+  weights and with the v2 pack's weights of layers 0, 1, 3 and 39 and the final mixer: 148 comparisons, none with a differing
+  bit. The 5070 ran the end-to-end check below but not this test.
+- End to end: the logits after 1,000, 4,096 and 16,384 tokens of a real text are byte for byte those of the branch's base
+  (`60af58c`), with int8 and with BF16 dense weights (`examples/prompt_logits.rs`, `final.log`). So everything that holds for
+  the bits of passes (decode windows, prefix reuse) holds unchanged.
+
+### Speed
+
+`examples/prompt_bench.rs` on `crates/gravel/bench/long.txt`, 5070 alone, int8 dense weights, context 32,768, chunks of 512,
+passes of 4,096, ring of 288, v2 pack, LTO off. Base `60af58c` (A) against `a6299bf` (B), A-B-B-A, each length twice per run,
+so four times per cell. CPU power limit 120 W, the 5070 at 250 W, memory 16,801 MHz in all 331 samples, graphics 2,460 to
+2,865 MHz at full load. Run on 2026-12-14 at 17:26 (`final.sh`, `final.log`, `final-clocks.csv` in
+`models/artifacts/2026-12-14/dense-wide/`).
+
+| Prompt tokens | Base: median, range | Wide tiles: median, range | Change |
+|---|---|---|---|
+| 4,096 | 1,373 ms (1,299 to 1,460), 2,980 tok/s | 1,145 ms (1,069 to 1,222), 3,580 tok/s | -17% |
+| 16,384 | 5,552 ms (5,418 to 5,686), 2,950 tok/s | 4,609 ms (4,369 to 4,718), 3,550 tok/s | -17% |
+
+- The first of the two runs on an engine is again the slower one, by 7 to 14%, and makes most of the spread.
+- An earlier A-B-B-A with the wide hyper-connection read as well (`speed.log`) gave 1,054 to 1,216 ms and 4,250 to 4,686 ms
+  against 1,288 to 1,437 and 5,244 to 5,618: the same gain within the spread.
+
+One 16,384-token prompt of each, timed by kind of work (`--times`, not one of the timed runs), milliseconds over 4 passes:
+
+| | Expert blocks | GDN layers | QSA layers | Everything else | Sum |
+|---|---|---|---|---|---|
+| Base | 2,000 | 2,152 | 625 | 720 | 5,497 |
+| Wide tiles | 1,904 | 1,365 | 397 | 689 | 4,355 |
+
+- GDN layers lose 787 ms (37%) and QSA layers 228 ms (36%), which is the projections' share: per launch the GDN input product
+  went from 982 to 457 us and the output from 354 to 170 (`kernel-measurements.md`). The rest of a GDN layer, now about
+  1,040 ms of 1,365, is the recurrence and its commit.
+- Expert blocks lose about 5%: the shared expert. Their routed experts are unchanged.
+- **The hyper-connection read stays narrow.** Its wide form (`HyperKernels::read_wide`, a split block for `down`) has the same
+  bits, but over whole prompts it was 1 to 4% slower, A-B-B-A of four runs per format against the same commit with the
+  narrow read (`read.sh`, `read.log`): int8 second runs 4,395 to 4,445 ms narrow against 4,482 to 4,638 wide, BF16 5,012 to
+  5,064 against 5,129 to 5,146. "Everything else" spread by 15 to 25% between runs, more than the difference.
+- Decode keeps its kernels. The module of the wide kernels takes memory for 2 expert slots (4,077 against 4,079).
+
+### Open
+
+- W8A8 (int8 activations, `m16n8k32` with int32 sums) would double the tensor rate; it changes the numerics and needs an
+  accuracy check. The products now look bound by the tensor core (int8 and BF16 weights take the same time).
+- A chain register set that only the products of one chain need: half the accumulators, so wider blocks or more of them per SM.
+- The hyper-connection read: its norm, `down` and `up` in fewer launches, and the MoE combine folded into it as Basalt does.
+- The parity test on the 5070, and the shapes measured again on the 5060 Ti (36 SMs) and at other chunk sizes.
