@@ -6,6 +6,8 @@ use std::time::Duration;
 use crate::labels::{Api, CacheResult, DraftPosition, Drafter, GpuId, LabelSet, Outcome, Tier};
 use crate::primitives::HistogramSnapshot;
 use crate::registry::Registry;
+use crate::table::{Align, Table};
+use crate::units;
 
 /// One tier of the placement chosen at start.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,22 +47,25 @@ fn gib(bytes: i64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-/// Formats the placement summary printed at start: percent, count and GiB per tier.
+/// Formats the placement chosen at start: the experts, their share and their bytes on each tier, which `tiers` name.
 #[must_use]
-pub fn format_placement(tiers: &[TierPlacement]) -> String {
-    let parts: Vec<String> = tiers
-        .iter()
-        .map(|tier| {
-            format!(
-                "{} {:.1}% {} experts {:.1} GiB",
-                tier.tier.as_str(),
-                tier.percent,
-                tier.experts,
-                gib(tier.bytes)
-            )
-        })
-        .collect();
-    format!("placement: {}", parts.join(" | "))
+pub fn format_placement(tiers: &[(String, TierPlacement)]) -> Table {
+    let total: i64 = tiers.iter().map(|(_, tier)| tier.experts).sum();
+    let number = |value: i64| u64::try_from(value).unwrap_or(0);
+    let mut table = Table::new((
+        format!("Placement of the {} experts", units::count(number(total))),
+        &[Align::Left, Align::Right, Align::Right, Align::Right],
+    ));
+    for (name, tier) in tiers {
+        table.row([
+            name.clone(),
+            format!("{} experts", units::count(number(tier.experts))),
+            units::percent(tier.percent),
+            units::bytes(number(tier.bytes)),
+        ]);
+    }
+
+    table
 }
 
 /// The facts of one finished request. Its [`fmt::Display`] is the per-request console line.
@@ -417,24 +422,26 @@ mod tests {
         use super::*;
 
         #[test]
-        fn prints_percent_count_and_gib_per_tier() {
-            let line = format_placement(&[
-                TierPlacement {
-                    tier: Tier::Main,
-                    percent: 35.0,
-                    experts: 3584,
-                    bytes: 3 << 30,
-                },
-                TierPlacement {
-                    tier: Tier::Ram,
-                    percent: 65.0,
-                    experts: 6656,
-                    bytes: 11 << 29,
-                },
+        fn names_count_share_and_bytes_of_each_tier() {
+            let tier = |(tier, percent, experts)| TierPlacement {
+                tier,
+                percent,
+                experts,
+                bytes: experts * (1 << 20),
+            };
+            let table = format_placement(&[
+                ("card 0 (main)".to_owned(), tier((Tier::Main, 36.3, 3718))),
+                ("card 1 (peer)".to_owned(), tier((Tier::Peer, 63.7, 6522))),
+                ("RAM".to_owned(), tier((Tier::Ram, 0.0, 0))),
             ]);
             assert_eq!(
-                line,
-                "placement: main 35.0% 3584 experts 3.0 GiB | ram 65.0% 6656 experts 5.5 GiB"
+                table.lines(),
+                [
+                    "Placement of the 10,240 experts",
+                    "  card 0 (main)  3,718 experts  36.3%  3.6 GiB",
+                    "  card 1 (peer)  6,522 experts  63.7%  6.4 GiB",
+                    "  RAM                0 experts   0.0%      0 B",
+                ]
             );
         }
     }

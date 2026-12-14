@@ -8,8 +8,8 @@ use gravel_cpu::{ExpertError, KernelVariant};
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::peer::ReplyForm;
 use gravel_metrics::{
-    CacheResult, DraftPosition, Drafter, GpuId, HistogramSnapshot, NgramPlace, Registry, Tier,
-    TierPlacement, VramPurpose, format_placement,
+    CacheResult, DraftPosition, Drafter, GpuId, HistogramSnapshot, NgramPlace, Registry, Table,
+    Tier, TierPlacement, VramPurpose, format_placement, units,
 };
 use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::Pack;
@@ -121,6 +121,60 @@ fn disk_warning((checked, engine): (Result<(), DirectIoError>, &EngineConfig)) -
     ))
 }
 
+/// Logs each line of a table as a record of its own, so that every row has the log's prefix.
+fn log_table(table: &Table) {
+    for line in table.lines() {
+        tracing::info!("{line}");
+    }
+}
+
+/// Bytes for a sentence, in which none are "nothing".
+fn amount(bytes: u64) -> String {
+    match bytes {
+        0 => "nothing".to_owned(),
+        _ => units::bytes(bytes),
+    }
+}
+
+/// The line that says what the RAM plan pins, given the snapshots of prefix reuse it is for.
+fn pinned_line((ram, snapshots): (&RamPlan, usize)) -> String {
+    let reuse = match snapshots {
+        0 => "prefix reuse".to_owned(),
+        1 => "1 snapshot of prefix reuse".to_owned(),
+        many => format!("{} snapshots of prefix reuse", units::count(many as u64)),
+    };
+    format!(
+        "RAM pinned: {} for the experts and the embedding, {} for {reuse}, {} for the drafter",
+        amount(ram.weights),
+        amount(ram.snapshots),
+        amount(ram.drafter)
+    )
+}
+
+/// The line that says where the n-gram table is read from, given the cache of the SSD and the RAM plan.
+fn ngram_line((table, cache, ram): (TablePlace, usize, &RamPlan)) -> String {
+    match table {
+        TablePlace::Ssd => format!(
+            "n-gram table: read from the SSD, with {} of cache",
+            units::bytes(cache as u64)
+        ),
+        TablePlace::Ram => format!(
+            "n-gram table: in RAM, {}, not pinned",
+            units::bytes(ram.table)
+        ),
+    }
+}
+
+/// The name of a tier in the placement table, with the CUDA ordinals of the main card and of the peer.
+fn tier_name((tier, (card, peer)): (Tier, (u32, Option<u32>))) -> String {
+    match (tier, peer) {
+        (Tier::Main, _) => format!("card {card} (main)"),
+        (Tier::Peer, Some(peer)) => format!("card {peer} (peer)"),
+        (Tier::Peer, None) => "peer".to_owned(),
+        (Tier::Ram, _) => "RAM".to_owned(),
+    }
+}
+
 /// The engine and the sequence in each of its slots.
 pub struct CardRunner {
     /// The sequences.
@@ -185,23 +239,24 @@ impl CardRunner {
         };
         plan_cards((&context, &config))?;
 
-        tracing::info!(
-            "loading the model on card {}, {}",
-            options.card,
-            context.device().name()?
-        );
-        if let Some(peer) = &config.peer {
-            tracing::info!(
-                "running experts on card {} too, {}",
+        let main_card = format!("card {}, {}", options.card, context.device().name()?);
+        tracing::info!("loading the model on {main_card}");
+        let peer_card = match &config.peer {
+            Some(peer) => Some(format!(
+                "card {}, {}",
                 peer.context.device().ordinal(),
                 peer.context.device().name()?
-            );
+            )),
+            None => None,
+        };
+        if let Some(peer_card) = &peer_card {
+            tracing::info!("running experts on {peer_card} too");
         }
 
         tracing::info!(
-            "windows and missed experts run on CPUs {:?}, swaps on {:?}",
-            cpus.pool,
-            cpus.swap
+            "windows and missed experts run on CPUs {}, swaps on {}",
+            units::cpus(&cpus.pool),
+            units::cpus(&cpus.swap)
         );
         if config.drafter.is_some() {
             tracing::info!(
@@ -223,25 +278,16 @@ impl CardRunner {
             snapshots: request.snapshots,
         })?);
         let engine = Engine::load((&context, pack, &host, &config))?;
-        tracing::info!("{}", engine.plan());
-        tracing::info!(
-            "{} B of RAM are pinned for the experts and the embedding, {} B for {} snapshots of prefix reuse and {} B for \
-             the drafter",
-            ram.weights,
-            ram.snapshots,
-            request.snapshots,
-            ram.drafter
-        );
-        match config.ngram.table {
-            TablePlace::Ssd => tracing::info!(
-                "the n-gram table is read from the SSD, with {} B of cache",
-                config.ngram.cache_bytes
-            ),
-            TablePlace::Ram => tracing::info!(
-                "the n-gram table is in RAM and takes {} B, which are not pinned",
-                ram.table
-            ),
+        log_table(&engine.plan().table(&main_card));
+        if let (Some(memory), Some(peer_card)) = (engine.peer_memory(), &peer_card) {
+            log_table(&memory.table(peer_card));
         }
+
+        tracing::info!("{}", pinned_line((&ram, request.snapshots)));
+        tracing::info!(
+            "{}",
+            ngram_line((config.ngram.table, config.ngram.cache_bytes, &ram))
+        );
 
         let pinned = ram.weights + ram.snapshots + ram.drafter;
         Ok(Self {
@@ -290,7 +336,11 @@ impl CardRunner {
             metrics.record_placement(tier);
         }
 
-        tracing::info!("{}", format_placement(&tiers));
+        let named: Vec<(String, TierPlacement)> = tiers
+            .iter()
+            .map(|tier| (tier_name((tier.tier, (self.card, self.peer))), *tier))
+            .collect();
+        log_table(&format_placement(&named));
 
         let gpu = GpuId::new(usize::try_from(self.card).unwrap_or(usize::MAX));
         for (purpose, bytes) in [
@@ -571,6 +621,82 @@ mod tests {
             observed.observe_duration(Duration::from_micros(70));
             observed.observe_duration(Duration::from_millis(200));
             assert_eq!(exported.snapshot(), observed.snapshot());
+        }
+    }
+
+    /// The RAM plan of a start with two cards and a drafter, from the bytes it logged.
+    fn ram() -> crate::ram::RamPlan {
+        crate::ram::RamPlan {
+            weights: 19_178_455_040,
+            snapshots: 260_046_848,
+            table: 0,
+            cache: 0,
+            drafter: 0,
+            images: 0,
+            keep_free: 0,
+        }
+    }
+
+    mod pinned_line {
+        use super::super::pinned_line;
+        use super::ram;
+
+        #[test]
+        fn says_what_is_pinned_in_binary_units() {
+            assert_eq!(
+                pinned_line((&ram(), 4)),
+                "RAM pinned: 17.9 GiB for the experts and the embedding, 248.0 MiB for 4 snapshots of prefix reuse, \
+                 nothing for the drafter"
+            );
+        }
+
+        #[test]
+        fn says_nothing_for_prefix_reuse_without_snapshots() {
+            let plan = crate::ram::RamPlan {
+                snapshots: 0,
+                drafter: 300 << 20,
+                ..ram()
+            };
+            let line = pinned_line((&plan, 0));
+            assert!(
+                line.ends_with("nothing for prefix reuse, 300.0 MiB for the drafter"),
+                "{line}"
+            );
+            assert!(pinned_line((&ram(), 1)).contains("for 1 snapshot of prefix reuse"));
+        }
+    }
+
+    mod ngram_line {
+        use super::super::{TablePlace, ngram_line};
+        use super::ram;
+
+        #[test]
+        fn gives_the_cache_on_the_ssd_and_the_size_in_ram() {
+            assert_eq!(
+                ngram_line((TablePlace::Ssd, 268_435_456, &ram())),
+                "n-gram table: read from the SSD, with 256.0 MiB of cache"
+            );
+            let plan = crate::ram::RamPlan {
+                table: 20_500_000_000,
+                ..ram()
+            };
+            assert_eq!(
+                ngram_line((TablePlace::Ram, 268_435_456, &plan)),
+                "n-gram table: in RAM, 19.1 GiB, not pinned"
+            );
+        }
+    }
+
+    mod tier_name {
+        use super::super::{Tier, tier_name};
+
+        #[test]
+        fn names_both_cards_alike() {
+            let both = (0, Some(1));
+            assert_eq!(tier_name((Tier::Main, both)), "card 0 (main)");
+            assert_eq!(tier_name((Tier::Peer, both)), "card 1 (peer)");
+            assert_eq!(tier_name((Tier::Ram, both)), "RAM");
+            assert_eq!(tier_name((Tier::Main, (2, None))), "card 2 (main)");
         }
     }
 }

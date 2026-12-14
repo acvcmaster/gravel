@@ -32,7 +32,7 @@ use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
-use crate::experts::peer::{PeerCard, PeerConfig, PeerSetup};
+use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerSetup};
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
@@ -447,6 +447,8 @@ fn valid_tokens((tokens, position): (&[(u32, usize)], usize)) -> Result<Vec<u32>
 pub struct Engine {
     /// The memory plan it was loaded with.
     plan: MemoryPlan,
+    /// The second card's memory plan, if there is one.
+    peer_memory: Option<PeerMemory>,
     /// The card's side of a window.
     pub(super) card: CardWindow,
     /// The experts on the cards.
@@ -557,14 +559,15 @@ pub fn plan_cards(
 ) -> Result<(MemoryPlan, Option<Placement>)> {
     config.check()?;
     let request = plan_request((probe_card(context)?, config));
-    split(&request, config.peer.as_ref())
+    let (plan, peer) = split(&request, config.peer.as_ref())?;
+    Ok((plan, peer.map(|(placement, _)| placement)))
 }
 
-/// Plans the main card's memory, and with a second card how many experts each of them holds.
+/// Plans the main card's memory, and with a second card how many experts each of them holds and its memory.
 fn split(
     request: &PlanRequest,
     peer: Option<&PeerConfig>,
-) -> Result<(MemoryPlan, Option<Placement>)> {
+) -> Result<(MemoryPlan, Option<(Placement, PeerMemory)>)> {
     let plan = MemoryPlan::new(request)?;
     let Some(peer) = peer else {
         return Ok((plan, None));
@@ -577,13 +580,15 @@ fn split(
         experts: fits,
     };
     let rows = window_rows(request.sequences);
-    let room = peer.room((free_bytes(&peer.context)?, rows, request.spares));
+    let free = free_bytes(&peer.context)?;
+    let room = peer.room((free, rows, request.spares));
     let placement = Placement::new((total, peer.shares, [main, room]))?;
     let plan = MemoryPlan::new(&PlanRequest {
         slots: Some(placement.main + request.spares),
         ..*request
     })?;
-    Ok((plan, Some(placement)))
+    let memory = peer.memory((free, rows, placement.peer + request.spares));
+    Ok((plan, Some((placement, memory))))
 }
 
 /// What [`load_tiers`] divides: the main card's plan, the experts of two cards, and the CPUs.
@@ -655,7 +660,8 @@ impl Engine {
         let cpus = config.cpus.resolve()?;
         let families = Families::load(context)?;
         let request = plan_request((free_bytes(context)?, config));
-        let (plan, placement) = split(&request, config.peer.as_ref())?;
+        let (plan, peer) = split(&request, config.peer.as_ref())?;
+        let (placement, peer_memory) = peer.unzip();
         let stream = context.stream()?;
         let weights = {
             let uploader = Uploader::new((context, &families.dense, STAGING_BYTES))?;
@@ -720,6 +726,7 @@ impl Engine {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             plan,
+            peer_memory,
             card,
             drafting,
             experts,
@@ -750,6 +757,12 @@ impl Engine {
     #[must_use]
     pub fn plan(&self) -> &MemoryPlan {
         &self.plan
+    }
+
+    /// What went where in the second card's memory, if there is one.
+    #[must_use]
+    pub fn peer_memory(&self) -> Option<&PeerMemory> {
+        self.peer_memory.as_ref()
     }
 
     /// How windows and passes are divided.

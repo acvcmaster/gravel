@@ -9,6 +9,8 @@ use gravel_kernels::hyper::{HyperWeights, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::params::batch::BATCH_ROWS;
 use gravel_kernels::{gdn, ple};
+use gravel_metrics::units;
+use gravel_metrics::{Align, Table};
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, STREAM_WIDTH};
 use std::fmt;
 
@@ -272,68 +274,54 @@ impl MemoryPlan {
     }
 }
 
-impl fmt::Display for MemoryPlan {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mib = |bytes: usize| {
-            #[expect(clippy::cast_precision_loss, reason = "far below 2^53")]
-            let bytes = bytes as f64;
-            bytes / f64::from(1 << 20)
+impl MemoryPlan {
+    /// The plan as a table in MiB, whose rows add up to what was free. `card` names the card in the heading, such as
+    /// `card 0, NVIDIA GeForce RTX 5070`.
+    #[must_use]
+    pub fn table(&self, card: &str) -> Table {
+        let mib = |bytes: usize| units::mib(bytes as u64);
+        let mut table = Table::new((
+            format!("VRAM of {card}: {} free", mib(self.free)),
+            &[Align::Left, Align::Right, Align::Left],
+        ));
+        let sequences = match self.sequences {
+            1 => "1 sequence".to_owned(),
+            many => format!("{many} sequences"),
         };
-        writeln!(
-            formatter,
-            "free on the card     {:>9.1} MiB",
-            mib(self.free)
-        )?;
-        writeln!(
-            formatter,
-            "dense weights        {:>9.1} MiB",
-            mib(self.dense)
-        )?;
-        writeln!(
-            formatter,
-            "GDN and n-gram state {:>9.1} MiB",
-            mib(self.state)
-        )?;
-        writeln!(
-            formatter,
-            "KV                   {:>9.1} MiB for {} x {} tokens",
-            mib(self.kv),
-            self.sequences,
-            self.context
-        )?;
-        writeln!(
-            formatter,
-            "window buffers       {:>9.1} MiB",
-            mib(self.window)
-        )?;
-        writeln!(
-            formatter,
-            "prompt path          {:>9.1} MiB",
-            mib(self.prompt)
-        )?;
-        writeln!(
-            formatter,
-            "drafter              {:>9.1} MiB",
-            mib(self.drafter)
-        )?;
-        writeln!(
-            formatter,
-            "reserve              {:>9.1} MiB",
-            mib(self.reserve)
-        )?;
-        #[expect(clippy::cast_precision_loss, reason = "at most 10,240 experts")]
-        let share = self.slots.min(EXPERTS_TOTAL) as f64 * 100.0 / EXPERTS_TOTAL as f64;
-        writeln!(
-            formatter,
-            "expert slots         {:>9.1} MiB, {} slots, {share:.1}% of the experts",
-            mib(self.slot_bytes()),
-            self.slots
-        )?;
-        write!(
-            formatter,
-            "unused               {:>9.1} MiB",
-            mib(self.unused())
-        )
+        let rows = [
+            ("dense weights", self.dense, String::new()),
+            ("GDN and n-gram state", self.state, String::new()),
+            (
+                "KV",
+                self.kv,
+                format!(
+                    "for {sequences} of {} tokens",
+                    units::count(self.context as u64)
+                ),
+            ),
+            ("window buffers", self.window, String::new()),
+            ("prompt path", self.prompt, String::new()),
+            ("drafter", self.drafter, String::new()),
+            ("reserve", self.reserve, String::new()),
+            (
+                "expert slots",
+                self.slot_bytes(),
+                format!("{} slots", units::count(self.slots as u64)),
+            ),
+            ("unused", self.unused(), String::new()),
+        ];
+        for (name, bytes, note) in rows {
+            table.row([name.to_owned(), mib(bytes), note]);
+        }
+
+        table
+    }
+}
+
+impl fmt::Display for MemoryPlan {
+    /// The table of [`MemoryPlan::table`], for a card without a name.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.table("the card").fmt(formatter)
     }
 }
 
@@ -440,6 +428,72 @@ mod tests {
             .unwrap_err();
             assert!(error.needed > error.free);
             assert!(error.to_string().contains("8 x 65536 tokens"), "{error}");
+        }
+    }
+
+    /// A plan of a 5070 with a drafter, from the bytes of a real start.
+    fn drafting_5070() -> MemoryPlan {
+        let mib = |tenths: usize| tenths * (1 << 20) / 10;
+        let mut plan = MemoryPlan {
+            free: 0,
+            dense: mib(22_648),
+            state: mib(615),
+            kv: mib(6650),
+            window: mib(215),
+            prompt: mib(6957),
+            drafter: mib(5837),
+            reserve: 512 << 20,
+            slots: 3734,
+            context: 32_768,
+            sequences: 1,
+        };
+        plan.free = plan.dense
+            + plan.state
+            + plan.kv
+            + plan.window
+            + plan.prompt
+            + plan.drafter
+            + plan.reserve
+            + plan.slot_bytes()
+            + mib(11);
+        plan
+    }
+
+    mod table {
+        use super::drafting_5070;
+
+        #[test]
+        fn names_the_card_and_lines_up_mib_that_add_up() {
+            let table = drafting_5070().table("card 0, NVIDIA GeForce RTX 5070");
+            println!("{table}");
+            assert_eq!(
+                table.lines(),
+                [
+                    "VRAM of card 0, NVIDIA GeForce RTX 5070: 11,121.0 MiB free",
+                    "  dense weights         2,264.8 MiB",
+                    "  GDN and n-gram state     61.5 MiB",
+                    "  KV                      665.0 MiB  for 1 sequence of 32,768 tokens",
+                    "  window buffers           21.5 MiB",
+                    "  prompt path             695.7 MiB",
+                    "  drafter                 583.7 MiB",
+                    "  reserve                 512.0 MiB",
+                    "  expert slots          6,315.7 MiB  3,734 slots",
+                    "  unused                    1.1 MiB",
+                ]
+            );
+        }
+
+        #[test]
+        fn counts_several_sequences() {
+            let plan = super::MemoryPlan {
+                sequences: 4,
+                ..drafting_5070()
+            };
+            assert!(
+                plan.to_string()
+                    .contains("for 4 sequences of 32,768 tokens")
+            );
+            assert!(plan.to_string().starts_with("VRAM of the card: "));
         }
     }
 }

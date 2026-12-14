@@ -14,6 +14,8 @@ use gravel_kernels::moe::peer::{
 };
 use gravel_kernels::moe::{MoeScratch, NOT_RESIDENT, SLOT_STRIDE};
 use gravel_kernels::params::moe::MoeParams;
+use gravel_metrics::units;
+use gravel_metrics::{Align, Table};
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, GraphExec, HostView, MappedHost, Stream};
 use std::time::{Duration, Instant};
@@ -67,13 +69,70 @@ impl PeerConfig {
     /// What the card has room for, given its free bytes, the rows of a window and the spare slots.
     #[must_use]
     pub fn room(&self, (free, rows, spares): (usize, usize, usize)) -> Room {
-        let buffers = MoeScratch::bytes(rows) + rows * HIDDEN * 2 + EXPERTS_TOTAL * 4;
-        let other = buffers + self.reserve + spares * SLOT_STRIDE;
+        let other = buffer_bytes(rows) + self.reserve + spares * SLOT_STRIDE;
         Room {
             free,
             other,
             experts: free.saturating_sub(other) / SLOT_STRIDE,
         }
+    }
+
+    /// What the card's memory holds once it has `slots` expert slots, spares included, given its free bytes and the rows
+    /// of a window.
+    #[must_use]
+    pub fn memory(&self, (free, rows, slots): (usize, usize, usize)) -> PeerMemory {
+        PeerMemory {
+            free,
+            buffers: buffer_bytes(rows),
+            reserve: self.reserve,
+            slots,
+        }
+    }
+}
+
+/// Bytes of the peer's buffers for a window of `rows` rows: the scratch of the experts, the rows and its table.
+fn buffer_bytes(rows: usize) -> usize {
+    MoeScratch::bytes(rows) + rows * HIDDEN * 2 + EXPERTS_TOTAL * 4
+}
+
+/// What goes where in a second card's memory, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerMemory {
+    /// Bytes free before loading.
+    pub free: usize,
+    /// The buffers of a window.
+    pub buffers: usize,
+    /// Left free.
+    pub reserve: usize,
+    /// Expert slots, spares included.
+    pub slots: usize,
+}
+
+impl PeerMemory {
+    /// Bytes nothing is planned for.
+    #[must_use]
+    pub fn unused(&self) -> usize {
+        self.free
+            .saturating_sub(self.buffers + self.reserve + self.slots * SLOT_STRIDE)
+    }
+
+    /// The plan as a table in MiB, in the form of the main card's. `card` names the card in the heading.
+    #[must_use]
+    pub fn table(&self, card: &str) -> Table {
+        let mib = |bytes: usize| units::mib(bytes as u64);
+        let mut table = Table::new((
+            format!("VRAM of {card}: {} free", mib(self.free)),
+            &[Align::Left, Align::Right, Align::Left],
+        ));
+        table.row(["window buffers".to_owned(), mib(self.buffers)]);
+        table.row(["reserve".to_owned(), mib(self.reserve)]);
+        table.row([
+            "expert slots".to_owned(),
+            mib(self.slots * SLOT_STRIDE),
+            format!("{} slots", units::count(self.slots as u64)),
+        ]);
+        table.row(["unused".to_owned(), mib(self.unused())]);
+        table
     }
 }
 
@@ -496,5 +555,36 @@ impl Drop for PeerCard {
         }
 
         let _ = self.stream.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod table {
+        use crate::experts::peer::PeerMemory;
+        use gravel_kernels::moe::SLOT_STRIDE;
+
+        #[test]
+        fn has_the_rows_of_the_main_cards_table_that_apply() {
+            let (buffers, reserve, slots) = (22 << 20, 512 << 20, 6538);
+            let memory = PeerMemory {
+                free: buffers + reserve + slots * SLOT_STRIDE + (3 << 20),
+                buffers,
+                reserve,
+                slots,
+            };
+            let table = memory.table("card 1, NVIDIA GeForce RTX 5060 Ti");
+            println!("{table}");
+            assert_eq!(
+                table.lines(),
+                [
+                    "VRAM of card 1, NVIDIA GeForce RTX 5060 Ti: 11,595.4 MiB free",
+                    "  window buffers      22.0 MiB",
+                    "  reserve            512.0 MiB",
+                    "  expert slots    11,058.4 MiB  6,538 slots",
+                    "  unused               3.0 MiB",
+                ]
+            );
+        }
     }
 }
