@@ -418,7 +418,10 @@ mod tests {
             registry.count_predictions((gpu, [5, 3]));
             assert_eq!(registry.experts.predicted_copies.get(gpu).get(), 15);
             assert_eq!(registry.experts.predicted_copies_used.get(gpu).get(), 7);
-            assert_eq!(registry.experts.predicted_copies.get(GpuId::new(0)).get(), 0);
+            assert_eq!(
+                registry.experts.predicted_copies.get(GpuId::new(0)).get(),
+                0
+            );
             assert!(!registry.gpu_seen(1));
         }
     }
