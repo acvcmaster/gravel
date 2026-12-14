@@ -40,6 +40,8 @@ const MAX_CELLS: usize = SELECTED_GROUPS * GROUP + GROUP - 1;
 const FREQUENCIES: usize = 32;
 /// Query heads of QSA that share a KV head.
 const HEADS_PER_KV: usize = QSA_QUERY_HEADS / QSA_KV_HEADS;
+/// Tokens of a chunk from which the query heads of a KV head attend together.
+const GROUPED_TOKENS: usize = 4;
 /// Value heads of GDN that share a key head.
 const HEADS_PER_KEY: usize = GDN_VALUE_HEADS / GDN_KEY_HEADS;
 
@@ -1095,43 +1097,91 @@ fn select(
     ));
 }
 
-/// Attention of every query head of every token over its cells, into `wider` as `[T, 16, 256]`.
+/// Some query heads that share a KV head, attending over the same cells.
+struct HeadGroup<'a> {
+    /// The cells of the layer.
+    cells: &'a super::state::Cells,
+    /// The cells to attend.
+    chosen: &'a [u32],
+    /// The KV head.
+    kv: usize,
+    /// The queries, `[heads, 256]`.
+    queries: &'a [f32],
+}
+
+/// Attention of a group of heads: scores rounded as the reference rounds them, the softmax in `f32`, its weights rounded
+/// to BF16, and the values added in the order of the cells. Each head gets the same bits in a group of any size.
+fn attend_heads((simd, group): (Simd, HeadGroup<'_>), out: &mut [f32]) {
+    let HeadGroup {
+        cells,
+        chosen,
+        kv,
+        queries,
+    } = group;
+    let heads = queries.len() / QSA_HEAD_DIM;
+    let length = chosen.len();
+    let scale = 1.0 / float(QSA_HEAD_DIM).sqrt();
+    let at = |cell: u32| cell as usize * QSA_KV + kv * QSA_HEAD_DIM;
+    let mut weights = vec![0.0f32; heads * length];
+    for (index, cell) in chosen.iter().enumerate() {
+        let key = &cells.keys[at(*cell)..][..QSA_HEAD_DIM];
+        for (head, query) in queries.as_chunks::<QSA_HEAD_DIM>().0.iter().enumerate() {
+            weights[head * length + index] = round(round(simd.dot_bf16((query, key))) * scale);
+        }
+    }
+
+    for scores in weights.chunks_exact_mut(length.max(1)) {
+        let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for score in scores.iter_mut() {
+            *score = (*score - largest).exp();
+        }
+
+        let total: f32 = scores.iter().sum();
+        for score in scores.iter_mut() {
+            *score = round(*score / total);
+        }
+    }
+
+    out.fill(0.0);
+    for (index, cell) in chosen.iter().enumerate() {
+        let value = &cells.values[at(*cell)..][..QSA_HEAD_DIM];
+        for (head, out) in out.as_chunks_mut::<QSA_HEAD_DIM>().0.iter_mut().enumerate() {
+            simd.add_scaled_bf16((out, weights[head * length + index], value));
+        }
+    }
+
+    round_all(out);
+}
+
+/// Attention of every query head of every token over its cells, into `wider` as `[T, 16, 256]`. With a few tokens each
+/// head is a pool item of its own; with more, the 8 heads of a KV head are one, so each key and value is read once for
+/// them. The bits are the same.
 fn attend(
     (pool, simd): (&mut WorkerPool, Simd),
     (cells, scratch, count): (&super::state::Cells, &mut Scratch, usize),
 ) {
     let (selected, lengths) = (&scratch.cells, &scratch.cell_counts);
     let queries = std::mem::take(&mut scratch.wider);
-    let scale = 1.0 / float(QSA_HEAD_DIM).sqrt();
+    let heads = if count < GROUPED_TOKENS {
+        1
+    } else {
+        HEADS_PER_KV
+    };
+    let width = heads * QSA_HEAD_DIM;
     pool.each_chunk((
         &mut scratch.half[..count * QSA_OUT],
-        QSA_HEAD_DIM,
+        width,
         &|item, out: &mut [f32]| {
-            let (token, head) = (item / QSA_QUERY_HEADS, item % QSA_QUERY_HEADS);
-            let query = &queries[item * QSA_HEAD_DIM..][..QSA_HEAD_DIM];
+            let first = item * heads;
+            let token = first / QSA_QUERY_HEADS;
             let length = lengths[token] as usize;
-            let chosen = &selected[token * MAX_CELLS..][..length];
-            let kv = head / HEADS_PER_KV;
-            let at = |cell: u32| cell as usize * QSA_KV + kv * QSA_HEAD_DIM;
-            let scores: Vec<f32> = chosen
-                .iter()
-                .map(|cell| {
-                    let key = &cells.keys[at(*cell)..][..QSA_HEAD_DIM];
-                    round(round(simd.dot_bf16((query, key))) * scale)
-                })
-                .collect();
-            let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exponentials: Vec<f32> =
-                scores.iter().map(|score| (score - largest).exp()).collect();
-            let total: f32 = exponentials.iter().sum();
-            out.fill(0.0);
-            for (cell, exponential) in zip(chosen, &exponentials) {
-                let weight = round(exponential / total);
-                let value = &cells.values[at(*cell)..][..QSA_HEAD_DIM];
-                simd.add_scaled_bf16((out, weight, value));
-            }
-
-            round_all(out);
+            let group = HeadGroup {
+                cells,
+                chosen: &selected[token * MAX_CELLS..][..length],
+                kv: first % QSA_QUERY_HEADS / HEADS_PER_KV,
+                queries: &queries[first * QSA_HEAD_DIM..][..width],
+            };
+            attend_heads((simd, group), out);
         },
     ));
     scratch.wider = queries;
@@ -1389,6 +1439,47 @@ mod tests {
                         .collect::<Vec<_>>()
                 };
                 assert_eq!(bits(&found), bits(&expected), "position {position}");
+            }
+        }
+    }
+
+    mod attend_heads {
+        use super::*;
+        use crate::cpu::state::Cells;
+
+        #[test]
+        fn gives_each_head_in_a_group_the_bits_it_gets_alone() {
+            let simd = Simd::detect().unwrap();
+            let count = 40;
+            let bits = |values: Vec<f32>| -> Vec<u16> { values.into_iter().map(bits).collect() };
+            let cells = Cells {
+                keys: bits(values((count * QSA_KV, 1))),
+                values: bits(values((count * QSA_KV, 2))),
+                compressed: Vec::new(),
+            };
+            let chosen: Vec<u32> = (0..40).filter(|cell| cell % 3 != 1).collect();
+            let queries = values((HEADS_PER_KV * QSA_HEAD_DIM, 3));
+            let group = |queries| HeadGroup {
+                cells: &cells,
+                chosen: &chosen,
+                kv: 1,
+                queries,
+            };
+            let mut together = vec![0.0; HEADS_PER_KV * QSA_HEAD_DIM];
+            attend_heads((simd, group(&queries)), &mut together);
+            for head in 0..HEADS_PER_KV {
+                let mut alone = vec![0.0; QSA_HEAD_DIM];
+                let query = &queries[head * QSA_HEAD_DIM..][..QSA_HEAD_DIM];
+                attend_heads((simd, group(query)), &mut alone);
+                let expected = &together[head * QSA_HEAD_DIM..][..QSA_HEAD_DIM];
+                assert!(
+                    alone
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "head {head}"
+                );
+                assert!(alone.iter().any(|value| *value != 0.0));
             }
         }
     }
