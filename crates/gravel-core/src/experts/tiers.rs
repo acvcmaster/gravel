@@ -35,6 +35,23 @@ impl Tiers {
         self.peer.as_ref()
     }
 
+    /// The main card, and the peer to change, for a prompt pass.
+    pub fn for_pass(&mut self) -> (&CardTier, Option<&mut PeerCard>) {
+        (&self.main, self.peer.as_mut())
+    }
+
+    /// Ends a prompt pass once the main card's stream is idle: see [`PeerCard::end_pass`].
+    ///
+    /// # Errors
+    ///
+    /// Reports a failure of the main card.
+    pub fn end_pass(&mut self, stream: &Stream) -> Result<usize, CardError> {
+        match &mut self.peer {
+            Some(peer) => Ok(peer.end_pass(stream)?),
+            None => Ok(0),
+        }
+    }
+
     /// What the main card's kernels need to use the peer.
     #[must_use]
     pub fn link(&self) -> Option<PeerLink> {

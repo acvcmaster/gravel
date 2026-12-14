@@ -44,7 +44,21 @@ pub fn pack_path() -> PathBuf {
 
 /// The tokenizer.
 pub fn tokenizer() -> Tokenizer {
-    let read = |name: &str| std::fs::read(checkpoint().join(name)).unwrap();
+    // The pack carries the same files, for machines without the checkpoint.
+    let read = |name: &str| {
+        let file = checkpoint().join(name);
+        if file.exists() {
+            return std::fs::read(file).unwrap();
+        }
+
+        let pack = gravel_model::pack::Pack::open(&pack_path()).unwrap();
+        let location = pack
+            .tensor((gravel_model::pack::SectionKind::Blobs, name))
+            .unwrap();
+        let mut bytes = vec![0; usize::try_from(location.range.length).unwrap()];
+        pack.read((location.range.offset, &mut bytes)).unwrap();
+        bytes
+    };
     Tokenizer::load(TokenizerAssets {
         tiktoken_model: &read("tiktoken.model"),
         tokenizer_config: &read("tokenizer_config.json"),

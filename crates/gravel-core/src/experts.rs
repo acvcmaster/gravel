@@ -8,6 +8,7 @@
 //! - [`service`]: runs what a card misses on the CPU and answers its mailbox.
 //! - [`placement`]: how many experts each tier gets.
 //! - [`peer`]: a second card that runs only experts.
+//! - [`peer_pass`]: its share of prompt passes.
 //! - [`tiers`]: the main card and the peer behind the calls for one card.
 //! - [`counters`]: what happened, for the metrics.
 //!
@@ -21,6 +22,7 @@
 pub mod card;
 pub mod counters;
 pub mod peer;
+pub mod peer_pass;
 pub mod placement;
 pub mod policy;
 pub mod residency;
