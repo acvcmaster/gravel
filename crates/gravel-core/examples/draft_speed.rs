@@ -247,7 +247,11 @@ fn load((arguments, pack): (&[String], &Pack)) -> Engine {
             shortest: 320,
         }),
         drafter: kind.map(DraftConfig::new),
-        copies_per_window: get("--copies").map_or(32, |text| text.parse().unwrap()),
+        // The default of the settings: 8 with a second card, 32 with one.
+        copies_per_window: get("--copies")
+            .map_or(if get("--peer").is_some() { 8 } else { 32 }, |text| {
+                text.parse().unwrap()
+            }),
         peer: get("--peer").map(|card| PeerConfig::new(open_card(card.parse().unwrap()).unwrap())),
         ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
     };
