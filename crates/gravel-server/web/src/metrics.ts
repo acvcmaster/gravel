@@ -84,7 +84,7 @@ function readLine(line: string): Series | null {
 // Parses the text into something that can be asked for values.
 export function parseMetrics(text: string): Sample {
   if (text.length > MOST_TEXT) throw new Error("The server's metrics are too long.");
-  const values = new Map<string, number>(), families = new Map<string, Series[]>(), counters = new Set<string>();
+  const found: [string, Series][] = [], counters = new Set<string>();
   for (const line of text.split("\n")) {
     if (line.startsWith("#")) {
       const [, what, name, kind] = line.split(" ", 4);
@@ -94,12 +94,21 @@ export function parseMetrics(text: string): Sample {
     }
     const sample = readLine(line);
     if (!sample || !(Math.abs(sample.value) <= MOST_VALUE)) continue;
-    if (values.size >= MOST_SERIES) throw new Error("The server has too many metrics.");
-    values.set(keyOf(sample.name, sample.labels), sample.value);
+    if (found.length >= MOST_SERIES) throw new Error("The server has too many metrics.");
+    found.push([keyOf(sample.name, sample.labels), sample]);
+  }
+  if (!found.length) throw new Error("The server sent no metrics of Gravel.");
+  return sampleOf(found, counters);
+}
+
+// A sample of these series, each with its key. `counters` has the names of the series that count.
+function sampleOf(found: [string, Series][], counters: Set<string>): Sample {
+  const values = new Map<string, number>(), families = new Map<string, Series[]>();
+  for (const [key, sample] of found) {
+    values.set(key, sample.value);
     if (!families.has(sample.name)) families.set(sample.name, []);
     families.get(sample.name)!.push(sample);
   }
-  if (!families.size) throw new Error("The server sent no metrics of Gravel.");
   const all = (name: string) => families.get(name) || [];
   return {
     counters,
@@ -112,6 +121,50 @@ export function parseMetrics(text: string): Sample {
       return found.length ? found.reduce((sum, {value}) => sum + value, 0) : null;
     },
   };
+}
+
+// ---------------------------------------------------------------- the server's history
+
+// More than the history of an hour of any server of this kind. A longer text is refused and not cut.
+export const MOST_HISTORY_TEXT = 16 * 1024 * 1024;
+const MOST_HISTORY_SERIES = 1000, MOST_HISTORY_SAMPLES = 10000;
+
+/** What `/metrics/history` holds: the samples that the server took on its own, as if the view had asked for them. */
+export interface Loaded {
+  /** When the server's process started, in seconds since 1970. Another value is another process. */
+  start: number;
+  /** When the server answered, in seconds since its start. */
+  now: number;
+  /** The samples, oldest first, at seconds since the server's start. */
+  samples: {at: number; sample: Sample}[];
+}
+
+// Reads the text of /metrics/history. A series or a sample that cannot be read is left out; a text that is not a history at all is
+// refused.
+export function readHistory(text: string): Loaded {
+  if (text.length > MOST_HISTORY_TEXT) throw new Error("The server's history of metrics is too long.");
+  const unreadable = () => new Error("The server's history of metrics cannot be read.");
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw unreadable(); }
+  const {start, now, series, counters, samples} = (data ?? {}) as Record<string, unknown>;
+  if (!Number.isFinite(start) || !Number.isFinite(now) || !Array.isArray(series) || !Array.isArray(counters) || !Array.isArray(samples)
+    || series.length > MOST_HISTORY_SERIES || samples.length > MOST_HISTORY_SAMPLES) throw unreadable();
+  const known = series.map((key) => (typeof key === "string" && key.length < 1000 ? readLine(`${key} 0`) : null))
+    .map((found): [string, Series] | null => (found && [keyOf(found.name, found.labels), found]));
+  const counting = new Set(counters.filter((name): name is string => typeof name === "string"));
+  const out: Loaded = {start: start as number, now: now as number, samples: []};
+  let last = -Infinity;
+  for (const row of samples) {
+    if (!Array.isArray(row) || !Number.isFinite(row[0]) || row[0] <= last || row[0] > out.now) continue;
+    last = row[0];
+    const found: [string, Series][] = [];
+    for (let i = 0; i < known.length && i + 1 < row.length; i++) {
+      const value = row[i + 1], series = known[i];
+      if (series && typeof value === "number" && Math.abs(value) <= MOST_VALUE) found.push([series[0], {...series[1], value}]);
+    }
+    out.samples.push({at: last, sample: sampleOf(found, counting)});
+  }
+  return out;
 }
 
 // Whether the server was started again between two samples: then a counter went back.
@@ -297,18 +350,31 @@ function energyMeter() {
     },
     // Forgets the last reading, so that nothing is added for the time up to the next one.
     pause() { for (const card of cards.values()) card.last = null; },
-    result(): Energy {
-      const seconds = Math.max(0, ...[...cards.values()].map((card) => card.seconds));
-      const tokens = Math.max(0, ...[...cards.values()].map((card) => card.tokens));
-      return {
-        joules: seconds ? total("joules") : null,
-        seconds,
-        // Only the time in which tokens were generated.
-        perToken: tokens ? total("workJoules") / tokens : null,
-      };
-    },
+    // What was added up so far, kept with each point so that the time shown can take its part.
+    totals: (): Values => ({
+      energyJoules: total("joules"),
+      energySeconds: Math.max(0, ...[...cards.values()].map((card) => card.seconds)),
+      workJoules: total("workJoules"),
+      workTokens: Math.max(0, ...[...cards.values()].map((card) => card.tokens)),
+    }),
   };
 }
+
+// The energy over these points, from the totals that they kept: what grew within each line, so that a restart and the time that
+// nobody measured add nothing.
+export function energyOver(points: Point[]): Energy {
+  const seconds = grewOver(points, "energySeconds") ?? 0, tokens = grewOver(points, "workTokens");
+  return {
+    joules: seconds ? grewOver(points, "energyJoules") : null,
+    seconds,
+    // Only the time in which tokens were generated.
+    perToken: tokens ? (grewOver(points, "workJoules") ?? 0) / tokens : null,
+  };
+}
+
+// A sample of the server's history this close after one that the view has, in seconds, is left out: it adds nothing but noise to
+// the rates.
+export const JOIN_GAP = 0.2;
 
 // Collects samples. Times are in seconds, of a clock that only goes forward. `interval` is how often the view asks now.
 export type History = ReturnType<typeof createHistory>;
@@ -316,42 +382,68 @@ export type History = ReturnType<typeof createHistory>;
 export function createHistory() {
   let recent: {sample: Sample; time: number; interval: number}[] = [], points: Point[] = [], older: Point[] = [];
   let stamp = "", stampAt = 0;
+  // The process of the server that the last samples came from, and how far its clock is from the view's. Null if not known.
+  let server: {start: number; offset: number} | null = null;
   const energy = energyMeter();
+  // A point without values ends the lines.
+  const cut = () => {
+    const last = recent.at(-1);
+    if (last) points.push({time: last.time + 0.001, values: {}});
+    recent = [];
+    energy.pause();
+  };
+  const add = (now: Sample, time: number, interval = INTERVAL) => {
+    const last = recent.at(-1), restarted = last !== undefined && wasRestarted(last.sample, now);
+    // Which process the samples come from is not known any more.
+    if (restarted) server = null;
+    // After a change of the interval, the longer one counts once.
+    if (last && (time - last.time > longestGap(Math.max(interval, last.interval)) || restarted)) cut();
+    const before = recent.at(-1) ?? null;
+    const wide = recent.find((entry) => time - entry.time <= WIDE + interval / 2 && time - entry.time >= WIDE_LEAST) ?? null;
+    energy.add(now);
+    const values = {...derive({now, before: before?.sample ?? null, seconds: before ? time - before.time : 0,
+      wide: wide?.sample ?? null, wideSeconds: wide ? time - wide.time : 0}), ...energy.totals()};
+    recent = [...recent.filter((entry) => time - entry.time <= WIDE + interval), {sample: now, time, interval}];
+    const read = now.all("gravel_gpu_sampled_timestamp_seconds").map(({value}) => value).join();
+    if (read !== stamp || !before) { stamp = read; stampAt = time; }
+    points.push({time, values});
+    // Whole groups of COARSE seconds that are older than FINE become one point each.
+    const edge = Math.floor((time - FINE) / COARSE) * COARSE, at = points.findIndex((point) => point.time >= edge);
+    if (at !== 0) {
+      older = [...older, ...thin(points.slice(0, at < 0 ? points.length : at), COARSE)];
+      points = at < 0 ? [] : points.slice(at);
+    }
+    older = older.filter((point) => point.time >= time - KEPT).slice(-MOST_COARSE);
+    points = points.slice(-MOST_FINE);
+  };
   return {
-    add(now: Sample, time: number, interval = INTERVAL) {
-      const last = recent.at(-1);
-      // After a change of the interval, the longer one counts once.
-      if (last && (time - last.time > longestGap(Math.max(interval, last.interval)) || wasRestarted(last.sample, now))) {
-        // A point without values ends the lines.
-        points.push({time: last.time + 0.001, values: {}});
-        recent = [];
-        energy.pause();
+    add,
+    // Takes the samples of the server's history that came after those that the view has, as if it had asked for them.
+    // `time` is when the history arrived. A history of another process of the server is not joined to what came before.
+    join(loaded: Loaded, time: number) {
+      const offset = time - loaded.now;
+      if (server && server.start !== loaded.start) cut();
+      const last = recent.at(-1)?.time ?? points.at(-1)?.time ?? -Infinity;
+      // The server keeps one sample for every COARSE seconds, so only a longer gap is one.
+      for (const {at, sample} of loaded.samples) {
+        if (at + offset > last + JOIN_GAP && at + offset <= time) add(sample, at + offset, COARSE);
       }
-      const before = recent.at(-1) ?? null;
-      const wide = recent.find((entry) => time - entry.time <= WIDE + interval / 2 && time - entry.time >= WIDE_LEAST) ?? null;
-      const values = derive({now, before: before?.sample ?? null, seconds: before ? time - before.time : 0,
-        wide: wide?.sample ?? null, wideSeconds: wide ? time - wide.time : 0});
-      recent = [...recent.filter((entry) => time - entry.time <= WIDE + interval), {sample: now, time, interval}];
-      const read = now.all("gravel_gpu_sampled_timestamp_seconds").map(({value}) => value).join();
-      if (read !== stamp || !before) { stamp = read; stampAt = time; }
-      points.push({time, values});
-      // Whole groups of COARSE seconds that are older than FINE become one point each.
-      const edge = Math.floor((time - FINE) / COARSE) * COARSE, cut = points.findIndex((point) => point.time >= edge);
-      if (cut !== 0) {
-        older = [...older, ...thin(points.slice(0, cut < 0 ? points.length : cut), COARSE)];
-        points = cut < 0 ? [] : points.slice(cut);
-      }
-      older = older.filter((point) => point.time >= time - KEPT).slice(-MOST_COARSE);
-      points = points.slice(-MOST_FINE);
-      energy.add(now);
+      server = {start: loaded.start, offset};
     },
+    // Where the server's history is needed from, in seconds since its start: after the last sample, if the view knows the
+    // process. Else all of it.
+    needsFrom(): number {
+      const last = recent.at(-1);
+      return server && last ? Math.max(0, Math.floor((last.time - server.offset) * 1000) / 1000) : 0;
+    },
+    // The start of the process that the samples came from, if it is known.
+    serverStart: () => server?.start ?? null,
     // The points of the last so many seconds.
     since: (time: number) => [...older, ...points].filter((point) => point.time >= time),
     latest: (): Values => points.at(-1)?.values ?? {},
     sample: () => recent.at(-1)?.sample ?? null,
     // For how long the cards were not read again.
     readingAge: (time: number) => time - stampAt,
-    energy: energy.result,
   };
 }
 

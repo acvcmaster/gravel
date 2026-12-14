@@ -8,6 +8,7 @@ import {
   parseMetrics, readInterval, summary, thin, ticks, tiersOf, wasRestarted,
 } from "../../web/src/metrics.ts";
 import {PREDICTED, PREDICTED_USED, grewOver, predictionOver, runs} from "../../web/src/metrics.ts";
+import {JOIN_GAP, MOST_HISTORY_TEXT, energyOver, readHistory} from "../../web/src/metrics.ts";
 
 const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
 const counter = (name, ...lines) => `# TYPE ${name} counter\n${lines.map((line) => `${name}${line}\n`).join("")}`;
@@ -175,7 +176,7 @@ describe("the history", () => {
     // 100 W and then 200 W, read every 5 s and asked for more often.
     const steps = [[0, 100, 0, 0], [2, 100, 0, 40], [4, 100, 0, 80], [6, 200, 5, 100], [8, 200, 5, 100], [10, 200, 10, 100]];
     for (const [time, power, read, tokens] of steps) history.add(at({tokens, power, read: 1000 + read, cards: 2}), time);
-    const {joules, seconds, perToken} = history.energy();
+    const {joules, seconds, perToken} = energyOver(history.since(0));
     assert.deepEqual([joules, seconds], [2 * (750 + 1000), 10]);
     // The second part made no tokens, so it is idle time.
     assert.equal(perToken, (2 * 750) / 100);
@@ -183,13 +184,19 @@ describe("the history", () => {
   it("has no energy for the time that nobody watched", () => {
     const history = createHistory();
     for (const time of [0, 5, 600, 605]) history.add(at({tokens: 1, read: time}), time, 5);
-    assert.deepEqual([history.energy().joules, history.energy().seconds, history.energy().perToken], [1000, 10, null]);
-    assert.equal(createHistory().energy().joules, null);
+    const {joules, seconds, perToken} = energyOver(history.since(0));
+    assert.deepEqual([joules, seconds, perToken], [1000, 10, null]);
+    assert.equal(energyOver([]).joules, null);
   });
   it("has no energy without a time of the reading", () => {
     const history = createHistory();
     for (const time of [0, 2, 4]) history.add(parse('gravel_gpu_power_watts{gpu="0"} 100\n'), time);
-    assert.equal(history.energy().joules, null);
+    assert.equal(energyOver(history.since(0)).joules, null);
+  });
+  it("has the energy of the time shown only", () => {
+    const history = createHistory();
+    for (let time = 0; time <= 20; time += 2) history.add(at({tokens: time, power: time < 10 ? 100 : 300, read: time}), time);
+    assert.deepEqual(energyOver(history.since(12)), {joules: 8 * 300, seconds: 8, perToken: (8 * 300) / 8});
   });
   it("notices that a card is not read any more", () => {
     const history = createHistory();
@@ -200,6 +207,139 @@ describe("the history", () => {
     const points = [1, null, 3, 8].map((decode, time) => ({time, values: {decode}}));
     assert.deepEqual(summary(points, "decode"), {low: 1, high: 8, average: 4});
     assert.equal(summary(points, "other"), null);
+  });
+});
+
+// A made-up server: a second of its work makes 50 tokens and 4 predicted copies, of which 2 are used, and its card is read at
+// once. Its power changes, so that the energy depends on which readings are taken.
+const SERIES = ["gravel_decode_tokens_total", 'gravel_gpu_power_watts{gpu="0"}', 'gravel_gpu_power_limit_watts{gpu="0"}',
+  'gravel_gpu_sampled_timestamp_seconds{gpu="0"}', `${PREDICTED}{gpu="0"}`, `${PREDICTED_USED}{gpu="0"}`];
+const COUNTERS = ["gravel_decode_tokens_total", PREDICTED, PREDICTED_USED];
+const serverAt = (time, {from = 0, tokens = 0} = {}) => [tokens + 50 * (time - from), 100 + 20 * (time % 7), 250, 1e9 + time,
+  4 * (time - from), 2 * (time - from)];
+const textAt = (time, options) => ANY + COUNTERS.map((name) => `# TYPE ${name} counter\n`).join("")
+  + serverAt(time, options).map((value, i) => `${SERIES[i]} ${value}\n`).join("");
+// What the server keeps: every second of the last 5 minutes, and before them the last second of every 2.
+const kept = (end, {from = 0, ...options} = {}) => {
+  const samples = [];
+  for (let time = Math.max(from, end - 3600); time <= end; time++) {
+    if (time > end - 300 || time % 2 === 1) samples.push([time, ...serverAt(time, {from, ...options})]);
+  }
+  return samples;
+};
+const historyText = ({start = 1797000000, now, samples, series = SERIES, counters = COUNTERS}) => JSON.stringify({start, now, step: 1, series, counters, samples});
+// What a view shows of the time from `span` seconds before its last reading.
+const shown = (history, span) => {
+  const points = history.since(history.since(0).at(-1).time - span);
+  return {energy: energyOver(points), prediction: predictionOver(points, history.sample()), decode: summary(points, "decode"), power: summary(points, "power/0")};
+};
+const near = (found, expected, share, what) => assert.ok(Math.abs(found - expected) <= Math.abs(expected) * share, `${what}: ${found} and ${expected}`);
+
+describe("the server's history", () => {
+  it("is read as if the view had asked for each sample", () => {
+    const loaded = readHistory(historyText({now: 3.5, samples: [[1, ...serverAt(1)], [2, ...serverAt(2)], [3, ...serverAt(3)]]}));
+    assert.deepEqual([loaded.start, loaded.now, loaded.samples.map(({at}) => at)], [1797000000, 3.5, [1, 2, 3]]);
+    const [first, second] = loaded.samples.map(({sample}) => sample);
+    assert.equal(second.get("gravel_decode_tokens_total"), 100);
+    assert.equal(second.get("gravel_gpu_power_watts", {gpu: "0"}), 140);
+    assert.equal(growth(first, second, PREDICTED), 4);
+    // The counters are counters, so that a restart shows.
+    assert.equal(wasRestarted(second, first), true);
+    assert.deepEqual(cardsOf(second), [{gpu: "0", main: false}]);
+  });
+  it("leaves out what cannot be read, and refuses what is no history", () => {
+    const loaded = readHistory(historyText({now: 10, series: [...SERIES, 7, "not a series"], samples: [[1, 1, "x", null], [1, 5], [0.5, 5],
+      "row", [null, 1], [2, 2, 1e300], [3, 3, 50, 250, 1, 2, 3, 4, 5, 6, 7], [11, 11]]}));
+    assert.deepEqual(loaded.samples.map(({at, sample}) => [at, sample.get("gravel_decode_tokens_total"), sample.get("gravel_gpu_power_watts", {gpu: "0"})]),
+      [[1, 1, null], [2, 2, null], [3, 3, 50]]);
+    for (const text of ["", "<html>", "null", "{}", "[]", JSON.stringify({start: 1, now: 1, series: [], counters: []}),
+      JSON.stringify({start: "1", now: 1, series: [], counters: [], samples: []})]) {
+      assert.throws(() => readHistory(text), /cannot be read/, text);
+    }
+    assert.throws(() => readHistory(" ".repeat(MOST_HISTORY_TEXT + 1)), /too long/);
+  });
+  it("gives the same figures over the time shown after a reload, up to the thinning", () => {
+    // A view that was open for 20 minutes, asking every second, and one that opens then and takes the history.
+    const end = 1200, before = createHistory(), after = createHistory();
+    for (let time = 0; time <= end; time++) before.add(parseMetrics(textAt(time)), 100 + time, 1);
+    after.join(readHistory(historyText({now: end + 0.3, samples: kept(end)})), 3800 + end + 0.3);
+    for (let time = end + 1; time <= end + 3; time++) {
+      before.add(parseMetrics(textAt(time)), 100 + time, 1);
+      after.add(parseMetrics(textAt(time)), 3800 + time, 1);
+    }
+    // The last 5 minutes have the same samples, at the same distances.
+    const [a, b] = [before, after].map((history) => shown(history, 300));
+    assert.deepEqual([b.prediction.predicted, b.prediction.used], [a.prediction.predicted, a.prediction.used]);
+    assert.equal(b.decode.high, 50);
+    assert.equal(a.decode.high, 50);
+    near(b.energy.joules, a.energy.joules, 0.01, "energy");
+    near(b.energy.seconds, a.energy.seconds, 0.01, "seconds");
+    near(b.energy.perToken, a.energy.perToken, 0.01, "per token");
+    // Before them the server kept one sample for every 2 s, and the view averages its points over 2 s.
+    for (const span of [900, 3600]) {
+      const [a, b] = [before, after].map((history) => shown(history, span));
+      near(b.prediction.predicted, a.prediction.predicted, 0.01, `predicted in ${span} s`);
+      near(b.prediction.share, a.prediction.share, 0.01, `share in ${span} s`);
+      near(b.energy.joules, a.energy.joules, 0.02, `energy in ${span} s`);
+      near(b.energy.perToken, a.energy.perToken, 0.02, `energy per token in ${span} s`);
+      near(b.power.average, a.power.average, 0.02, `power in ${span} s`);
+      assert.equal(b.decode.high, 50);
+      assert.ok(Math.abs(b.decode.average - 50) < 1e-9, `${b.decode.average}`);
+    }
+    assert.deepEqual(after.latest().decode, 50);
+  });
+  it("joins the live readings without a jump, a break or a duplicate", () => {
+    const history = createHistory();
+    history.join(readHistory(historyText({now: 60.4, samples: kept(60)})), 1000.4);
+    // The same history again, and a reading at once, add nothing twice.
+    history.join(readHistory(historyText({now: 60.5, samples: kept(60)})), 1000.5);
+    for (const time of [61, 62, 62.25, 62.5]) history.add(parseMetrics(textAt(time)), 940 + time, 0.25);
+    const points = history.since(0), times = points.map(({time}) => time);
+    assert.equal(runs(points, "decode").length, 1);
+    assert.ok(times.every((time, i) => i === 0 || time - times[i - 1] > JOIN_GAP), times.join());
+    assert.ok(points.slice(1).every(({values}) => Math.abs(values.decode - 50) < 1e-9));
+    assert.equal(history.serverStart(), 1797000000);
+  });
+  it("fills the time that the view missed from the same process", () => {
+    const history = createHistory();
+    for (let time = 0; time <= 30; time++) history.add(parseMetrics(textAt(time)), 200 + time, 1);
+    history.join(readHistory(historyText({now: 30.2, samples: kept(30)})), 230.2);
+    // The server was away for the view for a minute, and kept its samples.
+    const from = history.needsFrom();
+    assert.equal(from, 30);
+    history.join(readHistory(historyText({now: 90.5, samples: kept(90).filter(([at]) => at > from)})), 290.5);
+    history.add(parseMetrics(textAt(91)), 291, 1);
+    const points = history.since(0);
+    assert.equal(runs(points, "decode").length, 1);
+    assert.equal(energyOver(points).seconds, 91);
+    assert.equal(predictionOver(points, history.sample()).predicted, 4 * 91);
+  });
+  it("is not joined across a restart of the server, even when no counter went back", () => {
+    const history = createHistory();
+    history.join(readHistory(historyText({now: 100.1, samples: kept(100)})), 500.1);
+    // Another process, whose counters began higher than the first one's ended.
+    const options = {from: 0, tokens: 1e6};
+    history.join(readHistory(historyText({start: 1797000500, now: 20.1, samples: kept(20, options)})), 530.1);
+    history.add(parseMetrics(textAt(21, options)), 531, 1);
+    const points = history.since(0);
+    assert.equal(runs(points, "decode").length, 2);
+    assert.ok(points.every(({values}) => values.decode === undefined || values.decode === null || Math.abs(values.decode - 50) < 1e-9));
+    // Nothing is added for the time between the processes.
+    assert.equal(predictionOver(points, history.sample()).predicted, 4 * (100 + 21));
+    assert.equal(energyOver(points).seconds, 100 + 21);
+    assert.equal(history.serverStart(), 1797000500);
+    assert.ok(Math.abs(history.needsFrom() - 21) < 0.002, `${history.needsFrom()}`);
+  });
+  it("is asked for whole when a counter went back, because the process is not known then", () => {
+    const history = createHistory();
+    history.join(readHistory(historyText({now: 10.1, samples: kept(10)})), 100.1);
+    assert.ok(history.needsFrom() > 0);
+    history.add(parseMetrics(textAt(1)), 101, 1);
+    assert.deepEqual([history.serverStart(), history.needsFrom()], [null, 0]);
+    // The whole history of the new process then adds only what came after the view's last sample.
+    history.join(readHistory(historyText({start: 1797000500, now: 2.1, samples: kept(2)})), 101.6);
+    history.add(parseMetrics(textAt(3)), 102.6, 1);
+    assert.deepEqual(history.since(100.5).filter(({values}) => typeof values.decode === "number").map(({time}) => time), [101.5, 102.6]);
   });
 });
 
