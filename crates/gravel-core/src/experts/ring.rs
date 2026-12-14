@@ -4,6 +4,9 @@
 //! layer that is not resident into it, just before that layer runs, and the next layers overwrite them in turn.
 //! Who goes where is fixed before the pass starts, so one table serves all of it: the entries of a layer are read
 //! only while that layer runs.
+//!
+//! With a second card that runs its own experts in the pass, only what neither card holds is copied. The experts of the
+//! peer stay missing from the table, and the main card's plan sends their rows to the peer.
 
 use super::ExpertId;
 use gravel_kernels::moe::NOT_RESIDENT;
@@ -35,7 +38,7 @@ pub struct Ring {
 /// The copies of one pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingPlan {
-    /// The residency table for the pass, `[layers][256]`, with no expert missing.
+    /// The residency table for the pass, `[layers][256]`. Only the experts that the peer runs are missing.
     pub table: Vec<u32>,
     /// The copies of each layer. Within a layer `after` never decreases.
     pub layers: Vec<Vec<RingCopy>>,
@@ -45,6 +48,16 @@ impl RingPlan {
     /// Plans a pass over the layers that `published` has, the table `[layers][256]` that is in force.
     #[must_use]
     pub fn new((published, ring): (&[u32], Ring)) -> Self {
+        Self::beside((published, None, ring))
+    }
+
+    /// Plans a pass in which a peer runs the experts that it holds and the main card lacks. `peer` is the peer's table
+    /// `[layers][256]` as the main card's kernels see it, or `None` without a peer.
+    #[must_use]
+    pub fn beside((published, peer, ring): (&[u32], Option<&[u32]>, Ring)) -> Self {
+        let on_peer = |at: usize| {
+            peer.is_some_and(|peer| peer.get(at).is_some_and(|slot| *slot != NOT_RESIDENT))
+        };
         let mut table = published.to_vec();
         let mut last_user = vec![None; ring.slots as usize];
         let mut next = 0usize;
@@ -55,7 +68,9 @@ impl RingPlan {
                 entries
                     .iter_mut()
                     .enumerate()
-                    .filter(|(_, slot)| **slot == NOT_RESIDENT)
+                    .filter(|(index, slot)| {
+                        **slot == NOT_RESIDENT && !on_peer(layer * EXPERTS_PER_LAYER + index)
+                    })
                     .filter_map(|(index, entry)| {
                         let expert = ExpertId::new((layer, index))?;
                         let place = next % last_user.len();
@@ -124,6 +139,35 @@ mod tests {
                 assert_eq!(slots.len(), EXPERTS_PER_LAYER);
                 assert!(slots.iter().all(|slot| (1000..1300).contains(slot)));
             }
+        }
+
+        #[test]
+        fn copies_nothing_that_the_peer_holds_and_leaves_it_missing() {
+            let published = table(&[100, 0]);
+            let peer: Vec<u32> = (0..2 * EXPERTS_PER_LAYER)
+                .map(|at| {
+                    if at % EXPERTS_PER_LAYER < 200 {
+                        3
+                    } else {
+                        NOT_RESIDENT
+                    }
+                })
+                .collect();
+            let plan = RingPlan::beside((&published, Some(&peer), RING));
+            let counts: Vec<usize> = plan.layers.iter().map(Vec::len).collect();
+            assert_eq!(counts, [56, 56]);
+            for (layer, entries) in plan.table.chunks(EXPERTS_PER_LAYER).enumerate() {
+                let resident = [100, 0][layer];
+                for (expert, slot) in entries.iter().enumerate() {
+                    let missing = expert >= resident && expert < 200;
+                    assert_eq!(*slot == NOT_RESIDENT, missing, "{layer} {expert}");
+                }
+            }
+
+            assert_eq!(
+                RingPlan::beside((&published, None, RING)),
+                RingPlan::new((&published, RING))
+            );
         }
 
         #[test]
