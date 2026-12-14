@@ -181,14 +181,92 @@ after the first of each text, mean of four passes and their range. Log: `speed.l
   So the replay's small gains of the cheap ideas mean nothing, while its large ones (the router ahead, perfect knowledge) still stand out.
 - The setting stays **off**.
 
+## Phase 3: the router ahead, built
+
+Behind `--expert-prediction router` (read, 2026-12-14, branch `p7/router-ahead`):
+
+- **The kernel** `moe_ahead` (`kernels/moe_ahead.cu`, `gravel_kernels::moe::ahead`, one `MoeAheadParams`): 16 blocks per 8 rows compute the
+  logits of layer `l + 1`'s router on layer `l`'s expert input as `moe_logits` does, but keep them FP32. The last block to finish (a count in
+  device memory, set back to 0 by that block) ranks each row's experts, ties to the lower index, keeps every expert that is among the best `K`
+  of some row (`--expert-prediction-experts`, 1 to 32), orders them by their best rank and then by index, and writes layer `l`'s record to
+  mapped host memory: the experts as bytes, their count, and last, with release order, the window number. Parity: `tests/parity_moe_ahead.rs`
+  against the exact FP64 logits on the CPU, rows 1 to 16 and `K` 1 to 32; exact where no row has a near tie within the FP32 error, and as a
+  set with that freedom where one does. Passed on the 5070 and the 5060 Ti.
+- **Where in the graph:** `CardWindow::layer`, right after the read that forms layer `l`'s expert input (`buffers.mixed`), for `l` below
+  39. The window's stream records an event, a second stream waits for it, runs the kernel and records another, and the window's stream waits
+  for that one after the layer's expert block, before anything overwrites the input. Captured, this is a branch of the graph beside the
+  expert block, which takes far longer than the kernel, so the join costs no wait in the window. With the router ahead off, the graphs have
+  no branch at all and are those of before; `Engine::set_prediction` captures them again when the mode or `K` changes.
+- **How the host learns of it:** the window thread sends the window's number with its tokens at the boundary
+  (`CardTier::begin_tokens`). The main card's swap thread, on its CPU from `gravel_cpu::topology` as before, then watches the records of that
+  window without sleeping, layer by layer. For each record it estimates when the next layer plans: the running mean of the time from that
+  layer's record to the next layer's record, because the next record is written beside the next plan. An expert that is listed, not on the
+  card, not on its way and held by the store is copied if the copy can land by then, less `--expert-prediction-margin-us`, counting the
+  link's queue at the measured time per copy. Each copy goes through the mechanism of phase 2: into a free slot, followed on the same stream
+  by its table entry, published at the next boundary like any other.
+- **The link:** while the router ahead is on, the swaps of finished windows no longer go to the copy stream all at once (18 to 32 of them on
+  the 5070, 1.3 to 2.2 ms of link). They wait in a queue, and the next one goes to the stream only when the link is idle by the estimate, so
+  that a predicted copy waits behind one swap at most.
+- **The slots:** predicted copies took every free slot in the first runs, and most candidates then found none (`ahead_no_slot`). So the router
+  ahead keeps `--expert-prediction-spares` more slots free (default 32, the replay's best), out of the slots for experts:
+  `Residency::set_spares` lowers the capacity, and the next proposal evicts the coldest residents until the table fits. Stopping gives them
+  back. With `--gpu-experts` the spares are added to the slots, so that the number keeps its meaning.
+- **Counters** (`CardCounters`): `ahead_records` read, `ahead_wanted` (listed, not on the card), `ahead_late` (could not land in time),
+  `ahead_no_slot`, beside `copies_predicted` and `copies_predicted_used`, which count the router ahead's copies too.
+
+### Correctness so far
+
+On the 5060 Ti (card 1 of the queue, at a37e982 plus the working tree that became 4c1c11f to 03c9f3d, before the spares and before giving up
+unused copies; log `models/artifacts/2026-12-14/router-ahead/gpu-tests-5060ti.log`), and the kernel's parity also on the 5070 (`parity-a.log`):
+
+- `parity_moe_ahead`: passed on both cards; 6 of 7 windows compared exactly, one (8 rows, best 32) as a set because of a near tie.
+- `predicted_copies_enter_the_table_only_once_they_landed` (token ids) and `router_ahead_copies_enter_the_table_only_once_they_landed`
+  (the test writes the records as the kernel would; every named slot compared with the store four times a window): passed, 67,432 entries
+  checked, 232 seen before their table was published, 61 predicted copies, 33 used. Most candidates were late then (2,450 of 2,512), because
+  swaps kept the link busy; since then a swap goes to the link only when it is idle, and the test waits 1 ms instead of 0.4.
+- `expert_prediction`: with a frozen placement the router ahead gave the same 96 greedy tokens as no prediction, copied nothing, and the swap
+  thread read 3,978 records of 102 windows. With 32 copies per window it made 3,280 predicted copies, 1,299 used.
+- **Not run yet:** `answer_bits` on the 5070 with prediction off (against main's hashes) and with `GRAVEL_TEST_ROUTER_AHEAD=1`, and the tests
+  again after the spares and the giving up of unused copies (d3c17c6). Both were queued and stopped when the work was paused.
+
+### Speed, first build (03c9f3d): it does not pay
+
+2026-12-14, 5070 alone, `prediction_speed --modes off,router,token-id --rounds 2` (A-B-C-C-B-A twice), the four texts of `draft_speed`, up to
+400 tokens each, official sampling, context 32,768, int8 dense weights, 32 copies per window, router ahead with the best 12 and 32 spares,
+margin 0. CPU power limit 120 W, package at 94 to 100 °C (throttling), 5070 memory 16,801 MHz and core 2,857 to 2,872 MHz under load, PCIe
+Gen 4 x16. Logs: `speed-5070-none.log`, `speed-5070-dflash2.log` and their `.clocks`. Provisional: the CPU was at its thermal limit and the
+spread is large.
+
+| | Off | Router | Token ids |
+|---|---|---|---|
+| 5070, no drafter, tok/s (range) | 143.1 (138.1 to 145.4) | 129.1 (115.4 to 139.5) | 123.7 (106.3 to 145.0) |
+| CPU share of evaluations | 10.4 to 10.7% | 10.3 to 10.8% | 10.3 to 11.2% |
+| Predicted copies, used, per window | | 4.2 to 10.7, 1.9 to 2.9 | 2.2 to 2.5, 1.5 |
+| Router ahead per window: wanted, late, no slot | | 92, 71 to 78, 8 to 10 | |
+| 5070, DFlash 2, tok/s (range) | 199.7 (197.1 to 202.5) | **139.2** (134.4 to 144.3) | 184.0 (178.1 to 188.0) |
+| CPU share of evaluations | 11.0 to 11.8% | 16.2 to 18.3% | 11.9 to 13.0% |
+| Distinct CPU experts per window | 86 to 102 | 111 to 123 | 87 to 97 |
+| Predicted copies, used, per window | | 47, 8 | 9.3, 5.4 to 6.0 |
+| Router ahead per window: wanted, late, no slot | | 201 to 222, 32 to 35, 121 to 139 | |
+
+Why, as far as these counters say:
+
+- **With DFlash 2 the copies did harm.** Nearly every copy was a predicted one (47.8 copies, 47.1 predicted): they took the free slots before
+  the swaps of the window could, and 83% of them went unused but entered the table for good and evicted residents. The CPU ran 25 to 35% more
+  distinct experts. That is the cost that the replay did not charge.
+- **Without a drafter little arrived in time.** Of 92 listed experts per window that were not on the card, 71 to 78 could not land before the
+  next layer planned: a layer lasts about 0.2 ms and a copy 70 us, so after one swap on the link at most one or two per layer fit. The CPU
+  share did not move. The 10% loss there is not explained by misses: the cost of the kernel branch and of the swap thread that watches
+  without sleeping (on a second hardware thread of a pool core) was not measured apart yet.
+- The token-id passes were also slower here than on 2026-12-14 morning (123.7 against 143.1 without a drafter), with a range of 106 to 145; the
+  CPU at its thermal limit is the likely cause, so these runs are only good for the direction.
+
+**Levers built after it (d3c17c6), not measured yet:** a predicted copy that its window did not use is given up instead of entering the table
+(`Residency::discard`), so it evicts nobody; and the router ahead holds at most `--expert-prediction-spares` slots with copies that no
+proposal has taken in, so the swaps keep theirs.
+
 ## Not built
 
-- **The router ahead.** It needs, for each layer `l` below 39: the router of layer `l + 1` multiplied with the input of layer `l`'s experts
-  (1 MiB of weights, the same as `moe_logits`), the best 12 or 16 of each row written to mapped memory with a word that says the layer is
-  done, and a host thread that watches those words during the window and starts the copies through the mechanism above. That is new work in
-  `kernels/moe*.cu` and in the captured graph of `decode/window.rs`, both outside of this task, and it adds a kernel per layer to every window
-  unless it runs beside the experts on a second stream. The replay gives it 0.4 to 0.5 ms per window on the 5070 without a drafter
-  (about 6%), before the cost of 44 to 56 wasted copies per window; with DFlash 2 more, since there were 97 misses per window.
 - **The router ahead from the next layer's own mix.** Gravel's layers read their input from four streams through a learned mix. Mixing the
   streams after layer `l` with layer `l + 1`'s expert mix would leave out only that layer's attention, and is likely nearer than layer `l`'s
   input. Not measured.
