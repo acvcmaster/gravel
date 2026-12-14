@@ -10,7 +10,7 @@
 
 import {MOST_PIXELS, MOST_SIDE} from "./images.ts";
 import {definitions, readArguments} from "./tools.ts";
-import type {Answer, Chat, Figures, ImageInfo, Message, Question, Settings, Timings, Tools, Usage} from "./types.ts";
+import type {Answer, Chat, Compaction, Figures, ImageInfo, Message, Question, Settings, Timings, Tools, Usage} from "./types.ts";
 
 const TITLE_LENGTH = 60;
 const DAY = 86400000;
@@ -43,8 +43,11 @@ export function readChat(stored: unknown): Chat | null {
     typeof id === "string" && ["image/png", "image/jpeg"].includes(type as string) && isSize(width, height) && isWhole(bytes, 2 ** 30) && isWhole(tokens, 16384)))
     .map((image) => ({...pick(image, "string", ["id", "type"]), ...pick(image, "number", ["width", "height", "bytes", "tokens"]), ...pick(image, "boolean", ["firstFrame"]),
       ...(Array.isArray(image.from) && image.from.length === 2 && isSize(image.from[0], image.from[1]) ? {from: image.from} : {})}));
+  const isCount = (number: unknown) => Number.isInteger(number) && (number as number) >= 0;
+  const readSummary = (summary: object) => Object.fromEntries(Object.entries(summary).filter(([name, number]) => ["before", "after", "whole"].includes(name) && isCount(number)));
   const messages = value.messages.map((message: Unknown) => {
     const images = message.role === "user" ? readImages(message.images) : [];
+    const summary = message.role === "user" && typeof message.summary === "object" && message.summary !== null ? readSummary(message.summary) : null;
     const calls = readCalls(message.calls), figures = pick((message.figures ?? {}) as Unknown, "number", FIGURES);
     return {
       reasoning: "",
@@ -54,6 +57,7 @@ export function readChat(stored: unknown): Chat | null {
       ...(["rounds", "room"].includes(message.noCalls as string) ? {noCalls: message.noCalls} : {}),
       ...(images.length ? {images} : {}),
       ...(calls.length ? {calls} : {}),
+      ...(summary ? {summary} : {}),
       // Some of them without the others would show nonsense.
       ...(FIGURES.every((name) => Number.isFinite(figures[name])) ? {figures} : {}),
     };
@@ -125,8 +129,55 @@ function answerParts(answer: Answer): RequestMessage[] {
   return [message, ...calls.map((call) => ({role: "tool", tool_call_id: call.id, content: call.result ?? "The user stopped this call, so it has no result."}))];
 }
 
+// A compaction puts the model's summary of the conversation into the chat, as a question of the reader. From then on, what came before the
+// summary stays in the chat and is shown, but only the summary and what came after it go to the server.
+//
+// The summary is a question, and neither a system message nor an answer. The page has no system prompt to add it to, and a system message
+// that only says what was said would be an instruction that is none. An answer at the start would be words that the model is meant to have
+// said without having been asked. A question that says what it is, is what a reader would write to give a model an earlier conversation.
+// Older pages read it as a question with a long text, and send everything.
+
+/** The messages that go to the server: those from the last summary on, or all of them. */
+export function sentMessages(messages: Message[]): Message[] {
+  const at = messages.findLastIndex((message) => message.role === "user" && !!message.summary);
+  return at < 0 ? messages : messages.slice(at);
+}
+
+/** How many messages at the start are no longer sent, because a later summary stands for them. */
+export const earlierCount = (messages: Message[]) => messages.length - sentMessages(messages).length;
+
+/** What comes before the summary in what is sent. */
+export const SUMMARY_INTRO = "This is a summary of our earlier conversation, which was shortened to save room in the context. Continue from it.";
+
+/** What the page asks for when the reader compacts a chat. */
+export const SUMMARIZE = "Write a concise summary of our conversation so far. It will replace the conversation: we will continue from your summary alone, so "
+  + "keep everything that is needed to continue. That is the facts, the decisions and their reasons, the open questions, and the code, names, numbers "
+  + "and wording that I care about, exactly as they were. Leave out what no longer matters. Write only the summary, with no introduction.";
+
+/** Why the chat cannot be compacted, or "" if it can. A summary counts as a turn. */
+export function cannotCompact(messages: Message[]): string {
+  const turns = sentMessages(messages).filter((message) => message.role === "user" && !message.auto).length;
+  return turns < 2 ? "There is not enough to compact yet: that needs at least two turns." : "";
+}
+
+// The images stay out of a summary request. Another reasoning effort changes the start of the prompt, so that nothing of it is cached and the
+// engine would read every image once more, which can take seconds for each, for a summary that is mostly about the text.
+function withoutImages(message: Message): Message {
+  if (message.role !== "user" || !message.images?.length) return message;
+  const {images, ...rest} = message, count = images.length;
+  const note = count === 1 ? "[An image was here. It is not part of this request.]" : `[${count} images were here. They are not part of this request.]`;
+  return {...rest, text: rest.text ? `${note}\n\n${rest.text}` : note};
+}
+
+/** The request for the summary of a chat: what it sends now, without images, and the instruction, without reasoning and tools. */
+export function summaryBody(messages: Message[], {model, settings}: {model: string; settings: Settings}) {
+  const asked: Question = {role: "user", text: SUMMARIZE};
+  return requestBody([...sentMessages(messages).map(withoutImages), asked], {model, settings: {...settings, effort: "none"}});
+}
+
 /** The images of some messages that go to the server. */
-export const imagesOf = (messages: Message[]): ImageInfo[] => messages.flatMap((message, index) => (message.role === "user" && !isRefused(messages, index) ? message.images ?? [] : []));
+export const imagesOf = (messages: Message[]): ImageInfo[] => sentMessages(messages).flatMap((message, index, sent) => (
+  message.role === "user" && !isRefused(sent, index) ? message.images ?? [] : []));
 
 // Finds the address of an image. Null if its file is gone.
 export type ImageUrl = (image: ImageInfo) => string | null;
@@ -148,9 +199,11 @@ function isRefused(messages: Message[], index: number): boolean {
 }
 
 export function requestMessages(messages: Message[], url: ImageUrl = () => null): RequestMessage[] {
-  return messages.flatMap((message, index): RequestMessage[] => {
+  const sent = sentMessages(messages);
+  return sent.flatMap((message, index): RequestMessage[] => {
     if (message.role === "assistant") return answerParts(message);
-    return isRefused(messages, index) ? [] : [{role: "user", content: questionContent(message, url)}];
+    if (message.summary) return [{role: "user", content: `${SUMMARY_INTRO}\n\n${message.text}`}];
+    return isRefused(sent, index) ? [] : [{role: "user", content: questionContent(message, url)}];
   });
 }
 
@@ -285,8 +338,12 @@ export const statsLine = (timing: Timing, contextLength?: number) => {
   return figures ? figureList(figures).map(({text}) => text).join(" · ") : "";
 };
 
-/** How full the context is with the chat as it is. Null as long as nothing was counted. */
+/** How full the context is with what the chat sends now. Null as long as nothing was counted. Right after a compaction, that is the tokens of
+ * the summary, without the few of the sentence before it, until an answer is counted. */
 export function contextUse(messages: Message[]): {used: number; whole: number} | null {
-  const last = messages.findLast((message): message is Answer => message.role === "assistant" && !!message.figures?.contextLength);
-  return last?.figures ? {used: last.figures.context, whole: last.figures.contextLength} : null;
+  const sent = sentMessages(messages);
+  const last = sent.findLast((message): message is Answer => message.role === "assistant" && !!message.figures?.contextLength);
+  if (last?.figures) return {used: last.figures.context, whole: last.figures.contextLength};
+  const summary: Compaction | undefined = sent[0]?.role === "user" ? sent[0].summary : undefined;
+  return summary?.after !== undefined && summary.whole ? {used: summary.after, whole: summary.whole} : null;
 }

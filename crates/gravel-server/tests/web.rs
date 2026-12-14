@@ -289,6 +289,7 @@ fn the_scripts_of_the_page_pass_their_tests() {
         "metrics.test.mjs",
         "tools.test.mjs",
         "images.test.mjs",
+        "compact.test.mjs",
     ]);
 }
 
