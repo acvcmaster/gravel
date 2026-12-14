@@ -9,12 +9,19 @@ use super::counters::CardCounters;
 use super::policy::{Heat, Policy};
 use super::residency::{Residency, SlotCountError};
 use super::store::HostStore;
-use super::swapper::{Finished, SwapSetup, Swapper};
+use super::swapper::{Finished, Message, Prediction, SwapSetup, Swapper};
 use gravel_cpu::{Topology, TopologyError};
 use gravel_kernels::moe::{NOT_RESIDENT, SLOT_STRIDE};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
 use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, Stream};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The copies of the initial placement that time the link well enough. With fewer, a copy is assumed to take
+/// [`SLOW_COPY`].
+const TIMED_COPIES: usize = 64;
+/// What a copy is assumed to take when the link was not timed: about the 5060 Ti's, the slower of the two cards.
+const SLOW_COPY: Duration = Duration::from_micros(250);
 
 /// A failure of a card's expert tier.
 #[derive(Debug, thiserror::Error)]
@@ -148,8 +155,8 @@ pub struct CardTier {
     swapper: Swapper,
     /// The slots.
     slots: Arc<DeviceBuffer>,
-    /// The table.
-    table: DeviceBuffer,
+    /// The table. The swap thread writes entries of predicted copies into it.
+    table: Arc<DeviceBuffer>,
     /// The table as the next window will see it.
     published: Vec<u32>,
     /// How often the table has changed.
@@ -160,6 +167,10 @@ pub struct CardTier {
     launched: u64,
     /// What happened so far, without the swap thread's share.
     counters: CardCounters,
+    /// How long one copy took while the initial placement was copied in.
+    copy: Duration,
+    /// Whether windows were ever predicted, so that the swap thread learns from their tokens.
+    is_predicting: bool,
 }
 
 impl CardTier {
@@ -212,9 +223,11 @@ impl CardTier {
                 .context
                 .alloc((setup.slots + setup.ring) * SLOT_STRIDE)?,
         );
-        let table = setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?;
+        let table = Arc::new(setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?);
         let swaps = setup.context.stream()?;
         let capacity = residency.capacity();
+        let timed = Instant::now();
+        let mut copies = 0usize;
         for expert in setup
             .order
             .iter()
@@ -229,9 +242,14 @@ impl CardTier {
             };
             swaps.copy_frozen((&slots, load.slot as usize * SLOT_STRIDE, &source))?;
             residency.finish_load(load);
+            copies += 1;
         }
 
         swaps.sync()?;
+        let copy = match u32::try_from(copies) {
+            Ok(count) if copies >= TIMED_COPIES => timed.elapsed() / count,
+            _ => SLOW_COPY,
+        };
         residency.begin_window(&heat);
         residency.end_window();
         table.write((0, residency.table()))?;
@@ -251,6 +269,7 @@ impl CardTier {
             heat,
             copies_per_window: setup.copies_per_window,
             cpu,
+            table: Arc::clone(&table),
         })?;
         Ok(Self {
             swapper,
@@ -261,7 +280,50 @@ impl CardTier {
             above: None,
             launched: 1,
             counters,
+            copy,
+            is_predicting: false,
         })
+    }
+
+    /// Predicts from now on which experts each window will use, from its tokens, and copies in those with at least the
+    /// chance `least` that can land before their layer needs them, the time of a window divided evenly over its `layers`.
+    /// `None` stops the copies, but the swap thread keeps learning from the windows. They come out of the spare slots, so with no copies per window nothing is predicted either. See
+    /// [`Self::begin_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the swap thread is gone.
+    pub fn predict(&mut self, prediction: Option<(f64, usize)>) -> Result<(), CardError> {
+        self.is_predicting |= prediction.is_some();
+        self.swapper
+            .send(Message::Predict(prediction.map(|(least, layers)| {
+                Prediction {
+                    least,
+                    copy: self.copy,
+                    layers: layers.max(1),
+                }
+            })))
+    }
+
+    /// How long one copy took while the initial placement was copied in, or an assumed time if it was small.
+    #[must_use]
+    pub fn copy_time(&self) -> Duration {
+        self.copy
+    }
+
+    /// Tells the swap thread the tokens of the window that begins, one per row, if windows were ever predicted. Call it after
+    /// [`Self::begin_window`]. An entry that the swap thread writes before the table of that boundary reaches the card is
+    /// overwritten by it, which only loses the copy's use in this window.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the swap thread is gone.
+    pub fn begin_tokens(&mut self, tokens: &[u32]) -> Result<(), CardError> {
+        if !self.is_predicting {
+            return Ok(());
+        }
+
+        self.swapper.send(Message::Begin(tokens.to_vec()))
     }
 
     /// The slots, for `gravel_kernels::moe::MoeTier`. Its address is fixed for the life of this value, so
@@ -299,9 +361,12 @@ impl CardTier {
     #[must_use]
     pub fn counters(&self) -> CardCounters {
         let (started, landed, repeated) = self.swapper.copies();
+        let (predicted, predicted_used) = self.swapper.predicted();
         CardCounters {
             copies_started: started,
             copies_repeated: repeated,
+            copies_predicted: predicted,
+            copies_predicted_used: predicted_used,
             copies_landed: landed,
             copied_bytes: landed * SLOT_STRIDE as u64,
             ..self.counters

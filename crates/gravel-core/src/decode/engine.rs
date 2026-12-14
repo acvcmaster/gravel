@@ -39,6 +39,7 @@ use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
 use crate::experts::tiers::Tiers;
+use crate::experts::trace::{Ended, PassKind, WindowRecord};
 pub use batch::{BatchOutput, Segment};
 use images::{Placed, SequenceImages, image_runs};
 
@@ -225,6 +226,9 @@ pub struct EngineConfig {
     pub pass_limit: Duration,
     /// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
     pub image_limit: Duration,
+    /// Whether the main card copies in the experts that each window is likely to use before it runs, and the least chance
+    /// worth a copy. `None` leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
+    pub prediction: Option<f64>,
 }
 
 impl EngineConfig {
@@ -252,6 +256,7 @@ impl EngineConfig {
             cpus: CpuChoice::default(),
             pass_limit: Duration::from_secs(120),
             image_limit: Duration::from_secs(300),
+            prediction: None,
         }
     }
 }
@@ -624,7 +629,11 @@ fn load_tiers(
         policy: config.policy,
         order: &order,
     };
-    let main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
+    let mut main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
+    if let Some(least) = config.prediction {
+        main.predict(Some((least, config.layers)))?;
+    }
+
     let (Some(peer), Some(placement)) = (&config.peer, placement) else {
         return Ok(Tiers::new((main, None)));
     };
@@ -815,6 +824,28 @@ impl Engine {
     #[must_use]
     pub fn position(&self) -> usize {
         self.current().position
+    }
+
+    /// Starts or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. Once started, it
+    /// goes on learning while it is stopped. For comparing both in one engine.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the main card's swap thread is gone.
+    pub fn set_prediction(&mut self, least: Option<f64>) -> Result<()> {
+        let layers = self.card.layers();
+        Ok(self.experts.predict(least.map(|least| (least, layers)))?)
+    }
+
+    /// Records the routes of every window and the last chunk of every pass from now on, for replaying placement
+    /// offline. Costs a copy of each window's routes.
+    pub fn record_routes(&mut self) {
+        self.experts.record_routes();
+    }
+
+    /// Takes the windows recorded since the last call. Empty unless [`Self::record_routes`] was called.
+    pub fn take_routes(&mut self) -> Vec<WindowRecord> {
+        self.experts.take_trace()
     }
 
     /// What happened to the experts so far.
@@ -1206,6 +1237,13 @@ impl Engine {
         self.card.rows.begin();
         self.service.warm_up();
         self.experts.begin_window(&self.card.stream)?;
+        let tokens: Vec<u32> = rows
+            .grams
+            .iter()
+            .flat_map(|grams| grams.tokens)
+            .copied()
+            .collect();
+        self.experts.begin_tokens(&tokens)?;
         let prepared = Instant::now();
         let window = rows.words.window();
         rows.words.write(&self.card)?;
@@ -1223,6 +1261,12 @@ impl Engine {
         let served = Instant::now();
         let experts = self.service.counters().busy.saturating_sub(busy);
         let routes = self.report.read((self.card.routes(), rows.count))?;
+        self.experts.record(&Ended {
+            kind: PassKind::Decode,
+            tokens: &tokens,
+            routes,
+            rows: rows.count,
+        });
         self.experts
             .end_window((&self.card.stream, routes, rows.count))?;
         delivered?;
@@ -1334,8 +1378,15 @@ impl Engine {
             return Err(DecodeError::Misuse("a prompt pass missed an expert"));
         }
 
-        let (routes, rows) = prompt.routes(rows)?;
-        self.experts.end_window((&self.card.stream, routes, rows))?;
+        let (routes, chunk) = prompt.routes(rows)?;
+        self.experts.record(&Ended {
+            kind: PassKind::Prompt,
+            tokens: &request.tokens[rows - chunk..],
+            routes,
+            rows: chunk,
+        });
+        self.experts
+            .end_window((&self.card.stream, routes, chunk))?;
         let Some(_) = request.choose else {
             return Ok(None);
         };
@@ -1604,11 +1655,26 @@ impl Engine {
             let failure = self.serve(window)?;
             self.check_faults((window, failure))?;
             streams.push(self.card.streams(count)?);
+            if self.experts.is_recording() {
+                self.experts.record_input(self.card.expert_input(count)?);
+            }
         }
 
         self.card.mix((count, false))?;
         self.card.stream.sync()?;
         let routes = self.report.read((self.card.routes(), count))?;
+        let tokens: Vec<u32> = rows
+            .grams
+            .iter()
+            .flat_map(|grams| grams.tokens)
+            .copied()
+            .collect();
+        self.experts.record(&Ended {
+            kind: PassKind::Traced,
+            tokens: &tokens,
+            routes,
+            rows: count,
+        });
         self.experts
             .end_window((&self.card.stream, routes, count))?;
         Ok(streams)

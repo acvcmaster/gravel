@@ -45,8 +45,11 @@ fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
+/// The pack: `GRAVEL_TEST_PACK`, a file in `models/`, or the one made from the `RadixArk` checkpoint.
 fn pack() -> Pack {
-    Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap()
+    let name =
+        std::env::var("GRAVEL_TEST_PACK").unwrap_or_else(|_| "qwen4-35b-a3b.gravel".to_owned());
+    Pack::open(&models().join(name)).unwrap()
 }
 
 fn contexts() -> Vec<Context> {
@@ -178,6 +181,101 @@ fn swaps_keep_every_resident_slot_correct_on_every_card() {
         assert_eq!(counters.evaluations, 120 * 2 * 320);
         assert!(card.end_window((&[0; 8], 2)).is_err());
     }
+}
+
+/// With prediction, the swap thread writes entries into the device's table while windows run. Every entry that the
+/// table names at any moment must hold its expert byte for byte: a predicted expert may only appear once it landed.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn predicted_copies_enter_the_table_only_once_they_landed() {
+    let contexts = contexts();
+    let store = store(&contexts[0]);
+    for context in &contexts {
+        let mut card = CardTier::new(&CardSetup {
+            context,
+            store: &store,
+            slots: 100,
+            ring: 0,
+            copies_per_window: 8,
+            policy: Policy::Decayed { half_life: 64.0 },
+            order: &ExpertId::interleaved(),
+        })
+        .unwrap();
+        card.predict(Some((0.3, TEST_LAYERS))).unwrap();
+        let windows = context.stream().unwrap();
+        let mut state = 0x0bad_cafe_1234_5678u64;
+        let mut early = 0;
+        let mut checked = 0;
+        for window in 0..200 {
+            card.begin_window(&windows).unwrap();
+            windows.sync().unwrap();
+            // Two rows, each with one of 12 tokens. A token takes the same 6 experts of each layer, and 2 at random.
+            let shift = window / 50 * 40;
+            let tokens: Vec<u32> = (0..2).map(|_| (next(&mut state) % 12) as u32).collect();
+            card.begin_tokens(&tokens).unwrap();
+            // The window runs for a while: the table is read again and again while copies land.
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_micros(300));
+                let (named, unpublished) = check_every_named_slot((&card, &store));
+                checked += named;
+                early += unpublished;
+            }
+
+            let mut routes = vec![0u16; 40 * 2 * 8];
+            for layer in 0..40 {
+                for (row, token) in tokens.iter().enumerate() {
+                    let mut picks: Vec<u16> = (0..6)
+                        .map(|at| ((*token as usize * 7 + at * 13 + shift) % 256) as u16)
+                        .collect();
+                    while picks.len() < 8 {
+                        let pick = (next(&mut state) % 256) as u16;
+                        if !picks.contains(&pick) {
+                            picks.push(pick);
+                        }
+                    }
+
+                    picks.sort_unstable();
+                    routes[(layer * 2 + row) * 8..][..8].copy_from_slice(&picks);
+                }
+            }
+
+            card.end_window((&routes, 2)).unwrap();
+        }
+
+        let counters = card.counters();
+        println!(
+            "{}: {counters:?}, {checked} named entries checked, {early} seen before their table was published",
+            context.device().name().unwrap()
+        );
+        assert!(counters.copies_predicted > 50, "too few predicted copies");
+        assert!(counters.copies_predicted_used > 0);
+        assert!(early > 0, "no predicted entry was seen in a running window");
+    }
+}
+
+/// Reads the table as the device has it and compares every slot it names with the store. Returns how many entries it
+/// names, and how many of them the table published at the last boundary does not.
+fn check_every_named_slot((card, store): (&CardTier, &HostStore)) -> (usize, usize) {
+    let table = card.read_table().unwrap();
+    let mut unpublished = 0;
+    let named: Vec<ExpertId> = ExpertId::all()
+        .filter(|id| table[id.index()] != NOT_RESIDENT)
+        .collect();
+    for id in &named {
+        let slot = table[id.index()] as usize;
+        let expected = store.slot(*id).unwrap();
+        let mut bytes = vec![0u8; expected.bytes().len()];
+        card.read_slot((slot, &mut bytes)).unwrap();
+        assert!(
+            bytes == expected.bytes(),
+            "slot {slot} does not hold {id:?}"
+        );
+        if card.published()[id.index()] == NOT_RESIDENT {
+            unpublished += 1;
+        }
+    }
+
+    (named.len(), unpublished)
 }
 
 #[test]
