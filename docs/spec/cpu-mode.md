@@ -138,3 +138,14 @@ values, and the same bits for any number of tokens and threads (`gravel-cpu` `de
 `f64` (`vector`); the norm within one BF16 step of `reference::RmsNorm` and the rotation bit for bit as `reference::Rope`; the router's
 choice and rounding, ties to the lowest index; sampling as `head_sample`; and a group of attention heads with the bits of each head alone
 (`gravel-core` `cpu::model`, `cpu::sample`).
+
+## Open
+
+- **Several slots, drafting and images.** Refused for now. Batching sequences would share the reads of the dense weights, which is what
+  limits answers (see Speed); MTP drafting would do the same within one sequence, and needs the MTP layer on the CPU.
+- **Long contexts.** Attention reads all cells up to 2,048 and the indexer scores every complete group: with one token at a time its
+  scoring is not split over threads, which matters beyond some tens of thousands of tokens. Not measured.
+- **A machine without the NVIDIA driver.** The binary no longer links `libcuda` and `libnvidia-ml` and opens them when a card is
+  first used (`gravel-sys` `dynamic`), so it starts without them; `ldd` shows neither. It was not run on such a machine.
+- **Cancelling a long prompt** waits for the chunk that runs, up to a few seconds.
+- **Not compared:** another CPU engine on the same machine, and AVX-512 or AMX, which this CPU lacks.
