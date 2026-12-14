@@ -1,14 +1,15 @@
 //! Times prompts of the whole model on one card, through decode windows and through the prompt path.
 //!
 //! ```text
-//! cargo run --release -p gravel-core --example prompt_bench -- TEXT [--pack PATH] [--card N] [--peer N] [--bf16]
+//! cargo run --release -p gravel-core --example prompt_bench -- TEXT [--pack PATH] [--card N] [--peer N] [--peer-pass-tokens N] [--bf16]
 //!     [--context N] [--lengths N,N,...] [--sizes SIZE,SIZE,...] [--decode N] [--times]
 //! ```
 //!
 //! TEXT is a file to take the tokens from. A size is CHUNK:PASS:RING, with `:fp4` for the FP4 experts of
 //! `--prompt-fp4`, or `windows` for no prompt path, and each gets a new engine, in the order given, so A-B-B-A is
 //! possible. Every length is timed twice in a row. `windows` feeds at most 1,024 tokens, because it is slow.
-//! `--decode` also times that many tokens after each prompt. `--peer` adds a second card with the defaults of
+//! `--decode` also times that many tokens after each prompt. `--peer-pass-tokens` sets
+//! `PeerConfig::pass_tokens`, 0 to keep the peer out of passes. `--peer` adds a second card with the defaults of
 //! `--gpu MAIN,PEER`. `--times` then runs the longest length once more with the passes timed by kind of work, which
 //! is slower and not counted in the speeds.
 
@@ -126,6 +127,8 @@ fn main() {
     );
     let prompts = sizes.split(',').map(prompt_size);
     let peer = get("--peer").map(|card| open_card(card.parse().unwrap()).unwrap());
+    let pass_tokens =
+        get("--peer-pass-tokens").map_or(PeerConfig::PASS_TOKENS, |text| text.parse().unwrap());
     for prompt in prompts {
         let config = EngineConfig {
             format: if arguments.iter().any(|argument| argument == "--bf16") {
@@ -134,7 +137,10 @@ fn main() {
                 WeightFormat::Int8Rows
             },
             prompt,
-            peer: peer.as_ref().map(|card| PeerConfig::new(card.clone())),
+            peer: peer.as_ref().map(|card| PeerConfig {
+                pass_tokens,
+                ..PeerConfig::new(card.clone())
+            }),
             ..EngineConfig::new(get("--context").map_or(32_768, |text| text.parse().unwrap()))
         };
         let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();

@@ -16,6 +16,10 @@ pub struct CardCounters {
     pub copies_started: u64,
     /// Those of experts that had been copied at most 200 windows before, and evicted since.
     pub copies_repeated: u64,
+    /// Copies started because a window was predicted to use them, before it ran. Counted in `copies_started` too.
+    pub copies_predicted: u64,
+    /// Those of them whose window used the expert.
+    pub copies_predicted_used: u64,
     /// Copies that reached the table.
     pub copies_landed: u64,
     /// Bytes those copies moved.
@@ -67,6 +71,12 @@ pub struct PeerCounters {
     pub busy: Duration,
     /// Whether it failed and is not used any more.
     pub is_lost: bool,
+    /// Prompt passes that gave it the rows of its experts.
+    pub passes: u64,
+    /// Their exchanges, one per layer and chunk, also those without work for it.
+    pub pass_exchanges: u64,
+    /// Those of them in which it missed the deadline, which made their pass fail.
+    pub pass_misses: u64,
 }
 
 /// Everything about the experts at one moment.

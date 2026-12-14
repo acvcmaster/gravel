@@ -189,8 +189,9 @@ settings! {
 
         /// How to draft tokens, so that one step of the model can check several.
         ///
-        /// dflash2 drafts up to 7 tokens at a time, and mtp, the model's own layer, up to 3. Works with one slot only. A request
-        /// with an image anywhere in its conversation runs without drafts.
+        /// dflash2 drafts up to 7 tokens at a time, and mtp, the model's own layer, up to 3. Works with one slot only. Both
+        /// draft after images too: mtp at the positions of the model and with the image's rows, dflash2 by token count, as
+        /// their reference implementation does.
         drafter: Drafter, "drafter" "DRAFTER" = "off";
     }
 
@@ -479,6 +480,15 @@ settings! {
         ///
         /// auto is 8 with a second card and 32 with one. Each takes two spare places on the card.
         swap_copies_per_window: Auto<Count<0, 1024>>, "swap-copies-per-window" "EXPERTS" = "auto";
+
+        /// Whether the main card copies in the experts that each window is likely to use before the window needs them,
+        /// guessed from the experts that the window's tokens took before.
+        ///
+        /// The copies take spare places of --swap-copies-per-window, so 0 turns this off too. A wrong guess costs a copy.
+        expert_prediction: Switch, "expert-prediction" "on|off" = "off";
+
+        /// The least chance, in percent, that a window uses an expert for --expert-prediction to copy it.
+        expert_prediction_percent: Count<1, 100>, "expert-prediction-percent" "PERCENT" = "75";
 
         /// What the second card sends back: sums for each row, or the outputs of each expert.
         ///

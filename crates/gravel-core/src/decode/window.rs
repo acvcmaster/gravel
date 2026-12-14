@@ -460,16 +460,6 @@ impl CardWindow {
         self.mixed.is_some()
     }
 
-    /// The state of every sequence.
-    pub fn sequences(&self) -> &[SequenceState] {
-        &self.sequences
-    }
-
-    /// The number of the current one.
-    pub fn current(&self) -> usize {
-        self.current
-    }
-
     /// Makes a sequence the current one.
     pub fn select(&mut self, sequence: usize) {
         self.current = sequence;
@@ -841,6 +831,13 @@ impl CardWindow {
         let offset = row * logits.len() * 2;
         self.buffers.logits.read((offset, logits.as_mut_slice()))?;
         Ok(logits)
+    }
+
+    /// Reads the input of the experts of the last layer that ran, BF16 bits `[rows, 2048]`. The stream must be idle.
+    pub fn expert_input(&self, rows: usize) -> Result<Vec<u16>> {
+        let mut input = vec![0; rows * HIDDEN];
+        self.buffers.mixed.read((0, input.as_mut_slice()))?;
+        Ok(input)
     }
 
     /// Reads the streams, BF16 bits `[rows, 8192]`. The stream must be idle.

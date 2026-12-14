@@ -173,6 +173,8 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `--swap-policy` | `decayed` | decayed or lru | Replayed over two texts (`policy_replay`) |
 | `--swap-half-life-tokens` | `64` | a number from 1 to 1000000 | The same. It is the best of 16 to 256 for windows of 8 on the 5070, and 3.4% from the best on the 5060 Ti |
 | `--swap-copies-per-window` | `auto` | auto, or 0 to 1024 | Measured with changing texts and the CPU at 95 W, four passes each (`drafting.md`): 8 with a second card (309 to 349 tok/s against 284 to 299 at 32) and 32 with the 5070 alone (225 to 230 against 179 to 182 at 8, nothing clearly better above 32). The 5060 Ti alone was not measured. Two spare slots each. 0 freezes the placement, which some tests and comparisons need |
+| `--expert-prediction` | `off` | on or off | Replayed over chats that change their topic and measured on the cards (`expert-prediction.md`): the guesses from token ids catch few of the experts that the CPU runs, so it stays off |
+| `--expert-prediction-percent` | `75` | 1 to 100 | Replayed (`expert-prediction.md`): lower ones copied more experts that the window did not use than they caught |
 | `--peer-reply` | `sums` | sums or outputs | `outputs` is for checking (`peer-mode.md`) |
 
 ## Not settings

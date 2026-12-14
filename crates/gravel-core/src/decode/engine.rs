@@ -32,12 +32,14 @@ use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
-use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerSetup};
+use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerRows, PeerSetup};
+use crate::experts::peer_pass::PassShape;
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
 use crate::experts::tiers::Tiers;
+use crate::experts::trace::{Ended, PassKind, WindowRecord};
 pub use batch::{BatchOutput, Segment};
 use images::{Placed, SequenceImages, image_runs};
 
@@ -224,6 +226,9 @@ pub struct EngineConfig {
     pub pass_limit: Duration,
     /// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
     pub image_limit: Duration,
+    /// Whether the main card copies in the experts that each window is likely to use before it runs, and the least chance
+    /// worth a copy. `None` leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
+    pub prediction: Option<f64>,
 }
 
 impl EngineConfig {
@@ -251,6 +256,7 @@ impl EngineConfig {
             cpus: CpuChoice::default(),
             pass_limit: Duration::from_secs(120),
             image_limit: Duration::from_secs(300),
+            prediction: None,
         }
     }
 }
@@ -476,7 +482,7 @@ pub struct Engine {
     /// The sequence in each slot.
     sequences: Vec<Sequence>,
     /// The slot of the current one.
-    slot: usize,
+    pub(super) slot: usize,
     /// Sequences begun so far.
     begun: u64,
     /// The last window's number, never 0 once one ran.
@@ -486,7 +492,7 @@ pub struct Engine {
     /// The vision tower, if it is configured.
     vision: Option<CardVision>,
     /// The images of the sequence in each slot.
-    images: Vec<SequenceImages>,
+    pub(super) images: Vec<SequenceImages>,
     /// What can be reused in each slot, or nothing if prefix reuse is not configured.
     prefixes: Vec<Prefix>,
     /// RAM the kernels read. Last, so that it outlives everything that reads it.
@@ -579,7 +585,10 @@ fn split(
         other: plan.free - plan.unused() - fits * SLOT_STRIDE,
         experts: fits,
     };
-    let rows = window_rows(request.sequences);
+    let rows = PeerRows {
+        window: window_rows(request.sequences),
+        passes: peer.passes(pass_shape((request.prompt, request.layers))),
+    };
     let free = free_bytes(&peer.context)?;
     let room = peer.room((free, rows, request.spares));
     let placement = Placement::new((total, peer.shares, [main, room]))?;
@@ -589,6 +598,15 @@ fn split(
     })?;
     let memory = peer.memory((free, rows, placement.peer + request.spares));
     Ok((plan, Some((placement, memory))))
+}
+
+/// The shape of the prompt passes that a second card would take part in, if there is a prompt path.
+fn pass_shape((prompt, layers): (Option<PromptSize>, usize)) -> Option<PassShape> {
+    prompt.map(|size| PassShape {
+        chunk: size.chunk,
+        exchanges: size.pass / size.chunk * layers,
+        fp4: size.fp4,
+    })
 }
 
 /// What [`load_tiers`] divides: the main card's plan, the experts of two cards, and the CPUs.
@@ -611,7 +629,11 @@ fn load_tiers(
         policy: config.policy,
         order: &order,
     };
-    let main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
+    let mut main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
+    if let Some(least) = config.prediction {
+        main.predict(Some((least, config.layers)))?;
+    }
+
     let (Some(peer), Some(placement)) = (&config.peer, placement) else {
         return Ok(Tiers::new((main, None)));
     };
@@ -629,7 +651,12 @@ fn load_tiers(
         layers: config.layers,
         limit: (config.ngram.timeout + HOST_MARGIN) * 2,
     };
+    let passes = peer.passes(pass_shape((config.prompt, config.layers)));
     let mut peer = PeerCard::new((&setup, &main))?;
+    if let Some(shape) = passes {
+        peer.prepare_passes((context, shape))?;
+    }
+
     if config.graphs {
         peer.capture()?;
     }
@@ -797,6 +824,28 @@ impl Engine {
     #[must_use]
     pub fn position(&self) -> usize {
         self.current().position
+    }
+
+    /// Starts or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. Once started, it
+    /// goes on learning while it is stopped. For comparing both in one engine.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the main card's swap thread is gone.
+    pub fn set_prediction(&mut self, least: Option<f64>) -> Result<()> {
+        let layers = self.card.layers();
+        Ok(self.experts.predict(least.map(|least| (least, layers)))?)
+    }
+
+    /// Records the routes of every window and the last chunk of every pass from now on, for replaying placement
+    /// offline. Costs a copy of each window's routes.
+    pub fn record_routes(&mut self) {
+        self.experts.record_routes();
+    }
+
+    /// Takes the windows recorded since the last call. Empty unless [`Self::record_routes`] was called.
+    pub fn take_routes(&mut self) -> Vec<WindowRecord> {
+        self.experts.take_trace()
     }
 
     /// What happened to the experts so far.
@@ -1188,6 +1237,13 @@ impl Engine {
         self.card.rows.begin();
         self.service.warm_up();
         self.experts.begin_window(&self.card.stream)?;
+        let tokens: Vec<u32> = rows
+            .grams
+            .iter()
+            .flat_map(|grams| grams.tokens)
+            .copied()
+            .collect();
+        self.experts.begin_tokens(&tokens)?;
         let prepared = Instant::now();
         let window = rows.words.window();
         rows.words.write(&self.card)?;
@@ -1205,6 +1261,12 @@ impl Engine {
         let served = Instant::now();
         let experts = self.service.counters().busy.saturating_sub(busy);
         let routes = self.report.read((self.card.routes(), rows.count))?;
+        self.experts.record(&Ended {
+            kind: PassKind::Decode,
+            tokens: &tokens,
+            routes,
+            rows: rows.count,
+        });
         self.experts
             .end_window((&self.card.stream, routes, rows.count))?;
         delivered?;
@@ -1249,7 +1311,8 @@ impl Engine {
             let drained = self
                 .prompt
                 .as_ref()
-                .is_none_or(|prompt| prompt.drain(&self.card).is_ok());
+                .is_none_or(|prompt| prompt.drain(&self.card).is_ok())
+                && self.experts.end_pass(&self.card.stream).is_ok();
             self.note_failure(result.as_ref().err());
             if !drained {
                 self.health = Health::Broken;
@@ -1283,13 +1346,15 @@ impl Engine {
         let Some(prompt) = &mut self.prompt else {
             return Err(DecodeError::Misuse("the prompt path is not configured"));
         };
+        let (experts, peer) = self.experts.for_pass();
         let mut parts = PassParts {
             card: &self.card,
-            experts: self.experts.main(),
+            experts,
+            peer,
             store: &self.host.store,
             ngram: &mut self.ngram,
         };
-        prompt.launch((&mut parts, &pass))?;
+        let shared = prompt.launch((&mut parts, &pass))?;
         if request.choose.is_some() {
             prompt.mix_last((&self.card, rows))?;
             words.choose(&self.card)?;
@@ -1300,16 +1365,28 @@ impl Engine {
         }
 
         prompt.count_times()?;
+        let late = self.experts.end_pass(&self.card.stream)?;
+        if late > 0 {
+            return Err(DecodeError::PeerLate(late));
+        }
+
         if prompt.is_missing_rows(rows) {
             return Err(DecodeError::NgramFault);
         }
 
-        if prompt.fault(window).is_some() {
+        if prompt.fault((window, shared)).is_some() {
             return Err(DecodeError::Misuse("a prompt pass missed an expert"));
         }
 
-        let (routes, rows) = prompt.routes(rows)?;
-        self.experts.end_window((&self.card.stream, routes, rows))?;
+        let (routes, chunk) = prompt.routes(rows)?;
+        self.experts.record(&Ended {
+            kind: PassKind::Prompt,
+            tokens: &request.tokens[rows - chunk..],
+            routes,
+            rows: chunk,
+        });
+        self.experts
+            .end_window((&self.card.stream, routes, chunk))?;
         let Some(_) = request.choose else {
             return Ok(None);
         };
@@ -1578,11 +1655,26 @@ impl Engine {
             let failure = self.serve(window)?;
             self.check_faults((window, failure))?;
             streams.push(self.card.streams(count)?);
+            if self.experts.is_recording() {
+                self.experts.record_input(self.card.expert_input(count)?);
+            }
         }
 
         self.card.mix((count, false))?;
         self.card.stream.sync()?;
         let routes = self.report.read((self.card.routes(), count))?;
+        let tokens: Vec<u32> = rows
+            .grams
+            .iter()
+            .flat_map(|grams| grams.tokens)
+            .copied()
+            .collect();
+        self.experts.record(&Ended {
+            kind: PassKind::Traced,
+            tokens: &tokens,
+            routes,
+            rows: count,
+        });
         self.experts
             .end_window((&self.card.stream, routes, count))?;
         Ok(streams)

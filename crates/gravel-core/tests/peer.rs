@@ -19,7 +19,7 @@
 
 mod decode_support;
 
-use decode_support::{WIDTH, distance, models, tokenizer};
+use decode_support::{WIDTH, distance, pack_path, tokenizer};
 use gravel_core::decode::{
     Choose, DecodeError, Engine, EngineConfig, HostRequest, HostWeights, PromptRequest, PromptSize,
     WindowRequest, open_card,
@@ -60,7 +60,7 @@ fn setup() -> Setup {
 
 fn setup_layers(layers: usize) -> Setup {
     let cards = [open_card(0).unwrap(), open_card(1).unwrap()];
-    let pack = Pack::open(&models().join("qwen4-35b-a3b.gravel")).unwrap();
+    let pack = Pack::open(&pack_path()).unwrap();
     let host = HostWeights::load(&HostRequest {
         pack: &pack,
         context: &cards[0],

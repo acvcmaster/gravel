@@ -14,16 +14,37 @@ use gravel_kernels::dense::{DenseKernels, Linear, RowRange, Uploader, WeightForm
 use gravel_kernels::fixture::{bf16_bits_to_f32, f32_to_bf16_bits};
 use gravel_kernels::head::{HEAD_SHAPE, HeadKernels};
 use gravel_kernels::mtp::{
-    Follow, MtpKernels, MtpState, MtpUpload, MtpWeights, MtpWorkspace, STREAM_BYTES, Step,
+    CHAIN_PLACES, Follow, InputRows, MAX_STEPS, MtpKernels, MtpState, MtpUpload, MtpWeights,
+    MtpWorkspace, Place, STREAM_BYTES, Step, places_from,
 };
 use gravel_model::drafting::{ExpertFormat, Mtp, MtpState as ReferenceState, MtpStep, quantize};
 use gravel_model::reference::Precision;
 use gravel_model::safetensors::SafetensorsIndex;
+use gravel_model::vision::{Grid, ImagePositions, ImageSpan};
 use gravel_sys::cuda::{Context, Device, DeviceBuffer, DevicePtr, MappedHost, Stream, init};
 use std::path::{Path, PathBuf};
 
 /// Tokens of context in these tests.
 const CONTEXT: usize = 1024;
+
+/// Where cells are and what stands in for the embeddings of some tokens.
+struct Layout<'a> {
+    /// Rows of images, counted from the first row followed. Only with one part.
+    images: &'a [InputRows<'a>],
+    /// The rotary position of a cell.
+    place: &'a dyn Fn(usize) -> Place,
+}
+
+/// Text: each cell at its number.
+fn text_place(cell: usize) -> Place {
+    [u32::try_from(cell).unwrap(); 3]
+}
+
+/// The layout of text: cells at their numbers, and every token's own embedding.
+const TEXT: Layout<'static> = Layout {
+    images: &[],
+    place: &text_place,
+};
 
 /// The checkpoint's directory.
 fn checkpoint() -> PathBuf {
@@ -130,7 +151,11 @@ impl Drafter {
     }
 
     /// Follows rows in parts of these sizes, from cell 0. `next` has the token after each row.
-    fn follow(&self, (state, streams, next, sizes): (&MtpState, &[f32], &[u32], &[usize])) {
+    fn follow(
+        &self,
+        (state, streams, next, sizes, layout): (&MtpState, &[f32], &[u32], &[usize], &Layout<'_>),
+    ) {
+        assert!(sizes.len() == 1 || layout.images.is_empty());
         let bits: Vec<u16> = streams
             .iter()
             .map(|value| f32_to_bf16_bits(*value))
@@ -146,6 +171,8 @@ impl Drafter {
                 embedding: self.embedding(),
                 streams: buffer.ptr().offset(done * STREAM_BYTES),
                 next: &next[done..done + rows],
+                images: layout.images,
+                places: &places_from((done, *rows, layout.place)),
                 cell: u32::try_from(done).unwrap(),
             };
             self.kernels.follow((&self.stream, &follow)).unwrap();
@@ -159,12 +186,14 @@ impl Drafter {
     /// Runs a chain of these tokens, the first from the last row followed. Returns each step's streams and hidden row.
     fn chain(
         &self,
-        (state, cell, tokens): (&MtpState, usize, &[u32]),
+        (state, cell, tokens, place): (&MtpState, usize, &[u32], &dyn Fn(usize) -> Place),
     ) -> Vec<(Vec<u16>, Vec<u16>)> {
         let ids = self.context.alloc(tokens.len() * 4).unwrap();
         ids.write((0, tokens)).unwrap();
         let first = u32::try_from(cell).unwrap();
-        MtpWorkspace::begin((&self.stream, &self.workspace, first)).unwrap();
+        let places: [Place; CHAIN_PLACES] =
+            places_from((cell, MAX_STEPS, place)).try_into().unwrap();
+        MtpWorkspace::begin((&self.stream, &self.workspace, (first, &places))).unwrap();
         (0..tokens.len())
             .map(|index| {
                 let step = Step {
@@ -244,8 +273,14 @@ fn steps_after_real_streams_match_the_reference() {
         }
 
         let state = MtpState::new((&drafter.context, CONTEXT)).unwrap();
-        drafter.follow((&state, &streams[..count * WIDTH], &ids[1..=count], &[count]));
-        let found = drafter.chain((&state, count - 1, &chained));
+        drafter.follow((
+            &state,
+            &streams[..count * WIDTH],
+            &ids[1..=count],
+            &[count],
+            &TEXT,
+        ));
+        let found = drafter.chain((&state, count - 1, &chained, TEXT.place));
         for (index, ((streams, hidden), expected)) in found.iter().zip(&expected).enumerate() {
             let errors = [
                 distance((&widen(streams), &expected.streams)),
@@ -277,9 +312,15 @@ fn cells_do_not_depend_on_how_they_were_followed_or_on_dropped_chains() {
     let count = TOKENS - 1;
     let chained = [ids[count], 9002, 13];
     let whole = MtpState::new((&drafter.context, CONTEXT)).unwrap();
-    drafter.follow((&whole, &streams[..count * WIDTH], &ids[1..=count], &[count]));
-    let expected = drafter.chain((&whole, count - 1, &chained));
-    let again = drafter.chain((&whole, count - 1, &chained));
+    drafter.follow((
+        &whole,
+        &streams[..count * WIDTH],
+        &ids[1..=count],
+        &[count],
+        &TEXT,
+    ));
+    let expected = drafter.chain((&whole, count - 1, &chained, TEXT.place));
+    let again = drafter.chain((&whole, count - 1, &chained, TEXT.place));
     assert!(again == expected, "a chain left a trace in the state");
 
     let parts = MtpState::new((&drafter.context, CONTEXT)).unwrap();
@@ -298,15 +339,125 @@ fn cells_do_not_depend_on_how_they_were_followed_or_on_dropped_chains() {
             embedding: drafter.embedding(),
             streams: memory.ptr(),
             next: &ids[done + 1..=done + rows],
+            images: &[],
+            places: &places_from((done, rows, &text_place)),
             cell: u32::try_from(done).unwrap(),
         };
         drafter.kernels.follow((&drafter.stream, &follow)).unwrap();
         done += rows;
         // A chain whose drafts are wrong, and whose cells the next rows replace. Its first token is the one just followed,
         // as always: the first step writes the last committed cell again.
-        drafter.chain((&parts, done - 1, &[ids[done], 78, 79, 80, 81]));
+        drafter.chain((&parts, done - 1, &[ids[done], 78, 79, 80, 81], &text_place));
     }
 
-    let found = drafter.chain((&parts, count - 1, &chained));
+    let found = drafter.chain((&parts, count - 1, &chained, &text_place));
     assert!(found == expected, "the state depends on its history");
+}
+
+/// The positions of an image of 2 rows of 3 tokens from index 3: the text after it, from index 9, is at 6.
+fn image_positions() -> ImagePositions {
+    let image = ImageSpan {
+        first: 3,
+        grid: Grid::new((2, 3)).unwrap(),
+    };
+    ImagePositions::new(&[image]).unwrap()
+}
+
+/// A made-up row of an image: the embedding of another token, which has the scale of the image's real rows.
+fn image_row(index: usize) -> Vec<f32> {
+    embed(u32::try_from(5000 + 37 * index).unwrap())
+}
+
+#[test]
+#[ignore = "needs a GPU and the checkpoint"]
+fn cells_take_the_positions_and_rows_of_an_image() {
+    let drafter = Drafter::load();
+    let reference = Mtp::load((&checkpoint(), ExpertFormat::Nvfp4, Precision::Bf16)).unwrap();
+    let streams = real().streams(40);
+    let ids = &real().ids;
+    let positions = image_positions();
+    let place = |cell: usize| positions.at(cell).map(|axis| u32::try_from(axis).unwrap());
+    let count = TOKENS - 1;
+    // Row `r` takes the input of token `r + 1`, so rows 2 to 7 take the image's rows 0 to 5.
+    let rows: Vec<u16> = (0..6).flat_map(image_row).map(f32_to_bf16_bits).collect();
+    let images = [InputRows {
+        first: 2,
+        rows: &rows,
+    }];
+    let input = |row: usize| {
+        if (2..8).contains(&row) {
+            return image_row(row - 2);
+        }
+
+        embed(ids[row + 1])
+    };
+    let mut reference_state = ReferenceState::default();
+    let mut expected = Vec::new();
+    for row in 0..count {
+        let before = &streams[row * WIDTH..][..WIDTH];
+        let step = reference
+            .step_at((
+                &mut reference_state,
+                (before, &input(row)),
+                positions.at(row),
+            ))
+            .unwrap();
+        expected = vec![step];
+    }
+
+    let chained = [ids[count], 9002, 13];
+    for (index, token) in chained.iter().enumerate().skip(1) {
+        let before = expected[expected.len() - 1].streams.clone();
+        let at = positions.at(count - 1 + index);
+        let step = reference
+            .step_at((&mut reference_state, (&before, &embed(*token)), at))
+            .unwrap();
+        expected.push(step);
+    }
+
+    let state = MtpState::new((&drafter.context, CONTEXT)).unwrap();
+    let layout = Layout {
+        images: &images,
+        place: &place,
+    };
+    drafter.follow((
+        &state,
+        &streams[..count * WIDTH],
+        &ids[1..=count],
+        &[count],
+        &layout,
+    ));
+    let found = drafter.chain((&state, count - 1, &chained, &place));
+    let mut compared = 0;
+    for (index, ((streams, hidden), expected)) in found.iter().zip(&expected).enumerate() {
+        let errors = [
+            distance((&widen(streams), &expected.streams)),
+            distance((&widen(hidden), &expected.hidden)),
+        ];
+        println!(
+            "step {index}: streams {:.2e}, hidden {:.2e}, tied {}",
+            errors[0], errors[1], expected.routing.tied
+        );
+        if expected.routing.tied {
+            break;
+        }
+
+        compared += 1;
+        assert!(errors[0] < 0.02 && errors[1] < 0.03, "{errors:?}");
+    }
+
+    assert!(compared > 0, "every step had a tie");
+    // The same cells at the positions of text give other steps, so the positions and the rows count.
+    let text = MtpState::new((&drafter.context, CONTEXT)).unwrap();
+    drafter.follow((
+        &text,
+        &streams[..count * WIDTH],
+        &ids[1..=count],
+        &[count],
+        &TEXT,
+    ));
+    assert_ne!(
+        drafter.chain((&text, count - 1, &chained, TEXT.place)),
+        found
+    );
 }

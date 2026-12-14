@@ -258,12 +258,20 @@ impl Engine {
                     .map_or(DevicePtr::NULL, |prompt| prompt.streams_at(0)),
             ),
         };
+        let first = position - fed.rows();
+        let images = &self.images[self.slot];
+        // The token after each row is the one at the next index. Where that is an image's, the target's input had the image's
+        // row, and `SGLang`'s MTP takes that row too. The row after the last of a part of the prompt is only kept if its image
+        // began in this part; otherwise the token's own embedding stands for it, as in `SGLang` after each part of a prompt.
+        let inputs = images.inputs(&(first + 1..position + 1));
         let rows = CommittedRows {
-            position: position - fed.rows(),
+            position: first,
             features,
             tapped,
             streams,
             next,
+            inputs: &inputs,
+            positions: images.images().positions(),
         };
         drafting
             .drafter
@@ -275,10 +283,12 @@ impl Engine {
         let Some(drafting) = &mut self.drafting else {
             return Ok(Vec::new());
         };
-        let result =
-            drafting
-                .drafter
-                .propose((&target(&self.card), &mut drafting.sequence, (ask, random)));
+        let positions = self.images[self.slot].images().positions();
+        let result = drafting.drafter.propose((
+            &target(&self.card),
+            &mut drafting.sequence,
+            (ask, random, positions),
+        ));
         self.note_failure(result.as_ref().err());
         result
     }

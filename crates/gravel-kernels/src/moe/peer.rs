@@ -28,7 +28,7 @@
 //! - The next window may start on the peer only after the last one has finished there.
 
 use super::mailbox::MailboxLayout;
-use super::{EXPERTS, MoeKernels, MoeScratch, PER_ROW, Stage};
+use super::{EXPERTS, MoeKernels, MoeScratch, PER_ROW};
 use crate::params::EXPERT_INPUT;
 use crate::params::moe::{MoeJob, MoeParams, MoeRun, PeerAddresses};
 use crate::{KernelError, Result};
@@ -76,6 +76,12 @@ impl PeerLayout {
     #[must_use]
     pub const fn new((rows, form): (usize, ReplyForm)) -> Self {
         Self { rows, form }
+    }
+
+    /// What comes back.
+    #[must_use]
+    pub const fn form(self) -> ReplyForm {
+        self.form
     }
 
     /// The layout of the fallback region.
@@ -156,13 +162,24 @@ impl PeerLink {
     ///
     /// Fails if the window has more rows than the regions have room for.
     pub fn attach(&self, params: &mut MoeParams) -> Result<()> {
+        let layer = params.layer as usize;
+        self.attach_in((params, layer))
+    }
+
+    /// Makes a layer of the main card use the peer through the given layer's part of the regions. A prompt pass has one
+    /// part for all of its layers, as its exchanges follow each other.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window has more rows than the regions have room for.
+    pub fn attach_in(&self, (params, part): (&mut MoeParams, usize)) -> Result<()> {
         check_rows((params.rows, self.layout.rows))?;
         let layer = params.layer as usize;
         params.peer = PeerAddresses {
             residency: self.residency.offset(layer * EXPERTS * 4).0,
             late: self.late.0,
             deadline_ns: u64::try_from(self.deadline.as_nanos()).unwrap_or(u64::MAX),
-            ..self.layout.addresses((self.regions, layer))
+            ..self.layout.addresses((self.regions, part))
         };
         Ok(())
     }
@@ -276,14 +293,23 @@ impl PeerKernels {
     /// Fails if the driver refuses a launch. A main card that does not ring is not an error here: the stream goes on
     /// after the limit.
     pub fn forward(&self, (stream, params): (&Stream, &MoeParams)) -> Result<()> {
+        self.exchange((stream, params, false))
+    }
+
+    /// Queues one exchange: the wait for its doorbell, the experts as [`MoeKernels::experts`] runs them, with `fp4` on
+    /// the FP4 tensor core, and the reply. [`Self::forward`] is the exchange of a decode window.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver refuses a launch, or `fp4` is asked for without an FP4 scratch attached.
+    pub fn exchange(&self, (stream, params, fp4): (&Stream, &MoeParams, bool)) -> Result<()> {
         let dims = |blocks, threads| Dims {
             blocks,
             threads,
             shared_bytes: 0,
         };
         stream.launch((&self.fetch, dims(1, 256), params))?;
-        self.moe.stage((stream, params, Stage::GateUp))?;
-        self.moe.stage((stream, params, Stage::Down))?;
+        self.moe.experts((stream, params, fp4))?;
         Ok(stream.launch((&self.reply, dims(params.rows * REPLY_PARTS, 128), params))?)
     }
 }
