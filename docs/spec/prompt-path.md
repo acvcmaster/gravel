@@ -69,7 +69,7 @@ for each layer:
 2. **One residency table for the whole pass.** Which slot an expert gets is fixed before the pass starts, and a layer's entries are read only
    while it runs. The swap thread needs no pause, because the decode table changes only at a window's boundary and a pass counts as
    one window. Only the last chunk's routes teach it.
-3. **A commit for one layer.** `GdnCommitTable` takes any list of layers, so a table with one entry does it. The n-gram block is in one
+3. **A commit for one layer.** A GDN chunk commits itself (`GdnKernels::forward_prompt`, below). The n-gram block is in one
    layer only. QSA appends its cells as it runs.
 4. **The position word and the rotations** change from chunk to chunk inside a layer. The word is written on the stream before each chunk,
    and the rotations are computed again or kept per chunk.
@@ -88,6 +88,48 @@ for each layer:
   too short for a pass. It does not after an answer that ran token by token, nor in a longer prompt after a snapshot near the end of the last one, which
   is what most chat turns are. There it gives the bits of a sequence that ran on without going back. `prefix-reuse.md` has the details.
 - Short prompts stay on the decode window. The length where a pass becomes faster is measured, not copied from Basalt.
+
+## The GDN recurrence of a chunk runs once
+
+A chunk of a pass is always committed whole, so the GDN layers no longer run `gdn_delta` and then `gdn_commit`, which replayed every
+row of the chunk to write the state. `gdn_delta_prompt` is the same kernel (`delta_head<true>` in `kernels/gdn.cu`): it keeps S in
+registers through the rows as before, skips writing the keys, changes and decays that only the replay read, and writes its cells at
+the chunk's end. `gdn_history` then keeps the convolution's last 3 rows; it is a launch of its own because two value heads read the
+same q and k channels of the history, so no block of the recurrence may overwrite it. Decode windows keep `gdn_delta` and the commit,
+because they commit only the rows that are accepted.
+
+**The bits do not change.** The replay applied the same `fmaf` operations to the same values in the same order, so the cells that the
+recurrence holds at the end are the replay's result. Checked on real weights (v2 pack), all as GPU tests:
+
+- `gravel-kernels/tests/gdn_prompt.rs`: all 30 GDN layers, chunks of 512, 2, 1, 300 and 285 rows (shorter than the history and
+  partial), both ways from the same start. `y`, the gated output, S and the history are equal bit for bit after every chunk, on
+  the 5070 and on the 5060 Ti: 285,081,600 values each, and every cell of S is non-zero at the end. With the write of S removed
+  from the kernel, the test fails at the first chunk ("S differs").
+- `gravel-core/tests/prompt_gdn.rs`: passes in chunks of 8 through the first 4 layers give the streams of decode windows with
+  their commit, bit for bit, for passes of 8, 64 and 200. 2,300 tokens through all 40 layers in chunks of 512 give the logits hash
+  `5fcaa2e8dca0f5af` and token 29328 both with this change and on the commit before it.
+- `parity_gdn.rs` needs the `RadixArk` checkpoint, which is no longer on the machine, so only its parameter-size test ran.
+
+**Speed, provisional.** `prompt_bench --times`, `crates/gravel/bench/long.txt`, 5070 alone, int8 dense weights, context 32,768,
+chunks of 512, passes of 4,096, ring of 288, v2 pack, LTO off. A is 60af58c, B is this change, A-B-B-A with each length twice in a
+row on each engine. CPU power limit 120 W, the 5070 at 250 W, its memory at 16,801 MHz in every sample under load. Other agents' jobs
+ran on the 5060 Ti at the same time. Two A-B-B-A rounds, so eight times per cell: median, as tokens per second, and range.
+
+| Prompt tokens | A, replay | B, once | Median change |
+|---|---|---|---|
+| 4,096 | 2,970 tok/s (1,293 to 1,468 ms) | 3,080 (1,244 to 1,407 ms) | -3.7% |
+| 16,384 | 2,960 (5,307 to 6,214 ms) | 3,040 (5,182 to 5,534 ms) | -2.7% |
+| GDN layers of 16,384, `--times` | 2,132 to 2,158 ms | 1,934 to 1,946 ms | -205 ms, -9.5% |
+
+- The ranges overlap, because the first run on an engine is 4 to 9% slower than the second (as in `prompt-fp4.md`). Run against
+  run, the second runs of 16,384 tokens are 5,307 to 5,455 ms for A and 5,182 to 5,296 ms for B.
+- One time is odd: 6,214 ms, the first run of the first A engine. The repeat of the whole A-B-B-A gave 5,613 ms in that place.
+  *Suspected:* the first engine of the job meets a cold page cache or card.
+- The GDN timings by kind do not overlap and are the clearest figure: about 205 ms per 16,384 tokens, 0.21 ms per layer and chunk
+  of 512.
+
+The replay was only about 9% of the GDN layers' time, not the half of their recurrence that was expected: what remains of the 1.94 s
+is the three projections and the recurrence itself, which are not timed apart.
 
 ## Order of work
 
