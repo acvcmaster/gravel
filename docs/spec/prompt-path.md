@@ -72,7 +72,7 @@ A **pass** takes `P` tokens, a multiple of the chunk, through one layer complete
 ```
 for each layer:
     bring in the layer's missing experts
-    for each group of up to 4,096 rows (the whole pass by default):
+    for each group of up to 2,048 rows (half a pass by default):
         for each chunk of up to 1,024 rows of the group:
             read, attention, commit of this layer's state
             read of the experts' input
@@ -93,7 +93,7 @@ With `--prompt-fp4` the experts still run chunk by chunk, after each chunk's att
 ## Experts once per pass
 
 On the 16-bit path a layer's routed experts run once per **group** of rows, `PromptSize::expert_rows`: the pass, at most
-`EXPERT_ROWS` (4,096) rounded down to whole chunks. Each expert's weights are then read once per 64 of its rows, instead of once per 8
+`EXPERT_ROWS` (2,048) rounded down to whole chunks. Each expert's weights are then read once per 64 of its rows, instead of once per 8
 rows of each chunk (`gravel_kernels::moe::wide`, `kernels/moe_wide.cu`).
 
 ### Why it is correct
@@ -128,15 +128,42 @@ row alone. **So a pass gives the bits of the chunk path,** and the order of sums
   A kernel that sums gate and up in one chain instead of four slices fails the bit check and passes the CPU one. A missing expert
   faults, and leaves the other rows' bits alone.
 - `gravel-core/tests/prompt_wide.rs`, 40 layers on the 5070: the last logits of 2,300 tokens (passes of 2,048 in chunks of 512) and of
-  5,888 tokens (one pass of 8,192 in chunks of 1,024, so groups of 4,096 and 1,792) have the same bits in wide tiles and in 8-row jobs
+  5,888 tokens (one pass of 8,192 in chunks of 1,024, so groups of 4,096 and 1,792, and since the merge of the wide shared expert
+  2,048, 2,048 and 1,792) have the same bits in wide tiles and in 8-row jobs
   (largest difference 0), and again on a second run. In chunks of 8, four layers give the streams of decode windows bit for bit.
 
 ### Memory
 
-The group's expert scratch, input, injection weights and output take about 92 KiB a row, 377 MiB for 4,096 rows, against 43 MiB for a
-chunk of 512: the 5070's plan of `prompt_bench` (int8, 32K context, ring of 288) had 3,891 expert slots instead of 4,079. The
-largest part is the FP32 output of every expert of every row (64 KiB a row), which the combine needs to add a row's experts in
-ascending order.
+The group's expert scratch, input, injection weights and output take about 92 KiB a row, against 43 MiB for the expert scratch
+of a chunk of 512 before. The largest part is the FP32 output of every expert of every row (64 KiB a row), which the combine needs to
+add a row's experts in ascending order. The chunk path (jobs, and passes with the peer) uses the same scratch. On the 5070's plan of
+`prompt_bench` (int8, 32K context, ring of 288) this leaves 3,995 expert slots with groups of 2,048 rows (82 fewer than `m4/prompt`'s
+4,077), 3,889 with groups of 4,096 (188 fewer) and 4,048 with 1,024 (29 fewer).
+
+### Decode cost and the size of a group
+
+Groups of 4,096 rows cost decoding about 3%, so `EXPERT_ROWS` is 2,048. `examples/draft_speed.rs` (`--greedy --tokens 400`, four
+texts: hard story, hard essay, easy JSON, easy code), 5070 alone, context 32,768, int8, CPU limit 120 W, memory 16,801 MHz in every
+sample over 100 W. A-B-B-A, mean tok/s of the four texts of each engine, and the mean share of the CPU in the experts of a window
+(`decode-abba*.log`):
+
+| | Slots without a drafter | No drafter | CPU share | DFlash 2 | CPU share |
+|---|---|---|---|---|---|
+| `main` `7bc3048` | 4,079 | 145.1, 140.4 | 6.2% | 195.4, 180.2 | 19.2% |
+| groups of 4,096 (`0ddbf5a`) | 3,867 | 140.7, 136.6 | 7.0% | 192.2, 176.1 | 19.8% |
+| `m4/prompt` `a37e982` | 4,077 | 143.9, 138.7 | 6.3% | 197.7, 209.4 | 18.1% |
+| groups of 2,048 | 3,995 | 141.1, 144.5 | 6.7% | 202.7, 189.9 | 18.9% |
+
+- Groups of 4,096: without a drafter every text was 1.5 to 4.4% slower in the mean of the two engines, about 3% in all; with DFlash 2
+  about 2%, and the CPU's share of the experts grew by 0.6 to 0.8 points. That is the 212 slots that the buffers took, near the earlier
+  estimate of 2.1 ms a window per percent of experts in RAM.
+- Groups of 2,048: no drafter +1% and DFlash 2 -3.5%, both within the spread of `m4/prompt`'s own two engines (up to 10% with DFlash 2);
+  the CPU's share grew by 0.4 to 0.9 points.
+- Prompts in mirrored order on one machine state (`sweep-rows.log`, 5070, `m4/prompt` against the branch at `c929ec4` with each group
+  size, median of four times): at 4,096 tokens 3,833 tok/s for `m4/prompt`, 3,966 for 1,024, 4,250 for 2,048 and 4,380 for 4,096; at
+  16,384 tokens 3,778, 3,967, 4,242 and 4,400.
+- Lending the buffers from the expert cache during a pass, as Basalt does, would keep every slot, but the swap thread may reuse any
+  non-resident slot during a pass; that needs a protocol with it and was not tried.
 
 ### FP4
 
@@ -150,14 +177,26 @@ would save that work only where every expert of a layer shares the scale, which 
 
 `Engine::prompt_experts_in_jobs(true)` (`prompt_bench` size suffix `:jobs`) runs the experts chunk by chunk in 8-row jobs, as before,
 for comparisons. **A pass that the peer takes part in** (at most `PeerConfig::pass_tokens`, 1,024 by default) also runs its experts
-chunk by chunk, because its exchanges with the peer are per chunk; `plan_window<Peer>` and `MoeKernels::experts` are unchanged. The
-scratch of one chunk's experts is therefore always allocated (43 MiB for chunks of 512, more with FP4) and in the plan, so that the
-plan of `prompt_bench` has 3,837 slots with FP4 instead of 4,076 (measured), and on the 16-bit path about 3,867 instead of 4,079
-(calculated: 3,891 less the 43 MiB of one chunk).
+chunk by chunk, because its exchanges with the peer are per chunk; `plan_window<Peer>` and `MoeKernels::experts` are unchanged. Both
+use the wide scratch, which has room for at least one chunk.
+
+**The shared expert** runs on the wide dense tiles of `dense_wide` (`DenseWideKernels::shared_expert`), one launch per chunk in a group as
+in `run_experts`, so its bits do not depend on the group either; the combine reads its output.
 
 ### Measured
 
-**A-B-B-A**, `prompt_bench` on `crates/gravel/bench/long.txt`, passes of 4,096 in chunks of 512, ring of 288, int8 dense weights, context
+**Against `m4/prompt`** (`a37e982`, with the wide dense products and the GDN recurrence that runs once), after merging it: `45a5576`,
+groups of 2,048 rows, 16-bit, same conditions as below (memory 16,801 MHz in every sample over 100 W), A-B-B-A, `final-abba.log`:
+
+| Prompt tokens | `m4/prompt` | `45a5576` |
+|---|---|---|
+| 4,096 | 3,750 tok/s (1,016 to 1,179 ms) | 4,176 (902 to 1,061) |
+| 16,384 | 3,775 (4,086 to 4,537) | 4,246 (3,643 to 4,073) |
+
+At 1,000 tokens (one pass, bound by the ring's copies) both took 478 to 507 ms in a timed repeat (`times-1000.log`); a first sweep had
+odd times of 494 to 780 ms for the branch there, which the repeat did not show.
+
+**Before the merges, A-B-B-A**, `prompt_bench` on `crates/gravel/bench/long.txt`, passes of 4,096 in chunks of 512, ring of 288, int8 dense weights, context
 32,768, v2 pack, LTO off. Before is `60af58c` (`main`), after is `170c76f` (16-bit) and `a1b8ffa` (FP4), both before the merge of the
 peer's share and of the GDN recurrence that runs once. CPU power limit 120 W, the 5070 at 250 W with its memory at 16,801 MHz in every
 sample over 100 W (SM 2,565 to 2,872 MHz); in the peer runs the 5060 Ti's memory was at 16,801 MHz, and it idles in passes of 4,096.
@@ -190,8 +229,8 @@ router 0.51 ms, grouping 0.02, shared expert 1.06, gate+up 4.22, down 2.64, comb
 jobs (of which the single-block plan 2.0, gate+up with the shared expert 6.4, down 3.2). The wide gate+up and down reach about 33 and
 26 TFLOPS of BF16 products; the shared expert, still in 8-row jobs, is now an eighth of the block.
 
-**Open:** the shared expert and the router in wide tiles (the dense agent's product), fewer slots lost to the FP32 outputs (a smaller
-`EXPERT_ROWS` halves them, untested), FP4 inputs staged in shared memory, and the peer's chunks in wide tiles.
+**Open:** the router in wide tiles, buffers lent from the expert cache during a pass instead of 82 permanent slots, FP4 inputs staged
+in shared memory, the peer's chunks in wide tiles, and FP4 measured against `m4/prompt`.
 
 ## What it needs
 
