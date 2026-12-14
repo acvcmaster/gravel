@@ -2,8 +2,10 @@
 //! shapes of the model, and prints the bandwidth or the multiply-adds per second.
 //!
 //! ```text
-//! cargo run --release -p gravel-cpu --example dense_bench -- [--repeat 20] [--tokens 1,512]
+//! cargo run --release -p gravel-cpu --example dense_bench -- [--repeat 20] [--tokens 1,512] [--stream]
 //! ```
+//!
+//! `--stream` only reads 2 GiB of RAM, on the engine's threads and then with their second hardware threads too.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -12,9 +14,10 @@
 )]
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use gravel_cpu::{CpuChoice, DenseFormat, DenseMatrix, PoolConfig, Product, WorkerPool};
+use gravel_cpu::{CpuChoice, DenseFormat, DenseMatrix, Item, PoolConfig, Product, WorkerPool};
 
 /// Writes one line to stdout.
 macro_rules! say {
@@ -36,6 +39,42 @@ fn weights(count: usize) -> Vec<u16> {
         .collect()
 }
 
+/// Reads 2 GiB on a pool of these CPUs a few times, and prints the bandwidth.
+fn stream((cpus, repeat): (&[usize], usize)) {
+    let mut pool = WorkerPool::new(&PoolConfig {
+        threads: cpus.len(),
+        cpus: cpus.to_vec(),
+        pin_caller: true,
+        spin: std::time::Duration::from_millis(20),
+    })
+    .unwrap();
+    let data: Vec<u64> = (0..1u64 << 28).collect();
+    let piece = 1 << 18;
+    let mut times = Vec::with_capacity(repeat);
+    for _ in 0..repeat {
+        let total = AtomicU64::new(0);
+        let start = Instant::now();
+        pool.run((data.len() / piece, &|item: Item| {
+            let sum = data[item.index * piece..][..piece]
+                .iter()
+                .fold(0u64, |sum, value| sum.wrapping_add(*value));
+            total.fetch_add(sum, Ordering::Relaxed);
+        }));
+        times.push(start.elapsed().as_secs_f64());
+        assert!(total.into_inner() > 0);
+    }
+
+    times.sort_by(f64::total_cmp);
+    let bytes = (data.len() * 8) as f64;
+    say!(
+        "reading 2 GiB on {} threads, CPUs {cpus:?}: {:.1} GB/s ({:.1} to {:.1})",
+        cpus.len(),
+        bytes / times[times.len() / 2] / 1e9,
+        bytes / times[times.len() - 1] / 1e9,
+        bytes / times[0] / 1e9
+    );
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let repeat: usize = option((&arguments, "--repeat")).map_or(20, |count| count.parse().unwrap());
@@ -45,6 +84,12 @@ fn main() {
         .map(|count| count.parse().unwrap())
         .collect();
     let cpus = CpuChoice::default().resolve().unwrap();
+    if arguments.iter().any(|argument| argument == "--stream") {
+        stream((&cpus.pool, repeat));
+        stream((&[cpus.pool.as_slice(), &cpus.swap].concat(), repeat));
+        return;
+    }
+
     let mut pool = WorkerPool::new(&PoolConfig {
         threads: cpus.pool.len(),
         cpus: cpus.pool.clone(),
