@@ -21,7 +21,7 @@ use gravel_model::geometry::{
 use gravel_model::nvfp4::decode_e4m3;
 use gravel_model::reference::{Precision, bf16_round};
 
-use super::experts::CpuExperts;
+use super::routed::RoutedExperts;
 use super::state::{GDN_HISTORY, GROUP, PLE_HISTORY, Sequence};
 use super::weights::{
     Attention, CpuWeights, GDN_QKV, GDN_VALUES, Gdn, Hyper, INDEX_OUT, Moe, QSA_KV, QSA_OUT, QSA_Q,
@@ -292,7 +292,7 @@ pub(super) struct CpuModel {
     /// The dense weights.
     weights: CpuWeights,
     /// The routed experts.
-    experts: CpuExperts,
+    experts: RoutedExperts,
     /// Runs experts, and its pool everything else.
     executor: PartialExecutor,
     /// The n-gram table.
@@ -320,7 +320,7 @@ pub(super) struct Parts {
     /// The dense weights.
     pub weights: CpuWeights,
     /// The routed experts.
-    pub experts: CpuExperts,
+    pub experts: RoutedExperts,
     /// The executor, with a pool on the engine's CPUs.
     pub executor: PartialExecutor,
     /// The n-gram table.
@@ -381,6 +381,11 @@ impl CpuModel {
     /// The n-gram table, for its counters.
     pub fn ngram(&self) -> &NgramStore {
         &self.ngram
+    }
+
+    /// The routed experts, for their counters.
+    pub fn experts(&self) -> &RoutedExperts {
+        &self.experts
     }
 
     /// Runs a chunk of tokens after those of the sequence, and writes the logits of the last one if asked for. The
@@ -1201,7 +1206,7 @@ struct MoeJob<'a> {
     /// The router and the shared expert.
     moe: &'a Moe,
     /// The routed experts.
-    experts: &'a CpuExperts,
+    experts: &'a RoutedExperts,
     /// The layer.
     layer: usize,
     /// Tokens.
@@ -1319,11 +1324,17 @@ fn moe_block(
         }
     }
 
-    let groups = (0..EXPERTS_PER_LAYER)
+    let used: Vec<usize> = (0..EXPERTS_PER_LAYER)
         .filter(|expert| !rows[*expert].is_empty())
-        .map(|expert| {
+        .collect();
+    // With some experts on the SSD, those of the layer that are not in RAM are read here, and none leaves it before the
+    // kernels are done.
+    let held = experts.hold((layer, &used))?;
+    let groups = used
+        .iter()
+        .map(|&expert| {
             Ok(ExpertRows {
-                expert: experts.expert((layer, expert))?,
+                expert: held.expert((layer, expert))?,
                 rows: &rows[expert],
                 weights: &weights[expert],
             })

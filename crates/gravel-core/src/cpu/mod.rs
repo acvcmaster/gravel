@@ -13,6 +13,7 @@
 mod experts;
 mod model;
 mod plan;
+mod routed;
 mod runner;
 mod sample;
 mod state;
@@ -20,4 +21,4 @@ mod weights;
 
 pub use model::CpuTimes;
 pub use plan::{CpuError, CpuPlan, CpuRequest};
-pub use runner::{CpuRunner, plan};
+pub use runner::{CpuRunner, plan, request};
