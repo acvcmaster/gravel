@@ -130,7 +130,7 @@ Expert weights never change, so copies can't go out of date. Basalt uses the sam
 crates/
   gravel-sys        CUDA driver API, NVML, mmap, pinning, O_DIRECT/io_uring (unsafe allowed)
   gravel-cpu        AVX2/VNNI NVFP4 kernels, worker pool (unsafe allowed)
-  gravel-kernels    build.rs runs nvcc on kernels/nvidia/sm_120/*.cu and embeds the binaries
+  gravel-kernels    build.rs runs nvcc on kernels/nvidia/common/*.cu for each architecture in kernels/nvidia/<arch>/ and embeds the binaries
   gravel-model      constants, .gravel pack format, converter, CPU reference model
   gravel-tokenizer  tiktoken BPE, Qwen4 chat protocol, think/tool-call parsing
   gravel-core       sessions, decode and prompt pipelines, tiers, drafters, sampling, slots

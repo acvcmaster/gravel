@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gravel_sys::cuda::{
-    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Module, Stream,
+    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Stream,
 };
 
 use crate::dense::{
@@ -30,7 +30,7 @@ use crate::params::ple::{
 use crate::{KernelError, Result, width};
 
 /// The compiled kernels.
-const PLE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ple.cubin"));
+static PLE_IMAGE: &crate::arch::KernelImage = &crate::arch::PLE;
 
 /// Values of one stream, and of one token's embedding.
 const HIDDEN: usize = 2048;
@@ -469,7 +469,7 @@ impl PleKernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let ple = Module::load(context, PLE_IMAGE)?;
+        let ple = PLE_IMAGE.load(context)?;
         Ok(Self {
             context: context.clone(),
             rows: ple.function("ple_rows")?,

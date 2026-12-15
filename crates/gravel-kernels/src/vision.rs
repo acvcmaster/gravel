@@ -20,10 +20,10 @@ use crate::params::vision::{
     VisionPrepareParams, VisionTap,
 };
 use crate::{KernelError, Result, TILE_ROWS, WARP};
-use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Stream};
 
 /// The kernels.
-const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision.cubin"));
+static IMAGE: &crate::arch::KernelImage = &crate::arch::VISION;
 /// Width of the tower.
 pub const WIDTH: usize = 1152;
 /// Values of a patch.
@@ -567,7 +567,7 @@ impl VisionKernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, IMAGE)?;
+        let module = IMAGE.load(context)?;
         Ok(Self {
             dense: DenseKernels::load(context)?,
             embed: module.function("vision_embed")?,

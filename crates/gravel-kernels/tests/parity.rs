@@ -508,6 +508,21 @@ fn check_fp4(card: &Card, (expert, tokens, seed): (&Expert, usize, u64)) {
     worst.finish(&format!("{label} down"));
 }
 
+/// Whether the kernel variant of card 0 lacks the FP4 tensor core, in which case a W4A4 test has nothing to check
+/// and says so: the host refuses those kernels there (`gravel_kernels::arch::Variant::fp4_mma`).
+fn lacks_fp4_mma() -> bool {
+    let capability = gravel_sys::cuda::Device::get(0)
+        .unwrap()
+        .compute_capability()
+        .unwrap();
+    let variant = gravel_kernels::arch::Variant::pick(capability).unwrap();
+    if !variant.fp4_mma {
+        println!("skipped: the kernel variant {variant} has no FP4 tensor core");
+    }
+
+    !variant.fp4_mma
+}
+
 /// Checks that the sizes the driver reads from the compiled kernels equal the Rust structs'.
 #[test]
 #[ignore = "needs both GPUs"]
@@ -659,6 +674,10 @@ fn e2m1_expert_handles_every_scale_byte() {
 #[test]
 #[ignore = "needs both GPUs"]
 fn fp4_expert_matches_scalar_w4a4_on_both_cards() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let expert = fixture::expert((3, ScaleRange::CHECKPOINT));
     for card in cards() {
         for (tokens, seed) in [(1, 31), (3, 32), (8, 33), (17, 34)] {
@@ -671,6 +690,10 @@ fn fp4_expert_matches_scalar_w4a4_on_both_cards() {
 #[test]
 #[ignore = "needs both GPUs"]
 fn fp4_expert_handles_every_scale_byte() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let expert = fixture::expert((4, ScaleRange::FULL));
     for card in cards() {
         check_fp4(&card, (&expert, 9, 41));
@@ -682,6 +705,10 @@ fn fp4_expert_handles_every_scale_byte() {
 #[test]
 #[ignore = "needs both GPUs"]
 fn fp4_expert_quantizes_two_scales_at_once() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let mut expert = fixture::expert((8, ScaleRange::CHECKPOINT));
     expert.up.input_scale = expert.gate.input_scale * 1.5;
     for card in cards() {
@@ -725,6 +752,10 @@ fn e2m1_keeps_subnormal_activations() {
 #[test]
 #[ignore = "needs both GPUs"]
 fn fp4_end_to_end_stays_near_a_fully_scalar_run() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let expert = fixture::expert((5, ScaleRange::CHECKPOINT));
     let tokens = 8;
     let activations = fixture::activations((51, tokens));
@@ -812,6 +843,10 @@ fn fp4_end_to_end_stays_near_a_fully_scalar_run() {
 #[test]
 #[ignore = "needs both GPUs"]
 fn fp4_quantize_rounds_ties_and_saturates_as_documented() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     // With input_scale 1 and a block maximum of 6, the block scale is exactly 1 and values map to
     // codes unscaled, exposing every tie of the E2M1 grid.
     let mut values = vec![0f32; 2048];

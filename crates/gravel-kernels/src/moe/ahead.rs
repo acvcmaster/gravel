@@ -20,13 +20,11 @@ use super::{EXPERTS, MAX_ROWS, MoeLayer};
 use crate::params::moe::MoeAheadParams;
 use crate::params::{AHEAD_IDS_AT, AHEAD_MOST, AHEAD_RECORD_BYTES};
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{
-    Context, DeviceBuffer, DevicePtr, Dims, Function, HostView, Module, Stream,
-};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, HostView, Stream};
 use std::sync::atomic::Ordering;
 
 /// The kernel.
-const AHEAD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_ahead.cubin"));
+static AHEAD_IMAGE: &crate::arch::KernelImage = &crate::arch::MOE_AHEAD;
 /// Blocks that cover the logits of all experts for some rows.
 const EXPERT_BLOCKS: u32 = 16;
 /// Rows that one block computes the logits of.
@@ -153,7 +151,7 @@ impl AheadKernels {
     ///
     /// Fails if the driver rejects the image.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, AHEAD_IMAGE)?;
+        let module = AHEAD_IMAGE.load(context)?;
         Ok(Self {
             ahead: module.function("moe_ahead")?,
         })

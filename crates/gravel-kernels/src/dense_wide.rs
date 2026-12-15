@@ -13,10 +13,10 @@ use crate::params::dense::DenseWideParams;
 use crate::params::hyper::HyperReadParams;
 use crate::params::moe::MoeParams;
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Stream};
 
 /// The wide-tile kernels.
-pub const DENSE_WIDE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense_wide.cubin"));
+pub static DENSE_WIDE_IMAGE: &crate::arch::KernelImage = &crate::arch::DENSE_WIDE;
 
 /// The name errors carry.
 const FAMILY: &str = "dense_wide";
@@ -214,7 +214,7 @@ impl WideKernels {
     ///
     /// Fails if the driver rejects the image, a kernel is missing, or the card has too little shared memory.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, DENSE_WIDE_IMAGE)?;
+        let module = DENSE_WIDE_IMAGE.load(context)?;
         let mut kernels = Vec::new();
         for finish in Finish::ALL {
             for format in [WeightFormat::Bf16, WeightFormat::Int8Rows] {

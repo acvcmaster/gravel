@@ -33,13 +33,13 @@ use crate::params::EXPERT_INPUT;
 use crate::params::moe::{MoeJob, MoeParams, MoeRun, PeerAddresses};
 use crate::{KernelError, Result};
 use gravel_sys::cuda::{
-    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, HostView, Module, Stream,
+    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, HostView, Stream,
 };
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// The peer's own kernels.
-const PEER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/peer.cubin"));
+static PEER_IMAGE: &crate::arch::KernelImage = &crate::arch::PEER;
 /// Offset of the reply line.
 const REPLY: usize = 64;
 /// Offset of the times.
@@ -48,7 +48,7 @@ const TIMES: usize = 128;
 const JOBS: usize = 192;
 /// Alignment of the arrays.
 const ALIGN: usize = 64;
-/// Blocks that answer for one row, as in `kernels/nvidia/sm_120/peer.cu`.
+/// Blocks that answer for one row, as in `kernels/nvidia/common/peer.cu`.
 const REPLY_PARTS: u32 = 4;
 
 /// What the peer sends back.
@@ -240,7 +240,7 @@ impl PeerKernels {
     ///
     /// Fails if the driver rejects an image.
     pub fn load(context: &Context) -> Result<Self> {
-        let peer = Module::load(context, PEER_IMAGE)?;
+        let peer = PEER_IMAGE.load(context)?;
         Ok(Self {
             moe: MoeKernels::load(context)?,
             fetch: peer.function("peer_fetch")?,

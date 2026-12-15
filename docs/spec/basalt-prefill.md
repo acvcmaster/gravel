@@ -77,8 +77,8 @@ lines starting `prompt chunk auto:` and `prompt split:` (`src/models/qwen4exp/se
 
 - A pass of 4,096 runs each layer in chunks of 512 (`crates/gravel-core/src/decode/prompt.rs:450-458`), and **the experts run per
   chunk**: 4,096 (row, expert) pairs, about 16 rows an expert.
-- A job is 8 rows (`kernels/nvidia/sm_120/moe.cuh:13`). A unit is 16 hidden rows by 8 tokens, 4 warps, weights loaded from global memory straight into
-  registers (`kernels/nvidia/sm_120/moe.cu:616-725`). Every job reads its expert's whole 1.77 MB. FP4 keeps the same loads (`prompt-fp4.md`).
+- A job is 8 rows (`kernels/nvidia/common/moe.cuh:13`). A unit is 16 hidden rows by 8 tokens, 4 warps, weights loaded from global memory straight into
+  registers (`kernels/nvidia/common/moe.cu:616-725`). Every job reads its expert's whole 1.77 MB. FP4 keeps the same loads (`prompt-fp4.md`).
 - `moe_quantize_fp4` rounds each run (one row of one expert): 8 times the work and scratch of rounding each token once.
 
 ### Why it matters (calculated)
@@ -97,7 +97,7 @@ expert blocks are then bound by the tensor core and by the copies.
    `n - 1` and on the layer's own attention state, not on an earlier chunk's experts. So `launch` can attend every chunk of the
    layer (with its commits), then read, route and run the experts of all `P` rows, then inject. It needs `mixed`/`output` and the
    MoE scratch sized for the pass (16 MB each for 4,096 rows), `MOE_MAX_ROWS` (1,024) raised for this path, and `PlanCounts` widened:
-   it packs runs in 14 bits (`kernels/nvidia/sm_120/moe.cu:161-190`), and a pass of 4,096 has 32,768.
+   it packs runs in 14 bits (`kernels/nvidia/common/moe.cu:161-190`), and a pass of 4,096 has 32,768.
 2. **A prompt expert kernel with wide tiles:** at least 64, better 128 to 192 token rows per expert tile, the weights staged in shared
    memory and reused across them. Gravel's tile-major slots make this simpler than Basalt's: each 16-row tile's k-chunk is 512
    contiguous bytes, so plain 1-D bulk copies (`cp.async.bulk` with an mbarrier, or `cp.async` 16-byte copies) fill shared memory with
@@ -134,9 +134,9 @@ expert blocks are then bound by the tensor core and by the copies.
 ### Gravel
 
 - The three products of `GdnForward` (`crates/gravel-kernels/src/gdn.rs:509-545`) use the dense kernel: 16 rows by 8 tokens a block,
-  weights straight to registers (`kernels/nvidia/sm_120/dense.cu:22-40`). The in-projection (2,048 to 12,352) is read 64 times per chunk of 512.
+  weights straight to registers (`kernels/nvidia/common/dense.cu:22-40`). The in-projection (2,048 to 12,352) is read 64 times per chunk of 512.
 - `gdn_delta` is one block per value head, 32 blocks on 48 SMs (`gdn.rs:453-459, 525-528`), one token after another in FP32
-  (`kernels/nvidia/sm_120/gdn.cu:1-8`). Then `gdn_commit` replays every row of the chunk to write the state (`prompt.rs:595-602`): **the sequential
+  (`kernels/nvidia/common/gdn.cu:1-8`). Then `gdn_commit` replays every row of the chunk to write the state (`prompt.rs:595-602`): **the sequential
   recurrence runs twice per prompt chunk.**
 
 ### Expected gain
@@ -175,7 +175,7 @@ per 4,096 tokens.
 
 ### Gravel
 
-`hyper_down` and `hyper_up` are 16 rows by 8 tokens (`kernels/nvidia/sm_120/hyper.cu:146, 199`), as are the QSA projections and the shared expert.
+`hyper_down` and `hyper_up` are 16 rows by 8 tokens (`kernels/nvidia/common/hyper.cu:146, 199`), as are the QSA projections and the shared expert.
 The "everything else" share (12%) is mostly these reads and injections.
 
 ### What it would take in Gravel
@@ -291,7 +291,7 @@ Basalt (all 2026-12-04, NInfer-derived): the indexer's block scores on BF16 MMA 
 block), the per-query top-k as a partitioned radix select (`b4067b6d2`, same ids), attention as a union of eight adjacent queries' blocks per
 KV head so K and V are staged once for eight queries and every MMA column is a query head (`e89eefec7`), the gate in the epilogue
 (`86f29b427`), and two-pass block scores for long prompts (`6c46db05e`, 2026-11-24, from Strata). Gravel scores with MMA and attends on CUDA
-cores (`kernels/nvidia/sm_120/qsa_attend.cu`). QSA is 11% of a pass; this comes after sections 1 to 5.
+cores (`kernels/nvidia/common/qsa_attend.cu`). QSA is 11% of a pass; this comes after sections 1 to 5.
 
 ## Recent history aimed at prompt speed
 

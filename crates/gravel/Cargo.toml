@@ -1,6 +1,6 @@
 [package]
 name = "gravel"
-description = "A Qwen4-35B-A3B inference engine for NVIDIA Blackwell."
+description = "A Qwen4-35B-A3B inference engine for NVIDIA GPUs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
