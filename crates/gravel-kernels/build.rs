@@ -18,14 +18,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 
-/// Where CUDA installs nvcc when it is not on `PATH`.
+/// Where CUDA installs nvcc on Linux when it is not on `PATH`.
 const FALLBACK_NVCC: &str = "/opt/cuda/bin/nvcc";
 
-/// Finds nvcc: `PATH` first, then the install location.
+/// Finds nvcc: `PATH` first, then the install location: `%CUDA_PATH%\bin\nvcc.exe` when building on Windows, where
+/// the CUDA installer sets `CUDA_PATH`, and [`FALLBACK_NVCC`] elsewhere.
 fn nvcc() -> PathBuf {
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
     let on_path = Command::new("nvcc").arg("--version").output();
-    match on_path {
-        Ok(output) if output.status.success() => PathBuf::from("nvcc"),
+    match (on_path, env::var_os("CUDA_PATH")) {
+        (Ok(output), _) if output.status.success() => PathBuf::from("nvcc"),
+        (_, Some(cuda)) if cfg!(windows) => Path::new(&cuda).join("bin").join("nvcc.exe"),
         _ => PathBuf::from(FALLBACK_NVCC),
     }
 }
