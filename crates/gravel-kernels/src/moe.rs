@@ -24,6 +24,7 @@
 
 pub mod mailbox;
 pub mod peer;
+pub mod wide;
 
 use crate::dense::{Linear, LinearShape, RowRange, Uploader, WeightFormat};
 use crate::expert::TILED_STEP_BYTES;

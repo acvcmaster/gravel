@@ -73,6 +73,13 @@ const checks = {
     assert.ok(speed > 70 && speed < 130, `${speed}`);
     await tab.until("the energy", () => / kWh$/.test([...document.querySelectorAll(".tile-value")][2].textContent));
     assert.equal(await tab.run(tile, "First token"), "–");
+    // The mock's main card uses half of its predicted experts, 1 to 3 of 4 in each step.
+    await tab.until("the predicted experts", () => /^\d+(?:\.\d)?%$/.test([...document.querySelectorAll(".tile")]
+      .find((element) => element.firstChild.textContent === "Predicted experts used")?.querySelector(".tile-value").textContent ?? ""));
+    const used = parseFloat(await tab.run(tile, "Predicted experts used"));
+    assert.ok(used >= 25 && used <= 75, `${used}`);
+    assert.match(await tab.run(() => document.querySelector(".tile[title^='Experts that the main card']").innerText), /\d+ of \d+ predicted, in the time shown/);
+    assert.ok(await tab.run(chartIndex, "Predicted experts used") >= 0);
     const index = await tab.run(chartIndex, "Power");
     assert.equal(await tab.run((at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length, index), 2);
   },
@@ -126,7 +133,8 @@ const checks = {
     assert.ok(await tab.run(length) > before, "the answer stopped");
     assert.doesNotMatch(await tab.run(() => document.getElementById("metrics").innerText), /secret/);
     proxy.slow = false;
-    await tab.until("the first token", () => / (?:ms|s|µs)$/.test([...document.querySelectorAll(".tile-value")].at(-1).textContent));
+    await tab.until("the first token", () => / (?:ms|s|µs)$/.test([...document.querySelectorAll(".tile")]
+      .find((element) => element.firstChild.textContent === "First token").querySelector(".tile-value").textContent));
     await tab.run(() => history.back());
     await tab.until("the chat", () => !document.getElementById("chat").hidden && document.getElementById("stop-button").hidden);
     assert.equal((await tab.run(() => document.querySelector(".answer").textContent)).trim(), words);
@@ -194,6 +202,9 @@ const checks = {
     assert.equal(await tab.run(problem), "");
     assert.equal(await tab.run(() => document.querySelectorAll(".gpu").length), 1);
     assert.ok(!(await tab.run(headings)).includes("Drafting"), "one card has no drafts in the mock");
+    // Nor prediction.
+    assert.equal(await tab.run(tile, "Predicted experts used"), "Off");
+    assert.equal(await tab.run(chartIndex, "Predicted experts used"), -1);
     const speed = parseFloat(await tab.run(tile, "Generating"));
     assert.ok(speed > 70 && speed < 130, `${speed}`);
     const index = await tab.run(chartIndex, "Generated tokens per second");

@@ -5,6 +5,7 @@
 //! follows it applies it first, through [`Read::pending`].
 
 use crate::dense::{Linear, LinearShape, MAX_TOKENS, WeightFormat};
+use crate::dense_wide::WideKernels;
 use crate::params::hyper::{HyperInjectParams, HyperReadParams};
 use crate::{KernelError, Result, TILE_ROWS, TILE_TOKENS, WARP};
 use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
@@ -189,6 +190,43 @@ impl HyperKernels {
     ///
     /// Fails if the token count is out of range or the driver refuses a launch.
     pub fn read(&self, (stream, read): (&Stream, &Read)) -> Result<()> {
+        let params = self.normalize((stream, read))?;
+        let HyperWeights { down, up, .. } = read.weights;
+        let token_tiles = read.tokens.div_ceil(TILE_TOKENS);
+        let function = match down.format() {
+            WeightFormat::Bf16 => &self.down_bf16,
+            WeightFormat::Int8Rows => &self.down_int8,
+        };
+        let dims = Dims {
+            blocks: params.down_rows.div_ceil(TILE_ROWS) * token_tiles,
+            threads: WARP * DOWN_WARPS,
+            shared_bytes: 0,
+        };
+        stream.launch((function, dims, &params))?;
+        let function = match up.format() {
+            WeightFormat::Bf16 => &self.up_bf16,
+            WeightFormat::Int8Rows => &self.up_int8,
+        };
+        let dims = Dims {
+            blocks: HIDDEN / TILE_ROWS * token_tiles,
+            threads: WARP * UP_WARPS,
+            shared_bytes: 0,
+        };
+        Ok(stream.launch((function, dims, &params))?)
+    }
+
+    /// Queues a read as [`Self::read`] does, with the wide-tile products of prompt passes. The bits are the same.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the token count is out of range or the driver refuses a launch.
+    pub fn read_wide(&self, (stream, read, wide): (&Stream, &Read, &WideKernels)) -> Result<()> {
+        let params = self.normalize((stream, read))?;
+        wide.hyper((stream, &params, read.weights.down.format()))
+    }
+
+    /// Queues the pending residual and the norm of a read, and returns the parameters of the read.
+    fn normalize(&self, (stream, read): (&Stream, &Read)) -> Result<HyperReadParams> {
         check_tokens(read.tokens)?;
         let HyperWeights { down, up, norm } = read.weights;
         let pending = read.pending;
@@ -219,27 +257,7 @@ impl HyperKernels {
             shared_bytes: 0,
         };
         stream.launch((&self.norm, dims, &params))?;
-        let token_tiles = read.tokens.div_ceil(TILE_TOKENS);
-        let function = match down.format() {
-            WeightFormat::Bf16 => &self.down_bf16,
-            WeightFormat::Int8Rows => &self.down_int8,
-        };
-        let dims = Dims {
-            blocks: params.down_rows.div_ceil(TILE_ROWS) * token_tiles,
-            threads: WARP * DOWN_WARPS,
-            shared_bytes: 0,
-        };
-        stream.launch((function, dims, &params))?;
-        let function = match up.format() {
-            WeightFormat::Bf16 => &self.up_bf16,
-            WeightFormat::Int8Rows => &self.up_int8,
-        };
-        let dims = Dims {
-            blocks: HIDDEN / TILE_ROWS * token_tiles,
-            threads: WARP * UP_WARPS,
-            shared_bytes: 0,
-        };
-        Ok(stream.launch((function, dims, &params))?)
+        Ok(params)
     }
 
     /// Queues a residual on its own, in place, one launch. This is for places where no read follows,

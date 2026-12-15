@@ -13,6 +13,7 @@ use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
     WeightFormat,
 };
+use crate::dense_wide::WideKernels;
 use crate::params::batch::BATCH_SEGMENTS;
 use crate::params::gdn::{
     GdnBatchCommitParams, GdnBatchParams, GdnCommitParams, GdnDeltaParams, GdnLayerMemory,
@@ -419,6 +420,26 @@ pub struct GdnForward<'a> {
 }
 
 impl GdnForward<'_> {
+    /// The stacked input projections.
+    fn input_product(&self) -> Product {
+        Product {
+            weight: self.layer.input.weight,
+            inputs: Activations::Bf16(self.input),
+            output: Output::Bf16(self.window.projected.ptr()),
+            tokens: self.tokens,
+        }
+    }
+
+    /// The output projection.
+    fn output_product(&self) -> Product {
+        Product {
+            weight: self.layer.out.weight,
+            inputs: Activations::Bf16(self.scratch.gated.ptr()),
+            output: Output::Bf16(self.output),
+            tokens: self.tokens,
+        }
+    }
+
     /// The parameters of the recurrence.
     fn delta(&self) -> GdnDeltaParams {
         GdnDeltaParams {
@@ -519,13 +540,7 @@ impl GdnKernels {
     /// Fails if the window does not fit its buffers or the driver refuses.
     pub fn project(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
         forward.check()?;
-        let product = Product {
-            weight: forward.layer.input.weight,
-            inputs: Activations::Bf16(forward.input),
-            output: Output::Bf16(forward.window.projected.ptr()),
-            tokens: forward.tokens,
-        };
-        self.dense.product((stream, &product))
+        self.dense.product((stream, &forward.input_product()))
     }
 
     /// Queues the convolution, the recurrence and the gated norm. Follows [`Self::project`].
@@ -545,13 +560,7 @@ impl GdnKernels {
     /// Fails if the window does not fit its buffers or the driver refuses.
     pub fn project_out(&self, (stream, forward): (&Stream, &GdnForward<'_>)) -> Result<()> {
         forward.check()?;
-        let product = Product {
-            weight: forward.layer.out.weight,
-            inputs: Activations::Bf16(forward.scratch.gated.ptr()),
-            output: Output::Bf16(forward.output),
-            tokens: forward.tokens,
-        };
-        self.dense.product((stream, &product))
+        self.dense.product((stream, &forward.output_product()))
     }
 
     /// Queues the whole block, in three launches. The committed state is not changed.
@@ -590,6 +599,22 @@ impl GdnKernels {
         self.project((stream, forward))?;
         self.recur_prompt((stream, forward))?;
         self.project_out((stream, forward))
+    }
+
+    /// Queues the whole block for a prompt chunk and commits it as [`Self::forward_prompt`] does, with the wide-tile
+    /// products of prompt passes. The bits are the same.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the window does not fit its buffers or the driver refuses.
+    pub fn forward_prompt_wide(
+        &self,
+        (stream, forward, wide): (&Stream, &GdnForward<'_>, &WideKernels),
+    ) -> Result<()> {
+        forward.check()?;
+        wide.product((stream, &forward.input_product()))?;
+        self.recur_prompt((stream, forward))?;
+        wide.product((stream, &forward.output_product()))
     }
 
     /// Queues the commit of the first `rows` rows of the last window to every layer of the table,

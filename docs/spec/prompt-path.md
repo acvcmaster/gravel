@@ -72,10 +72,15 @@ A **pass** takes `P` tokens, a multiple of the chunk, through one layer complete
 ```
 for each layer:
     bring in the layer's missing experts
-    for each chunk of up to 1,024 rows:
-        read, attention, commit of this layer's state
-        read, experts
+    for each group of up to 2,048 rows (half a pass by default):
+        for each chunk of up to 1,024 rows of the group:
+            read, attention, commit of this layer's state
+            read of the experts' input
+        experts of the whole group, in wide tiles
+        residuals of the group
 ```
+
+With `--prompt-fp4` the experts still run chunk by chunk, after each chunk's attention (see "Experts once per pass" below).
 
 - Each missing expert is copied **once per pass**, not once per chunk.
 - It is correct because a layer's row `t` depends only on the layer below at rows up to `t`, and on its own state. The chunk before is
@@ -84,6 +89,148 @@ for each layer:
   the size of one chunk.
 - The copies of layer `n + 1` run beside the computation of layer `n`, on their own stream, ordered by events.
 - Nothing is decided by the routes, so the host never waits for the card inside a pass.
+
+## Experts once per pass
+
+On the 16-bit path a layer's routed experts run once per **group** of rows, `PromptSize::expert_rows`: the pass, at most
+`EXPERT_ROWS` (2,048) rounded down to whole chunks. Each expert's weights are then read once per 64 of its rows, instead of once per 8
+rows of each chunk (`gravel_kernels::moe::wide`, `kernels/moe_wide.cu`).
+
+### Why it is correct
+
+The argument of `basalt-prefill.md` ("experts don't feed the next chunk's attention"), checked against Gravel's order. A layer of a
+chunk is: (layer 1 only) the n-gram block on the chunk's streams, the attention read of the chunk's streams, the attention with its
+state, then the expert read, which first adds the attention's residual to the chunk's streams, then the experts and their residual.
+
+- **Hyper-connections are per row.** A read mixes the 4 streams of each row with that row's own weights; the injection adds a row's
+  output to that row's streams. Nothing reads another row's streams.
+- **State is carried only by the attention.** The GDN state is committed from what the forward left for the chunk (`GdnWindow`),
+  and the forward's input is the attention read of the chunk, made from streams that hold layer `n - 1`'s result. QSA appends cells made
+  from the same input. The n-gram block's history is committed from its own window, before the attention. None of these reads an
+  expert output of layer `n`.
+- **So row `t` of layer `n` needs layer `n - 1` at rows up to `t` and the layer's state, never layer `n`'s experts of earlier rows.**
+  The experts of a group can run after the attention of all its chunks, as long as each chunk's attention residual is added before the
+  next chunk's attention overwrites its buffer: the expert read of each chunk runs right after the chunk's attention, into the group's
+  buffers, and applies that residual. Layer `n + 1` starts after all of layer `n`'s residuals, as before.
+- The draft taps read the attention input, which is unchanged. Only the last chunk's routes are reported, as before.
+
+### Same bits
+
+The wide kernels do the operations of `moe_gate_up` and `moe_down` in the same order: the same k16 products, gate and up summed in the
+same four slices of 512 columns and added in the same order, the same factors and roundings. A column of a tensor core product depends
+only on that column's inputs, and the router, the shared expert and the combine are the kernels of the chunk path, which compute each
+row alone. **So a pass gives the bits of the chunk path,** and the order of sums does not change. Checked:
+
+- `gravel-kernels/tests/parity_moe_wide.rs`: 2,300 random rows through layers 0, 3 and 39 of the v2 pack, against `MoeKernels::forward`
+  in windows of 512: every hidden value, weighted expert output and block output has the same bits, on the 5070 and the 5060 Ti. Against
+  the CPU, for every 41st row: every hidden value in the range that its FP32 sums allow around the exact sums of the decoded weights, and
+  every weighted output within `(steps + 24) * 2^-24` of the sum of magnitudes of the exact down product (at most 0.31 of that bound).
+  A kernel that sums gate and up in one chain instead of four slices fails the bit check and passes the CPU one. A missing expert
+  faults, and leaves the other rows' bits alone.
+- `gravel-core/tests/prompt_wide.rs`, 40 layers on the 5070: the last logits of 2,300 tokens (passes of 2,048 in chunks of 512) and of
+  5,888 tokens (one pass of 8,192 in chunks of 1,024, so groups of 4,096 and 1,792, and since the merge of the wide shared expert
+  2,048, 2,048 and 1,792) have the same bits in wide tiles and in 8-row jobs
+  (largest difference 0), and again on a second run. In chunks of 8, four layers give the streams of decode windows bit for bit.
+
+### Memory
+
+The group's expert scratch, input, injection weights and output take about 92 KiB a row, against 43 MiB for the expert scratch
+of a chunk of 512 before. The largest part is the FP32 output of every expert of every row (64 KiB a row), which the combine needs to
+add a row's experts in ascending order. The chunk path (jobs, and passes with the peer) uses the same scratch. On the 5070's plan of
+`prompt_bench` (int8, 32K context, ring of 288) this leaves 3,995 expert slots with groups of 2,048 rows (82 fewer than `m4/prompt`'s
+4,077), 3,889 with groups of 4,096 (188 fewer) and 4,048 with 1,024 (29 fewer).
+
+### Decode cost and the size of a group
+
+Groups of 4,096 rows cost decoding about 3%, so `EXPERT_ROWS` is 2,048. `examples/draft_speed.rs` (`--greedy --tokens 400`, four
+texts: hard story, hard essay, easy JSON, easy code), 5070 alone, context 32,768, int8, CPU limit 120 W, memory 16,801 MHz in every
+sample over 100 W. A-B-B-A, mean tok/s of the four texts of each engine, and the mean share of the CPU in the experts of a window
+(`decode-abba*.log`):
+
+| | Slots without a drafter | No drafter | CPU share | DFlash 2 | CPU share |
+|---|---|---|---|---|---|
+| `main` `7bc3048` | 4,079 | 145.1, 140.4 | 6.2% | 195.4, 180.2 | 19.2% |
+| groups of 4,096 (`0ddbf5a`) | 3,867 | 140.7, 136.6 | 7.0% | 192.2, 176.1 | 19.8% |
+| `m4/prompt` `a37e982` | 4,077 | 143.9, 138.7 | 6.3% | 197.7, 209.4 | 18.1% |
+| groups of 2,048 | 3,995 | 141.1, 144.5 | 6.7% | 202.7, 189.9 | 18.9% |
+
+- Groups of 4,096: without a drafter every text was 1.5 to 4.4% slower in the mean of the two engines, about 3% in all; with DFlash 2
+  about 2%, and the CPU's share of the experts grew by 0.6 to 0.8 points. That is the 212 slots that the buffers took, near the earlier
+  estimate of 2.1 ms a window per percent of experts in RAM.
+- Groups of 2,048: no drafter +1% and DFlash 2 -3.5%, both within the spread of `m4/prompt`'s own two engines (up to 10% with DFlash 2);
+  the CPU's share grew by 0.4 to 0.9 points.
+- Prompts in mirrored order on one machine state (`sweep-rows.log`, 5070, `m4/prompt` against the branch at `c929ec4` with each group
+  size, median of four times): at 4,096 tokens 3,833 tok/s for `m4/prompt`, 3,966 for 1,024, 4,250 for 2,048 and 4,380 for 4,096; at
+  16,384 tokens 3,778, 3,967, 4,242 and 4,400.
+- Lending the buffers from the expert cache during a pass, as Basalt does, would keep every slot, but the swap thread may reuse any
+  non-resident slot during a pass; that needs a protocol with it and was not tried.
+
+### FP4
+
+`--prompt-fp4` runs on the same tiles: a stage of 4 k16 steps of a tile is exactly one k64 step of the FP4 tensor core, so the
+staged weights feed `mma...mxf4nvf4` as they are. The rounded inputs and hidden values are read from global memory (their 4 scale
+bytes a step are too few for a bulk copy). Each run's input is still rounded on its own with its expert's gate `input_scale`
+(`moe_wide_quantize`), as `moe_quantize_fp4` does, so the FP4 path also keeps its bits; rounding each token once, as Basalt does,
+would save that work only where every expert of a layer shares the scale, which the startup check does not demand.
+
+### Jobs for checks, and the peer
+
+`Engine::prompt_experts_in_jobs(true)` (`prompt_bench` size suffix `:jobs`) runs the experts chunk by chunk in 8-row jobs, as before,
+for comparisons. **A pass that the peer takes part in** (at most `PeerConfig::pass_tokens`, 1,024 by default) also runs its experts
+chunk by chunk, because its exchanges with the peer are per chunk; `plan_window<Peer>` and `MoeKernels::experts` are unchanged. Both
+use the wide scratch, which has room for at least one chunk.
+
+**The shared expert** runs on the wide dense tiles of `dense_wide` (`DenseWideKernels::shared_expert`), one launch per chunk in a group as
+in `run_experts`, so its bits do not depend on the group either; the combine reads its output.
+
+### Measured
+
+**Against `m4/prompt`** (`a37e982`, with the wide dense products and the GDN recurrence that runs once), after merging it: `45a5576`,
+groups of 2,048 rows, 16-bit, same conditions as below (memory 16,801 MHz in every sample over 100 W), A-B-B-A, `final-abba.log`:
+
+| Prompt tokens | `m4/prompt` | `45a5576` |
+|---|---|---|
+| 4,096 | 3,750 tok/s (1,016 to 1,179 ms) | 4,176 (902 to 1,061) |
+| 16,384 | 3,775 (4,086 to 4,537) | 4,246 (3,643 to 4,073) |
+
+At 1,000 tokens (one pass, bound by the ring's copies) both took 478 to 507 ms in a timed repeat (`times-1000.log`); a first sweep had
+odd times of 494 to 780 ms for the branch there, which the repeat did not show.
+
+**Before the merges, A-B-B-A**, `prompt_bench` on `crates/gravel/bench/long.txt`, passes of 4,096 in chunks of 512, ring of 288, int8 dense weights, context
+32,768, v2 pack, LTO off. Before is `60af58c` (`main`), after is `170c76f` (16-bit) and `a1b8ffa` (FP4), both before the merge of the
+peer's share and of the GDN recurrence that runs once. CPU power limit 120 W, the 5070 at 250 W with its memory at 16,801 MHz in every
+sample over 100 W (SM 2,565 to 2,872 MHz); in the peer runs the 5060 Ti's memory was at 16,801 MHz, and it idles in passes of 4,096.
+Four times per cell (two runs on each of two engines): median as tokens per second and the range. `models/artifacts/2026-12-14/experts-wide/abba-*.log`,
+`smi-*.csv`.
+
+| Prompt tokens | 5070, before | 5070, after | 5070 + 5060 Ti, before | 5070 + 5060 Ti, after | 5070 FP4, before | 5070 FP4, after |
+|---|---|---|---|---|---|---|
+| 1,000 | 1,794 tok/s (536 to 591 ms) | 1,936 (493 to 531) | 1,755 (536 to 622) | 1,668 (557 to 621) | 1,844 (501 to 570) | 1,770 (539 to 642) |
+| 4,096 | 3,057 (1,283 to 1,397) | 3,375 (1,155 to 1,274) | 3,032 (1,294 to 1,400) | 3,360 (1,157 to 1,277) | 3,176 (1,236 to 1,354) | 3,626 (1,070 to 1,191) |
+| 16,384 | 3,012 (5,221 to 5,601) | 3,337 (4,732 to 5,081) | 2,992 (5,319 to 5,622) | 3,311 (4,760 to 5,113) | 3,157 (4,995 to 5,347) | 3,596 (4,365 to 4,737) |
+
+- **From 4,096 tokens on, 10 to 11% faster on the 16-bit path and 14% with FP4.** One pass of 1,000 tokens is bound by the ring's copies;
+  there the changes (+8%, -5%, -4%) are inside the spread, and the after engines have about 200 fewer slots, so they copy more.
+- The first run on an engine is slower than the second in 34 of 36 pairs (7 to 10% at 4,096 and 16,384 tokens), which makes most of the
+  spread.
+- With the peer in the bench the 5060 Ti does nothing in passes of 4,096, so the two-card columns repeat the 5070's.
+
+**By kind of work**, one 16,384-token prompt with `--times`, milliseconds of the card over its 4 passes (`times-*.log`):
+
+| | Expert blocks | GDN layers | QSA layers | Everything else | Sum |
+|---|---|---|---|---|---|
+| 16-bit, before | 1,981 | 2,142 | 620 | 646 | 5,389 |
+| 16-bit, after | 1,426 | 2,154 | 625 | 622 | 4,826 |
+| FP4, before | 1,715 | 2,122 | 613 | 670 | 5,120 |
+| FP4, after | 1,081 | 2,132 | 618 | 616 | 4,447 |
+
+**The expert block of one layer** on 4,096 random rows of layer 20, medians of 5, `stage_times` in `parity_moe_wide.rs` (5070, 16-bit):
+router 0.51 ms, grouping 0.02, shared expert 1.06, gate+up 4.22, down 2.64, combine 0.43, in all 8.9 ms, against 12.6 ms in 8-row
+jobs (of which the single-block plan 2.0, gate+up with the shared expert 6.4, down 3.2). The wide gate+up and down reach about 33 and
+26 TFLOPS of BF16 products; the shared expert, still in 8-row jobs, is now an eighth of the block.
+
+**Open:** the router in wide tiles, buffers lent from the expert cache during a pass instead of 82 permanent slots, FP4 inputs staged
+in shared memory, the peer's chunks in wide tiles, and FP4 measured against `m4/prompt`.
 
 ## What it needs
 
@@ -161,5 +308,95 @@ is the three projections and the recurrence itself, which are not timed apart.
 2. A timing of each part. The sizes are chosen from whole passes so far.
 3. **Behind `--prompt-fp4`, off:** the FP4 tensor core for the routed experts. It rounds activations to 4 bits (W4A4), and that rule is
    inferred. It gains 4 to 5% from 4,096 tokens on and loses at 1,000; the expert blocks are 37% of a pass and GDN 40% (`prompt-fp4.md`).
+5. **Done:** a layer's routed experts once per pass in wide tiles, 16-bit and FP4, with the bits of before ("Experts once per pass").
 4. **Done:** snapshots of the state that cannot be rolled back, and prefix reuse on top (`prefix-reuse.md`). What is equal bit
    for bit, and what is not, is in `prefix-reuse.md`.
+
+## Wide-tile dense products (2026-12-14)
+
+Prompt passes run the GDN and QSA projections and the shared expert on wide tiles (`kernels/dense_wide.cu`,
+`gravel_kernels::dense_wide`): a block computes up to 128 rows for 64 tokens from shared memory, fed by a ring of four
+`cp.async` stages, instead of 16 rows for 8 tokens with weights straight to registers. Decode windows keep the narrow
+kernels. Item 4 of `basalt-prefill.md`, "What Gravel should do", in its W8A16 form: int8 weights decoded to BF16 with
+`--dense int8`, BF16 with `--dense bf16`, BF16 activations, FP32 sums.
+
+### Same bits as the narrow kernels
+
+Each output is summed exactly as the narrow kernel sums it: in chains of columns, each from zero in rising columns one
+`m16n8k16` step at a time, and the chains added in order. The chain is what one warp of the narrow kernel sums: 256 columns
+for the products of 1,024 columns or more, 128 below, 512 for the shared expert's gate and up, and all of them for its down
+and for a hyper-connection's `up`. The finishes (scale, rounding, gated unit) repeat the narrow arithmetic. A tensor core step
+gives the same result for the same inputs whichever tile it is in, so the outputs have the same bits. With one chain over all
+columns instead, 85,673 of 172,928 FP32 outputs of the GDN input product changed their last bits (a test broken on purpose).
+
+- `gravel-kernels/tests/parity_dense_wide.rs`, on the 5060 Ti (`parity-*-5060ti.log`): every plain product shape of a pass
+  against exact `f64` sums within the FP32 bound of `parity_dense.rs`, the gated unit and the hyper-connection reads against
+  their arithmetic on exact sums, and every block shape against the narrow kernels at 1, 37, 512 and 1,024 tokens, with random
+  weights and with the v2 pack's weights of layers 0, 1, 3 and 39 and the final mixer: 148 comparisons, none with a differing
+  bit. After the merge below it also passed on the 5070.
+- End to end: the logits after 1,000, 4,096 and 16,384 tokens of a real text are byte for byte those of the branch's base
+  (`60af58c`), with int8 and with BF16 dense weights (`examples/prompt_logits.rs`, `final.log`). So everything that holds for
+  the bits of passes (decode windows, prefix reuse) holds unchanged.
+
+### Speed
+
+`examples/prompt_bench.rs` on `crates/gravel/bench/long.txt`, 5070 alone, int8 dense weights, context 32,768, chunks of 512,
+passes of 4,096, ring of 288, v2 pack, LTO off. Base `60af58c` (A) against `a6299bf` (B), A-B-B-A, each length twice per run,
+so four times per cell. CPU power limit 120 W, the 5070 at 250 W, memory 16,801 MHz in all 331 samples, graphics 2,460 to
+2,865 MHz at full load. Run on 2026-12-14 at 17:26 (`final.sh`, `final.log`, `final-clocks.csv` in
+`models/artifacts/2026-12-14/dense-wide/`).
+
+| Prompt tokens | Base: median, range | Wide tiles: median, range | Change |
+|---|---|---|---|
+| 4,096 | 1,373 ms (1,299 to 1,460), 2,980 tok/s | 1,145 ms (1,069 to 1,222), 3,580 tok/s | -17% |
+| 16,384 | 5,552 ms (5,418 to 5,686), 2,950 tok/s | 4,609 ms (4,369 to 4,718), 3,550 tok/s | -17% |
+
+- The first of the two runs on an engine is again the slower one, by 7 to 14%, and makes most of the spread.
+- An earlier A-B-B-A with the wide hyper-connection read as well (`speed.log`) gave 1,054 to 1,216 ms and 4,250 to 4,686 ms
+  against 1,288 to 1,437 and 5,244 to 5,618: the same gain within the spread.
+
+One 16,384-token prompt of each, timed by kind of work (`--times`, not one of the timed runs), milliseconds over 4 passes:
+
+| | Expert blocks | GDN layers | QSA layers | Everything else | Sum |
+|---|---|---|---|---|---|
+| Base | 2,000 | 2,152 | 625 | 720 | 5,497 |
+| Wide tiles | 1,904 | 1,365 | 397 | 689 | 4,355 |
+
+- GDN layers lose 787 ms (37%) and QSA layers 228 ms (36%), which is the projections' share: per launch the GDN input product
+  went from 982 to 457 us and the output from 354 to 170 (`kernel-measurements.md`). The rest of a GDN layer, about
+  1,040 ms of 1,365 at the time, was the recurrence and its commit, which "The GDN recurrence of a chunk runs once" shortens.
+- Expert blocks lose about 5%: the shared expert. Their routed experts are unchanged.
+- **The hyper-connection read stays narrow.** Its wide form (`HyperKernels::read_wide`, a split block for `down`) has the same
+  bits, but over whole prompts it was 1 to 4% slower, A-B-B-A of four runs per format against the same commit with the
+  narrow read (`read.sh`, `read.log`): int8 second runs 4,395 to 4,445 ms narrow against 4,482 to 4,638 wide, BF16 5,012 to
+  5,064 against 5,129 to 5,146. "Everything else" spread by 15 to 25% between runs, more than the difference.
+- Decode keeps its kernels. The module of the wide kernels takes memory for 2 expert slots (4,077 against 4,079).
+
+### Together with the GDN recurrence that runs once
+
+After the merge of `m4/prompt` the GDN layers of a pass run `GdnKernels::forward_prompt_wide`: the wide projections around
+the recurrence that writes the state at a chunk's end. Base `5bd69ca` (`m4/prompt`, which has that recurrence and the peer's
+share of passes) against `31529a5` (it merged with the wide products), A-B-B-A as above, same conditions: 5070 alone, memory
+16,801 MHz in all 366 samples, graphics 2,505 to 2,865 MHz at full load, CPU limit 120 W, 2026-12-14 at 17:46
+(`merged-speed.sh`, `merged-speed.log`).
+
+| Prompt tokens | `m4/prompt`: median, range | With wide tiles: median, range | Change |
+|---|---|---|---|
+| 4,096 | 1,316 ms (1,237 to 1,390), 3,110 tok/s | 1,097 ms (1,017 to 1,175), 3,730 tok/s | -17% |
+| 16,384 | 5,255 ms (5,015 to 5,439), 3,120 tok/s | 4,283 ms (4,087 to 4,496), 3,830 tok/s | -18% |
+
+- By kind of work at 16,384 tokens (one run each): GDN 1,915 to 1,152 ms, QSA 618 to 395, expert blocks 1,974 to 1,891,
+  everything else 668 and 708.
+- The logits after 1,000, 4,096 and 16,384 tokens are byte for byte those of `m4/prompt`, int8 and BF16. With both cards
+  visible, `parity_dense_wide` passes on the 5070 and the 5060 Ti (296 comparisons, none with a differing bit), and so do
+  `gdn_prompt`, `prompt_gdn` (logits hash `5fcaa2e8dca0f5af`, as without the wide products), `peer_prompt` and `peer`
+  (`merged-tests.log`): the shared expert on wide tiles keeps one card's bits with a peer, as the combine reads its output
+  whoever computed it.
+
+### Open
+
+- W8A8 (int8 activations, `m16n8k32` with int32 sums) would double the tensor rate; it changes the numerics and needs an
+  accuracy check. The products now look bound by the tensor core (int8 and BF16 weights take the same time).
+- A chain register set that only the products of one chain need: half the accumulators, so wider blocks or more of them per SM.
+- The hyper-connection read: its norm, `down` and `up` in fewer launches, and the MoE combine folded into it as Basalt does.
+- The shapes measured again on the 5060 Ti (36 SMs) and at other chunk sizes.

@@ -355,6 +355,9 @@ impl CardRunner {
             metrics.record_vram(((gpu, purpose), gauge(bytes)));
         }
 
+        // Shows the predicted copies at 0 before the first request, as the swaps are.
+        metrics.count_predictions((gpu, [0, 0]));
+
         if let (Some(card), Some(bytes)) = (self.peer, self.engine.peer_bytes()) {
             let gpu = GpuId::new(usize::try_from(card).unwrap_or(usize::MAX));
             metrics.record_vram(((gpu, VramPurpose::Experts), gauge(bytes)));
@@ -533,6 +536,14 @@ impl Runner for CardRunner {
             .bytes_moved
             .get(Tier::Main)
             .add(now.card.copied_bytes - before.card.copied_bytes);
+        // Only the main card predicts (docs/spec/expert-prediction.md), so the second card has no such series.
+        metrics.count_predictions((
+            GpuId::new(usize::try_from(self.card).unwrap_or(usize::MAX)),
+            [
+                now.card.copies_predicted - before.card.copies_predicted,
+                now.card.copies_predicted_used - before.card.copies_predicted_used,
+            ],
+        ));
 
         let now = self.engine.ngram_counters().snapshot();
         let before = std::mem::replace(&mut self.ngram, now);

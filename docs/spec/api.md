@@ -85,6 +85,10 @@ The Anthropic API has no place for this and stays as it is. `gravel chat` shows 
   bucket for bucket and refuses other bounds, and a test fails if they ever differ. A read that was issued ahead of time is only seen when the store
   looks, so its latency is an upper bound.
 - **The engine's counters are published every second** during a request, and at its end.
+- **Predicted expert copies** are two counters with the label `gpu`: `gravel_expert_predicted_copies_total`, the copies into the card
+  that started because a window was predicted to use them, and `gravel_expert_predicted_copies_used_total`, those of them whose window
+  used the expert, in time or not. They are `copies_predicted` and `copies_predicted_used` of the engine's `CardCounters`. Only the main
+  card predicts, so only it has the series, from the load on and at 0 while prediction is off (`Registry::count_predictions`).
 - **Two gauges per card are for the page's metrics view:** `gravel_gpu_power_limit_watts`, the limit in force, and
   `gravel_gpu_sampled_timestamp_seconds`, when the card was read. The server reads the cards every 250 ms (`SENSOR_TICK`), and the PCIe
   traffic, which takes 20 ms in each direction, every 5 s (`SUMMARY_TICK`). All values stay as they were if that fails. Only the time shows it. Their only label is `gpu`.
