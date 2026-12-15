@@ -175,6 +175,7 @@ impl Resolved {
                 by: "expert-prediction",
                 why: "has no effect without --expert-prediction token-id",
                 names: &["expert-prediction-percent"],
+                any_source: false,
             },
             Moot {
                 applies: settings.expert_prediction != Guessing::Router,
@@ -185,6 +186,7 @@ impl Resolved {
                     "expert-prediction-spares",
                     "expert-prediction-margin-us",
                 ],
+                any_source: false,
             },
             Moot {
                 applies: settings.drafter == Drafter::Off,
