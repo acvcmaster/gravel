@@ -4,6 +4,7 @@ mod batch;
 mod images;
 
 use gravel_cpu::{CpuChoice, EngineCpus, PartialExecutor, WorkerPool};
+use gravel_kernels::arch::Variant;
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::SLOT_STRIDE;
@@ -499,14 +500,17 @@ pub struct Engine {
     host: Arc<HostWeights>,
 }
 
-/// Creates the context of a card.
+/// Creates the context of a card, and refuses a card that no kernel variant of this build runs on.
 ///
 /// # Errors
 ///
-/// Fails if the card does not exist or the driver refuses.
+/// Fails if the card does not exist, the driver refuses, or the card's compute capability has no kernels, which the
+/// error gives with the variants of this build.
 pub fn open_card(ordinal: u32) -> Result<Context> {
     init()?;
-    Ok(Context::new(&Device::get(ordinal)?)?)
+    let context = Context::new(&Device::get(ordinal)?)?;
+    Variant::for_context(&context)?;
+    Ok(context)
 }
 
 /// Bytes free on a card.
@@ -746,6 +750,11 @@ impl Engine {
         }
 
         if config.prompt.is_some_and(|size| size.fp4) {
+            gravel_kernels::arch::require_fp4(context)?;
+            if let Some(peer) = &config.peer {
+                gravel_kernels::arch::require_fp4(&peer.context)?;
+            }
+
             super::prompt::check_fp4_scales((&host.store, config.layers))?;
         }
 

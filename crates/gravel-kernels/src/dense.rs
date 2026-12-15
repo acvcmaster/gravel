@@ -7,10 +7,10 @@
 
 use crate::params::dense::{DensePackParams, DenseParams};
 use crate::{KernelError, Result, TILE_ROWS, TILE_TOKENS, WARP};
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 
 /// The linear layer kernels.
-pub const DENSE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dense.cubin"));
+pub static DENSE_IMAGE: &crate::arch::KernelImage = &crate::arch::DENSE;
 
 /// The name errors carry.
 const FAMILY: &str = "dense";
@@ -233,7 +233,7 @@ impl DenseKernels {
     ///
     /// Fails if the driver rejects the image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, DENSE_IMAGE)?;
+        let module = DENSE_IMAGE.load(context)?;
         Ok(Self {
             bf16_by_bf16: module.function("dense_bf16_by_bf16")?,
             bf16_by_f16: module.function("dense_bf16_by_f16")?,

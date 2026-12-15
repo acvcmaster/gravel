@@ -8,6 +8,7 @@ mod suggest;
 use std::path::Path;
 
 use gravel_cpu::{ChoiceError, CpuChoice, KernelVariant, Topology};
+use gravel_kernels::arch::Variant;
 use gravel_metrics::units;
 use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::{Pack, SectionKind};
@@ -22,9 +23,6 @@ use crate::ngram::{NgramConfig, TABLE_BYTES, TablePlace};
 use crate::ram::{RamPlan, RamRequest};
 
 pub use suggest::{Asked, CardFacts, Choice, Suggestion, Wish, format_name};
-
-/// The compute capability of Blackwell, the only one the kernels are built for.
-const BLACKWELL: (u32, u32) = (12, 0);
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,12 +306,7 @@ fn card(ordinal: u32) -> Result<CardFacts, String> {
         Ok((device, device.name()?, device.compute_capability()?))
     };
     let (device, name, found) = read(ordinal).map_err(text)?;
-    if found != BLACKWELL {
-        return Err(format!(
-            "{name} is sm_{}{}, and the kernels are only built for Blackwell, sm_{}{}",
-            found.0, found.1, BLACKWELL.0, BLACKWELL.1
-        ));
-    }
+    Variant::pick(found).map_err(|error| format!("{name}: {error}"))?;
 
     let rest = || -> Result<_, DecodeError> {
         Ok((

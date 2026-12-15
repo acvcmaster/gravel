@@ -7,7 +7,7 @@
 //! A prompt chunk is always committed whole, so [`GdnKernels::forward_prompt`] writes the state at the chunk's end
 //! itself, with the bits that the commit would give, and needs no commit.
 
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 
 use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
@@ -22,7 +22,7 @@ use crate::params::gdn::{
 use crate::{KernelError, Result, width};
 
 /// The kernels of this family.
-pub const GDN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdn.cubin"));
+pub static GDN_IMAGE: &crate::arch::KernelImage = &crate::arch::GDN;
 
 /// Width of the block's input and output.
 pub const HIDDEN: usize = 2048;
@@ -508,7 +508,7 @@ impl GdnKernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let gdn = Module::load(context, GDN_IMAGE)?;
+        let gdn = GDN_IMAGE.load(context)?;
         Ok(Self {
             delta: gdn.function("gdn_delta")?,
             commit: gdn.function("gdn_commit")?,

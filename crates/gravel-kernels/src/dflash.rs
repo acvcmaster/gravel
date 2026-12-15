@@ -8,7 +8,7 @@
 //! workspace. A block changes nothing in the state. What differs between blocks is in the workspace's control words, so
 //! a block can be captured as a graph for each state.
 
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 
 use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
@@ -24,7 +24,7 @@ use crate::params::dflash::{
 use crate::{KernelError, Result};
 
 /// The compiled kernels.
-const DFLASH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash.cubin"));
+static DFLASH_IMAGE: &crate::arch::KernelImage = &crate::arch::DFLASH;
 
 /// Values of a row.
 const HIDDEN: usize = 2048;
@@ -611,7 +611,7 @@ impl DflashKernels {
     ///
     /// Fails if the driver rejects the image or a kernel is missing.
     pub fn load((context, dense, head): (&Context, &DenseKernels, &HeadKernels)) -> Result<Self> {
-        let module = Module::load(context, DFLASH_IMAGE)?;
+        let module = DFLASH_IMAGE.load(context)?;
         Ok(Self {
             dense: dense.clone(),
             head: head.clone(),

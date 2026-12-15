@@ -26,7 +26,7 @@
 //! - Window numbers are never 0 and differ from the one before, so stale words never match.
 //! - Entries are grouped by expert in ascending order, and by row within an expert.
 //! - The host replies even when it fails, with a nonzero status, so a failure is not a timeout.
-//! - The host computes an expert as `kernels/nvidia/sm_120/moe.cu` does, or a token would change when its expert moves
+//! - The host computes an expert as `kernels/nvidia/common/moe.cu` does, or a token would change when its expert moves
 //!   between tiers: gate, up, `silu(gate)` and their product are each rounded to BF16, and the output of
 //!   down, its product with the weight and the sum stay FP32. Changing this means changing both sides.
 //! - After a fault the window's results are invalid, and the host must have finished or abandoned
