@@ -70,8 +70,8 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
 | `--slots` above 1 | **Refused** at start: one request at a time |
 | `--drafter` | **Refused** at start: no drafting |
 | Images | `--vision on` given explicitly is **refused** at start; with the default, the mode starts without images and every request with one is refused with the reason |
-| Two cards, `--peer-alloc` and the other options of a second card | **Refused**: there is no card |
-| Options of the cards: `--gpu-experts`, `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`) |
+| Two cards, `--peer-alloc` and the other options of a second card | **Refused**: there is no card, also when they come from the config file |
+| Options of the cards: `--gpu-experts`, `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`), and also when they come from the config file and `--gpu none` from the command line: a file made for a card is not honoured in part without a word |
 
 **It is never chosen by itself.** Without a usable card, `gravel serve` and the others refuse to start, with the driver's error and the
 option of the CPU mode in the same message.
@@ -87,7 +87,7 @@ All of it is known from the settings, checked as a whole before anything is read
 | Dense weights, the embedding included | 5.7 GB | 3.4 GB |
 | KV cells and compressed keys, per token of context | 21.8 KB | 21.8 KB |
 | Recurrent state, and each snapshot | 66 MB | 66 MB |
-| Working memory of a chunk of 512 | 0.13 GB | 0.13 GB |
+| Working memory of a chunk of 512, or of loading if that is more | 0.13 GB | 0.13 GB |
 | The n-gram table with `--ngram-table ram` | 20.5 GB | 20.5 GB |
 
 With the defaults (BF16, context 32,768, 4 snapshots, the table on the SSD) that is 25.0 GB (23.3 GiB, as `gravel doctor --gpu none`
@@ -95,12 +95,19 @@ prints it), and `--ram-free-mib` (2 GiB) on top. On a machine with 47 GiB of RAM
 defaults fit with room to spare, and `--ngram-table ram` does not, with either dense format: it is refused at start with the
 numbers and the advice `--ngram-table ssd`.
 
+Loading reads each dense tensor into its final place in pieces of at most 2 MiB (`gravel_cpu::dense::PIECE_BYTES`), and int8 rows are rounded
+from one reused piece of BF16 values, so a loading thread takes at most 4 MiB beyond the weights (2 MiB in BF16), and one reading the
+experts a buffer of one slot, 1.7 MiB. Loading ends before a chunk's working memory is taken, so the plan counts the larger of the two:
+with the default 6 loading threads that is the chunk's.
+
 ## `gravel doctor`
 
 `gravel doctor --gpu none` checks only what the CPU mode needs: the CPU's features, the threads it would run on, the pack and its drive, and
 the RAM as `CpuPlan` counts it. It prints the commands that run it, with `--dense int8` if BF16 does not fit and the dense format was not
 given. Without `--gpu none` it checks the cards as before and then adds the CPU mode's checks and commands as a section of its own, which
-does not count as a failure, so that a machine without a usable card still gets a command that works.
+does not count as a failure, so that a machine without a usable card still gets a command that works. If the config file sets options of
+the cards, the CPU mode's commands keep `--config` and give those options the value that the CPU mode takes: the default, and
+`--vision off`.
 
 ## Correctness
 

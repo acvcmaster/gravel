@@ -8,7 +8,7 @@ use gravel_core::doctor::{
     Asked, Choice, CpuCheck, CpuSetup, CpuSuggestion, DoctorRequest, Finding, Suggestion, Verdict,
     Wish, examine, examine_cpu, format_name,
 };
-use gravel_settings::{Origin, Resolved, SETTINGS, ServerOptions, Use, is_for_cards};
+use gravel_settings::{Given, Origin, Resolved, SETTINGS, ServerOptions, Use, is_for_cards};
 
 use crate::cli::DoctorArgs;
 use crate::failure::Failure;
@@ -90,6 +90,11 @@ impl Kept {
             })?;
             kept.common = format!(" --config {path}");
             kept.cpu_common.clone_from(&kept.common);
+            kept.cover_the_file(
+                &options
+                    .file()
+                    .map_err(|error| Failure::Usage(error.to_string()))?,
+            );
         }
 
         for setting in SETTINGS {
@@ -113,6 +118,31 @@ impl Kept {
         }
 
         Ok(kept)
+    }
+
+    /// Gives the CPU mode's commands the value that it takes of each setting of the cards that the config file sets
+    /// otherwise, as the CPU mode refuses those wherever they come from: the default, and `off` for `vision`.
+    fn cover_the_file(&mut self, file: &Given) {
+        SETTINGS
+            .iter()
+            .filter(|setting| is_for_cards(setting.name))
+            .filter_map(|setting| {
+                let value = match setting.name {
+                    "vision" => "off",
+                    _ => setting.default,
+                };
+                file.get(setting.name)
+                    .is_some_and(|written| written != value)
+                    .then_some((setting, value))
+            })
+            .for_each(|(setting, value)| {
+                let place = if setting.group.is_for_the_server() {
+                    &mut self.cpu_server
+                } else {
+                    &mut self.cpu_common
+                };
+                place.push_str(&[" --", setting.name, " ", &quote(value)].concat());
+            });
     }
 }
 
@@ -357,6 +387,38 @@ mod tests {
         words
     }
 
+    /// A file in the temporary directory, removed when dropped.
+    struct TestFile(std::path::PathBuf);
+
+    impl TestFile {
+        /// Writes a file of this name, which is made unique, and text.
+        fn new((name, text): (&str, &str)) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "gravel-doctor-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(name);
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+
+        /// The path, which has to be text.
+        fn text(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+            if let Some(directory) = self.0.parent() {
+                drop(std::fs::remove_dir(directory));
+            }
+        }
+    }
+
     /// The commands of a section, which are the lines after the empty one.
     fn commands_of(section: &str) -> Vec<&str> {
         section.split_once("\n\n").unwrap().1.lines().collect()
@@ -433,13 +495,14 @@ mod tests {
 
         #[test]
         fn keeps_the_other_options_where_they_exist() {
+            let config = TestFile::new(("a b.toml", "context = 9000\n"));
             let line = [
                 "gravel",
                 "doctor",
                 "--gpu",
                 "3,1",
                 "--config",
-                "/a b.toml",
+                config.text(),
                 "--cpus",
                 "2-4",
                 "--context",
@@ -455,8 +518,11 @@ mod tests {
             let [chat, serve] = commands_of(&text)[..] else {
                 panic!("{text}");
             };
-            let common = "--gpu 3,1 --context 5000 --dense int8 --config '/a b.toml' --cpus 2-4";
-            assert!(chat.ends_with(common), "{chat}");
+            let common = format!(
+                "--gpu 3,1 --context 5000 --dense int8 --config '{}' --cpus 2-4",
+                config.text()
+            );
+            assert!(chat.ends_with(&common), "{chat}");
             assert!(serve.ends_with(&format!("{common} --slots 2")), "{serve}");
             for line in [chat, serve] {
                 Cli::try_parse_from(split(line)).unwrap();
@@ -611,6 +677,50 @@ mod tests {
                 text.contains("the RAM") && !text.contains("--pack"),
                 "{text}"
             );
+        }
+
+        #[test]
+        fn gives_commands_that_the_cpu_mode_accepts_with_a_config_file_made_for_a_card() {
+            let config = TestFile::new((
+                "card.toml",
+                "gpu = \"0\"\ngpu-experts = \"50%\"\ndrafter = \"mtp\"\nslots = 2\nvision = \"on\"\n\
+                 prompt-fp4 = \"on\"\ncpus = \"2-4\"\n",
+            ));
+            let line = ["gravel", "doctor", "--config", config.text()];
+            let Command::Doctor(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            let kept = Kept::new((&args.settings, None)).unwrap();
+            let fits = CpuSuggestion::Fits {
+                setup: CpuSetup {
+                    context: 4096,
+                    format: WeightFormat::Int8Rows,
+                },
+                reasons: vec!["why".to_owned()],
+            };
+            let text = cpu_section((&fits, "gravel", Some(Path::new("/a/b.gravel"))), &kept);
+            let [chat, serve] = commands_of(&text)[..] else {
+                panic!("{text}");
+            };
+            assert!(serve.contains(" --slots 1"), "{serve}");
+            assert!(!chat.contains(" --slots"), "{chat}");
+            for line in [chat, serve] {
+                for part in [" --drafter off", " --vision off", " --gpu-experts auto"] {
+                    assert!(line.contains(part), "{part}: {line}");
+                }
+
+                assert!(!line.contains("--cpus"), "the file has it: {line}");
+                let cli = Cli::try_parse_from(split(line)).unwrap();
+                match cli.command {
+                    Command::Chat(args) => {
+                        resolve((&args.server.settings, Use::Alone)).unwrap();
+                    }
+                    Command::Serve(args) => {
+                        resolve((&args.settings, Use::Server)).unwrap();
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
         }
     }
 }
