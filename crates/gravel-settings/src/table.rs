@@ -496,10 +496,10 @@ settings! {
         expert_prediction_experts: Count<1, 32>, "expert-prediction-experts" "EXPERTS" = "12";
 
         /// Places on the main card that --expert-prediction router keeps free for its copies, beside the two of
-        /// --swap-copies-per-window.
+        /// --swap-copies-per-window. They are also the most of its copies that wait to be taken into the table.
         ///
         /// They come out of --gpu-experts, or are added to it if it is given.
-        expert_prediction_spares: Count<0, 1024>, "expert-prediction-spares" "EXPERTS" = "32";
+        expert_prediction_spares: Count<1, 1024>, "expert-prediction-spares" "EXPERTS" = "32";
 
         /// How much before the next layer plans a copy of --expert-prediction router has to land.
         expert_prediction_margin_us: Count<0, 10_000>, "expert-prediction-margin-us" "MICROSECONDS" = "0";

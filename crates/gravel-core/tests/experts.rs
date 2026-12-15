@@ -304,7 +304,8 @@ fn router_ahead_copies_enter_the_table_only_once_they_landed() {
         let ahead = RouterAhead {
             best: 16,
             margin: Duration::ZERO,
-            spares: 0,
+            // Also the most predicted copies held at once: with 0 nothing would be copied.
+            spares: 8,
         };
         card.predict_ahead(Some((ahead, 3))).unwrap();
         let windows = context.stream().unwrap();

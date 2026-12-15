@@ -176,7 +176,7 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `--expert-prediction` | `off` | off or token-id or router | Replayed over chats that change their topic and measured on the cards (`expert-prediction.md`): the guesses from token ids catch few of the experts that the CPU runs, and the first build of the router ahead was slower on the 5070 (139 against 200 tok/s with DFlash 2), so it stays off. `on` of earlier versions is refused with a note that it is `token-id` now |
 | `--expert-prediction-percent` | `75` | 1 to 100 | Replayed (`expert-prediction.md`): lower ones copied more experts that the window did not use than they caught |
 | `--expert-prediction-experts` | `12` | 1 to 32 | Replayed (`expert-prediction.md`): 12 caught 34% of the misses and 16 36% with a quarter more wasted copies. The kernel lists at most 32 for each row |
-| `--expert-prediction-spares` | `32` | 0 to 1024 | Replayed (`expert-prediction.md`): the best 12 and 16 caught most with 32 spare places on top of those of the swaps. Added to `--gpu-experts` if it is given, so that it keeps its meaning |
+| `--expert-prediction-spares` | `32` | 1 to 1024 | Also the most router copies held before a table takes them in, so 0 would copy nothing. Replayed (`expert-prediction.md`): the best 12 and 16 caught most with 32 spare places on top of those of the swaps. Added to `--gpu-experts` if it is given, so that it keeps its meaning |
 | `--expert-prediction-margin-us` | `0` | 0 to 10000 | Guessed: the estimate of when a layer plans is the time between two records, which already includes the wait for the kernel |
 | `--peer-reply` | `sums` | sums or outputs | `outputs` is for checking (`peer-mode.md`) |
 
