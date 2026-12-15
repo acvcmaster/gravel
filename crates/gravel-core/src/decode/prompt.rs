@@ -14,7 +14,10 @@ use gravel_kernels::gdn::{GdnForward, GdnScratch, GdnWindow};
 use gravel_kernels::head::Lookup;
 use gravel_kernels::hyper::{Read, Residual, scratch_bytes as hyper_scratch};
 use gravel_kernels::moe::mailbox::{Fault, Mailbox, MailboxLayout};
-use gravel_kernels::moe::{MoeFp4Scratch, MoeKernels, MoeScratch, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::moe::wide::{WideKernels, WideScratch, WideStage, WideWindow};
+use gravel_kernels::moe::{MoeKernels, MoeTier, MoeWindow, SLOT_STRIDE};
+use gravel_kernels::params::EXPERT_HIDDEN;
+use gravel_kernels::params::moe::MoeParams;
 use gravel_kernels::ple::{PleCommit, PleForward, PleWindow, RowMailbox};
 use gravel_kernels::qsa;
 use gravel_model::geometry::{EXPERTS_TOTAL, HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
@@ -36,6 +39,11 @@ use crate::ngram::{NgramContext, NgramStore, NgramWindow};
 
 /// The most rows that the kernels take at once.
 pub const MAX_CHUNK: usize = 1024;
+/// The most rows whose routed experts run together, in wide tiles. A pass's experts run once per this many rows,
+/// rounded down to whole chunks, and its expert blocks need about 92 KiB of card memory per row. 2,048 rows cost the
+/// 5070 82 expert slots and gave prompts of 4,096 to 16,384 tokens 11 to 12%; 4,096 rows cost 188 slots, about 3% of
+/// decode speed, for 14 to 16% (`docs/spec/prompt-path.md`).
+pub const EXPERT_ROWS: usize = 2048;
 /// How long the card waits for a miss to be answered. Nobody answers: a miss in a pass is a bug.
 const MISS_LIMIT: Duration = Duration::from_millis(1);
 
@@ -83,6 +91,14 @@ impl PromptSize {
 
         Ok(())
     }
+
+    /// The rows whose routed experts run together: the pass, but at most [`EXPERT_ROWS`] rounded
+    /// down to whole chunks, and at least one chunk.
+    #[must_use]
+    pub fn expert_rows(&self) -> usize {
+        let most = (EXPERT_ROWS / self.chunk * self.chunk).max(self.chunk);
+        self.pass.min(most)
+    }
 }
 
 /// Some tokens of a prompt to run.
@@ -115,6 +131,65 @@ struct Chunk {
     end: usize,
     /// Rows of the whole pass.
     all: usize,
+}
+
+/// Rows of a pass whose routed experts run together: whole chunks.
+#[derive(Clone, Copy, Debug)]
+struct Group {
+    /// The first row.
+    first: usize,
+    /// How many.
+    rows: usize,
+}
+
+impl Group {
+    /// Whether a chunk is in it.
+    fn holds(self, chunk: Chunk) -> bool {
+        (self.first..self.first + self.rows).contains(&chunk.first)
+    }
+}
+
+/// The buffers of the routed experts in wide tiles: what the expert block of a chunk has, for a whole group.
+struct WidePass {
+    /// The kernels.
+    kernels: WideKernels,
+    /// Their scratch.
+    scratch: WideScratch,
+    /// The blocks' input, BF16 `[rows, 2048]`.
+    mixed: DeviceBuffer,
+    /// Their injection weights, BF16 `[rows, 4]`.
+    injection: DeviceBuffer,
+    /// Their output, BF16 `[rows, 2048]`.
+    output: DeviceBuffer,
+}
+
+impl WidePass {
+    /// Allocates the buffers for groups of up to `rows` rows, with `fp4` for the FP4 kernels.
+    fn new((context, rows, fp4): (&Context, usize, bool)) -> Result<Self> {
+        Ok(Self {
+            kernels: WideKernels::load(context)?,
+            scratch: WideScratch::new(context, (rows, fp4))?,
+            mixed: context.alloc(rows * HIDDEN * 2)?,
+            injection: context.alloc(rows * 8)?,
+            output: context.alloc(rows * HIDDEN * 2)?,
+        })
+    }
+
+    /// Where the input and the injection weights of a row of a group go.
+    fn read_target(&self, row: usize) -> (DevicePtr, DevicePtr) {
+        (
+            self.mixed.ptr().offset(row * HIDDEN * 2),
+            self.injection.ptr().offset(row * 8),
+        )
+    }
+
+    /// The residual of a row of a group and those after it.
+    fn residual(&self, row: usize) -> Residual {
+        Residual {
+            output: self.output.ptr().offset(row * HIDDEN * 2),
+            injection: self.injection.ptr().offset(row * 8),
+        }
+    }
 }
 
 /// What a pass needs from the rest of the engine.
@@ -217,10 +292,12 @@ pub(super) struct PromptPath {
     ple_window: PleWindow,
     /// Where the host delivers each chunk's n-gram rows.
     rows: Vec<RowMailbox>,
-    /// Scratch of the expert blocks.
-    moe_scratch: MoeScratch,
-    /// Scratch of the FP4 expert kernels, with [`PromptSize::fp4`].
-    fp4_scratch: Option<MoeFp4Scratch>,
+    /// The routed experts in wide tiles, once per group of rows. When they run chunk by chunk, its scratch, which has
+    /// room for at least a chunk, serves them too.
+    wide: WidePass,
+    /// Whether the routed experts run per chunk in 8-row jobs instead, as before the wide kernels. For checks and
+    /// measurements.
+    jobs: bool,
     /// The residency table of the pass.
     table: DeviceBuffer,
     /// Where misses would go. All layers share it, as there are none.
@@ -293,11 +370,8 @@ impl PromptPath {
             rows: (0..chunks)
                 .map(|_| RowMailbox::new((context, chunk)))
                 .collect::<gravel_kernels::Result<Vec<_>>>()?,
-            moe_scratch: MoeScratch::new(context, chunk)?,
-            fp4_scratch: size
-                .fp4
-                .then(|| MoeFp4Scratch::new(context, chunk))
-                .transpose()?,
+            wide: WidePass::new((context, size.expert_rows(), size.fp4))?,
+            jobs: false,
             table: context.alloc(EXPERTS_TOTAL * 4)?,
             misses: zeroed(layout.stride())?,
             layout,
@@ -321,6 +395,12 @@ impl PromptPath {
             used: 0,
             times: PassTimes::default(),
         });
+    }
+
+    /// Makes the passes run the routed experts per chunk in 8-row jobs, as before the wide kernels, or in wide tiles
+    /// again. For checks and measurements.
+    pub fn experts_in_jobs(&mut self, on: bool) {
+        self.jobs = on;
     }
 
     /// The times so far, if the passes are timed.
@@ -393,6 +473,123 @@ impl PromptPath {
         self.streams.ptr().offset(row * STREAM_WIDTH * 2)
     }
 
+    /// Where a read of a chunk puts the block input and the injection weights.
+    fn chunk_target(&self) -> (DevicePtr, DevicePtr) {
+        (self.mixed.ptr(), self.injection.ptr())
+    }
+
+    /// The groups of rows of a pass whose routed experts run together.
+    fn groups(&self, pass: &Pass<'_>) -> impl Iterator<Item = Group> + use<> {
+        let (tokens, size) = (pass.tokens.len(), self.size.expert_rows());
+        (0..tokens).step_by(size).map(move |first| Group {
+            first,
+            rows: size.min(tokens - first),
+        })
+    }
+
+    /// Queues one layer of a pass on the 16-bit path: for each group of rows, the attention of its chunks, then its
+    /// routed experts at once, then their residuals. A layer's experts do not feed the attention of its later rows,
+    /// so this computes what chunk after chunk would; see `docs/spec/prompt-path.md`.
+    fn run_layer_wide(
+        &self,
+        (parts, pass, wide, layer): (&PassParts<'_>, &Pass<'_>, &WidePass, usize),
+    ) -> Result<()> {
+        let card = parts.card;
+        let weights = &card.weights.layers[layer];
+        for (index, group) in self.groups(pass).enumerate() {
+            for chunk in self.chunks(pass).filter(|chunk| group.holds(*chunk)) {
+                self.attend((card, layer, chunk))?;
+                let target = wide.read_target(chunk.first - group.first);
+                let pending = Some(self.residual());
+                self.read((card, &weights.expert_mix, chunk, pending, target))?;
+                self.mark((&card.stream, Family::Other))?;
+            }
+
+            if index == 0 {
+                card.stream.wait_event(&self.events[layer].copied)?;
+            }
+
+            self.run_group((parts, pass, wide, (layer, group)))?;
+            for chunk in self.chunks(pass).filter(|chunk| group.holds(*chunk)) {
+                let residual = wide.residual(chunk.first - group.first);
+                let request = (
+                    &card.stream,
+                    self.streams_at(chunk.first),
+                    &residual,
+                    small(chunk.rows),
+                );
+                card.kernels.hyper.inject(request)?;
+            }
+
+            self.mark((&card.stream, Family::Other))?;
+        }
+
+        Ok(())
+    }
+
+    /// Queues the expert block of a group of rows, with its routed experts in wide tiles. The group with the last
+    /// chunk reports that chunk's routes.
+    fn run_group(
+        &self,
+        (parts, pass, wide, (index, group)): (&PassParts<'_>, &Pass<'_>, &WidePass, (usize, Group)),
+    ) -> Result<()> {
+        let card = parts.card;
+        let context = card.context();
+        let mailboxes = context.device_pointer(self.misses.view())?;
+        let tier = MoeTier {
+            slots: parts.experts.slots(),
+            residency: &self.table,
+            window: &self.words,
+            mailboxes,
+            layout: self.layout,
+            timeout_ns: u64::try_from(MISS_LIMIT.as_nanos()).unwrap_or(u64::MAX),
+        };
+        let tokens = pass.tokens.len();
+        let last = (tokens - 1) / self.size.chunk * self.size.chunk;
+        let (report, report_first, report_rows) = if group.first + group.rows == tokens {
+            let at = context
+                .device_pointer(self.routes.view())?
+                .offset(index * self.report.stride());
+            (at, small(last - group.first), small(tokens - last))
+        } else {
+            (DevicePtr::NULL, 0, 0)
+        };
+        let window = WideWindow {
+            x: wide.mixed.ptr(),
+            y: wide.output.ptr(),
+            report,
+            report_first,
+            report_rows,
+            rows: small(group.rows),
+        };
+        let layer = &card.weights.layers[index].experts;
+        let mut params = WideKernels::params((layer, &wide.scratch, &tier, &window))?;
+        params.block.mailbox = self.layout.addresses((mailboxes, 0));
+        // The shared expert runs on the wide dense tiles chunk by chunk, as in `run_experts`, so its bits do not depend
+        // on the group; the combine reads its output whoever wrote it.
+        for stage in WideStage::ALL {
+            if stage != WideStage::Shared {
+                wide.kernels
+                    .stage((&card.stream, &card.kernels.moe, &params, stage))?;
+                continue;
+            }
+
+            for chunk in self.chunks(pass).filter(|chunk| group.holds(*chunk)) {
+                let row = (chunk.first - group.first) as u64;
+                let block = MoeParams {
+                    x: params.block.x + row * HIDDEN as u64 * 2,
+                    shared_hidden: params.block.shared_hidden + row * EXPERT_HIDDEN as u64 * 2,
+                    shared_output: params.block.shared_output + row * HIDDEN as u64 * 4,
+                    rows: small(chunk.rows),
+                    ..params.block
+                };
+                card.kernels.wide.shared_expert((&card.stream, &block))?;
+            }
+        }
+
+        self.mark((&card.stream, Family::Experts))
+    }
+
     /// The residual of the block that ran last.
     fn residual(&self) -> Residual {
         Residual {
@@ -451,19 +648,27 @@ impl PromptPath {
                 self.deliver_rows((parts, pass))?;
             }
 
-            for chunk in self.chunks(pass) {
-                self.attend((parts.card, layer, chunk))?;
-                if chunk.index == 0 {
-                    stream.wait_event(&self.events[layer].copied)?;
-                }
+            // A pass that the peer takes part in exchanges each chunk's experts with it, so they run chunk by chunk.
+            match (!self.jobs && shared.is_none()).then_some(&self.wide) {
+                Some(wide) => self.run_layer_wide((parts, pass, wide, layer))?,
+                None => {
+                    for chunk in self.chunks(pass) {
+                        self.attend((parts.card, layer, chunk))?;
+                        if chunk.index == 0 {
+                            stream.wait_event(&self.events[layer].copied)?;
+                        }
 
-                let exchange = shared.map(|(link, _)| (link, layer * chunks + chunk.index));
-                if let (Some((_, index)), Some(peer)) = (exchange, parts.peer.as_deref_mut()) {
-                    peer.queue_exchange((stream, index, chunk.rows, layer))?;
-                }
+                        let exchange = shared.map(|(link, _)| (link, layer * chunks + chunk.index));
+                        if let (Some((_, index)), Some(peer)) =
+                            (exchange, parts.peer.as_deref_mut())
+                        {
+                            peer.queue_exchange((stream, index, chunk.rows, layer))?;
+                        }
 
-                let is_last = chunk.first + chunk.rows == pass.tokens.len();
-                self.run_experts((parts, (layer, chunk, is_last, exchange)))?;
+                        let is_last = chunk.first + chunk.rows == pass.tokens.len();
+                        self.run_experts((parts, (layer, chunk, is_last, exchange)))?;
+                    }
+                }
             }
 
             self.events[layer].done.record(stream)?;
@@ -557,17 +762,23 @@ impl PromptPath {
         Ok(())
     }
 
-    /// Queues a read of a chunk's streams into a block's input.
+    /// Queues a read of a chunk's streams into a block's input and injection weights.
     fn read(
         &self,
-        (card, hyper, chunk, pending): (&CardWindow, &Hyper, Chunk, Option<Residual>),
+        (card, hyper, chunk, pending, (mixed, injection)): (
+            &CardWindow,
+            &Hyper,
+            Chunk,
+            Option<Residual>,
+            (DevicePtr, DevicePtr),
+        ),
     ) -> Result<()> {
         let read = Read {
             weights: hyper.weights,
             streams: self.streams_at(chunk.first),
             pending,
-            mixed: self.mixed.ptr(),
-            injection: self.injection.ptr(),
+            mixed,
+            injection,
             scratch: self.hyper.ptr(),
             tokens: small(chunk.rows),
         };
@@ -600,7 +811,7 @@ impl PromptPath {
             kernels.ple.commit((stream, &commit))?;
         }
 
-        self.read((card, &layer.attention_mix, chunk, None))?;
+        self.read((card, &layer.attention_mix, chunk, None, self.chunk_target()))?;
         self.mark((stream, Family::Other))?;
         if let Some(taps) = &card.taps {
             let part = PassRows {
@@ -663,7 +874,8 @@ impl PromptPath {
     ) -> Result<()> {
         let card = parts.card;
         let layer = &card.weights.layers[index];
-        self.read((card, &layer.expert_mix, chunk, Some(self.residual())))?;
+        let pending = Some(self.residual());
+        self.read((card, &layer.expert_mix, chunk, pending, self.chunk_target()))?;
         self.mark((&card.stream, Family::Other))?;
         let context = card.context();
         let mailboxes = context.device_pointer(self.misses.view())?;
@@ -689,7 +901,8 @@ impl PromptPath {
             partial: DevicePtr::NULL,
             rows: small(chunk.rows),
         };
-        let mut params = MoeKernels::params((&layer.experts, &self.moe_scratch, &tier, &window))?;
+        let scratch = &self.wide.scratch;
+        let mut params = MoeKernels::params((&layer.experts, scratch.block(), &tier, &window))?;
         params.mailbox = self.layout.addresses((mailboxes, 0));
         // The shared expert runs on the wide tiles, so the expert kernels skip it as they do on a peer. Only the
         // number of shared jobs reads these weights; the combine reads the shared output, whoever wrote it.
@@ -701,7 +914,7 @@ impl PromptPath {
             link.attach((&mut params, exchange))?;
         }
 
-        match &self.fp4_scratch {
+        match scratch.fp4() {
             Some(fp4) => {
                 fp4.attach(&mut params)?;
                 card.kernels.moe.forward_fp4((&card.stream, &params))?;

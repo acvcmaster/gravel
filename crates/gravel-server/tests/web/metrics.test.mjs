@@ -7,7 +7,7 @@ import {
   COARSE, FINE, INTERVAL, INTERVALS, KEPT, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, longestGap, observed,
   parseMetrics, readInterval, summary, thin, ticks, tiersOf, wasRestarted,
 } from "../../web/src/metrics.ts";
-import {runs} from "../../web/src/metrics.ts";
+import {PREDICTED, PREDICTED_USED, grewOver, leftMargin, predictionOver, runs} from "../../web/src/metrics.ts";
 
 const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
 const counter = (name, ...lines) => `# TYPE ${name} counter\n${lines.map((line) => `${name}${line}\n`).join("")}`;
@@ -203,6 +203,58 @@ describe("the history", () => {
   });
 });
 
+describe("predicted experts", () => {
+  const at = (predicted, used) => parse(counter(PREDICTED, `{gpu="0"} ${predicted}`) + counter(PREDICTED_USED, `{gpu="0"} ${used}`));
+  const watch = (steps, from = 0) => {
+    const history = createHistory();
+    steps.forEach(([predicted, used], i) => history.add(at(predicted, used), from + 2 * i));
+    return history;
+  };
+  it("are a share of what was predicted in the time shown, with the counts", () => {
+    // 1,000 copies were predicted before the view opened, and do not count.
+    const history = watch([[1000, 400], [1010, 404], [1030, 410], [1040, 420]]);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: true, off: false, predicted: 40, used: 20, share: 50});
+    // Only the last two readings are in the time shown.
+    assert.deepEqual(predictionOver(history.since(4), history.sample()), {counted: true, off: false, predicted: 10, used: 10, share: 100});
+    // The chart takes the share over the readings of the last 4 to 10 s.
+    assert.equal(history.latest().predictedUsed, 50);
+  });
+  it("say that prediction is off when nothing was ever predicted", () => {
+    const history = watch([[0, 0], [0, 0], [0, 0]]);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: true, off: true, predicted: 0, used: 0, share: null});
+  });
+  it("are not a share of nothing when no copy was predicted in the time shown", () => {
+    const history = watch([[50, 20], [50, 20], [50, 20]]);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: true, off: false, predicted: 0, used: 0, share: null});
+  });
+  it("need two readings", () => {
+    const history = watch([[50, 20]]);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: true, off: false, predicted: null, used: null, share: null});
+  });
+  it("are not counted by a server without the series", () => {
+    const history = createHistory();
+    for (const time of [0, 2, 4]) history.add(parse(""), time);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: false, off: false, predicted: null, used: null, share: null});
+  });
+  it("add nothing over a restart, and nothing for the time that nobody looked", () => {
+    const history = watch([[100, 50], [110, 55], [5, 1], [9, 3]]);
+    history.add(at(29, 3), 60);
+    history.add(at(39, 13), 62);
+    assert.deepEqual(predictionOver(history.since(0), history.sample()), {counted: true, off: false, predicted: 24, used: 17, share: 100 * 17 / 24});
+  });
+  it("have a share over 10 s for the chart", () => {
+    const values = derive({now: at(130, 52), before: at(120, 48), seconds: 2, wide: at(100, 40), wideSeconds: 10});
+    assert.deepEqual([values.predictedCopies, values.predictedCopiesUsed, values.predictedUsed], [130, 52, 40]);
+    assert.equal(derive({now: at(0, 0), before: at(0, 0), seconds: 2, wide: at(0, 0), wideSeconds: 10}).predictedUsed, null);
+  });
+  it("grow within each line, and not without two points", () => {
+    const points = [[0, 1], [1, 3], [2, null], [3, 10], [4, 4], [5, 6]].map(([time, total]) => ({time, values: {total}}));
+    assert.equal(grewOver(points, "total"), 2);
+    assert.equal(grewOver(points.slice(0, 1), "total"), null);
+    assert.equal(grewOver(points, "other"), null);
+  });
+});
+
 describe("the interval", () => {
   it("is one of the choices, and the first is faster than the 2 s of before", () => {
     assert.deepEqual(INTERVALS, [0.25, 0.5, 1, 2, 5]);
@@ -256,5 +308,21 @@ describe("numbers", () => {
       const lines = ticks(top);
       assert.ok(lines.length >= 2 && lines.length <= 6 && lines.at(-1) >= top * 0.999, `${top}: ${lines}`);
     }
+  });
+});
+
+describe("the left margin of a chart", () => {
+  it("is never less than before, so short values look as they did", () => {
+    assert.equal(leftMargin({labels: ["0", "50", "100"], width: 800}), 66);
+  });
+
+  it("grows to fit the widest value on the axis, so no digit is cut off", () => {
+    const margin = leftMargin({labels: ["0", "2,000 tok/s", "4,000 tok/s", "8,000 tok/s"], width: 800});
+    assert.ok(margin >= "8,000 tok/s".length * 7.5 + 8, `margin ${margin}`);
+  });
+
+  it("stays within a third of a narrow chart and a fixed most", () => {
+    assert.ok(leftMargin({labels: ["123,456,789,000 tok/s"], width: 300}) <= 100);
+    assert.ok(leftMargin({labels: ["123,456,789,000 tok/s"], width: 2000}) <= 140);
   });
 });

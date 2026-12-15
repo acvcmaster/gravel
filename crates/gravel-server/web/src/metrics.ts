@@ -200,6 +200,10 @@ export function derive({now, before, seconds, wide, wideSeconds}: Step): Values 
     cacheHits: share(grewWide("gravel_ngram_cache_lookups_total", {result: "hit"}), lookups),
     readAverage: reads.average,
     readSlow: reads.quantile(0.99),
+    // The totals, for what grew over the time shown (`predictionOver`), and the share over 10 s, for the chart.
+    predictedCopies: now.sum(PREDICTED),
+    predictedCopiesUsed: now.sum(PREDICTED_USED),
+    predictedUsed: share(grewWide(PREDICTED_USED), grewWide(PREDICTED)),
   };
   for (const {gpu} of cardsOf(now)) {
     out[`power/${gpu}`] = now.get("gravel_gpu_power_watts", {gpu});
@@ -219,6 +223,34 @@ export function derive({now, before, seconds, wide, wideSeconds}: Step): Values 
       grewWide("gravel_draft_proposed_tokens_total", {drafter}));
   }
   return out;
+}
+
+// Copies of experts that the main card started because a window was predicted to use them, and those of them that the window used.
+// The second card does not predict and has no series.
+export const PREDICTED = "gravel_expert_predicted_copies_total", PREDICTED_USED = "gravel_expert_predicted_copies_used_total";
+
+// How much a counter grew over these points, from the totals that they kept: the growth within each line, added up, so that a restart
+// and the time that nobody looked add nothing. Points older than FINE are averages of COARSE seconds, so at an old edge it is off by
+// up to that much growth. Null if no line has two points.
+export function grewOver(points: Point[], key: string): Value {
+  const lines = runs(points, key).filter((line) => line.length > 1);
+  return lines.length ? lines.reduce((sum, line) => sum + Math.max(0, line.at(-1)![1] - line[0][1]), 0) : null;
+}
+
+/** How well the prediction of experts did over some points. */
+export interface Prediction {
+  /** Whether the server counts predicted copies at all. */
+  counted: boolean;
+  /** Whether nothing was predicted since the server's start. That is how prediction looks when it is off, its default. */
+  off: boolean;
+  predicted: Value;
+  used: Value;
+  /** The share of the predicted copies that were used, in percent. Null without any. */
+  share: Value;
+}
+export function predictionOver(points: Point[], now: Sample): Prediction {
+  const since = now.sum(PREDICTED), predicted = grewOver(points, "predictedCopies"), used = grewOver(points, "predictedCopiesUsed");
+  return {counted: since !== null, off: since === 0, predicted, used, share: share(used, predicted)};
 }
 
 // The drafters that have proposed anything.
@@ -406,6 +438,29 @@ const formats = {
 export type Format = (value: number | null | undefined) => string;
 export const format = Object.fromEntries(Object.entries(formats).map(([name, how]) => (
   [name, (value: unknown) => (Number.isFinite(value) ? how(value as number) : "–")]))) as Record<keyof typeof formats, Format>;
+
+// Room between a value on the axis and the plot, and the widest a left margin may grow, in pixels.
+export const TICK_GAP = 8;
+const LEAST_LEFT = 66, MOST_LEFT = 140;
+
+// How wide a value on the axis is drawn, so that the left margin fits the widest one. Where there is no canvas (tests), a
+// generous width per character stands in.
+let measurer: CanvasRenderingContext2D | null | undefined;
+function tickWidth(text: string): number {
+  if (measurer === undefined) {
+    measurer = typeof document === "undefined" ? null : document.createElement("canvas").getContext("2d");
+    if (measurer) measurer.font = `12px ${getComputedStyle(document.body).fontFamily}`;
+  }
+
+  return measurer ? measurer.measureText(text).width : text.length * 7.5;
+}
+
+/** The left margin that shows the widest value on the axis whole: never less than before, and never more than a third of a
+ *  narrow chart. */
+export function leftMargin({labels, width}: {labels: string[]; width: number}): number {
+  const widest = Math.max(0, ...labels.map(tickWidth));
+  return Math.round(Math.min(Math.max(LEAST_LEFT, widest + TICK_GAP + 4), MOST_LEFT, Math.max(LEAST_LEFT, width / 3)));
+}
 
 // Round values for an axis from 0 to at least `top`.
 export function ticks(top: number, {most = 4, whole = false} = {}): number[] {

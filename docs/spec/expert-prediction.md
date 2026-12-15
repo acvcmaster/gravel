@@ -265,6 +265,14 @@ Why, as far as these counters say:
 (`Residency::discard`), so it evicts nobody; and the router ahead holds at most `--expert-prediction-spares` slots with copies that no
 proposal has taken in, so the swaps keep theirs.
 
+## In the metrics
+
+`/metrics` has both counts of the main card, `gravel_expert_predicted_copies_total{gpu}` and `gravel_expert_predicted_copies_used_total{gpu}`,
+published once a second with the other expert counters (`api.md`). The metrics view of the page shows the share used over the time shown,
+and says "Off" while nothing was predicted (`web-ui.md`). "Used" is as in the table above: the window routed to the expert, in time or not.
+Both modes feed them: the router ahead's copies count as predicted copies like those by token ids, and a router copy that its window did not
+use and that was given up still counts as predicted and not used.
+
 ## Not built
 
 - **The router ahead from the next layer's own mix.** Gravel's layers read their input from four streams through a learned mix. Mixing the
