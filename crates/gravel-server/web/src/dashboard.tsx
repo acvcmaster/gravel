@@ -13,6 +13,7 @@ import {KeyFill, Meter, StackedBar, TimeChart} from "./charts.tsx";
 import type {Line, Part} from "./charts.tsx";
 import {INTERVAL, INTERVALS, MOST_HISTORY_TEXT, MOST_TEXT, PREDICTED, PREDICTED_USED, cardsOf, createHistory, draftersOf, energyOver, format,
   isPositive, parseMetrics, predictionOver, readHistory, readInterval, summary, tiersOf} from "./metrics.ts";
+import {EXPERTS_TOTAL, PREFETCHES, PREFETCH_HITS, RAM_EXPERTS, RAM_LOOKUPS, SSD_BYTES, SSD_READS, prefetchOver, ssdInUse} from "./metrics.ts";
 import {Select} from "./parts.tsx";
 import {values as kept} from "./store.ts";
 import type {Card, Drafter, Format, History, Labels, Point, Sample, Tier, Value, Values} from "./metrics.ts";
@@ -85,6 +86,15 @@ const CHARTS: Record<SectionName, Spec[]> = {
     {title: "Experts moved to a card", note: "Bytes per second, over 10 s each", format: format.bytesPerSecond, series: forTiers("moved", "ram")},
     {title: "Predicted experts used", note: "Share of the copies that prediction started that their window used, over 10 s each. Main card only",
       format: format.percent, max: hundred, series: one("predictedUsed", "Used"), isThere: (sample) => isPositive(sample.sum(PREDICTED))},
+    // Only while some experts are on the SSD (docs/spec/ssd-experts.md).
+    {title: "Where experts came from", note: "Est. share of all that were needed, over 10 s each. Those that the CPU ran are split by the RAM cache's hits",
+      format: format.percent, max: hundred, isThere: ssdInUse, series: () => [
+        {key: "from/vram", label: "Memory of a card", look: "s1"}, {key: "from/ram", label: "RAM", look: "s2"}, {key: "from/ssd", label: "SSD", look: "s3"}]},
+    {title: "Experts read from the SSD", note: "Per second, over 10 s each, into the RAM cache or straight for a copy to a card", format: format.perSecond,
+      isThere: ssdInUse, series: one("ssdReads", "Read")},
+    {title: "Bytes read from the SSD", note: "Per second, over 10 s each", format: format.bytesPerSecond, isThere: ssdInUse, series: one("ssdBytes", "Read")},
+    {title: "Prefetched experts used", note: "Share of the experts read ahead that were asked for while still in RAM, over 10 s each",
+      format: format.percent, max: hundred, series: one("prefetchUsed", "Used"), isThere: (sample) => ssdInUse(sample) && isPositive(sample.sum(PREFETCHES))},
   ],
   ngram: [
     {title: "Found in the row cache", note: "Share of the lookups, over 10 s each. The rest is read from the SSD", format: format.percent, max: hundred,
@@ -118,6 +128,27 @@ function PredictionTile({sample, points}: {sample: Sample; points: Point[]}) {
   return <Tile label="Predicted experts used" value={off ? "Off" : format.percent(share)} hint={hint}>{note}</Tile>;
 }
 
+// How many experts the RAM holds, of all of them, and how fast the others are read from the SSD. Only while some are on the SSD.
+function SsdTiles({sample, values, points}: {sample: Sample; values: Values; points: Point[]}) {
+  if (!ssdInUse(sample)) return null;
+  const held = sample.get(RAM_EXPERTS), {off, predicted, used, share} = prefetchOver(points, sample);
+  const prefetched = off ? "Nothing was read ahead since the start. Expert prediction does it"
+    : predicted === null ? "Needs two readings"
+      : !predicted ? "Nothing read ahead in the time shown"
+        : `${format.count(Math.round(used ?? 0))} of ${format.count(Math.round(predicted))} read ahead, in the time shown`;
+  return (
+    <>
+      <Tile label="Experts in RAM" value={format.percent((100 * (held ?? NaN)) / EXPERTS_TOTAL)}
+        hint="The RAM keeps a cache of so many experts, as --expert-ram allows. The others are read from the SSD when they are needed">
+        {`${format.count(held)} of ${format.count(EXPERTS_TOTAL)}, the rest on the SSD`}</Tile>
+      <Tile label="Read from the SSD" value={format.bytesPerSecond(values.ssdBytes)}>
+        {values.ssdReads === null ? "Needs readings over 4 s" : `${format.perSecond(values.ssdReads)} experts, over 10 s`}</Tile>
+      <Tile label="Prefetched experts used" value={off ? "Off" : format.percent(share)}
+        hint="Experts read from the SSD ahead of time because they were predicted, and the share of them asked for while still in RAM">{prefetched}</Tile>
+    </>
+  );
+}
+
 type Row = [name: string, value: string];
 const FactList = ({rows}: {rows: Row[]}) => <dl className="facts">{rows.flatMap(([name, value]) => [<dt key={name}>{name}</dt>, <dd key={`${name} value`}>{value}</dd>])}</dl>;
 const Facts = ({title, rows}: {title: string; rows: Row[]}) => <div className="card"><strong>{title}</strong><FactList rows={rows}/></div>;
@@ -146,6 +177,7 @@ function Tiles({sample, values, points}: View) {
         {slots ? `${format.count(used)} of ${format.count(slots)} slots, ${format.count(Math.max(0, (inFlight ?? 0) - (used ?? 0)))} waiting` : "The slots are not known"}</Tile>
       <Tile label="First token" value={format.duration(first?.values.ttft)}>{first ? "The latest measured" : "No stream started yet"}</Tile>
       <PredictionTile sample={sample} points={points}/>
+      <SsdTiles sample={sample} values={values} points={points}/>
     </div>
   );
 }
@@ -192,6 +224,14 @@ function ExpertPanels({sample}: {sample: Sample}) {
   if (predicted !== null) {
     rows.push(["Predicted copies used", predicted
       ? `${format.count(sample.sum(PREDICTED_USED))} of ${format.count(predicted)} (${ratio(sample.sum(PREDICTED_USED), predicted)})` : "None, prediction is off"]);
+  }
+  if (ssdInUse(sample)) {
+    const prefetches = sample.get(PREFETCHES), lookups = sample.sum(RAM_LOOKUPS);
+    rows.push(["Experts in RAM", `${format.count(sample.get(RAM_EXPERTS))} of ${format.count(EXPERTS_TOTAL)}`],
+      ["Found in the RAM cache", lookups ? `${ratio(sample.get(RAM_LOOKUPS, {result: "hit"}), lookups)} of ${format.count(lookups)}` : "–"],
+      ["Read from the SSD", `${format.count(sample.get(SSD_READS))} (${format.bytes(sample.get(SSD_BYTES))})`],
+      ["Prefetched used", prefetches ? `${format.count(sample.get(PREFETCH_HITS))} of ${format.count(prefetches)} (${ratio(sample.get(PREFETCH_HITS), prefetches)})`
+        : "None read ahead"]);
   }
   // Only the second card has a deadline.
   if (tiers.includes("peer")) {

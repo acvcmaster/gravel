@@ -205,7 +205,7 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
 | `gravel_expert_prefetches_total`, `gravel_expert_prefetch_hits_total` | Experts read in advance, and those asked for while still in RAM |
 
 `gravel_expert_hits_total{tier="ram"}` keeps its meaning: evaluations that the CPU ran, whether their expert was in RAM or came from the SSD. The
-dashboard of the web page does not show the new series yet.
+metrics view of the web page shows them while some experts are on the SSD (`web-ui.md`), and `/metrics/history` keeps them.
 
 ## Correctness
 
