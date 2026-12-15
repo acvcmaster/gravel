@@ -186,6 +186,7 @@ fn reads_a_passs_experts_ahead_in_order_past_the_cache() {
     ids[10] = order[0];
     ids[90] = order[1];
     let away = ids.iter().filter(|id| !cache.contains(**id)).count();
+    assert!(away > 140, "{away}");
     let reads = cache.read_ahead(&ids);
     let mut out = vec![0u8; PLACE_BYTES];
     // An expert that is not the next one is not taken.
@@ -207,7 +208,11 @@ fn reads_a_passs_experts_ahead_in_order_past_the_cache() {
         counters.reads, 0,
         "nothing went into the cache: {counters:?}"
     );
-    assert!(ids.iter().filter(|id| cache.contains(**id)).count() <= 2);
+    assert_eq!(
+        ids.iter().filter(|id| !cache.contains(**id)).count(),
+        away,
+        "the cache holds what it held"
+    );
 
     // A pass that ends early leaves nothing behind: the next one starts and reads its own experts.
     let first = random_experts((&mut state, 80));
