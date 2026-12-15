@@ -25,7 +25,8 @@ use windows_sys::Win32::System::Ioctl::{
 use super::{OwnedHandle, from_wide, wide};
 use crate::direct_io::{DirectIoError, io_error};
 use crate::platform::records::{
-    EXTENT_BYTES, EXTENTS_HEADER, disk_numbers, drive_refusal, first_rotational, volume_device,
+    EXTENT_BYTES, EXTENTS_HEADER, disk_numbers, drive_device, drive_refusal, first_rotational,
+    volume_device,
 };
 
 /// Room for a path that Windows returns, in UTF-16 units.
@@ -70,17 +71,17 @@ pub(crate) fn rotational_disk(path: &Path) -> Result<Option<String>, DirectIoErr
             PATH_UNITS as u32,
         )
     };
-    if named == 0 {
-        let point = from_wide(&mount_point);
-        return Err(unknown(format!(
-            "{point} has no volume name: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    let volume = from_wide(&volume);
-    let device = open_device(volume_device(&volume))
-        .map_err(|error| unknown(format!("{volume}: {error}")))?;
+    let point = from_wide(&mount_point);
+    let volume = match (named != 0, drive_device(&point)) {
+        (true, _) => volume_device(&from_wide(&volume)).to_owned(),
+        // A drive letter without a volume name, such as a substituted drive, still answers as a device.
+        (false, Some(device)) => device,
+        (false, None) => {
+            let error = std::io::Error::last_os_error();
+            return Err(unknown(format!("{point} has no volume name: {error}")));
+        }
+    };
+    let device = open_device(&volume).map_err(|error| unknown(format!("{volume}: {error}")))?;
     let answers: Vec<(String, Result<bool, String>)> = match extents(device.raw()) {
         Ok(disks) if !disks.is_empty() => disks
             .into_iter()

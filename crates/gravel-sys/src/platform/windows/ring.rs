@@ -25,7 +25,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_STORAGE_INFO, FileStorageInfo,
-    GetFileInformationByHandleEx, ReadFile, SetFileCompletionNotificationModes,
+    GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumePathNameW, ReadFile,
+    SetFileCompletionNotificationModes,
 };
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatusEx, OVERLAPPED,
@@ -33,7 +34,7 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 
-use super::OwnedHandle;
+use super::{OwnedHandle, wide};
 use crate::direct_io::{
     DirectFile, DirectIoError, PAGE_BYTES, PAGE_SIZE, PageBuffers, PageRead, Sink, UringMode,
     io_error,
@@ -53,6 +54,21 @@ pub(crate) fn open(path: &Path) -> Result<File, DirectIoError> {
         .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
         .open(path)
         .map_err(|error| io_error(("open", path), error))?;
+    let sector = sector_size((&file, path))
+        .map_err(|error| io_error(("reading the sector size of", path), error))?;
+    if sector == 0 || !PAGE_BYTES.is_multiple_of(sector) {
+        return Err(DirectIoError::SectorSize {
+            path: path.to_owned(),
+            bytes: sector,
+        });
+    }
+
+    Ok(file)
+}
+
+/// The logical sector size of a file's volume, which unbuffered reads must be aligned to: from `FileStorageInfo`, or
+/// from `GetDiskFreeSpaceW` where that is not implemented (Wine).
+fn sector_size((file, path): (&File, &Path)) -> std::io::Result<u64> {
     // SAFETY: an all-zero structure is valid, and filled by the call.
     let mut info: FILE_STORAGE_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: the handle is open and `info` is valid for its size.
@@ -64,22 +80,33 @@ pub(crate) fn open(path: &Path) -> Result<File, DirectIoError> {
             size_of::<FILE_STORAGE_INFO>() as u32,
         )
     };
-    if status == 0 {
-        return Err(io_error(
-            ("reading the sector size of", path),
-            std::io::Error::last_os_error(),
-        ));
+    if status != 0 {
+        return Ok(u64::from(info.LogicalBytesPerSector));
     }
 
-    let sector = u64::from(info.LogicalBytesPerSector);
-    if sector == 0 || !PAGE_BYTES.is_multiple_of(sector) {
-        return Err(DirectIoError::SectorSize {
-            path: path.to_owned(),
-            bytes: sector,
-        });
+    let resolved = std::fs::canonicalize(path)?;
+    let name = wide(resolved.as_os_str());
+    let mut root = vec![0u16; 1024];
+    // SAFETY: the name is NUL-terminated, and the output buffer is valid for its length.
+    if unsafe { GetVolumePathNameW(name.as_ptr(), root.as_mut_ptr(), 1024) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
 
-    Ok(file)
+    let (mut per_cluster, mut bytes, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: the root is NUL-terminated, and the four outputs are valid for the call.
+    let status = unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &raw mut per_cluster,
+            &raw mut bytes,
+            &raw mut free,
+            &raw mut total,
+        )
+    };
+    match status {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(u64::from(bytes)),
+    }
 }
 
 /// The `OVERLAPPED` of one buffer, and the file of its read.

@@ -131,6 +131,12 @@ impl DirectFile {
     /// [`DirectIoError::SectorSize`].
     pub fn open(path: &Path) -> Result<Self, DirectIoError> {
         ensure_not_rotational(path)?;
+        Self::open_on_any_disk(path)
+    }
+
+    /// Opens a file read-only without looking at its disk, for the tests of the reader, which must also run where the
+    /// disk cannot be identified, as under Wine.
+    fn open_on_any_disk(path: &Path) -> Result<Self, DirectIoError> {
         let file = platform::ring::open(path)?;
         let length = file
             .metadata()
@@ -647,9 +653,9 @@ mod tests {
             *state
         }
 
-        /// A reader over one numbered file.
+        /// A reader over one numbered file, which may be on any disk: [`DirectFile::open`] has tests of its own.
         fn reader(path: &Path, (depth, mode): (usize, UringMode)) -> PageReader {
-            let file = DirectFile::open(path).unwrap();
+            let file = DirectFile::open_on_any_disk(path).unwrap();
             PageReader::new((vec![file], depth, mode)).unwrap()
         }
 

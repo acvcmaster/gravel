@@ -1,0 +1,84 @@
+# Checks, lints and tests the Windows build on every push to main. It builds no release: making Windows releases is the
+# owner's decision (docs/spec/windows.md).
+#
+# No machine here has a GPU: the tests that need one are ignored. The kernels are still compiled, because the crates embed
+# them, so nvcc and the MSVC compiler it calls are installed.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Check, lint and test on Windows
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # The same compiler as the Linux job. The installer's file name has the toolkit's release, not the package's.
+      CUDA_RELEASE: "13.5.0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install nvcc
+        run: |
+          url="https://developer.download.nvidia.com/compute/cuda/$CUDA_RELEASE/network_installers/cuda_${CUDA_RELEASE}_windows_network.exe"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/cuda.exe" "$url"
+          series=${CUDA_RELEASE%.*}
+          # Only the compiler and what it includes; no driver, which the runner could not use anyway.
+          "$RUNNER_TEMP/cuda.exe" -s "nvcc_$series" "cudart_$series" "crt_$series" "nvvm_$series" "nvptxcompiler_$series"
+          cuda="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v$series"
+          test -x "$cuda/bin/nvcc.exe"
+          echo "CUDA_PATH=$cuda" >> "$GITHUB_ENV"
+          echo "$cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Put the MSVC compiler on PATH for nvcc
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object {
+            if ($_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=(.*)$') { "$($matches[1])=$($matches[2])" >> $env:GITHUB_ENV }
+          }
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        shell: pwsh
+        run: |
+          # The tests that read as the engine does refuse a disk with a seek penalty, and some virtual disks report one.
+          $disk = Get-Partition -DriveLetter ((Get-Location).Drive.Name) | Get-Disk | Get-PhysicalDisk
+          $skip = @()
+          if ($disk.MediaType -ne 'SSD') {
+            Write-Output "::notice::The disk is $($disk.MediaType), so the tests that read from it are left out"
+            $skip = @('--', '--skip', 'direct_io::', '--skip', 'ngram::')
+          }
+          cargo test --locked --no-fail-fast @skip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -34,6 +34,19 @@ pub(crate) fn volume_device(volume_name: &str) -> &str {
     volume_name.strip_suffix('\\').unwrap_or(volume_name)
 }
 
+/// The device path of a drive letter's root (`C:\` or `\\?\C:\` gives `\\.\C:`), or `None` for any other mount
+/// point.
+pub(crate) fn drive_device(mount_point: &str) -> Option<String> {
+    let plain = mount_point.strip_prefix("\\\\?\\").unwrap_or(mount_point);
+    let mut characters = plain.chars();
+    match (characters.next(), characters.next(), characters.as_str()) {
+        (Some(letter), Some(':'), "\\" | "") if letter.is_ascii_alphabetic() => {
+            Some(format!("\\\\.\\{letter}:"))
+        }
+        _ => None,
+    }
+}
+
 /// What the kind of a drive (`GetDriveTypeW`) says about it: `None` for a disk worth asking about seeks, or the reason
 /// to refuse it as unknown.
 pub(crate) fn drive_refusal(kind: u32) -> Option<&'static str> {
@@ -108,6 +121,19 @@ mod tests {
                 "\\\\?\\Volume{0a1b2c3d-0000-0000-0000-100000000000}"
             );
             assert_eq!(volume_device("\\\\.\\C:"), "\\\\.\\C:");
+        }
+    }
+
+    mod drive_device {
+        use super::super::drive_device;
+
+        #[test]
+        fn names_the_device_of_a_drive_letter_only() {
+            assert_eq!(drive_device("C:\\").as_deref(), Some("\\\\.\\C:"));
+            assert_eq!(drive_device("d:").as_deref(), Some("\\\\.\\d:"));
+            assert_eq!(drive_device("\\\\?\\Z:\\").as_deref(), Some("\\\\.\\Z:"));
+            assert_eq!(drive_device("C:\\mnt\\fast\\"), None);
+            assert_eq!(drive_device("\\\\server\\share\\"), None);
         }
     }
 
