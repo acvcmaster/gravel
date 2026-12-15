@@ -7,13 +7,16 @@
 use super::ExpertId;
 use super::counters::CardCounters;
 use super::policy::{Heat, Policy};
+use super::predict::RouterAhead;
 use super::residency::{Residency, SlotCountError};
 use super::store::HostStore;
-use super::swapper::{Finished, Message, Prediction, SwapSetup, Swapper};
+use super::swapper::{AheadPrediction, Finished, Message, Prediction, SwapSetup, Swapper};
 use gravel_cpu::{Topology, TopologyError};
+use gravel_kernels::KernelError;
+use gravel_kernels::moe::ahead::AheadRecords;
 use gravel_kernels::moe::{NOT_RESIDENT, SLOT_STRIDE};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, EXPERTS_PER_TOKEN, EXPERTS_TOTAL, LAYERS};
-use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, Stream};
+use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, HostView, MappedHost, Stream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +62,9 @@ pub enum CardError {
     /// The swap thread stopped after a failure that was already reported.
     #[error("the swap thread has stopped after a failure")]
     Stopped,
+    /// A record of the router ahead is malformed.
+    #[error(transparent)]
+    Ahead(#[from] KernelError),
 }
 
 /// How a card holds experts.
@@ -171,6 +177,12 @@ pub struct CardTier {
     copy: Duration,
     /// Whether windows were ever predicted, so that the swap thread learns from their tokens.
     is_predicting: bool,
+    /// Slots for experts, spares included.
+    slot_count: usize,
+    /// Copies started per window at most, which keep twice as many slots spare.
+    copies_per_window: usize,
+    /// The records of the router ahead, which the window's kernels write and the swap thread reads.
+    ahead: Arc<MappedHost>,
 }
 
 impl CardTier {
@@ -224,6 +236,9 @@ impl CardTier {
                 .alloc((setup.slots + setup.ring) * SLOT_STRIDE)?,
         );
         let table = Arc::new(setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?);
+        let ahead_bytes = AheadRecords::bytes(LAYERS - 1);
+        let ahead = Arc::new(setup.context.alloc_mapped_host(ahead_bytes)?);
+        ahead.view().write((0, vec![0u8; ahead_bytes].as_slice()))?;
         let swaps = setup.context.stream()?;
         let capacity = residency.capacity();
         let timed = Instant::now();
@@ -270,6 +285,7 @@ impl CardTier {
             copies_per_window: setup.copies_per_window,
             cpu,
             table: Arc::clone(&table),
+            ahead: Arc::clone(&ahead),
         })?;
         Ok(Self {
             swapper,
@@ -282,6 +298,9 @@ impl CardTier {
             counters,
             copy,
             is_predicting: false,
+            slot_count: setup.slots,
+            copies_per_window: setup.copies_per_window,
+            ahead,
         })
     }
 
@@ -305,25 +324,65 @@ impl CardTier {
             })))
     }
 
+    /// Copies in, while a window runs, the experts of the next layer that the router ahead lists in the records of
+    /// [`Self::ahead_records`] and that can land `margin` before their layer plans, `layers` being the layers that a window
+    /// runs. It keeps `spares` more slots free for them, out of those for experts. `None` stops it and gives the slots back.
+    /// The copies come out of the spare slots, so with no copies per window and no spares of its own nothing is copied. See
+    /// [`Self::begin_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if no slot would be left for an expert, or the swap thread is gone.
+    pub fn predict_ahead(&mut self, ahead: Option<(RouterAhead, usize)>) -> Result<(), CardError> {
+        let spares = 2 * self.copies_per_window + ahead.map_or(0, |(router, _)| router.spares);
+        if spares >= self.slot_count {
+            return Err(CardError::Slots(SlotCountError {
+                slots: self.slot_count,
+                spares,
+            }));
+        }
+
+        self.is_predicting |= ahead.is_some();
+        self.swapper
+            .send(Message::Ahead(ahead.map(|(router, layers)| {
+                AheadPrediction {
+                    copy: self.copy,
+                    margin: router.margin,
+                    layers: layers.max(1),
+                    spares: router.spares,
+                }
+            })))
+    }
+
+    /// The records of the router ahead in mapped memory, `gravel_kernels::moe::ahead::AheadRecords` for every layer but the
+    /// last, at a fixed address.
+    #[must_use]
+    pub fn ahead_records(&self) -> &HostView {
+        self.ahead.view()
+    }
+
     /// How long one copy took while the initial placement was copied in, or an assumed time if it was small.
     #[must_use]
     pub fn copy_time(&self) -> Duration {
         self.copy
     }
 
-    /// Tells the swap thread the tokens of the window that begins, one per row, if windows were ever predicted. Call it after
-    /// [`Self::begin_window`]. An entry that the swap thread writes before the table of that boundary reaches the card is
-    /// overwritten by it, which only loses the copy's use in this window.
+    /// Tells the swap thread the tokens of the window that begins, one per row, and its number, if windows were ever
+    /// predicted. Call it after [`Self::begin_window`]. An entry that the swap thread writes before the table of that
+    /// boundary reaches the card is overwritten by it, which only loses the copy's use in this window.
     ///
     /// # Errors
     ///
     /// Fails if the swap thread is gone.
-    pub fn begin_tokens(&mut self, tokens: &[u32]) -> Result<(), CardError> {
+    pub fn begin_tokens(&mut self, (tokens, window): (&[u32], u32)) -> Result<(), CardError> {
         if !self.is_predicting {
             return Ok(());
         }
 
-        self.swapper.send(Message::Begin(tokens.to_vec()))
+        self.swapper.send(Message::Begin {
+            tokens: tokens.to_vec(),
+            window,
+        })
     }
 
     /// The slots, for `gravel_kernels::moe::MoeTier`. Its address is fixed for the life of this value, so
@@ -362,7 +421,12 @@ impl CardTier {
     pub fn counters(&self) -> CardCounters {
         let (started, landed, repeated) = self.swapper.copies();
         let (predicted, predicted_used) = self.swapper.predicted();
+        let [ahead_records, ahead_wanted, ahead_late, ahead_no_slot] = self.swapper.ahead();
         CardCounters {
+            ahead_records,
+            ahead_wanted,
+            ahead_late,
+            ahead_no_slot,
             copies_started: started,
             copies_repeated: repeated,
             copies_predicted: predicted,

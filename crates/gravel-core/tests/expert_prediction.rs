@@ -2,9 +2,10 @@
 //!
 //! `GRAVEL_TEST_PACK=qwen4-35b-a3b.v2.gravel cargo test --release -p gravel-core --test expert_prediction -- --ignored --test-threads 1 --nocapture`
 //!
-//! With a frozen placement nothing may be copied, so the answer must keep its bits. With swaps, predicted copies must
-//! happen and be used; the bits may then differ, because an expert on the CPU gives other bits than on the card. That
-//! a predicted expert is only used once it landed is checked against the store in `experts.rs`.
+//! With a frozen placement nothing may be copied, so the answer must keep its bits, with the guess from token ids and with
+//! the router ahead, whose kernel then runs in every window and whose records the swap thread reads. With swaps, predicted
+//! copies must happen and be used; the bits may then differ, because an expert on the CPU gives other bits than on the
+//! card. That a predicted expert is only used once it landed is checked against the store in `experts.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,12 +25,14 @@ use gravel_core::decode::{
     Engine, EngineConfig, Generation, GenerationOptions, HostRequest, HostWeights, open_card,
 };
 use gravel_core::experts::counters::CardCounters;
+use gravel_core::experts::predict::{ExpertPrediction, RouterAhead};
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
 use gravel_model::pack::{Pack, SectionKind};
 use gravel_sys::cuda::Context;
 use gravel_tokenizer::{Tokenizer, TokenizerAssets, ids};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Slots of the card: a third of the experts, so that many run on the CPU.
 const SLOTS: usize = 3400;
@@ -103,17 +106,35 @@ fn prediction_changes_nothing_with_a_frozen_placement_and_copies_otherwise() {
     };
     let (off, counters) = answer((&context, &pack, &host, &config((0, None))));
     assert_eq!(counters.copies_predicted, 0);
-    let (on, counters) = answer((&context, &pack, &host, &config((0, Some(0.3)))));
-    println!("frozen: {counters:?}");
-    assert_eq!(counters.copies_started, 0);
-    assert_eq!(
-        off, on,
-        "prediction changed the answer of a frozen placement"
-    );
-    assert_eq!(off.len(), TOKENS);
-    let (_, counters) = answer((&context, &pack, &host, &config((32, Some(0.3)))));
-    println!("with swaps: {counters:?}");
-    assert!(counters.copies_predicted > 0, "nothing was predicted");
-    assert!(counters.copies_predicted_used > 0, "no prediction was used");
-    assert!(counters.copies_predicted <= counters.copies_started);
+    let tokens = Some(ExpertPrediction::TokenIds { least: 0.3 });
+    let router = Some(ExpertPrediction::Router(RouterAhead {
+        best: 16,
+        margin: Duration::ZERO,
+        spares: 32,
+    }));
+    for prediction in [tokens, router] {
+        let (on, counters) = answer((&context, &pack, &host, &config((0, prediction))));
+        println!("frozen, {prediction:?}: {counters:?}");
+        assert_eq!(counters.copies_started, 0);
+        assert_eq!(
+            off, on,
+            "prediction changed the answer of a frozen placement"
+        );
+        assert_eq!(off.len(), TOKENS);
+        if prediction == router {
+            // Windows of the prompt path write no records, so a few windows may have none.
+            assert!(
+                counters.ahead_records >= counters.windows * (LAYERS as u64 - 1) * 9 / 10,
+                "the swap thread missed records of the router ahead"
+            );
+        }
+    }
+
+    for prediction in [tokens, router] {
+        let (_, counters) = answer((&context, &pack, &host, &config((32, prediction))));
+        println!("with swaps, {prediction:?}: {counters:?}");
+        assert!(counters.copies_predicted > 0, "nothing was predicted");
+        assert!(counters.copies_predicted_used > 0, "no prediction was used");
+        assert!(counters.copies_predicted <= counters.copies_started);
+    }
 }

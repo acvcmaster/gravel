@@ -178,6 +178,47 @@ choices! {
     }
 }
 
+/// How the main card guesses the experts that a window will use, to copy them in before they are needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guessing {
+    /// It does not.
+    Off,
+    /// From the experts that the window's tokens took before, before the window starts.
+    TokenId,
+    /// From the next layer's router on each layer's input, while the window runs.
+    Router,
+}
+
+impl fmt::Display for Guessing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "off",
+            Self::TokenId => "token-id",
+            Self::Router => "router",
+        })
+    }
+}
+
+impl Value for Guessing {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "off" => Ok(Self::Off),
+            "token-id" => Ok(Self::TokenId),
+            "router" => Ok(Self::Router),
+            // `true` of a config file reads as `on`.
+            "on" => Err(format!(
+                "'on' is not {}: the guess from token ids that it meant is token-id now",
+                Self::allowed()
+            )),
+            _ => Err(refuse::<Self>(text)),
+        }
+    }
+
+    fn allowed() -> String {
+        "off or token-id or router".to_owned()
+    }
+}
+
 choices! {
     /// The formats of the weights outside the experts.
     Dense {
@@ -538,6 +579,16 @@ mod tests {
             accepts::<Effort>(&[("xhigh", "xhigh")]);
             accepts::<Reply>(&[("sums", "sums"), ("outputs", "outputs")]);
             accepts::<TablePlace>(&[("ssd", "ssd"), ("ram", "ram")]);
+            accepts::<Guessing>(&[
+                ("off", "off"),
+                ("token-id", "token-id"),
+                ("router", "router"),
+            ]);
+            refuses::<Guessing>(&["", "token-ids", "Router"]);
+            assert_eq!(
+                Guessing::parse("on").unwrap_err(),
+                "'on' is not off or token-id or router: the guess from token ids that it meant is token-id now"
+            );
             refuses::<Dense>(&["", "BF16", "fp4"]);
             assert_eq!(
                 TablePlace::parse("hdd").unwrap_err(),

@@ -20,10 +20,12 @@
 use gravel_core::experts::ExpertId;
 use gravel_core::experts::card::{CardSetup, CardTier, RouteReport};
 use gravel_core::experts::policy::Policy;
+use gravel_core::experts::predict::RouterAhead;
 use gravel_core::experts::service::{FailureStatus, MissService, decode_pool};
 use gravel_core::experts::store::{HostStore, LoadRequest, StoreError};
 use gravel_cpu::{PartialExecutor, PoolConfig, Topology, WorkerPool};
 use gravel_kernels::expert::{WeightShape, tile_weights};
+use gravel_kernels::moe::ahead::AheadRecords;
 use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::moe::{
     MATRIX_BYTES, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWeights, MoeWindow, NOT_RESIDENT,
@@ -212,7 +214,7 @@ fn predicted_copies_enter_the_table_only_once_they_landed() {
             // Two rows, each with one of 12 tokens. A token takes the same 6 experts of each layer, and 2 at random.
             let shift = window / 50 * 40;
             let tokens: Vec<u32> = (0..2).map(|_| (next(&mut state) % 12) as u32).collect();
-            card.begin_tokens(&tokens).unwrap();
+            card.begin_tokens((&tokens, window as u32 + 1)).unwrap();
             // The window runs for a while: the table is read again and again while copies land.
             for _ in 0..4 {
                 std::thread::sleep(Duration::from_micros(300));
@@ -248,6 +250,116 @@ fn predicted_copies_enter_the_table_only_once_they_landed() {
             context.device().name().unwrap()
         );
         assert!(counters.copies_predicted > 50, "too few predicted copies");
+        assert!(counters.copies_predicted_used > 0);
+        assert!(early > 0, "no predicted entry was seen in a running window");
+    }
+}
+
+/// The experts that a token takes in a layer, two of eight at random, sorted.
+fn picks((token, shift, state): (u32, usize, &mut u64)) -> Vec<u16> {
+    let mut picks: Vec<u16> = (0..6)
+        .map(|at| ((token as usize * 7 + at * 13 + shift) % 256) as u16)
+        .collect();
+    while picks.len() < 8 {
+        let pick = (next(state) % 256) as u16;
+        if !picks.contains(&pick) {
+            picks.push(pick);
+        }
+    }
+
+    picks.sort_unstable();
+    picks
+}
+
+/// Writes a record of the router ahead as the kernel does: the experts, their count, then the window number with release
+/// order.
+fn write_record((records, layer, window, listed): (&HostView, usize, u32, &[u8])) {
+    let at = AheadRecords::offset(layer);
+    records.write((at + 16, listed)).unwrap();
+    records
+        .atomic_u32(at + 4)
+        .store(listed.len() as u32, Ordering::Relaxed);
+    records.atomic_u32(at).store(window, Ordering::Release);
+}
+
+/// The same with the router ahead: this test plays the window's kernels and writes the records while the window runs. A
+/// window of three layers has records for layers 0 and 1, and the store holds layers 0 and 1, so the record of layer 0 is
+/// the one that copies.
+#[test]
+#[ignore = "needs a GPU and the pack"]
+fn router_ahead_copies_enter_the_table_only_once_they_landed() {
+    let contexts = contexts();
+    let store = store(&contexts[0]);
+    for context in &contexts {
+        let mut card = CardTier::new(&CardSetup {
+            context,
+            store: &store,
+            slots: 100,
+            ring: 0,
+            copies_per_window: 8,
+            policy: Policy::Decayed { half_life: 64.0 },
+            order: &ExpertId::interleaved(),
+        })
+        .unwrap();
+        let ahead = RouterAhead {
+            best: 16,
+            margin: Duration::ZERO,
+            // Also the most predicted copies held at once: with 0 nothing would be copied.
+            spares: 8,
+        };
+        card.predict_ahead(Some((ahead, 3))).unwrap();
+        let windows = context.stream().unwrap();
+        let mut state = 0x0bad_cafe_1234_5678u64;
+        let mut early = 0;
+        let mut checked = 0;
+        for window in 0..200u32 {
+            card.begin_window(&windows).unwrap();
+            windows.sync().unwrap();
+            let shift = window as usize / 50 * 40;
+            let tokens: Vec<u32> = (0..2).map(|_| (next(&mut state) % 12) as u32).collect();
+            let number = window + 1;
+            card.begin_tokens((&tokens, number)).unwrap();
+            let routes: Vec<Vec<u16>> = (0..40)
+                .flat_map(|_| {
+                    tokens
+                        .iter()
+                        .map(|token| picks((*token, shift, &mut state)))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            // The router ahead lists the 8 of each row in layer 1 and 4 more that the window does not take.
+            let mut listed: Vec<u8> = routes[2..4]
+                .iter()
+                .flatten()
+                .map(|expert| *expert as u8)
+                .collect();
+            listed.extend((0..4).map(|_| (next(&mut state) % 256) as u8));
+            listed.sort_unstable();
+            listed.dedup();
+            write_record((card.ahead_records(), 0, number, &listed));
+            // Long enough for two copies on the 5060 Ti: one swap ahead of it at most, and its own.
+            std::thread::sleep(Duration::from_micros(1000));
+            write_record((card.ahead_records(), 1, number, &[1, 2, 3]));
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_micros(300));
+                let (named, unpublished) = check_every_named_slot((&card, &store));
+                checked += named;
+                early += unpublished;
+            }
+
+            let routes: Vec<u16> = routes.into_iter().flatten().collect();
+            card.end_window((&routes, 2)).unwrap();
+        }
+
+        let counters = card.counters();
+        println!(
+            "{}: {counters:?}, {checked} named entries checked, {early} seen before their table was published",
+            context.device().name().unwrap()
+        );
+        assert_eq!(counters.ahead_records, 400, "a record was missed");
+        // Only experts hotter than the coldest resident are copied ahead, which leaves out the random four and every expert
+        // never used before: 45 copies on the 5060 Ti, where 621 were made without that rule. What matters is `early` below.
+        assert!(counters.copies_predicted > 30, "too few predicted copies");
         assert!(counters.copies_predicted_used > 0);
         assert!(early > 0, "no predicted entry was seen in a running window");
     }

@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! cargo run --release -p gravel-core --example prediction_speed -- [--drafter dflash2|none] [--peer N] [--tokens N]
-//!     [--percent P] [--rounds N] [--pack PATH] [--context N]
+//!     [--modes off,router,token-id] [--percent P] [--experts K] [--margin-us US] [--spares N] [--rounds N] [--pack PATH] [--context N]
 //! ```
 //!
-//! A first pass over the texts warms the engine and counts for nobody. Then each round runs the texts without, with, with and
-//! without prediction (A-B-B-A). Prediction keeps learning while it is off, so every pass with it starts warm. Each pass prints
-//! the speed over all tokens after the first of each text, the CPU's share of the expert evaluations, and per window the
-//! copies, the predicted copies and those of them that the window used.
+//! A first pass over the texts warms the engine and counts for nobody. Then each round runs the texts once in each mode of
+//! `--modes` and once more in the reverse order (A-B-B-A, or A-B-C-C-B-A). The prediction from token ids keeps learning while
+//! it is off, so every pass with it starts warm. Each pass prints the speed over all tokens after the first of each text, the
+//! CPU's share of the expert evaluations, and per window the copies, the predicted copies and those of them that the window
+//! used, and for the router ahead the experts that it listed and that were not on the card, and of those the ones that would
+//! have landed late and the ones without a free slot.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,6 +25,7 @@ use gravel_core::decode::{
 use gravel_core::draft::{DraftConfig, DrafterKind};
 use gravel_core::experts::counters::ExpertSnapshot;
 use gravel_core::experts::peer::PeerConfig;
+use gravel_core::experts::predict::{ExpertPrediction, RouterAhead};
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
@@ -32,7 +35,7 @@ use gravel_tokenizer::{
 };
 use std::io::Write;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Writes one line to stdout.
 macro_rules! say {
@@ -175,15 +178,42 @@ fn print((name, pass): (&str, &Pass)) -> f64 {
     let evaluations = (after.card.evaluations - before.card.evaluations).max(1) as f64;
     let speed = pass.tokens as f64 / pass.seconds;
     say!(
-        "{name}\t{speed:.1} tok/s\t{} tokens\t{windows} windows\tCPU {:.2}%\t{:.2} distinct CPU experts per window\t{:.2} copies, {:.2} predicted, {:.2} used per window",
+        "{name}\t{speed:.1} tok/s\t{} tokens\t{windows} windows\tCPU {:.2}%\t{:.2} distinct CPU experts per window\t{:.2} copies, {:.2} predicted, {:.2} used per window\tahead per window: {:.1} records, {:.2} wanted, {:.2} late, {:.2} without a slot",
         pass.tokens,
         100.0 * (after.host.evaluations - before.host.evaluations) as f64 / evaluations,
         per_window(|counters| counters.host.experts),
         per_window(|counters| counters.card.copies_landed),
         per_window(|counters| counters.card.copies_predicted),
         per_window(|counters| counters.card.copies_predicted_used),
+        per_window(|counters| counters.card.ahead_records),
+        per_window(|counters| counters.card.ahead_wanted),
+        per_window(|counters| counters.card.ahead_late),
+        per_window(|counters| counters.card.ahead_no_slot),
     );
     speed
+}
+
+/// The prediction of a mode of `--modes`.
+fn mode((name, arguments): (&str, &[String])) -> Option<ExpertPrediction> {
+    let get = |name: &str| {
+        let at = arguments.iter().position(|argument| argument == name)?;
+        arguments.get(at + 1).map(String::as_str)
+    };
+    match name {
+        "off" => None,
+        "token-id" => Some(ExpertPrediction::TokenIds {
+            least: f64::from(get("--percent").map_or(75, |text| text.parse::<u8>().unwrap()))
+                / 100.0,
+        }),
+        "router" => Some(ExpertPrediction::Router(RouterAhead {
+            best: get("--experts").map_or(12, |text| text.parse().unwrap()),
+            margin: Duration::from_micros(
+                get("--margin-us").map_or(0, |text| text.parse().unwrap()),
+            ),
+            spares: get("--spares").map_or(32, |text| text.parse().unwrap()),
+        })),
+        other => panic!("{other} is not off, token-id or router"),
+    }
 }
 
 fn main() {
@@ -201,22 +231,30 @@ fn main() {
     let tokenizer = tokenizer(&pack);
     let mut engine = load((&arguments, &pack));
     let max_tokens = get("--tokens").map_or(400, |text| text.parse().unwrap());
-    let least = f64::from(get("--percent").map_or(75, |text| text.parse::<u8>().unwrap())) / 100.0;
+    let modes: Vec<&str> = get("--modes").unwrap_or("off,router").split(',').collect();
     let rounds = get("--rounds").map_or(2, |text| text.parse().unwrap());
-    // Learns from the first pass already, without copying.
-    engine.set_prediction(Some(least)).unwrap();
-    engine.set_prediction(None).unwrap();
+    // The guess from token ids learns from the first pass already, without copying.
+    if modes.contains(&"token-id") {
+        engine
+            .set_prediction(mode(("token-id", &arguments)))
+            .unwrap();
+        engine.set_prediction(None).unwrap();
+    }
+
     print(("warm-up", &pass((&mut engine, &tokenizer, max_tokens))));
-    let mut speeds: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    let mut speeds: Vec<Vec<f64>> = vec![Vec::new(); modes.len()];
+    let there_and_back: Vec<usize> = (0..modes.len()).chain((0..modes.len()).rev()).collect();
     for _ in 0..rounds {
-        for is_on in [false, true, true, false] {
-            engine.set_prediction(is_on.then_some(least)).unwrap();
+        for index in &there_and_back {
+            engine
+                .set_prediction(mode((modes[*index], &arguments)))
+                .unwrap();
             let pass = pass((&mut engine, &tokenizer, max_tokens));
-            speeds[usize::from(is_on)].push(print((if is_on { "on" } else { "off" }, &pass)));
+            speeds[*index].push(print((modes[*index], &pass)));
         }
     }
 
-    for (name, speeds) in ["off", "on"].iter().zip(&speeds) {
+    for (name, speeds) in modes.iter().zip(&speeds) {
         let mean = speeds.iter().sum::<f64>() / speeds.len().max(1) as f64;
         let low = speeds.iter().copied().fold(f64::INFINITY, f64::min);
         let high = speeds.iter().copied().fold(0.0, f64::max);
