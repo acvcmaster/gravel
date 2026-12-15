@@ -110,7 +110,7 @@ fn wide_passes_give_the_logits_of_8_row_jobs() {
     let pack = Pack::open(&pack_path()).unwrap();
     let host = host((&context, &pack, LAYERS));
     let all = tokens();
-    // One pass of 2,048 and a short one; then groups of 4,096 and 1,792 rows within one pass of 8,192.
+    // One pass of 2,048 and a short one; then groups of 2,048, 2,048 and 1,792 rows within one pass of 8,192.
     for ((chunk, pass, fp4), count) in [
         ((512, 2048, false), 2300),
         ((1024, 8192, false), all.len()),

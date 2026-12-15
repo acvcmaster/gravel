@@ -1368,7 +1368,7 @@ mod tests {
                 logits[expert] = value;
             }
 
-            // Experts 3 and 4 tie with every other zero, and win on their index.
+            // Experts 0 and 3 tie with every other zero, and win on their index.
             let (mut ids, mut weights) = ([0u32; 8], [0.0f32; 8]);
             route((&logits, &mut ids, &mut weights));
             assert_eq!(ids, [0, 1, 2, 3, 5, 7, 9, 200]);
