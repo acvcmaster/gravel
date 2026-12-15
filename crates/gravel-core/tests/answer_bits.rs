@@ -85,6 +85,7 @@ fn answers(share: ExpertShare) -> (Vec<String>, Option<CacheCounters>) {
                 best: 16,
                 margin: Duration::ZERO,
                 spares: 32,
+                cold_prefetch: std::env::var_os("GRAVEL_TEST_COLD_PREFETCH").is_some(),
             })),
             (None, Some(_)) => Some(ExpertPrediction::TokenIds { least: 0.75 }),
             (None, None) => None,

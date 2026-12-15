@@ -212,6 +212,7 @@ impl Settings {
                 best: self.expert_prediction_experts.get(),
                 margin: Duration::from_micros(self.expert_prediction_margin_us.get() as u64),
                 spares: self.expert_prediction_spares.get(),
+                cold_prefetch: false,
             })),
         }
     }
@@ -472,7 +473,7 @@ mod tests {
                 "expert-prediction-spares",
                 "7",
                 "expert-prediction=router",
-                "spares: 7 }",
+                "spares: 7,",
             ),
             (
                 "expert-prediction-margin-us",

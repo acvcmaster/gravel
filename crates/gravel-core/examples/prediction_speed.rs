@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release -p gravel-core --example prediction_speed -- [--drafter dflash2|none] [--peer N] [--tokens N]
 //!     [--modes off,router,token-id] [--percent P] [--experts K] [--margin-us US] [--spares N] [--rounds N] [--pack PATH] [--context N]
-//!     [--expert-ram all|min|GIB] [--prompts N,N]
+//!     [--expert-ram all|min|GIB] [--prompts N,N] [--cold-prefetch]
 //! ```
 //!
 //! `--expert-ram` keeps only that many GiB of experts in RAM (`min` is the least, 256 experts) and reads the rest from the
@@ -11,7 +11,8 @@
 //! read from the SSD, experts prefetched and those of them asked for while in RAM, the share of lookups that RAM answered and
 //! the drive's read rate over the pass. `--prompts` also times, in each pass, one prompt of each of these lengths in tokens
 //! (taken from the specification, with a different first line in every pass so that nothing of an earlier one is reused).
-//! Every pass prints the n-gram reads' mean latency and the mean time a window waited for its rows.
+//! Every pass prints the n-gram reads' mean latency and the mean time a window waited for its rows. `--cold-prefetch` lets
+//! the router ahead read into RAM listed experts colder than the card's coldest resident.
 //!
 //! A first pass over the texts warms the engine and counts for nobody. Then each round runs the texts once in each mode of
 //! `--modes` and once more in the reverse order (A-B-B-A, or A-B-C-C-B-A). The prediction from token ids keeps learning while
@@ -361,6 +362,9 @@ fn mode((name, arguments): (&str, &[String])) -> Option<ExpertPrediction> {
                 get("--margin-us").map_or(0, |text| text.parse().unwrap()),
             ),
             spares: get("--spares").map_or(32, |text| text.parse().unwrap()),
+            cold_prefetch: arguments
+                .iter()
+                .any(|argument| argument == "--cold-prefetch"),
         })),
         other => panic!("{other} is not off, token-id or router"),
     }

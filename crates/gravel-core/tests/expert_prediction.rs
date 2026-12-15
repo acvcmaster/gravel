@@ -111,6 +111,7 @@ fn prediction_changes_nothing_with_a_frozen_placement_and_copies_otherwise() {
         best: 16,
         margin: Duration::ZERO,
         spares: 32,
+        cold_prefetch: false,
     }));
     for prediction in [tokens, router] {
         let (on, counters) = answer((&context, &pack, &host, &config((0, prediction))));
