@@ -36,18 +36,23 @@ impl Library {
     /// The reason for each file, if none can be.
     pub(crate) fn open(files: &[&'static str]) -> Result<Self, String> {
         let mut reasons = Vec::new();
-        for file in files {
-            let name = CString::new(*file).map_err(|error| error.to_string())?;
+        let opened = files.iter().find_map(|file| {
+            let name = CString::new(*file)
+                .inspect_err(|error| reasons.push(error.to_string()))
+                .ok()?;
             // SAFETY: the name is a NUL-terminated string that lives through the call.
             let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if !handle.is_null() {
-                return Ok(Self { handle, file });
+            if handle.is_null() {
+                reasons.push(last_error());
+                return None;
             }
 
-            reasons.push(last_error());
-        }
-
-        Err(reasons.join("; "))
+            Some(Self {
+                handle,
+                file: *file,
+            })
+        });
+        opened.ok_or_else(|| reasons.join("; "))
     }
 
     /// The address of a function, by its name with a NUL at the end.
@@ -57,6 +62,9 @@ impl Library {
     /// If the library has no such symbol.
     pub(crate) fn symbol(&self, name: &str) -> Result<*mut c_void, String> {
         let name = CStr::from_bytes_with_nul(name.as_bytes()).map_err(|error| error.to_string())?;
+        // An earlier failure is cleared, so that the message below is about this lookup.
+        // SAFETY: `dlerror` takes no arguments; its result is not needed here.
+        let _ = unsafe { libc::dlerror() };
         // SAFETY: the handle is open and the name is a NUL-terminated string that lives through the call.
         let address = unsafe { libc::dlsym(self.handle, name.as_ptr()) };
         if address.is_null() {

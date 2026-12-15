@@ -2,8 +2,6 @@
 //!
 //! The same as [`crate::experts::store::HostStore`], without a card: nothing is pinned.
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Mutex, PoisonError};
 
 use gravel_cpu::topology::confine_current_thread;
@@ -11,6 +9,7 @@ use gravel_cpu::{TiledExpert, Topology};
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
 use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::Pack;
+use gravel_sys::direct_io::DirectFile;
 use gravel_sys::host_memory::HostMemory;
 
 use crate::decode::DecodeError;
@@ -46,11 +45,10 @@ impl CpuExperts {
             source,
         };
         let mut memory = HostMemory::new(EXPERTS_TOTAL * SLOT_STRIDE).map_err(failed)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(pack.path())
-            .map_err(failed)?;
+        // Read once, so a rotational disk is allowed: the n-gram table refuses one where it matters.
+        let direct = DirectFile::open_on_any_disk(pack.path())
+            .map_err(|error| failed(std::io::Error::other(error)))?;
+        let file = direct.file();
         let mut globals = vec![[0.0f32; 3]; EXPERTS_TOTAL];
         {
             let (slots, _) = memory.as_mut_slice().as_chunks_mut::<SLOT_STRIDE>();
@@ -66,7 +64,7 @@ impl CpuExperts {
                 let start = buffer.as_ptr().align_offset(DIRECT_ALIGN);
                 let buffer = &mut buffer[start..start + SLOT_STRIDE];
                 while let Some((id, (slot, globals))) = next() {
-                    let scalars = fill_slot((pack, &file, id), (buffer, slot))?;
+                    let scalars = fill_slot((pack, file, id), (buffer, slot))?;
                     *globals = [scalars[0], scalars[2], scalars[4]];
                 }
 

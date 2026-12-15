@@ -234,6 +234,15 @@ impl DirectFile {
     /// See [`ensure_not_rotational`], and a failure to open the file with `O_DIRECT`.
     pub fn open(path: &Path) -> Result<Self, DirectIoError> {
         ensure_not_rotational(path)?;
+        Self::open_on_any_disk(path)
+    }
+
+    /// Opens a file read-only on any disk, rotational or not, for a reader that reads it once, such as the CPU mode
+    /// loading its experts.
+    ///
+    /// # Errors
+    /// A failure to open the file with `O_DIRECT`, or to read its size.
+    pub fn open_on_any_disk(path: &Path) -> Result<Self, DirectIoError> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC)
@@ -253,6 +262,12 @@ impl DirectFile {
     #[must_use]
     pub fn pages(&self) -> u64 {
         self.pages
+    }
+
+    /// The open file, for positioned reads into page-aligned buffers of whole pages.
+    #[must_use]
+    pub fn file(&self) -> &File {
+        &self.file
     }
 }
 
