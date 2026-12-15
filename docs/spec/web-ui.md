@@ -197,7 +197,8 @@ and holds nothing of any conversation.
   looked for three intervals, and at least 2 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
 - **Energy is an estimate** from the power at each reading of a card that the view gets, with straight lines between them. Nothing is added for time
   that nobody saw, neither the view nor the server's history. **"Energy used" and "Energy per million tokens" are over the time shown,** like the
-  predicted experts, so that they are the same after a reload; before the history they were since the view opened.
+  predicted experts, so that they are the same after a reload. Before the history they were since the view opened; the owner decided
+  on 2026-12-15 to keep the time shown.
   Energy per token only counts the time between readings in which tokens were generated. Both are in kilowatt-hours,
   the unit of an electricity bill, with three significant digits; the energy per token is given per million tokens, which keeps it readable.
 - **Predicted experts used** is the share of the copies that expert prediction started (`expert-prediction.md`) that their window then
