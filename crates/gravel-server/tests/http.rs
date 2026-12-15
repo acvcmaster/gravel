@@ -117,8 +117,11 @@ fn the_metrics_history_has_samples_that_the_server_took_on_its_own() {
     assert!(times.last().unwrap() <= &found["now"].as_f64().unwrap());
     assert!(samples.iter().all(|row| row[decode + 1] == 5));
 
+    // Without a time, also the sample taken at the start.
+    assert!(times[0] < 0.5, "{times:?}");
+
     // Only what came after a time, and the same process.
-    let since = times[0];
+    let since = times[0] + 0.5;
     let later = history((&mut client, &format!("?since={since}")));
     assert_eq!(later["start"], found["start"]);
     let later_times: Vec<f64> = later["samples"]
