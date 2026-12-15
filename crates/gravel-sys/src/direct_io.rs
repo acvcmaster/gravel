@@ -677,7 +677,8 @@ mod tests {
         fn reads_many_pages_at_once_and_refuses_what_is_outside_or_unaligned() {
             let dir = test_dir("read-exact");
             let path = numbered_file(&dir, 16);
-            let file = DirectFile::open(&path).unwrap();
+            // Any disk: the disk check has tests of its own, and Wine's drives cannot pass it.
+            let file = DirectFile::open_on_any_disk(&path).unwrap();
             let mut buffer = AlignedBuffer::new(5 * PAGE_SIZE - 7);
             assert_eq!(buffer.len(), 5 * PAGE_SIZE);
             assert_eq!(buffer.as_slice().as_ptr().align_offset(PAGE_SIZE), 0);

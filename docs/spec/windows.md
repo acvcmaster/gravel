@@ -1,8 +1,9 @@
 # Gravel on Windows
 
 Milestone `w1/windows` (owner, 2026-12-15): Gravel builds and runs natively on Windows 10 and 11, x86-64, with the MSVC
-toolchain. Everything else stays the same: one model shape, one quantization, NVIDIA Blackwell `sm_120`. The operating
-system is a platform layer, not a new target in the sense of `AGENTS.md`. Linux behaves exactly as before.
+toolchain. Everything else stays the same: one model shape, one quantization, the same NVIDIA kernel variants as on
+Linux (`docs/spec/gpu-archs.md`). The operating system is a platform layer, not a new target in the sense of
+`AGENTS.md`. Linux behaves exactly as before.
 
 **Status: compiled for Windows, and the platform code run under Wine. Never run on a real Windows machine, never with a
 card on Windows.** The list of what has only been compiled is at the end.
@@ -55,6 +56,7 @@ through `raw-dylib`, so it needs no import libraries.
 | `poll` on stdout for a vanished reader | Not available | `wait_until_reader_gone` returns false at once; a closed pipe is noticed at the next write |
 | `dlopen("libcuda.so.1")`, `dlopen("libnvidia-ml.so.1")` (p6's `dynamic_api!`) | `LoadLibraryExW("nvcuda.dll")`, `nvml.dll`, then `C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll`, searching only the system directory for bare names | Same macro; only `Library` and the file lists are per platform (`platform/*/library.rs`) |
 | `nvcc` on `PATH`, then `/opt/cuda/bin/nvcc` | `nvcc` on `PATH`, then `%CUDA_PATH%\bin\nvcc.exe` | `nvcc` needs `cl.exe` on Windows |
+| `DirectFile::read_exact_at` (s1) with `pread` | the overlapped read of `UnbufferedFile`, whose event has its low bit set so that no completion port sees it | |
 | `renameat2(RENAME_NOREPLACE)` | `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` | Both refuse to replace atomically |
 | `st_dev`/`st_ino`, `st_nlink`, `st_blocks`, `fstatvfs` | `GetFileInformationByHandle` (volume serial, file index, links), `FileStandardInfo.AllocationSize`, `GetDiskFreeSpaceExW` on the file's final path | |
 | Sector size (not checked; `EINVAL` on misaligned reads) | `FileStorageInfo.LogicalBytesPerSector`, or `GetDiskFreeSpaceW` where that is missing | |
@@ -115,7 +117,8 @@ with reads in flight, foreign slots), `UnbufferedFile` from four threads, positi
 link counts, allocation size, free bytes, the no-replace rename, `VirtualAlloc` reservation and commit with 2 MiB alignment,
 `GlobalMemoryStatusEx`, `LoadLibraryExW` and `GetProcAddress`, the console handler, `GetLogicalProcessorInformationEx`,
 `GetThreadGroupAffinity` and `SetThreadGroupAffinity`, `WaitOnAddress` in the worker pool, and every test of the higher
-crates that needs no card. The full result is in `gate-c.txt` in the evidence directory.
+crates that needs no card. Result on f09a13b plus the last test fix: 1,258 passed, 0 failed, 239 ignored (`gate-c.txt` and
+`gate-c-sys.txt` in the evidence directory).
 
 **Answers that are only Wine's**, not evidence about Windows:
 
@@ -186,7 +189,8 @@ unverified.
 Each release tag also builds a Windows archive: the job `windows` in `.github/workflows/release.yml`, on `windows-latest`.
 It repeats the Linux job's check that the tag is the version in `Cargo.toml` and is on `main`, installs `nvcc` and the CUDA
 runtime headers of the pinned CUDA 13.5 (nothing else of the toolkit), puts MSVC on `PATH` through `vcvars64.bat`, installs
-the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel`, and
+the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel` (all six kernel variants, as on Linux;
+`nvcc` calls `cl.exe` for each), and
 packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits for both archives and uploads both.
 
 - Archive: `gravel-v<version>-x86_64-pc-windows-msvc.zip` (the `v` as in the Linux name) with `gravel.exe`, `README.md`,
