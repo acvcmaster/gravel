@@ -18,7 +18,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Alignment that `O_DIRECT` needs for buffers and offsets.
-const DIRECT_ALIGN: usize = 4096;
+pub(crate) const DIRECT_ALIGN: usize = 4096;
 
 /// A failure loading the experts.
 #[derive(Debug, thiserror::Error)]
@@ -137,7 +137,7 @@ fn check_ram((needed, keep_free, available): (u64, u64, u64)) -> Result<(), Stor
 }
 
 /// Reads one expert directly from the disk and lays it out as a slot. Returns its six scalars.
-fn fill_slot(
+pub(crate) fn fill_slot(
     (pack, file, id): (&Pack, &File, ExpertId),
     (buffer, slot): (&mut [u8], &mut [u8]),
 ) -> Result<[f32; 6], StoreError> {

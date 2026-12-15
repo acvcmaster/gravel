@@ -1,6 +1,7 @@
 // The metrics view in a real browser against the mock server: `node dashboard.mjs PATH_OF_MOCK_SERVER [DIRECTORY_FOR_PICTURES]`.
 //
-// The page reaches the server through a proxy in this script, which can lead to another server, change /metrics and slow answers.
+// The page reaches the server through a proxy in this script, which can lead to another server, change /metrics and its history, and
+// slow answers. While /metrics is changed, the history is missing, as from a server without one.
 
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
@@ -24,12 +25,18 @@ async function startServer(variables = {}) {
   return Number(port);
 }
 
-const proxy = {port: 0, reads: 0, metrics: null, slow: false};
+const proxy = {port: 0, reads: 0, histories: 0, metrics: null, history: null, slow: false};
 const front = createServer((incoming, outgoing) => {
   if (incoming.url === "/metrics") {
     proxy.reads++;
     if (proxy.metrics === "down") { incoming.socket.destroy(); return; }
     if (proxy.metrics) { outgoing.end(proxy.metrics); return; }
+  }
+  if (incoming.url.startsWith("/metrics/history")) {
+    proxy.histories++;
+    if (proxy.metrics === "down") { incoming.socket.destroy(); return; }
+    if (proxy.history) { outgoing.end(proxy.history); return; }
+    if (proxy.metrics) { outgoing.writeHead(404).end(); return; }
   }
   const far = request({port: proxy.port, host: "127.0.0.1", path: incoming.url, method: incoming.method, headers: incoming.headers}, async (response) => {
     outgoing.writeHead(response.statusCode, response.headers);
@@ -82,6 +89,39 @@ const checks = {
     assert.ok(await tab.run(chartIndex, "Predicted experts used") >= 0);
     const index = await tab.run(chartIndex, "Power");
     assert.equal(await tab.run((at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length, index), 2);
+  },
+
+  async "keeps the charts and the figures of the time shown over a reload"(tab) {
+    // What the server kept is there with the first reading, and nothing is drawn twice.
+    const figures = () => {
+      const lines = [...document.querySelectorAll(".chart")].find((element) => element.querySelector("strong").textContent === "Power")
+        .querySelectorAll("path.line");
+      const note = (name) => [...document.querySelectorAll(".tile")].find((element) => element.firstChild.textContent.startsWith(name))
+        .querySelectorAll(".note")[1].textContent;
+      return {points: [...lines].map((line) => line.getAttribute("d").split(/[ML]/).length - 1), energy: note("Energy used"), predicted: note("Predicted experts used"),
+        breaks: [...lines].map((line) => line.getAttribute("d").split("M").length - 1)};
+    };
+    const seconds = (text) => Number(/In (\d+) s of the time shown/.exec(text)?.[1] ?? NaN);
+    const copies = (text) => Number(/of (\d+) predicted/.exec(text)?.[1] ?? NaN);
+    await sleep(3000);
+    const before = await tab.run(figures);
+    assert.ok(seconds(before.energy) >= 10, before.energy);
+    const histories = proxy.histories;
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    await tab.until("the first reading", () => document.querySelectorAll(".gpu").length === 2);
+    const after = await tab.run(figures);
+    assert.equal(proxy.histories, histories + 1);
+    // Still one line for each card, longer than before because time went on, at most with the 2 s that a reading may wait.
+    assert.deepEqual(after.breaks, [1, 1]);
+    after.points.forEach((count, i) => assert.ok(count >= before.points[i], `${count} points after, ${before.points[i]} before`));
+    assert.ok(seconds(after.energy) >= seconds(before.energy), `${after.energy}, before ${before.energy}`);
+    assert.ok(copies(after.predicted) >= copies(before.predicted), `${after.predicted}, before ${before.predicted}`);
+    // The mock makes 100 tokens a second, in steps of 50 every half second, so only a rate over about a second reads 100: that of the
+    // next reading. The page's own test checks the rate of the first one.
+    await later(tab);
+    const speed = parseFloat(await tab.run(tile, "Generating"));
+    assert.ok(speed > 70 && speed < 130, `${speed}`);
   },
 
   async "reads values by mouse, touch and keyboard"(tab) {
@@ -210,6 +250,9 @@ const checks = {
     const index = await tab.run(chartIndex, "Generated tokens per second");
     const path = await tab.run((at) => document.querySelectorAll(".chart")[at].querySelector("path.line").getAttribute("d"), index);
     assert.ok(path.split("M").length >= 3, "the line is not broken");
+    // The table is closed again after the reload of an earlier check.
+    await tab.run(() => { document.querySelector(".numbers").open = true; });
+    await tab.until("the table", () => document.querySelectorAll(".numbers tbody tr").length > 0);
     const low = await tab.run(() => [...document.querySelectorAll(".numbers tbody tr")][0].innerText);
     assert.doesNotMatch(low, /-\d/);
     proxy.port = port;
@@ -245,6 +288,19 @@ const checks = {
     proxy.metrics = "<html>not Gravel</html>";
     await tab.until("the other refusal", () => /no metrics of Gravel/.test(document.querySelector("#metrics .problem").textContent));
     proxy.metrics = null;
+    // A history that is wrong in every way leaves out what it cannot read, and the view goes on with the server.
+    const series = [`gravel_gpu_power_watts{gpu="${evil}"}`, "gravel_decode_tokens_total", 5, "<b>", 'gravel_x{a="b"'];
+    proxy.history = JSON.stringify({start: 1, now: 1e300, series, counters: ["gravel_decode_tokens_total", {}],
+      samples: [[1, 1e19, 1e308, "x"], [0, 1, 1], [2, null, -1], "row", [1e300, 5, 5]]});
+    for (const history of [proxy.history, "<html>", "[]", "{\"samples\": 5}"]) {
+      proxy.history = history;
+      await tab.open("about:blank");
+      await tab.open(`${origin}/#metrics`);
+      await tab.until("the cards", () => document.querySelectorAll(".gpu").length === 2);
+      assert.deepEqual((await tab.run(state)).hacked, null);
+      assert.equal(await tab.run(problem), "");
+    }
+    proxy.history = null;
     await tab.open("about:blank");
     await tab.open(`${origin}/#metrics`);
   },
@@ -298,7 +354,7 @@ try {
       console.log(`FAILED  ${name}\n${error.stack.slice(0, 1500)}`);
       if (pictures) await tab.screenshot(join(pictures, `failure-${failures}.png`)).catch(() => {});
     }
-    Object.assign(proxy, {metrics: null, slow: false, port: main});
+    Object.assign(proxy, {metrics: null, history: null, slow: false, port: main});
   }
 } finally {
   await firefox.stop();

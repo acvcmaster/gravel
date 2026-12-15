@@ -156,6 +156,7 @@ mod tests {
             check(&Head {
                 method: method.to_owned(),
                 path: "/v1/chat/completions".to_owned(),
+                query: String::new(),
                 minor: 1,
                 headers,
                 keep_alive: true,

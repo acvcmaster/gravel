@@ -20,6 +20,10 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   block-scaled FP4 `mma` of compute capability 12.0; elsewhere they are refused at startup with the compute capability and
   the variants that have it, never switched off silently, and there is no W4A4 fallback. Other architectures replace only
   the E2M1 and E4M3 decode instructions with software that gives the same bits.
+- **A CPU-only mode exists by the owner's decision of 2026-12-14** (`--gpu none`, `gravel_core::cpu`, `docs/spec/cpu-mode.md`).
+  It runs the same single model shape from the same pack, on an x86-64 CPU with AVX2, FMA and F16C, behind the same backend. It
+  is not a door to generic model support, and it is never chosen silently: without a usable card
+  the engine refuses to start and names it.
 - **Fine-tunes of the same shape are allowed** (the owner, 2026-12-14), such as `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`: a
   checkpoint whose tensors match the converter's manifest in name, dtype and shape, with NVFP4 routed experts in the same recipe.
   The converter's manifest decides, not the checkpoint's name. A fine-tune needs no code path of its own; its pack records its name

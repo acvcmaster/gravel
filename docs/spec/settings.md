@@ -61,7 +61,7 @@ that it works and nothing better is known. No default was changed or tuned when 
 
 | Option | Default | Allowed | Where the default comes from, and what limits the range |
 |---|---|---|---|
-| `--gpu` | `0` | the number of a card, or of two different ones | The first card. No more than two are supported |
+| `--gpu` | `0` | the number of a card, or of two different ones, or none for the CPU alone | The first card. No more than two are supported. `none` is the CPU mode (`cpu-mode.md`): the whole model on the CPU, far more slowly. It is never chosen by itself: without a usable card the engine refuses to start and names it |
 | `--context` | `32768` | 1 to 262144 | Guessed. The upper limit is the one the option always had. The model allows 1,048,576, but its KV, 21.1 KB per token and slot, fits no supported card |
 | `--dense` | `bf16` | bf16 or int8 | The checkpoint's values, until the effect of int8 on the answers is measured |
 | `--drafter` | `off` | off or dflash2 or mtp | Off until its gain is measured and one wrong answer is explained (`drafting.md`). With one slot only |
@@ -201,7 +201,7 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `MAX_HEADERS`, `MAX_CHUNK_LINE`, `MAX_REFUSERS` | Guards against broken or hostile clients. No real client comes near them |
 | Anthropic's thinking budgets that count as low and medium (4,096 and 16,384) | A translation between two APIs. `--default-effort` sets what happens without one |
 | The waits of `gravel chat` and `complete` (`STALL`, `RESUME_PATIENCE`, `CONNECT_TIMEOUT` and so on) | Not the engine's. They could become options of those two commands if somebody needs it |
-| `BLACKWELL`, checks of the pack, refusing a rotational disk with `--ngram-table ssd` | Correctness, or the owner's rules |
+| The kernel variants per compute capability (`gravel_kernels::arch`), checks of the pack, refusing a rotational disk with `--ngram-table ssd` | Correctness, or the owner's rules |
 
 ## The n-gram table in RAM
 
