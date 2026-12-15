@@ -226,5 +226,27 @@ mod tests {
             let error = int8.check_against(0).unwrap_err().to_string();
             assert!(error.ends_with(" short"), "{error}");
         }
+
+        #[test]
+        fn fits_the_defaults_in_40_gib_but_refuses_the_table_in_ram_and_advises_the_ssd() {
+            // A machine with 47 GiB of RAM has about 40 GiB available.
+            let available = 40 << 30;
+            assert!(CpuPlan::new(&REQUEST).check_against(available).is_ok());
+            for format in [DenseFormat::Bf16, DenseFormat::Int8Rows] {
+                let ram = CpuPlan::new(&CpuRequest {
+                    format,
+                    ngram: NgramConfig {
+                        table: TablePlace::Ram,
+                        ..NgramConfig::DEFAULT
+                    },
+                    ..REQUEST
+                });
+                let error = ram.check_against(available).unwrap_err().to_string();
+                assert!(
+                    error.contains("for the n-gram table") && error.ends_with("--ngram-table ssd"),
+                    "{error}"
+                );
+            }
+        }
     }
 }
