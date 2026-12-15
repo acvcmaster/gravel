@@ -8,7 +8,7 @@ use super::ExpertId;
 use super::counters::CardCounters;
 use super::policy::{Heat, Policy};
 use super::residency::{Residency, SlotCountError};
-use super::store::HostStore;
+use super::store::{HostStore, StoreError};
 use super::swapper::{Finished, Message, Prediction, SwapSetup, Swapper};
 use gravel_cpu::{Topology, TopologyError};
 use gravel_kernels::moe::{NOT_RESIDENT, SLOT_STRIDE};
@@ -59,6 +59,15 @@ pub enum CardError {
     /// The swap thread stopped after a failure that was already reported.
     #[error("the swap thread has stopped after a failure")]
     Stopped,
+    /// An expert could not be read or staged.
+    #[error(transparent)]
+    Store(#[from] Box<StoreError>),
+}
+
+impl From<StoreError> for CardError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(Box::new(error))
+    }
 }
 
 /// How a card holds experts.
@@ -226,6 +235,7 @@ impl CardTier {
         let table = Arc::new(setup.context.alloc(EXPERTS_TOTAL * size_of::<u32>())?);
         let swaps = setup.context.stream()?;
         let capacity = residency.capacity();
+        let mut stager = setup.store.stager(setup.context)?;
         let timed = Instant::now();
         let mut copies = 0usize;
         for expert in setup
@@ -237,10 +247,8 @@ impl CardTier {
             let Some(load) = residency.start_load(*expert) else {
                 continue;
             };
-            let Some(source) = setup.store.slot(*expert) else {
-                continue;
-            };
-            swaps.copy_frozen((&slots, load.slot as usize * SLOT_STRIDE, &source))?;
+            let target = (&swaps, &*slots, load.slot as usize * SLOT_STRIDE);
+            setup.store.copy_to(((*expert, stager.as_mut()), target))?;
             residency.finish_load(load);
             copies += 1;
         }
@@ -270,6 +278,7 @@ impl CardTier {
             copies_per_window: setup.copies_per_window,
             cpu,
             table: Arc::clone(&table),
+            stager,
         })?;
         Ok(Self {
             swapper,

@@ -164,6 +164,19 @@ impl Heat {
         self
     }
 
+    /// Forgets the uses of some experts, so that they rank below every expert that was used or placed.
+    pub fn forget(&mut self, ids: &[ExpertId]) {
+        for id in ids {
+            match &mut self.state {
+                State::Lru(last) => last[id.index()] = -1.0,
+                State::Decayed(decay) => decay.counts[id.index()] = -1.0,
+                State::Mixed(decays, _) => decays
+                    .iter_mut()
+                    .for_each(|decay| decay.counts[id.index()] = -1.0),
+            }
+        }
+    }
+
     /// Lets a window of `rows` rows pass. Call it before counting that window's uses.
     pub fn advance(&mut self, rows: usize) {
         #[allow(

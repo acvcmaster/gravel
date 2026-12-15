@@ -37,7 +37,9 @@ use crate::experts::peer_pass::PassShape;
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
 use crate::experts::service::{MissService, decode_pool};
-use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
+use crate::experts::store::{
+    CachedRequest, ExpertShare, HostStore, LoadRequest, StoreError, available_bytes, stager_bytes,
+};
 use crate::experts::tiers::Tiers;
 use crate::experts::trace::{Ended, PassKind, WindowRecord};
 pub use batch::{BatchOutput, Segment};
@@ -51,6 +53,9 @@ use crate::vision::{CardVision, PromptImages};
 const HOST_MARGIN: Duration = Duration::from_secs(5);
 /// Pinned memory is accounted in steps of this.
 const PIN_STEP: usize = 2 << 20;
+/// Stagers that the engine may make when not all experts are pinned: the swaps and the prompt passes of the main card, and
+/// the swaps of a second card.
+const STAGERS: usize = 3;
 
 /// What stays in RAM: every routed expert, and the embedding table. Any number of cards can share it.
 pub struct HostWeights {
@@ -110,6 +115,20 @@ impl HostWeights {
         Snapshots::bytes((snapshots, layers))
     }
 
+    /// Bytes it takes of the RAM with a share of the experts, for a number of layers, pinned or not. With all of them, the
+    /// same as [`Self::bytes`].
+    #[must_use]
+    pub const fn bytes_with((share, layers): (ExpertShare, usize)) -> usize {
+        match share {
+            ExpertShare::All => Self::bytes(layers),
+            ExpertShare::Cached(_) => {
+                share.bytes(layers)
+                    + EMBEDDING_BYTES.next_multiple_of(PIN_STEP)
+                    + STAGERS * stager_bytes()
+            }
+        }
+    }
+
     /// Pins and fills the memory: 18.1 GB for the whole model.
     ///
     /// # Errors
@@ -117,6 +136,53 @@ impl HostWeights {
     /// Fails if the RAM does not suffice, with the numbers and before anything is pinned, or the pack cannot be
     /// read.
     pub fn load(request: &HostRequest<'_>) -> Result<Self> {
+        Self::load_with((request, ExpertShare::All))
+    }
+
+    /// As [`Self::load`], with only a share of the experts in RAM. With [`ExpertShare::Cached`] the hottest experts are
+    /// kept in a cache, which is filled in the interleaved order at first, and the others are read from the pack, which
+    /// therefore has to be on an SSD.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], and fails if the pack is on a rotational disk while not all experts are in RAM.
+    pub fn load_with((request, share): (&HostRequest<'_>, ExpertShare)) -> Result<Self> {
+        let ExpertShare::Cached(places) = share else {
+            return Self::load_pinned(request);
+        };
+        let pinned = EMBEDDING_BYTES.next_multiple_of(PIN_STEP) + STAGERS * stager_bytes();
+        let snapshots = request.snapshots * Self::snapshot_bytes((1, request.layers));
+        let available = available_bytes().ok_or(StoreError::UnknownRam)?;
+        let weights = Self::bytes_with((share, request.layers));
+        check_ram((weights, snapshots, request.keep_free, available))?;
+        let pool = PinPool::new(pinned + snapshots);
+        let embedding = pool.pin((request.context, EMBEDDING_BYTES))?;
+        load_embedding((request.pack, embedding.view()))?;
+        let order = ExpertId::interleaved();
+        let load = LoadRequest {
+            pack: request.pack,
+            context: request.context,
+            pool: &pool,
+            layers: request.layers,
+            keep_free: request.keep_free + snapshots as u64,
+            threads: request.threads,
+        };
+        let store = HostStore::load_cached((
+            &load,
+            &CachedRequest {
+                places,
+                order: &order,
+            },
+        ))?;
+        Ok(Self {
+            store: Arc::new(store),
+            embedding,
+            pool,
+        })
+    }
+
+    /// [`Self::load`] with every expert pinned, as before there was a choice.
+    fn load_pinned(request: &HostRequest<'_>) -> Result<Self> {
         let weights = Self::bytes(request.layers);
         // Each is rounded up by itself, so that the sequences and engines can share them out in any way.
         let snapshots = request.snapshots * Self::snapshot_bytes((1, request.layers));
@@ -634,6 +700,7 @@ fn load_tiers(
         main.predict(Some((least, config.layers)))?;
     }
 
+    demote_resident((store, main.published()));
     let (Some(peer), Some(placement)) = (&config.peer, placement) else {
         return Ok(Tiers::new((main, None)));
     };
@@ -661,7 +728,22 @@ fn load_tiers(
         peer.capture()?;
     }
 
-    Ok(Tiers::new((main, Some(peer))))
+    let tiers = Tiers::new((main, Some(peer)));
+    if let Some(peer) = tiers.peer() {
+        demote_resident((store, peer.tier().published()));
+    }
+
+    Ok(tiers)
+}
+
+/// Lets the experts that a card holds be the first to leave a cache of experts in RAM: the CPU does not run them.
+fn demote_resident((store, table): (&HostStore, &[u32])) {
+    let resident: Vec<ExpertId> = ExpertId::all()
+        .zip(table)
+        .filter(|(_, slot)| **slot != gravel_kernels::moe::NOT_RESIDENT)
+        .map(|(id, _)| id)
+        .collect();
+    store.demote(&resident);
 }
 
 /// The snapshots for prefix reuse: one set for each sequence, or none if the configuration keeps no snapshots.
