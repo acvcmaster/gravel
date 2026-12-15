@@ -8,7 +8,9 @@
 //! experts that are not in pinned RAM reach a card through a [`Stager`].
 
 use super::ExpertId;
-use super::cache::{CacheCounters, CacheError, CacheRequest, ExpertCache, Held, PLACE_BYTES};
+use super::cache::{
+    CacheCounters, CacheError, CacheRequest, ExpertCache, Held, PLACE_BYTES, PassReads,
+};
 use gravel_cpu::topology::confine_current_thread;
 use gravel_cpu::{ExpertError, TiledExpert, Topology, tile_payload};
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
@@ -201,6 +203,15 @@ pub struct Stager {
     ring: StagingRing,
     /// The buffer for reads that go past the cache.
     buffer: AlignedBuffer,
+    /// The reads ahead of the prompt pass that copies through this, if one runs.
+    reads: Option<PassReads>,
+}
+
+impl Stager {
+    /// Ends the reads ahead of a prompt pass, if any.
+    pub fn end_reads(&mut self) {
+        self.reads = None;
+    }
 }
 
 /// Pieces of a stager. A copy of an expert that is in RAM takes about 70 to 250 us on the link, so this covers a few
@@ -436,6 +447,29 @@ impl HostStore {
             threads,
             ..
         } = *request;
+        Self::cached(((pack, layers, threads), cached, Some(pool.clone())))
+    }
+
+    /// [`Self::load_cached`] for the CPU mode, which has no card and therefore pins nothing: a cache of `cached.places`
+    /// experts of all layers, filled on `threads` threads, with the rest on the SSD. It copies to no card.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_cached`].
+    pub fn load_cached_alone(
+        (pack, cached, threads): (&Pack, &CachedRequest<'_>, usize),
+    ) -> Result<Self, StoreError> {
+        Self::cached(((pack, LAYERS, threads), cached, None))
+    }
+
+    /// Fills a cache for some layers, and keeps the pool that pins staging memory, if there is one.
+    fn cached(
+        ((pack, layers, threads), cached, staging): (
+            (&Pack, usize, usize),
+            &CachedRequest<'_>,
+            Option<PinPool>,
+        ),
+    ) -> Result<Self, StoreError> {
         if layers == 0 || layers > LAYERS {
             return Err(StoreError::Layers(layers));
         }
@@ -457,7 +491,7 @@ impl HostStore {
                 .map(|scalars| [scalars[0], scalars[2], scalars[4]])
                 .collect(),
             scalars,
-            staging: Some(pool.clone()),
+            staging,
             report: LoadReport {
                 pinned: 0,
                 pin_time: Duration::ZERO,
@@ -541,12 +575,24 @@ impl HostStore {
         Ok(Some(Stager {
             ring,
             buffer: AlignedBuffer::new(SLOT_STRIDE),
+            reads: None,
         }))
     }
 
+    /// Starts reading ahead, on the readers of the cache, the experts of `ids` that are not in RAM, in that order, for the
+    /// copies through `stager` that follow in the same order: [`Self::copy_to`] then takes them as they arrive instead of
+    /// reading each on its own thread. Ends any earlier reads of the stager. Nothing happens when all experts are pinned.
+    pub fn read_ahead(&self, (stager, ids): (&mut Stager, &[ExpertId])) {
+        stager.end_reads();
+        if let Tier::Cached(cache) = &self.tier {
+            let loaded: Vec<ExpertId> = ids.iter().copied().filter(|id| self.holds(*id)).collect();
+            stager.reads = Some(cache.read_ahead(&loaded));
+        }
+    }
+
     /// Queues a copy of an expert's slot to `target` at byte `offset` on `stream`: straight from pinned RAM, or through the
-    /// stager, from the cache or else from the SSD. Returns without waiting for the copy, but a read from the SSD is
-    /// waited for here.
+    /// stager, from the reads ahead of a prompt pass ([`Self::read_ahead`]), the cache or else the SSD. Returns without
+    /// waiting for the copy, but a read from the SSD is waited for here.
     ///
     /// # Errors
     ///
@@ -572,9 +618,20 @@ impl HostStore {
                 let stager = stager.ok_or(StoreError::Cache(CacheError::Stopped(
                     "a copy of an expert that is not pinned needs staging memory".to_owned(),
                 )))?;
-                let Stager { ring, buffer } = stager;
+                let Stager {
+                    ring,
+                    buffer,
+                    reads,
+                } = stager;
                 let (piece, bytes) = ring.next_free()?;
-                cache.copy_out((id, bytes, buffer))?;
+                let ahead = match reads {
+                    Some(reads) => reads.take((id, &mut *bytes))?,
+                    None => false,
+                };
+                if !ahead {
+                    cache.copy_out((id, bytes, buffer))?;
+                }
+
                 ring.copy((stream, (piece, PLACE_BYTES), (target, offset)))?;
             }
         }
