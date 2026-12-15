@@ -427,7 +427,6 @@ dependencies = [
  "gravel-sys",
  "gravel-tokenizer",
  "image",
- "libc",
  "serde_json",
  "thiserror",
  "tracing",
