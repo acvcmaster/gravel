@@ -11,7 +11,7 @@ ideas and evidence; do not copy its code. Sections marked *inference* are not st
 | Decode tiles | E2M1 decoded in registers (`cvt.rn.f16x2.e2m1x2`) times the scale, then `mma...m16n8k16.f32.f16.f16.f32` with FP16 activations | `src/kernels/cuda/expert_tile.cuh`, `expert_tma.cuh`, `moe_tile.cu` |
 
 Forms verified with this machine's ptxas and by unit-vector probes on both cards, not taken from Basalt (details and the
-tests that hold them in `kernels/nvidia/sm_120/tensor_core.cuh`, numbers in `kernel-measurements.md`):
+tests that hold them in `kernels/nvidia/common/tensor_core.cuh`, numbers in `kernel-measurements.md`):
 
 - The `mxf4nvf4` form takes scale operands the row above leaves out:
   `{d0..d3},{a0..a3},{b0,b1},{c0..c3},scale_a,{0,0},scale_b,{0,0}`. In each `{i,j}`, `i` must be 0; `j` selects which threads

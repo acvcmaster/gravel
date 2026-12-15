@@ -7,7 +7,7 @@ on it at the same time, and the CPU power limit was 120 W.
 
 ## What runs
 
-`MoeKernels::forward_fp4` replaces gate+up and down of the expert block (`kernels/nvidia/sm_120/moe.cu`) with three launches:
+`MoeKernels::forward_fp4` replaces gate+up and down of the expert block (`kernels/nvidia/common/moe.cu`) with three launches:
 
 1. `moe_quantize_fp4`: each run (one row of one expert) has its input rounded to NVFP4 with the expert's gate
    `input_scale`, into `MoeFp4Scratch`: 1,152 bytes per run, 5.9 MB for chunks of 512.
