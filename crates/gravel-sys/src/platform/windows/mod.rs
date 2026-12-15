@@ -7,6 +7,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
 pub(crate) mod disk;
 pub(crate) mod file;
+pub(crate) mod library;
 pub(crate) mod memory;
 pub(crate) mod ring;
 pub(crate) mod signals;

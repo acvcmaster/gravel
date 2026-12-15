@@ -90,7 +90,7 @@ param_structs! {
         y: u64 => "unsigned short *",
         /// Router weights, BF16 `[256, 2048]`, row-major.
         router: u64 => "const unsigned short *",
-        /// Shared expert gate, tile-major as in `kernels/dense_tile.cuh`, BF16 or int8; 0 on a peer, which
+        /// Shared expert gate, tile-major as in `kernels/nvidia/sm_120/dense_tile.cuh`, BF16 or int8; 0 on a peer, which
         /// does not run the shared expert.
         shared_gate_weights: u64 => "const unsigned char *",
         /// Shared expert up, in the same format.
@@ -161,7 +161,7 @@ param_structs! {
         reserved: u32 => "unsigned",
     }
 
-    /// The routed experts of a prompt pass in wide tiles, `kernels/moe_wide.cu`.
+    /// The routed experts of a prompt pass in wide tiles, `kernels/nvidia/sm_120/moe_wide.cu`.
     struct MoeWideParams {
         /// The block's parameters for the pass's rows. Its `jobs` receive the tasks of up to 64 runs, and its
         /// `report` stays 0, because the route kernel would report every row.

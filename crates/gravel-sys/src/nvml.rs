@@ -33,6 +33,8 @@ mod ffi {
         pub used: u64,
     }
 
+    /// `NVML_ERROR_LIBRARY_NOT_FOUND`, which a call returns if the library cannot be loaded.
+    pub const LIBRARY_NOT_FOUND: c_int = 12;
     /// `NVML_CLOCK_GRAPHICS`.
     pub const CLOCK_GRAPHICS: c_int = 0;
     /// `NVML_CLOCK_SM`.
@@ -46,44 +48,44 @@ mod ffi {
     /// `NVML_PCIE_UTIL_RX_BYTES`.
     pub const PCIE_RX: c_int = 1;
 
-    #[link(name = "nvidia-ml")]
-    unsafe extern "C" {
+    crate::dynamic::dynamic_api! {
+        library crate::dynamic::NVML;
         /// `nvmlInit`.
-        pub fn nvmlInit_v2() -> c_int;
+        pub fn nvmlInit_v2() -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlShutdown`.
-        pub fn nvmlShutdown() -> c_int;
+        pub fn nvmlShutdown() -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlSystemGetDriverVersion`.
-        pub fn nvmlSystemGetDriverVersion(version: *mut c_char, length: c_uint) -> c_int;
+        pub fn nvmlSystemGetDriverVersion(version: *mut c_char, length: c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlErrorString`.
-        pub fn nvmlErrorString(result: c_int) -> *const c_char;
+        pub fn nvmlErrorString(result: c_int) -> *const c_char = std::ptr::null();
         /// `nvmlDeviceGetHandleByPciBusId`.
-        pub fn nvmlDeviceGetHandleByPciBusId_v2(id: *const c_char, device: *mut Handle) -> c_int;
+        pub fn nvmlDeviceGetHandleByPciBusId_v2(id: *const c_char, device: *mut Handle) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetUtilizationRates`.
-        pub fn nvmlDeviceGetUtilizationRates(device: Handle, value: *mut Utilization) -> c_int;
+        pub fn nvmlDeviceGetUtilizationRates(device: Handle, value: *mut Utilization) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetPowerUsage`.
-        pub fn nvmlDeviceGetPowerUsage(device: Handle, milliwatts: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetPowerUsage(device: Handle, milliwatts: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetEnforcedPowerLimit`.
-        pub fn nvmlDeviceGetEnforcedPowerLimit(device: Handle, milliwatts: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetEnforcedPowerLimit(device: Handle, milliwatts: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetClockInfo`.
-        pub fn nvmlDeviceGetClockInfo(device: Handle, kind: c_int, mhz: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetClockInfo(device: Handle, kind: c_int, mhz: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetTemperature`.
         pub fn nvmlDeviceGetTemperature(
             device: Handle,
             sensor: c_int,
             celsius: *mut c_uint,
-        ) -> c_int;
+        ) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetMemoryInfo`.
-        pub fn nvmlDeviceGetMemoryInfo(device: Handle, value: *mut Memory) -> c_int;
+        pub fn nvmlDeviceGetMemoryInfo(device: Handle, value: *mut Memory) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetCurrPcieLinkGeneration`.
-        pub fn nvmlDeviceGetCurrPcieLinkGeneration(device: Handle, value: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetCurrPcieLinkGeneration(device: Handle, value: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetCurrPcieLinkWidth`.
-        pub fn nvmlDeviceGetCurrPcieLinkWidth(device: Handle, value: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetCurrPcieLinkWidth(device: Handle, value: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetMaxPcieLinkGeneration`.
-        pub fn nvmlDeviceGetMaxPcieLinkGeneration(device: Handle, value: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetMaxPcieLinkGeneration(device: Handle, value: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetMaxPcieLinkWidth`.
-        pub fn nvmlDeviceGetMaxPcieLinkWidth(device: Handle, value: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetMaxPcieLinkWidth(device: Handle, value: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlDeviceGetPcieThroughput`.
-        pub fn nvmlDeviceGetPcieThroughput(device: Handle, kind: c_int, kib: *mut c_uint) -> c_int;
+        pub fn nvmlDeviceGetPcieThroughput(device: Handle, kind: c_int, kib: *mut c_uint) -> c_int = LIBRARY_NOT_FOUND;
     }
 }
 
@@ -116,12 +118,21 @@ fn check((call, code): (&'static str, c_int)) -> Result<()> {
 
     // SAFETY: `nvmlErrorString` takes any code.
     let text = unsafe { ffi::nvmlErrorString(code) };
-    // SAFETY: the returned pointer is a static NUL-terminated string.
-    let message = unsafe { CStr::from_ptr(text) };
+    let message = if text.is_null() {
+        format!(
+            "the library cannot be loaded ({})",
+            ffi::load_error().unwrap_or("unknown reason")
+        )
+    } else {
+        // SAFETY: the returned pointer is a static NUL-terminated string.
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    };
     Err(NvmlError::Library {
         call,
         code,
-        message: message.to_string_lossy().into_owned(),
+        message,
     })
 }
 

@@ -42,7 +42,7 @@ impl WeightShape {
 }
 
 /// Rewrites a weight matrix from the checkpoint's row-major codes and scales into the tile-major
-/// layout of `kernels/expert_tiled.cu`, without changing any byte's value. The result is exactly as
+/// layout of `kernels/nvidia/sm_120/expert_tiled.cu`, without changing any byte's value. The result is exactly as
 /// large as the input.
 #[must_use]
 pub fn tile_weights((codes, scales, shape): (&[u8], &[u8], WeightShape)) -> Vec<u8> {

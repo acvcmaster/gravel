@@ -11,6 +11,7 @@ The repository starts empty. AGENTS.md comes first.
 | Topic | Decision |
 |---|---|
 | Inference modes | Single GPU with expert offload, and peer mode, in v1. Full-fit single GPU is **deferred**. |
+| CPU-only mode | **Added by the owner on 2026-12-14** ("It only makes sense to implement CPU mode"): `--gpu none` runs the same model from the same pack on the CPU alone, behind the same backend. Same single model shape, experimental, far slower than a card: `docs/spec/cpu-mode.md` |
 | Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
 | Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
 | N-gram table | On SSD by default, in every mode. In RAM with `--ngram-table ram` (the owner allowed it on 2026-12-13) |
@@ -128,14 +129,14 @@ Expert weights never change, so copies can't go out of date. Basalt uses the sam
 crates/
   gravel-sys        CUDA driver API, NVML, mmap, pinning, O_DIRECT/io_uring (unsafe allowed)
   gravel-cpu        AVX2/VNNI NVFP4 kernels, worker pool (unsafe allowed)
-  gravel-kernels    build.rs runs nvcc on kernels/*.cu and embeds the binaries
+  gravel-kernels    build.rs runs nvcc on kernels/nvidia/sm_120/*.cu and embeds the binaries
   gravel-model      constants, .gravel pack format, converter, CPU reference model
   gravel-tokenizer  tiktoken BPE, Qwen4 chat protocol, think/tool-call parsing
   gravel-core       sessions, decode and prompt pipelines, tiers, drafters, sampling, slots
   gravel-metrics    lock-free counters and histograms, console and Prometheus output
   gravel-server     HTTP/1.1, OpenAI, Anthropic, /metrics
   gravel            binary: convert, serve, bench, doctor
-kernels/            CUDA C++ with inline PTX
+kernels/nvidia/      CUDA C++ with inline PTX, one folder per architecture
 tests/golden/       reference vectors
 ```
 

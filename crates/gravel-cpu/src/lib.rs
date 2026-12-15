@@ -5,6 +5,7 @@
 //!   partial sum of each row.
 //! - [`pool`]: the fixed worker pool, in which the caller joins the work.
 //! - [`topology`]: the P-core and E-core layout, and which CPUs the engine's threads may use, on Linux and Windows.
+//! - [`dense`] and [`vector`]: the dense layers and small kernels of the CPU mode, which runs the whole model here.
 
 #![allow(
     unsafe_code,
@@ -12,6 +13,8 @@
 )]
 
 mod choice;
+mod chunks;
+pub mod dense;
 mod error;
 mod format;
 pub mod partial;
@@ -19,11 +22,14 @@ mod platform;
 pub mod pool;
 mod tiled;
 pub mod topology;
+pub mod vector;
 
 pub use choice::{ChoiceError, CpuChoice};
+pub use dense::{DenseFormat, DenseMatrix, Product};
 pub use error::ExpertError;
 pub use partial::{
     ExpertRows, KernelVariant, PartialExecutor, PartialJob, TiledExpert, TokenInputs, tile_payload,
 };
 pub use pool::{Item, PoolConfig, PoolError, WorkerPool};
 pub use topology::{Census, EngineCpus, Topology, TopologyError};
+pub use vector::{DeltaStep, Simd};

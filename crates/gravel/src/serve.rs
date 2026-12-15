@@ -54,17 +54,21 @@ pub fn run(args: &ServeArgs) -> anyhow::Result<()> {
         tracing::info!("{line}");
     }
 
-    tracing::info!(
-        "swaps: at most {} experts copied to each card for each window",
-        settings.copies_per_window()
-    );
+    if !settings.gpu.is_cpu() {
+        tracing::info!(
+            "swaps: at most {} experts copied to each card for each window",
+            settings.copies_per_window()
+        );
+    }
 
     let options = settings.card((&args.pack, settings.slots.get()));
-    let probes = std::iter::once(options.card)
+    let probes = options
+        .card
+        .into_iter()
         .chain(options.peer.map(|peer| peer.card))
         .map(GpuProbe::open)
         .collect::<Result<Vec<_>, _>>()
-        .context("cannot read the card's sensors")?;
+        .context(crate::source::NO_SENSORS)?;
     let backend = load_engine((options, Arc::clone(&metrics)))?;
     let model = backend.model_info();
     tracing::info!("serving the model {} of {}", model.id, model.owned_by);

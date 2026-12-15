@@ -135,7 +135,7 @@ fn next_random(state: &mut u64) -> u64 {
     clippy::cast_precision_loss,
     reason = "24 bits fit the mantissa exactly"
 )]
-fn uniform(state: &mut u64) -> f32 {
+pub(crate) fn uniform(state: &mut u64) -> f32 {
     (next_random(state) >> 40) as f32 / 16_777_216.0
 }
 

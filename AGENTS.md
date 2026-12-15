@@ -10,6 +10,10 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
 - **One target.** No other model shape, quantization of the routed experts or GPU architecture. Dimensions are compile-time
   constants (`gravel_model::geometry`). Do not add generic paths, dispatch or configuration for other shapes.
   The only exception is `gravel_model::reference`, a verification tool that also runs small random models from tests.
+- **A CPU-only mode exists by the owner's decision of 2026-12-14** (`--gpu none`, `gravel_core::cpu`, `docs/spec/cpu-mode.md`).
+  It runs the same single model shape from the same pack, on an x86-64 CPU with AVX2, FMA and F16C, behind the same backend. It
+  is not a door to generic model support or to other GPU architectures, and it is never chosen silently: without a usable card
+  the engine refuses to start and names it.
 - **Fine-tunes of the same shape are allowed** (the owner, 2026-12-14), such as `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`: a
   checkpoint whose tensors match the converter's manifest in name, dtype and shape, with NVFP4 routed experts in the same recipe.
   The converter's manifest decides, not the checkpoint's name. A fine-tune needs no code path of its own; its pack records its name
@@ -65,7 +69,7 @@ Talk to the owner in English.
   compiled with the CUDA version pinned there, which has to be the one that the GPU tests ran with. Making a release is the owner's decision.
 - Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
 
-### Kernels (`kernels/*.cu`)
+### Kernels (`kernels/nvidia/sm_120/*.cu`)
 
 CUDA C++ is outside Clippy, so these rules are enforced by review:
 

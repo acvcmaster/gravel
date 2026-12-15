@@ -11,7 +11,8 @@ use gravel_metrics::units;
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS};
 use gravel_model::pack::{EXPERT_SCALARS_BYTES, Pack};
 use gravel_sys::cuda::Context;
-use gravel_sys::file::{DIRECT_ALIGN, UnbufferedFile};
+pub(crate) use gravel_sys::file::DIRECT_ALIGN;
+use gravel_sys::file::UnbufferedFile;
 use gravel_sys::pinned::{FrozenRange, FrozenRegion, PinError, PinPool};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -128,7 +129,7 @@ fn check_ram((needed, keep_free, available): (u64, u64, u64)) -> Result<(), Stor
 }
 
 /// Reads one expert directly from the disk and lays it out as a slot. Returns its six scalars.
-fn fill_slot(
+pub(crate) fn fill_slot(
     (pack, file, id): (&Pack, &UnbufferedFile, ExpertId),
     (buffer, slot): (&mut [u8], &mut [u8]),
 ) -> Result<[f32; 6], StoreError> {

@@ -1,4 +1,4 @@
-//! The routed experts of a prompt pass in wide tiles. See `kernels/moe_wide.cu` and `docs/spec/prompt-path.md`.
+//! The routed experts of a prompt pass in wide tiles. See `kernels/nvidia/sm_120/moe_wide.cu` and `docs/spec/prompt-path.md`.
 //!
 //! [`WideKernels::forward`] runs a layer's expert block over all rows of a pass at once, up to [`MAX_PASS_ROWS`]: the
 //! router, the shared expert and the combine of [`MoeKernels`], and for the routed experts four kernels of their own.

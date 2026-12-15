@@ -45,99 +45,101 @@ pub(crate) mod ffi {
     pub const CAPTURE_THREAD_LOCAL: c_int = 1;
     /// `CUDA_ERROR_NOT_READY`.
     pub const ERROR_NOT_READY: CuResult = 600;
+    /// What a call returns if the driver's library cannot be loaded. No `CUresult` has this value.
+    pub const NOT_LOADED: CuResult = -1;
 
-    #[link(name = "cuda")]
-    unsafe extern "C" {
+    crate::dynamic::dynamic_api! {
+        library crate::dynamic::CUDA;
         /// `cuInit`.
-        pub fn cuInit(flags: c_uint) -> CuResult;
+        pub fn cuInit(flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuDriverGetVersion`.
-        pub fn cuDriverGetVersion(version: *mut c_int) -> CuResult;
+        pub fn cuDriverGetVersion(version: *mut c_int) -> CuResult = NOT_LOADED;
         /// `cuGetErrorString`.
-        pub fn cuGetErrorString(error: CuResult, text: *mut *const c_char) -> CuResult;
+        pub fn cuGetErrorString(error: CuResult, text: *mut *const c_char) -> CuResult = NOT_LOADED;
         /// `cuDeviceGetCount`.
-        pub fn cuDeviceGetCount(count: *mut c_int) -> CuResult;
+        pub fn cuDeviceGetCount(count: *mut c_int) -> CuResult = NOT_LOADED;
         /// `cuDeviceGet`.
-        pub fn cuDeviceGet(device: *mut c_int, ordinal: c_int) -> CuResult;
+        pub fn cuDeviceGet(device: *mut c_int, ordinal: c_int) -> CuResult = NOT_LOADED;
         /// `cuDeviceGetName`.
-        pub fn cuDeviceGetName(name: *mut c_char, len: c_int, device: c_int) -> CuResult;
+        pub fn cuDeviceGetName(name: *mut c_char, len: c_int, device: c_int) -> CuResult = NOT_LOADED;
         /// `cuDeviceTotalMem`.
-        pub fn cuDeviceTotalMem_v2(bytes: *mut usize, device: c_int) -> CuResult;
+        pub fn cuDeviceTotalMem_v2(bytes: *mut usize, device: c_int) -> CuResult = NOT_LOADED;
         /// `cuDeviceGetAttribute`.
         pub fn cuDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int)
-        -> CuResult;
+        -> CuResult = NOT_LOADED;
         /// `cuDeviceGetPCIBusId`.
-        pub fn cuDeviceGetPCIBusId(id: *mut c_char, len: c_int, device: c_int) -> CuResult;
+        pub fn cuDeviceGetPCIBusId(id: *mut c_char, len: c_int, device: c_int) -> CuResult = NOT_LOADED;
         /// `cuCtxCreate`.
         pub fn cuCtxCreate_v4(
             context: *mut Handle,
             params: *mut c_void,
             flags: c_uint,
             device: c_int,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuCtxDestroy`.
-        pub fn cuCtxDestroy_v2(context: Handle) -> CuResult;
+        pub fn cuCtxDestroy_v2(context: Handle) -> CuResult = NOT_LOADED;
         /// `cuCtxSetCurrent`.
-        pub fn cuCtxSetCurrent(context: Handle) -> CuResult;
+        pub fn cuCtxSetCurrent(context: Handle) -> CuResult = NOT_LOADED;
         /// `cuMemAlloc`.
-        pub fn cuMemAlloc_v2(pointer: *mut u64, bytes: usize) -> CuResult;
+        pub fn cuMemAlloc_v2(pointer: *mut u64, bytes: usize) -> CuResult = NOT_LOADED;
         /// `cuMemFree`.
-        pub fn cuMemFree_v2(pointer: u64) -> CuResult;
+        pub fn cuMemFree_v2(pointer: u64) -> CuResult = NOT_LOADED;
         /// `cuMemHostAlloc`.
-        pub fn cuMemHostAlloc(pointer: *mut *mut c_void, bytes: usize, flags: c_uint) -> CuResult;
+        pub fn cuMemHostAlloc(pointer: *mut *mut c_void, bytes: usize, flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuMemFreeHost`.
-        pub fn cuMemFreeHost(pointer: *mut c_void) -> CuResult;
+        pub fn cuMemFreeHost(pointer: *mut c_void) -> CuResult = NOT_LOADED;
         /// `cuMemHostRegister`.
-        pub fn cuMemHostRegister_v2(pointer: *mut c_void, bytes: usize, flags: c_uint) -> CuResult;
+        pub fn cuMemHostRegister_v2(pointer: *mut c_void, bytes: usize, flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuMemHostUnregister`.
-        pub fn cuMemHostUnregister(pointer: *mut c_void) -> CuResult;
+        pub fn cuMemHostUnregister(pointer: *mut c_void) -> CuResult = NOT_LOADED;
         /// `cuMemHostGetDevicePointer`.
         pub fn cuMemHostGetDevicePointer_v2(
             device_pointer: *mut u64,
             pointer: *mut c_void,
             flags: c_uint,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuMemcpyHtoD`.
-        pub fn cuMemcpyHtoD_v2(target: u64, source: *const c_void, bytes: usize) -> CuResult;
+        pub fn cuMemcpyHtoD_v2(target: u64, source: *const c_void, bytes: usize) -> CuResult = NOT_LOADED;
         /// `cuMemcpyDtoH`.
-        pub fn cuMemcpyDtoH_v2(target: *mut c_void, source: u64, bytes: usize) -> CuResult;
+        pub fn cuMemcpyDtoH_v2(target: *mut c_void, source: u64, bytes: usize) -> CuResult = NOT_LOADED;
         /// `cuMemcpyHtoDAsync`.
         pub fn cuMemcpyHtoDAsync_v2(
             target: u64,
             source: *const c_void,
             bytes: usize,
             stream: Handle,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuStreamWaitEvent`.
-        pub fn cuStreamWaitEvent(stream: Handle, event: Handle, flags: c_uint) -> CuResult;
+        pub fn cuStreamWaitEvent(stream: Handle, event: Handle, flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuCtxSynchronize`.
-        pub fn cuCtxSynchronize() -> CuResult;
+        pub fn cuCtxSynchronize() -> CuResult = NOT_LOADED;
         /// `cuModuleLoadData`.
-        pub fn cuModuleLoadData(module: *mut Handle, image: *const c_void) -> CuResult;
+        pub fn cuModuleLoadData(module: *mut Handle, image: *const c_void) -> CuResult = NOT_LOADED;
         /// `cuModuleUnload`.
-        pub fn cuModuleUnload(module: Handle) -> CuResult;
+        pub fn cuModuleUnload(module: Handle) -> CuResult = NOT_LOADED;
         /// `cuModuleGetFunction`.
         pub fn cuModuleGetFunction(
             function: *mut Handle,
             module: Handle,
             name: *const c_char,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuFuncGetParamInfo`.
         pub fn cuFuncGetParamInfo(
             function: Handle,
             index: usize,
             offset: *mut usize,
             size: *mut usize,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuFuncSetAttribute`.
-        pub fn cuFuncSetAttribute(function: Handle, attribute: c_int, value: c_int) -> CuResult;
+        pub fn cuFuncSetAttribute(function: Handle, attribute: c_int, value: c_int) -> CuResult = NOT_LOADED;
         /// `cuStreamCreate`.
-        pub fn cuStreamCreate(stream: *mut Handle, flags: c_uint) -> CuResult;
+        pub fn cuStreamCreate(stream: *mut Handle, flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuStreamDestroy`.
-        pub fn cuStreamDestroy_v2(stream: Handle) -> CuResult;
+        pub fn cuStreamDestroy_v2(stream: Handle) -> CuResult = NOT_LOADED;
         /// `cuStreamSynchronize`.
-        pub fn cuStreamSynchronize(stream: Handle) -> CuResult;
+        pub fn cuStreamSynchronize(stream: Handle) -> CuResult = NOT_LOADED;
         /// `cuStreamQuery`.
-        pub fn cuStreamQuery(stream: Handle) -> CuResult;
+        pub fn cuStreamQuery(stream: Handle) -> CuResult = NOT_LOADED;
         /// `cuLaunchKernel`.
         pub fn cuLaunchKernel(
             function: Handle,
@@ -151,35 +153,35 @@ pub(crate) mod ffi {
             stream: Handle,
             params: *mut *mut c_void,
             extra: *mut *mut c_void,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuEventCreate`.
-        pub fn cuEventCreate(event: *mut Handle, flags: c_uint) -> CuResult;
+        pub fn cuEventCreate(event: *mut Handle, flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuEventRecord`.
-        pub fn cuEventRecord(event: Handle, stream: Handle) -> CuResult;
+        pub fn cuEventRecord(event: Handle, stream: Handle) -> CuResult = NOT_LOADED;
         /// `cuEventSynchronize`.
-        pub fn cuEventSynchronize(event: Handle) -> CuResult;
+        pub fn cuEventSynchronize(event: Handle) -> CuResult = NOT_LOADED;
         /// `cuEventQuery`.
-        pub fn cuEventQuery(event: Handle) -> CuResult;
+        pub fn cuEventQuery(event: Handle) -> CuResult = NOT_LOADED;
         /// `cuEventDestroy`.
-        pub fn cuEventDestroy_v2(event: Handle) -> CuResult;
+        pub fn cuEventDestroy_v2(event: Handle) -> CuResult = NOT_LOADED;
         /// `cuEventElapsedTime`.
-        pub fn cuEventElapsedTime_v2(ms: *mut c_float, start: Handle, end: Handle) -> CuResult;
+        pub fn cuEventElapsedTime_v2(ms: *mut c_float, start: Handle, end: Handle) -> CuResult = NOT_LOADED;
         /// `cuStreamBeginCapture`.
-        pub fn cuStreamBeginCapture_v2(stream: Handle, mode: c_int) -> CuResult;
+        pub fn cuStreamBeginCapture_v2(stream: Handle, mode: c_int) -> CuResult = NOT_LOADED;
         /// `cuStreamEndCapture`.
-        pub fn cuStreamEndCapture(stream: Handle, graph: *mut Handle) -> CuResult;
+        pub fn cuStreamEndCapture(stream: Handle, graph: *mut Handle) -> CuResult = NOT_LOADED;
         /// `cuGraphInstantiate`.
         pub fn cuGraphInstantiateWithFlags(
             exec: *mut Handle,
             graph: Handle,
             flags: c_ulonglong,
-        ) -> CuResult;
+        ) -> CuResult = NOT_LOADED;
         /// `cuGraphLaunch`.
-        pub fn cuGraphLaunch(exec: Handle, stream: Handle) -> CuResult;
+        pub fn cuGraphLaunch(exec: Handle, stream: Handle) -> CuResult = NOT_LOADED;
         /// `cuGraphExecDestroy`.
-        pub fn cuGraphExecDestroy(exec: Handle) -> CuResult;
+        pub fn cuGraphExecDestroy(exec: Handle) -> CuResult = NOT_LOADED;
         /// `cuGraphDestroy`.
-        pub fn cuGraphDestroy(graph: Handle) -> CuResult;
+        pub fn cuGraphDestroy(graph: Handle) -> CuResult = NOT_LOADED;
     }
 }
 
@@ -237,6 +239,17 @@ pub type Result<T> = std::result::Result<T, CudaError>;
 pub(crate) fn check((call, code): (&'static str, ffi::CuResult)) -> Result<()> {
     if code == 0 {
         return Ok(());
+    }
+
+    if code == ffi::NOT_LOADED {
+        return Err(CudaError::Driver {
+            call,
+            code,
+            message: format!(
+                "the CUDA driver's library cannot be loaded ({})",
+                ffi::load_error().unwrap_or("unknown reason")
+            ),
+        });
     }
 
     let mut text: *const c_char = ptr::null();

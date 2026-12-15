@@ -104,7 +104,7 @@ bodies with each sequence's addresses, and these rules hold for each of them.
 
 ## Ownership
 
-Each family has its own files, so work in parallel does not collide: `kernels/<family>*.cu`,
+Each family has its own files, so work in parallel does not collide: `kernels/nvidia/sm_120/<family>*.cu`,
 `crates/gravel-kernels/src/<family>.rs`, `src/params/<family>.rs`, `tests/parity_<family>.rs` and `examples/bench_<family>.rs`.
 `build.rs` compiles every `.cu` file it finds. Each family exposes `<Family>Kernels::load(&Context)` and takes part in the
 parameter size check. `tensor_core.cuh` is shared: add to it, do not change what is there.
