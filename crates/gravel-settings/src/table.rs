@@ -11,8 +11,8 @@ use gravel_core::ngram::TablePlace;
 
 use super::SettingsError;
 use super::value::{
-    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, Experts, ModelId, Ranking, Real, Reply,
-    Switch, Value, WebSearch,
+    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, ExpertRam, Experts, Guessing, ModelId,
+    Ranking, Real, Reply, Switch, Value, WebSearch,
 };
 
 /// A part of the help. The order is that of the help.
@@ -256,6 +256,14 @@ settings! {
         /// makes the whole machine swap.
         ram_free_mib: Count<0, 1_048_576>, "ram-free-mib" "MIB" = "2048";
 
+        /// RAM for the routed experts. The others are read from the pack while the model runs, which then has to be on an SSD.
+        ///
+        /// auto keeps all of them, 16.9 GiB, pinned if they fit beside the rest, and otherwise as many as fit, the most used
+        /// ones. all keeps all of them or does not start. A number of GiB keeps as many as fit in it, at least 256 (0.42 GiB).
+        /// Every expert that is not in RAM when the CPU needs it is read from the SSD, 1.69 MiB each, which makes answers
+        /// slower.
+        expert_ram: ExpertRam, "expert-ram" "auto|all|GIB" = "auto";
+
         /// Snapshots of the state of each slot, for starting a prompt where it differs from the last one. 0 turns that off.
         ///
         /// Each takes 64.5 MB of pinned RAM. auto is 4 with one slot and 2 for each of several. With fewer, a prompt that
@@ -484,14 +492,28 @@ settings! {
         /// auto is 8 with a second card and 32 with one. Each takes two spare places on the card.
         swap_copies_per_window: Auto<Count<0, 1024>>, "swap-copies-per-window" "EXPERTS" = "auto";
 
-        /// Whether the main card copies in the experts that each window is likely to use before the window needs them,
-        /// guessed from the experts that the window's tokens took before.
+        /// Whether the main card copies in the experts that each window is likely to use before the window needs them, and
+        /// how it guesses them.
         ///
+        /// token-id guesses before the window, from the experts that its tokens took before. router runs the next layer's
+        /// router on each layer's input while the window runs, and copies what it ranks best if the copy can land in time.
         /// The copies take spare places of --swap-copies-per-window, so 0 turns this off too. A wrong guess costs a copy.
-        expert_prediction: Switch, "expert-prediction" "on|off" = "off";
+        expert_prediction: Guessing, "expert-prediction" "off|token-id|router" = "off";
 
-        /// The least chance, in percent, that a window uses an expert for --expert-prediction to copy it.
+        /// The least chance, in percent, that a window uses an expert for --expert-prediction token-id to copy it.
         expert_prediction_percent: Count<1, 100>, "expert-prediction-percent" "PERCENT" = "75";
+
+        /// The best experts of each row that --expert-prediction router copies in for the next layer.
+        expert_prediction_experts: Count<1, 32>, "expert-prediction-experts" "EXPERTS" = "12";
+
+        /// Places on the main card that --expert-prediction router keeps free for its copies, beside the two of
+        /// --swap-copies-per-window. They are also the most of its copies that wait to be taken into the table.
+        ///
+        /// They come out of --gpu-experts, or are added to it if it is given.
+        expert_prediction_spares: Count<1, 1024>, "expert-prediction-spares" "EXPERTS" = "32";
+
+        /// How much before the next layer plans a copy of --expert-prediction router has to land.
+        expert_prediction_margin_us: Count<0, 10_000>, "expert-prediction-margin-us" "MICROSECONDS" = "0";
 
         /// What the second card sends back: sums for each row, or the outputs of each expert.
         ///

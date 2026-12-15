@@ -34,7 +34,7 @@ use crate::experts::card::{CardTier, RouteReport};
 use crate::experts::peer::PeerCard;
 use crate::experts::peer_pass::{PassLink, PassNumbers};
 use crate::experts::ring::{MIN_RING, Ring, RingPlan};
-use crate::experts::store::HostStore;
+use crate::experts::store::{HostStore, Stager};
 use crate::ngram::{NgramContext, NgramStore, NgramWindow};
 
 /// The most rows that the kernels take at once.
@@ -208,7 +208,7 @@ pub(super) struct PassParts<'a> {
     pub experts: &'a CardTier,
     /// The second card, if there is one. A pass gives it the rows of its experts if it takes part.
     pub peer: Option<&'a mut PeerCard>,
-    /// Every expert, in RAM.
+    /// Every expert, in RAM or on the SSD.
     pub store: &'a HostStore,
     /// The n-gram rows.
     pub ngram: &'a mut NgramStore,
@@ -318,6 +318,10 @@ pub(super) struct PromptPath {
     report: RouteReport,
     /// Timing marks, when the passes are timed.
     marks: Mutex<Option<Marks>>,
+    /// The card, for the stager.
+    context: Context,
+    /// Pinned memory for copies of experts that are not pinned, made at the first pass that needs it.
+    stager: Mutex<Option<Stager>>,
 }
 
 /// A count far below the limit of `u32`.
@@ -387,6 +391,8 @@ impl PromptPath {
             routes: zeroed(report.bytes())?,
             report,
             marks: Mutex::new(None),
+            context: context.clone(),
+            stager: Mutex::new(None),
         })
     }
 
@@ -709,6 +715,11 @@ impl PromptPath {
     /// Queues the copies of a layer's missing experts, each after the last use of its slot.
     fn copy_experts(&self, (parts, plan, layer): (&PassParts<'_>, &RingPlan, usize)) -> Result<()> {
         let mut waited = None;
+        let mut stager = self.stager.lock().unwrap_or_else(PoisonError::into_inner);
+        if stager.is_none() && !parts.store.is_pinned() {
+            *stager = parts.store.stager(&self.context)?;
+        }
+
         for copy in &plan.layers[layer] {
             if copy.after > waited {
                 waited = copy.after;
@@ -717,13 +728,13 @@ impl PromptPath {
                 }
             }
 
-            let source = parts
-                .store
-                .slot(copy.expert)
-                .ok_or(DecodeError::Misuse("an expert of a prompt is not in RAM"))?;
+            // Experts that are not pinned go through the stager, and those not in RAM are read from the SSD here, past
+            // the cache: a pass reads every expert that the card lacks, which would only push the hot ones out.
             let offset = copy.slot as usize * SLOT_STRIDE;
-            self.copies
-                .copy_frozen((parts.experts.slots(), offset, &source))?;
+            let target = (&self.copies, parts.experts.slots(), offset);
+            parts
+                .store
+                .copy_to(((copy.expert, stager.as_mut()), target))?;
         }
 
         Ok(self.events[layer].copied.record(&self.copies)?)

@@ -25,8 +25,9 @@ use crate::draft::{DraftCounters, DrafterKind};
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::PeerConfig;
 use crate::experts::placement::Shares;
+use crate::experts::store::ExpertShare;
 use crate::ngram::{LATENCY_BOUNDS, LatencySnapshot, NgramSnapshot, NgramStore, TablePlace};
-use crate::ram::{RamPlan, RamRequest};
+use crate::ram::{ExpertRam, RamPlan, RamRequest};
 use crate::vision::PromptImages;
 
 /// What the weights of the vision tower take in the pack, for a warning.
@@ -45,6 +46,8 @@ pub struct CardOptions {
     pub engine: EngineConfig,
     /// RAM that must stay available when everything is loaded. The n-gram cache is taken out of it, up to its default size.
     pub keep_free: u64,
+    /// How much RAM the routed experts may take; the rest are read from the SSD.
+    pub expert_ram: ExpertRam,
     /// Threads that read the pack.
     pub readers: usize,
     /// How requests are treated.
@@ -91,6 +94,7 @@ impl CardOptions {
         let engine = &self.engine;
         let images = self.requests.images.filter(|_| engine.vision);
         RamRequest {
+            experts: self.expert_ram,
             layers: engine.layers,
             snapshots: engine.snapshots * engine.sequences,
             ngram: engine.ngram,
@@ -144,12 +148,42 @@ fn pinned_line((ram, snapshots): (&RamPlan, usize)) -> String {
         1 => "1 snapshot of prefix reuse".to_owned(),
         many => format!("{} snapshots of prefix reuse", units::count(many as u64)),
     };
+    let weights = match ram.share {
+        ExpertShare::All => "the experts and the embedding",
+        ExpertShare::Cached(_) => "the embedding and the staging of experts",
+    };
     format!(
-        "RAM pinned: {} for the experts and the embedding, {} for {reuse}, {} for the drafter",
-        amount(ram.weights),
+        "RAM pinned: {} for {weights}, {} for {reuse}, {} for the drafter",
+        amount(ram.pinned() - ram.snapshots - ram.drafter),
         amount(ram.snapshots),
         amount(ram.drafter)
     )
+}
+
+/// The line that says how many experts the RAM holds, and where the others are.
+#[expect(clippy::cast_precision_loss, reason = "a share for display")]
+fn experts_line(ram: &RamPlan) -> String {
+    match ram.share {
+        ExpertShare::All => format!(
+            "experts in RAM: all {}, {}, pinned",
+            units::count(ram.experts as u64),
+            units::bytes(ExpertShare::All.bytes(ram.experts / 256) as u64)
+        ),
+        ExpertShare::Cached(places) => format!(
+            "experts in RAM: {} of {} ({:.1}%), {}, not pinned, the hottest by a decayed count; the other {} are read from \
+             the SSD when needed (--expert-ram {})",
+            units::count(places as u64),
+            units::count(ram.experts as u64),
+            places as f64 * 100.0 / ram.experts as f64,
+            units::bytes(ExpertShare::Cached(places).bytes(0) as u64),
+            units::count((ram.experts - places) as u64),
+            match ram.asked {
+                ExpertRam::Auto => "auto".to_owned(),
+                ExpertRam::All => "all".to_owned(),
+                ExpertRam::Bytes(bytes) => units::bytes(bytes),
+            }
+        ),
+    }
 }
 
 /// The line that says where the n-gram table is read from, given the cache of the SSD and the RAM plan.
@@ -229,9 +263,15 @@ impl CardRunner {
         }
 
         let request = options.ram();
-        let ram = RamPlan::new(&request);
-        ram.check()?;
+        let ram = RamPlan::resolve(&request)?;
         NgramStore::probe((pack, options.engine.ngram))?;
+        if ram.share != ExpertShare::All {
+            // The experts that are not in RAM are read from the pack while the model runs.
+            ensure_not_rotational(pack.path()).map_err(|error| {
+                DecodeError::Store(crate::experts::cache::CacheError::Disk(error).into())
+            })?;
+        }
+
         let card = options
             .card
             .ok_or(DecodeError::Misuse("the CPU mode has no card"))?;
@@ -271,14 +311,18 @@ impl CardRunner {
             tracing::warn!("{warning}");
         }
 
-        let host = Arc::new(HostWeights::load(&HostRequest {
-            pack,
-            context: &context,
-            keep_free: ram.needed() - ram.weights - ram.snapshots,
-            threads: options.readers,
-            layers: config.layers,
-            snapshots: request.snapshots,
-        })?);
+        tracing::info!("{}", experts_line(&ram));
+        let host = Arc::new(HostWeights::load_with((
+            &HostRequest {
+                pack,
+                context: &context,
+                keep_free: ram.needed() - ram.weights - ram.snapshots,
+                threads: options.readers,
+                layers: config.layers,
+                snapshots: request.snapshots,
+            },
+            ram.share,
+        ))?);
         let engine = Engine::load((&context, pack, &host, &config))?;
         log_table(&engine.plan().table(&main_card));
         if let (Some(memory), Some(peer_card)) = (engine.peer_memory(), &peer_card) {
@@ -291,7 +335,7 @@ impl CardRunner {
             ngram_line((config.ngram.table, config.ngram.cache_bytes, &ram))
         );
 
-        let pinned = ram.weights + ram.snapshots + ram.drafter;
+        let pinned = ram.pinned();
         Ok(Self {
             generations: (0..engine.slots()).map(|_| None).collect(),
             experts: engine.expert_counters(),
@@ -368,6 +412,10 @@ impl CardRunner {
             TablePlace::Ram => NgramPlace::Ram,
         });
         metrics.memory.pinned_ram.set(gauge(self.pinned));
+        let in_ram = counters.ram.map_or(EXPERTS_TOTAL, |ram| {
+            usize::try_from(ram.places).unwrap_or(usize::MAX)
+        });
+        metrics.experts.ram_experts.set(gauge(in_ram));
         metrics
             .memory
             .kv_cells_total
@@ -536,6 +584,25 @@ impl Runner for CardRunner {
             .bytes_moved
             .get(Tier::Main)
             .add(now.card.copied_bytes - before.card.copied_bytes);
+        if let (Some(now), Some(before)) = (now.ram, before.ram) {
+            experts
+                .ram_lookups
+                .get(CacheResult::Hit)
+                .add(now.hits - before.hits);
+            experts
+                .ram_lookups
+                .get(CacheResult::Miss)
+                .add(now.misses - before.misses);
+            experts.ssd_reads.add(
+                (now.reads + now.direct_reads).saturating_sub(before.reads + before.direct_reads),
+            );
+            experts.ssd_read_bytes.add(now.bytes - before.bytes);
+            experts.prefetches.add(now.prefetched - before.prefetched);
+            experts
+                .prefetch_hits
+                .add(now.prefetch_hits - before.prefetch_hits);
+        }
+
         // Only the main card predicts (docs/spec/expert-prediction.md), so the second card has no such series.
         metrics.count_predictions((
             GpuId::new(usize::try_from(self.card).unwrap_or(usize::MAX)),
@@ -633,6 +700,9 @@ mod tests {
     /// The RAM plan of a start with two cards and a drafter, from the bytes it logged.
     fn ram() -> crate::ram::RamPlan {
         crate::ram::RamPlan {
+            share: crate::experts::store::ExpertShare::All,
+            asked: crate::ram::ExpertRam::Auto,
+            experts: 10_240,
             weights: 19_178_455_040,
             snapshots: 260_046_848,
             table: 0,
@@ -669,6 +739,28 @@ mod tests {
                 "{line}"
             );
             assert!(pinned_line((&ram(), 1)).contains("for 1 snapshot of prefix reuse"));
+        }
+    }
+
+    mod experts_line {
+        use super::super::{ExpertShare, experts_line};
+        use super::ram;
+
+        #[test]
+        fn says_how_many_experts_are_in_ram_and_where_the_rest_are() {
+            assert!(experts_line(&ram()).starts_with("experts in RAM: all 10,240, "));
+            let cached = ram().with_share(ExpertShare::Cached(2_560));
+            let line = experts_line(&cached);
+            assert!(
+                line.starts_with("experts in RAM: 2,560 of 10,240 (25.0%), 4.2 GiB, not pinned")
+                    && line.contains("the other 7,680 are read from the SSD"),
+                "{line}"
+            );
+            let pinned = super::super::pinned_line((&cached, 4));
+            assert!(
+                pinned.contains("for the embedding and the staging of experts"),
+                "{pinned}"
+            );
         }
     }
 

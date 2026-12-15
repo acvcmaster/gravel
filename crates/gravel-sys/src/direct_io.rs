@@ -44,7 +44,7 @@ pub enum DirectIoError {
         source: std::io::Error,
     },
     /// The file lives on a rotational disk, which the n-gram path must refuse.
-    #[error("{path} is on the rotational disk {device}; the n-gram table needs an SSD")]
+    #[error("{path} is on the rotational disk {device}; reads straight from it need an SSD")]
     Rotational {
         /// The file.
         path: PathBuf,
@@ -268,6 +268,88 @@ impl DirectFile {
     #[must_use]
     pub fn file(&self) -> &File {
         &self.file
+    }
+}
+
+impl DirectFile {
+    /// Reads `buffer.len()` bytes at `offset` into `buffer`, blocking, straight from the disk. For reads of many pages at
+    /// once, such as a routed expert; [`PageReader`] is for many single pages.
+    ///
+    /// # Errors
+    ///
+    /// [`DirectIoError::OutOfRange`] if the range is not inside the complete pages of the file or the offset is not
+    /// page-aligned, and the failure of the read, also a short one.
+    pub fn read_exact_at(
+        &self,
+        (offset, buffer): (u64, &mut AlignedBuffer),
+    ) -> Result<(), DirectIoError> {
+        use std::os::unix::fs::FileExt;
+
+        let pages = buffer.len() as u64 / PAGE_BYTES;
+        let page = offset / PAGE_BYTES;
+        if offset % PAGE_BYTES != 0 || page.saturating_add(pages) > self.pages {
+            return Err(DirectIoError::OutOfRange {
+                file: 0,
+                page: page.saturating_add(pages),
+                pages: self.pages,
+            });
+        }
+
+        self.file
+            .read_exact_at(buffer.as_mut_slice(), offset)
+            .map_err(|source| DirectIoError::Io {
+                what: format!("reading {} bytes at {offset}", buffer.len()),
+                source,
+            })
+    }
+}
+
+/// An owned buffer whose start and length are multiples of [`PAGE_SIZE`], as `O_DIRECT` needs.
+#[derive(Debug)]
+pub struct AlignedBuffer {
+    /// The allocation, one page longer than needed.
+    storage: Vec<u8>,
+    /// Where the aligned part starts in it.
+    start: usize,
+    /// Bytes of the aligned part.
+    len: usize,
+}
+
+impl AlignedBuffer {
+    /// A zeroed buffer of at least `bytes`, rounded up to whole pages.
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        let len = bytes.next_multiple_of(PAGE_SIZE);
+        let storage = vec![0u8; len + PAGE_SIZE];
+        let start = storage.as_ptr().align_offset(PAGE_SIZE);
+        Self {
+            storage,
+            start,
+            len,
+        }
+    }
+
+    /// Bytes in the buffer.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.storage[self.start..self.start + self.len]
+    }
+
+    /// The bytes, to fill.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.storage[self.start..self.start + self.len]
     }
 }
 
@@ -1198,6 +1280,32 @@ mod tests {
         let page = reader.page(&completion.slot);
         assert!(page.as_chunks::<4>().0.iter().all(|word| *word == expected));
         reader.release(completion.slot);
+    }
+
+    mod read_exact_at {
+        use super::super::AlignedBuffer;
+        use super::{DirectFile, DirectIoError, PAGE_SIZE, numbered_file, test_dir};
+
+        #[test]
+        fn reads_many_pages_at_once_and_refuses_what_is_outside_or_unaligned() {
+            let dir = test_dir("read-exact");
+            let path = numbered_file(&dir, 16);
+            let file = DirectFile::open(&path).unwrap();
+            let mut buffer = AlignedBuffer::new(5 * PAGE_SIZE - 7);
+            assert_eq!(buffer.len(), 5 * PAGE_SIZE);
+            assert_eq!(buffer.as_slice().as_ptr().align_offset(PAGE_SIZE), 0);
+            file.read_exact_at((3 * PAGE_SIZE as u64, &mut buffer))
+                .unwrap();
+            for (index, page) in buffer.as_slice().chunks(PAGE_SIZE).enumerate() {
+                let expected = (index as u32 + 3).to_le_bytes();
+                assert!(page.as_chunks::<4>().0.iter().all(|word| *word == expected));
+            }
+
+            let outside = file.read_exact_at((12 * PAGE_SIZE as u64, &mut buffer));
+            assert!(matches!(outside, Err(DirectIoError::OutOfRange { .. })));
+            let unaligned = file.read_exact_at((1, &mut buffer));
+            assert!(matches!(unaligned, Err(DirectIoError::OutOfRange { .. })));
+        }
     }
 
     mod page_reader_traits {

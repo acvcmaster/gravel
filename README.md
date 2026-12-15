@@ -48,9 +48,9 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | | |
 |---|---|
 | GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
-| RAM | About 22.5 GB free, so 32 GB in total. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
+| RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
-| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram` |
+| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
 | System | Linux, with a recent NVIDIA driver |
 | Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
@@ -129,6 +129,7 @@ the same shape there, and the APIs report its name.
 | `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
 | `--web-search ddg` or `--web-search exa` | Only for `serve`: lets the model search the web from the chat page, once its reader turns that on. Off by default. [What leaves your machine, and when](docs/spec/web-search.md) |
 | `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
+| `--expert-ram auto`, `all` or `GIB` | RAM for the 16.9 GiB of experts. `auto`, the default, keeps all of them if they fit and otherwise as many as fit, the most used; the rest are read from the SSD. `all` refuses to start without room for all. [How](docs/spec/ssd-experts.md) |
 | `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
 | `--model-name ID` | Only for `serve`: the model id that the APIs report, instead of the one in the pack |
@@ -246,7 +247,8 @@ kernels/nvidia/sm_120/  CUDA C++
 ```
 
 - **Experts** live in pinned RAM, with copies of the most used ones in VRAM. If one is missing, the CPU or the second card runs it, while
-  the placement adapts in the background.
+  the placement adapts in the background. With less RAM, only the most used experts stay in it and the others are read from the pack on the
+  SSD when needed.
 - **Prompts** run layer by layer, so that each missing expert is copied once for thousands of tokens and not once for each chunk.
 - **The n-gram table** is read with `O_DIRECT` and `io_uring`, as soon as a token is known, through a small cache.
 - **`unsafe`** is allowed in two crates only, `gravel-sys` and `gravel-cpu`, behind safe interfaces.

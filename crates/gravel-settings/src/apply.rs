@@ -9,6 +9,7 @@ use gravel_core::backend::{CardOptions, PeerOptions, RequestSettings};
 use gravel_core::decode::{EngineConfig, PromptSize, RowLimits};
 use gravel_core::draft::{DraftConfig, DrafterKind};
 use gravel_core::experts::policy::Policy;
+use gravel_core::experts::predict::{ExpertPrediction, RouterAhead};
 use gravel_core::ngram::NgramConfig;
 use gravel_core::vision::ImageLimits;
 use gravel_cpu::CpuChoice;
@@ -17,7 +18,7 @@ use gravel_kernels::moe::peer::ReplyForm;
 use gravel_server::{ApiKey, ReasoningEffort, ServerConfig, WebSearch};
 use gravel_tokenizer::SamplingDefaults;
 
-use super::value::{Dense, Drafter, Effort, Ranking, Reply, Switch};
+use super::value::{Dense, Drafter, Effort, ExpertRam, Guessing, Ranking, Reply, Switch};
 use super::{Settings, value::Count};
 
 /// Snapshots of a lone slot with `auto`: one where the last turn began, one where the turn before did, and two spread over
@@ -139,6 +140,11 @@ impl Settings {
             peer: self.peer(),
             engine: self.engine(slots),
             keep_free: mebibytes(self.ram_free_mib) as u64,
+            expert_ram: match self.expert_ram {
+                ExpertRam::Auto => gravel_core::ram::ExpertRam::Auto,
+                ExpertRam::All => gravel_core::ram::ExpertRam::All,
+                ExpertRam::Mib(mib) => gravel_core::ram::ExpertRam::Bytes(mib << 20),
+            },
             readers: self.load_threads.get(),
             requests: self.requests(),
         }
@@ -155,11 +161,11 @@ impl Settings {
             },
             sequences: slots,
             reserve: mebibytes(self.vram_free_mib),
-            // The plan counts the spare slots too, which hold no expert for good.
+            // The plan counts the spare slots too, which hold no expert for good, also those of the router ahead.
             slots: self
                 .gpu_experts
                 .get()
-                .map(|experts| experts.count() + 2 * copies),
+                .map(|experts| experts.count() + 2 * copies + self.prediction_spares()),
             copies_per_window: copies,
             policy: match self.swap_policy {
                 Ranking::Lru => Policy::Lru,
@@ -180,12 +186,33 @@ impl Settings {
             cpus: self.cpu_choice(),
             pass_limit: seconds(self.prompt_timeout_secs),
             image_limit: seconds(self.image_timeout_secs),
-            prediction: (self.expert_prediction == Switch::On).then(|| {
-                // At most 100, as the setting allows.
-                u8::try_from(self.expert_prediction_percent.get())
-                    .map_or(1.0, |percent| f64::from(percent) / 100.0)
-            }),
+            prediction: self.prediction(),
             ..EngineConfig::new(self.context.get())
+        }
+    }
+
+    /// The slots that the guesses keep free on top of those for the swaps.
+    fn prediction_spares(&self) -> usize {
+        match self.expert_prediction {
+            Guessing::Router => self.expert_prediction_spares.get(),
+            Guessing::Off | Guessing::TokenId => 0,
+        }
+    }
+
+    /// How the main card guesses the experts of a window, if it does.
+    fn prediction(&self) -> Option<ExpertPrediction> {
+        match self.expert_prediction {
+            Guessing::Off => None,
+            Guessing::TokenId => Some(ExpertPrediction::TokenIds {
+                // At most 100, as the setting allows.
+                least: u8::try_from(self.expert_prediction_percent.get())
+                    .map_or(1.0, |percent| f64::from(percent) / 100.0),
+            }),
+            Guessing::Router => Some(ExpertPrediction::Router(RouterAhead {
+                best: self.expert_prediction_experts.get(),
+                margin: Duration::from_micros(self.expert_prediction_margin_us.get() as u64),
+                spares: self.expert_prediction_spares.get(),
+            })),
         }
     }
 
@@ -355,6 +382,7 @@ mod tests {
             ("gpu-experts", "50%", "", "slots: Some(5184),"),
             ("vram-free-mib", "3", "", "reserve: 3145728,"),
             ("ram-free-mib", "3", "", "keep_free: 3145728,"),
+            ("expert-ram", "4.5", "", "expert_ram: Bytes(4831838208),"),
             ("snapshots", "7", "", "snapshots: 7,"),
             ("ngram-table", "ram", "", "table: Ram,"),
             ("ngram-cache-mib", "3", "", "cache_bytes: 3145728,"),
@@ -422,12 +450,35 @@ mod tests {
             ("swap-policy", "lru", "", "policy: Lru,"),
             ("swap-half-life-tokens", "32.5", "", "half_life: 32.5 }"),
             ("swap-copies-per-window", "3", "", "copies_per_window: 3,"),
-            ("expert-prediction", "on", "", "prediction: Some(0.75) }"),
+            (
+                "expert-prediction",
+                "token-id",
+                "",
+                "prediction: Some(TokenIds { least: 0.75 }) }",
+            ),
             (
                 "expert-prediction-percent",
                 "40",
-                "expert-prediction=on",
-                "prediction: Some(0.4) }",
+                "expert-prediction=token-id",
+                "prediction: Some(TokenIds { least: 0.4 }) }",
+            ),
+            (
+                "expert-prediction-experts",
+                "16",
+                "expert-prediction=router",
+                "best: 16,",
+            ),
+            (
+                "expert-prediction-spares",
+                "7",
+                "expert-prediction=router",
+                "spares: 7 }",
+            ),
+            (
+                "expert-prediction-margin-us",
+                "30",
+                "expert-prediction=router",
+                "margin: 30µs,",
             ),
             ("peer-reply", "outputs", "gpu=0,1", "form: Outputs }"),
         ];

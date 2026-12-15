@@ -20,6 +20,9 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   (`convert --model-id`, `--owned-by`), and it is checked against the CPU reference on its own weights before it is published.
 - **The n-gram table is on SSD by default**, in every mode, and then a rotational disk is refused at startup. `--ngram-table ram`
   holds all of it in RAM instead, about 20.5 GB, and is refused if that does not fit. It is then read only once, from any disk.
+- **Experts that do not fit in RAM are read from the SSD** (the owner, 2026-12-15). `--expert-ram auto`, the default, keeps every
+  expert pinned in RAM when they fit and otherwise as many as fit, the rest read from the pack while the model runs; a rotational
+  disk is then refused. `--expert-ram all` refuses to start unless every expert fits (`docs/spec/ssd-experts.md`).
 - **Licence: MIT.** The notice reads `Copyright (c) 2026 The Gravel Engine contributors`. No personal names in copyright
   notices.
 - **Third-party material only under a permissive licence (MIT, Apache-2.0 or equivalent)**, with the copyright notice in
@@ -51,7 +54,8 @@ Talk to the owner in English.
   stays behind safe APIs. Do not add a third exempt crate.
 - **`too-many-arguments-threshold = 2`, and `self` counts.** Every function and method takes at most two parameters.
   Group the rest in tuples (`fn f(db: &Db, (a, b, c): (A, B, C))`) or parameter structs. Follow the pattern rather than
-  adding `#[allow]`. Declarations of foreign functions are exempt, because their signatures are not ours.
+  adding `#[allow]`. Declarations of foreign functions are exempt, because their signatures are not ours, and so are the Rust wrappers
+  that `gravel-sys` generates for them with the same parameters (`dynamic_api!`), with an `#[allow]` that says so.
 - Doc comment (`///`) on every item, including private ones. Names with internal capitals (`OpenAI`, `PyTorch`) go in
   backticks or `doc_markdown` complains.
 - No `else if` (use `match`), early returns, iterator adapters over manual loops, blank line after closing a block.
@@ -111,7 +115,7 @@ gitignored.
 - zsh mangles `echo ===foo` (it expands `=`), fails on an unmatched glob and does not word-split `$VAR` (use `${=VAR}` or
   arrays). Use quotes or explicit names.
 - A mechanical rename can break Rust identifiers. Compile the tests after any `replace`.
-- Keep packs on an NVMe drive, never on a rotational disk.
+- Keep packs on an NVMe drive, never on a rotational disk, also because experts may be read from it while the model runs.
 - The memory of both cards is overclocked on purpose, to about 34 Gbps (`nvidia-smi` shows about 17,000 MHz). Record the memory
   clock under load with every benchmark, and compare only runs at the same clock. If a result is wrong once and can't be
   reproduced, repeat it at stock memory clocks before looking for a kernel bug; changing clocks is the owner's to do.

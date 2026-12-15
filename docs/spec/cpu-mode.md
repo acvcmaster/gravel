@@ -71,7 +71,7 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
 | `--drafter` | **Refused** at start: no drafting |
 | Images | `--vision on` given explicitly is **refused** at start; with the default, the mode starts without images and every request with one is refused with the reason |
 | Two cards, `--peer-alloc` and the other options of a second card | **Refused**: there is no card, also when they come from the config file |
-| Options of the cards: `--gpu-experts`, `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`), and also when they come from the config file and `--gpu none` from the command line: a file made for a card is not honoured in part without a word |
+| Options of the cards: `--gpu-experts`, `--expert-ram` (for now: `ssd-experts.md`), `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`), and also when they come from the config file and `--gpu none` from the command line: a file made for a card is not honoured in part without a word |
 
 **It is never chosen by itself.** Without a usable card, `gravel serve` and the others refuse to start, with the driver's error and the
 option of the CPU mode in the same message.

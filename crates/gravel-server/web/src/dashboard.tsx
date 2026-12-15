@@ -110,7 +110,7 @@ function PredictionTile({sample, points}: {sample: Sample; points: Point[]}) {
   const {counted, off, predicted, used, share} = predictionOver(points, sample);
   if (!counted) return null;
   const hint = "Experts that the main card copied ahead because a window was predicted to use them, and the share of them that the window used. "
-    + "The server turns prediction on with --expert-prediction on";
+    + "The server turns prediction on with --expert-prediction token-id or router";
   const note = off ? "Nothing was predicted since the start. It is off by default"
     : predicted === null ? "Needs two readings"
       : !predicted ? "Nothing predicted in the time shown"
