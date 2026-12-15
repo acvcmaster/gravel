@@ -11,6 +11,7 @@ The repository starts empty. AGENTS.md comes first.
 | Topic | Decision |
 |---|---|
 | Inference modes | Single GPU with expert offload, and peer mode, in v1. Full-fit single GPU is **deferred**. |
+| CPU-only mode | **Added by the owner on 2026-12-14** ("It only makes sense to implement CPU mode"): `--gpu none` runs the same model from the same pack on the CPU alone, behind the same backend. Same single model shape, experimental, far slower than a card: `docs/spec/cpu-mode.md` |
 | Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
 | Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
 | N-gram table | On SSD by default, in every mode. In RAM with `--ngram-table ram` (the owner allowed it on 2026-12-13) |

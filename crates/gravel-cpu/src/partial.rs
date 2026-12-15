@@ -155,7 +155,7 @@ pub struct PartialExecutor {
 }
 
 /// A buffer whose items write disjoint ranges.
-struct Shared<T> {
+pub(crate) struct Shared<T> {
     /// The first element.
     start: *mut T,
     /// The number of elements.
@@ -167,7 +167,7 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 
 impl<T> Shared<T> {
     /// Wraps a slice, which must outlive every use of the result.
-    fn new(slice: &mut [T]) -> Self {
+    pub(crate) fn new(slice: &mut [T]) -> Self {
         Self {
             start: slice.as_mut_ptr(),
             len: slice.len(),
@@ -182,7 +182,7 @@ impl<T> Shared<T> {
         clippy::mut_from_ref,
         reason = "exclusivity comes from the caller's disjoint ranges"
     )]
-    unsafe fn range(&self, (first, count): (usize, usize)) -> &mut [T] {
+    pub(crate) unsafe fn range(&self, (first, count): (usize, usize)) -> &mut [T] {
         assert!(first <= self.len && count <= self.len - first);
         // SAFETY: the range is in bounds of the allocation, checked above.
         let start = unsafe { self.start.add(first) };

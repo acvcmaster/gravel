@@ -118,7 +118,7 @@ impl Settings {
                 Effort::High => ReasoningEffort::High,
                 Effort::Xhigh => ReasoningEffort::XHigh,
             },
-            images: (self.vision == Switch::On).then(|| ImageLimits {
+            images: (self.vision == Switch::On && !self.gpu.is_cpu()).then(|| ImageLimits {
                 images: self.max_images.get(),
                 file_bytes: mebibytes(self.max_image_mib),
                 pixels: self.max_image_megapixels.get() as u64 * 1_000_000,
@@ -296,7 +296,10 @@ mod tests {
                 fp4: false,
             };
             assert_eq!(one.engine.prompt, Some(prompt));
-            assert_eq!((one.card, one.keep_free, one.readers), (0, 2 << 30, 6));
+            assert_eq!(
+                (one.card, one.keep_free, one.readers),
+                (Some(0), 2 << 30, 6)
+            );
             assert_eq!((one.engine.snapshots, one.engine.vision), (4, true));
             assert_eq!(settings.engine(2).snapshots, 2);
             assert_eq!((one.engine.drafter, one.peer), (None, None));
@@ -335,7 +338,7 @@ mod tests {
 
         /// Settings with another value than the default one, what they need beside them, and what they must lead to.
         const CHANGES: &[(&str, &str, &str, &str)] = &[
-            ("gpu", "3", "", "card: 3,"),
+            ("gpu", "3", "", "card: Some(3),"),
             ("context", "1000", "", "context: 1000,"),
             ("dense", "int8", "", "format: Int8Rows,"),
             (
