@@ -17,7 +17,7 @@ use gravel_kernels::moe::peer::ReplyForm;
 use gravel_server::{ApiKey, ReasoningEffort, ServerConfig, WebSearch};
 use gravel_tokenizer::SamplingDefaults;
 
-use super::value::{Dense, Drafter, Effort, Ranking, Reply, Switch};
+use super::value::{Dense, Drafter, Effort, ExpertRam, Ranking, Reply, Switch};
 use super::{Settings, value::Count};
 
 /// Snapshots of a lone slot with `auto`: one where the last turn began, one where the turn before did, and two spread over
@@ -139,6 +139,11 @@ impl Settings {
             peer: self.peer(),
             engine: self.engine(slots),
             keep_free: mebibytes(self.ram_free_mib) as u64,
+            expert_ram: match self.expert_ram {
+                ExpertRam::Auto => gravel_core::ram::ExpertRam::Auto,
+                ExpertRam::All => gravel_core::ram::ExpertRam::All,
+                ExpertRam::Mib(mib) => gravel_core::ram::ExpertRam::Bytes(mib << 20),
+            },
             readers: self.load_threads.get(),
             requests: self.requests(),
         }
@@ -352,6 +357,7 @@ mod tests {
             ("gpu-experts", "50%", "", "slots: Some(5184),"),
             ("vram-free-mib", "3", "", "reserve: 3145728,"),
             ("ram-free-mib", "3", "", "keep_free: 3145728,"),
+            ("expert-ram", "4.5", "", "expert_ram: Bytes(4831838208),"),
             ("snapshots", "7", "", "snapshots: 7,"),
             ("ngram-table", "ram", "", "table: Ram,"),
             ("ngram-cache-mib", "3", "", "cache_bytes: 3145728,"),

@@ -937,6 +937,7 @@ impl Engine {
             card: self.experts.main().counters(),
             host: self.service.counters(),
             peer: self.experts.peer_counters(),
+            ram: self.host.store.cache_counters(),
         }
     }
 

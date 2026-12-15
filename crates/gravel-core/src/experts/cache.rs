@@ -30,13 +30,14 @@ pub const PLACE_BYTES: usize = SLOT_SCALARS + EXPERT_SCALARS_BYTES;
 pub const PLACE_RAM: usize = SLOT_STRIDE;
 /// The fewest places: every expert that one request of the widest window (16 rows, 8 experts each) can name, twice.
 pub const MIN_PLACES: usize = 256;
-/// Threads that read experts from the SSD. Each read is 433 pages, which the drive splits into several commands, so a few
-/// keep it busy. Guessed: not measured against other counts.
+/// Threads that read experts from the SSD. Measured on the development machine's drive (`ssd-experts.md`): 4 reach 96% of
+/// what 8 read, at half their latency.
 pub const READERS: usize = 4;
 /// Prefetches that may wait at most. More are dropped, because they would arrive too late to matter.
 const PREFETCH_QUEUE: usize = 512;
-/// Requests of the CPU after which a use counts half: about 50 windows of 40 layers. Guessed.
-const HALF_LIFE: f64 = 2048.0;
+/// Requests of the CPU after which a use counts half, about 6 windows of 40 layers. Replayed on the traces of
+/// `expert-prediction.md`: 64 and 256 keep as many experts as LRU does, 2,048 up to 15% fewer (`ssd-experts.md`).
+const HALF_LIFE: f64 = 256.0;
 /// The index of an expert that is in no place.
 const NOWHERE: u32 = u32::MAX;
 
@@ -53,6 +54,9 @@ pub enum CacheError {
         /// The cause.
         source: DirectIoError,
     },
+    /// The pack cannot be read straight from its disk.
+    #[error("the experts that do not fit in RAM are read from the pack while the model runs: {0}")]
+    Disk(DirectIoError),
     /// A reader thread failed or could not start.
     #[error("the SSD readers of the experts have stopped: {0}")]
     Stopped(String),
@@ -377,7 +381,7 @@ impl ExpertCache {
         }
 
         let opened = DirectFile::open(request.pack.path());
-        let file = opened.map_err(|error| CacheError::Stopped(error.to_string()))?;
+        let file = opened.map_err(CacheError::Disk)?;
         let offsets = ExpertId::all()
             .take(request.experts)
             .map(|id| {

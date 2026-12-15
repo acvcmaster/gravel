@@ -44,7 +44,7 @@ pub enum DirectIoError {
         source: std::io::Error,
     },
     /// The file lives on a rotational disk, which the n-gram path must refuse.
-    #[error("{path} is on the rotational disk {device}; the n-gram table needs an SSD")]
+    #[error("{path} is on the rotational disk {device}; reads straight from it need an SSD")]
     Rotational {
         /// The file.
         path: PathBuf,

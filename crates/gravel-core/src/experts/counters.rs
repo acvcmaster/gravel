@@ -88,6 +88,8 @@ pub struct ExpertSnapshot {
     pub host: HostCounters,
     /// The second card, if there is one.
     pub peer: Option<PeerCounters>,
+    /// The cache of experts in RAM and its reads from the SSD, if not all experts are in RAM.
+    pub ram: Option<super::cache::CacheCounters>,
 }
 
 impl ExpertSnapshot {

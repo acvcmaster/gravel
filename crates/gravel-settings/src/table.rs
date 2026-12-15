@@ -11,8 +11,8 @@ use gravel_core::ngram::TablePlace;
 
 use super::SettingsError;
 use super::value::{
-    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, Experts, ModelId, Ranking, Real, Reply,
-    Switch, Value, WebSearch,
+    Auto, Cards, Count, CpuList, Dense, Drafter, Effort, ExpertRam, Experts, ModelId, Ranking,
+    Real, Reply, Switch, Value, WebSearch,
 };
 
 /// A part of the help. The order is that of the help.
@@ -252,6 +252,14 @@ settings! {
         /// The engine does not start if there would be less. The n-gram cache is taken out of it, up to 256 MiB. Too little
         /// makes the whole machine swap.
         ram_free_mib: Count<0, 1_048_576>, "ram-free-mib" "MIB" = "2048";
+
+        /// RAM for the routed experts. The others are read from the pack while the model runs, which then has to be on an SSD.
+        ///
+        /// auto keeps all of them, 16.9 GiB, pinned if they fit beside the rest, and otherwise as many as fit, the most used
+        /// ones. all keeps all of them or does not start. A number of GiB keeps as many as fit in it, at least 256 (0.42 GiB).
+        /// Every expert that is not in RAM when the CPU needs it is read from the SSD, 1.69 MiB each, which makes answers
+        /// slower.
+        expert_ram: ExpertRam, "expert-ram" "auto|all|GIB" = "auto";
 
         /// Snapshots of the state of each slot, for starting a prompt where it differs from the last one. 0 turns that off.
         ///
