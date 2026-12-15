@@ -459,6 +459,61 @@ impl Registry {
             &e.predicted_copies_used,
             count,
         ));
+        self.render_expert_storage(w);
+    }
+
+    /// Renders the part of the Experts group about where the experts are kept: RAM and SSD.
+    fn render_expert_storage(&self, w: &mut Writer) {
+        let e = &self.experts;
+        w.scalar((
+            (
+                "gravel_expert_ram_experts",
+                "Routed experts that the RAM holds: all of them, or as many as --expert-ram keeps in a cache.",
+            ),
+            "gauge",
+            level(&e.ram_experts),
+        ));
+        w.family((
+            (
+                "gravel_expert_ram_lookups_total",
+                "Experts asked of the cache of experts in RAM, by whether it had them. None while all experts are in RAM.",
+            ),
+            "counter",
+            &e.ram_lookups,
+            count,
+        ));
+        w.scalar((
+            (
+                "gravel_expert_ssd_reads_total",
+                "Routed experts read from the SSD, 1.69 MiB each.",
+            ),
+            "counter",
+            count(&e.ssd_reads),
+        ));
+        w.scalar((
+            (
+                "gravel_expert_ssd_read_bytes_total",
+                "Bytes of routed experts read from the SSD.",
+            ),
+            "counter",
+            count(&e.ssd_read_bytes),
+        ));
+        w.scalar((
+            (
+                "gravel_expert_prefetches_total",
+                "Routed experts read from the SSD in advance, because they were predicted.",
+            ),
+            "counter",
+            count(&e.prefetches),
+        ));
+        w.scalar((
+            (
+                "gravel_expert_prefetch_hits_total",
+                "Prefetched experts that were asked for while still in RAM.",
+            ),
+            "counter",
+            count(&e.prefetch_hits),
+        ));
     }
 
     /// Renders the N-gram group.

@@ -1240,6 +1240,31 @@ impl Stream {
         check(("cuMemcpyHtoDAsync", code))
     }
 
+    /// Queues a copy of `bytes` of pinned host memory at `source` to `target` at byte `offset`, and returns without
+    /// waiting. [`crate::staging::StagingRing`] is the safe way to it.
+    ///
+    /// # Safety
+    ///
+    /// `source` must be pinned memory, valid for `bytes`, that nobody writes and that stays pinned until the copy has
+    /// landed.
+    pub(crate) unsafe fn copy_pinned(
+        &self,
+        (target, offset, source, bytes): (&DeviceBuffer, usize, *const u8, usize),
+    ) -> Result<()> {
+        target.check_range((offset, bytes))?;
+        self.check_copy()?;
+        // SAFETY: the caller keeps the source valid and pinned until the copy lands, and the target range was checked.
+        let code = unsafe {
+            ffi::cuMemcpyHtoDAsync_v2(
+                target.pointer.0 + offset as u64,
+                source.cast(),
+                bytes,
+                self.handle,
+            )
+        };
+        check(("cuMemcpyHtoDAsync", code))
+    }
+
     /// Makes everything queued on this stream from now on wait for `event`, without blocking the
     /// host. The event may be recorded on another stream of the same context.
     ///

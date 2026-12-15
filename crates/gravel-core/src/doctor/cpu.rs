@@ -109,7 +109,10 @@ pub fn examine_cpu(request: &CpuCheck<'_>, report: Report<'_>) -> CpuSuggestion 
     });
     needed(judge(("cpu mode threads", threads)));
     if let Some((path, checksums)) = request.pack {
-        pack((path, checksums, options.engine.ngram.table), &mut needed);
+        pack(
+            (path, checksums, options.engine.ngram.table, false),
+            &mut needed,
+        );
     }
 
     let available = available_kib() * 1024;

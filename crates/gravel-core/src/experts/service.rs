@@ -240,14 +240,25 @@ impl MissService {
             copied(mailbox.input((row, input)))?;
         }
 
+        let ids = entries
+            .chunk_by(|left, right| left.expert == right.expert)
+            .map(|group| ExpertId::new((layer, usize::from(group[0].expert))))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(FailureStatus::BadRequest)?;
+        // With a cache, the experts that are not in RAM are read from the SSD here, and none leaves until the job is done.
+        let held = self
+            .store
+            .hold(&ids)
+            .map_err(|_| FailureStatus::MissingExpert)?;
         let mut experts = Vec::with_capacity(count);
         let mut start = 0;
-        for group in entries.chunk_by(|left, right| left.expert == right.expert) {
+        for (group, id) in entries
+            .chunk_by(|left, right| left.expert == right.expert)
+            .zip(&ids)
+        {
             let end = start + group.len();
-            let id = ExpertId::new((layer, usize::from(group[0].expert)))
-                .ok_or(FailureStatus::BadRequest)?;
             experts.push(ExpertRows {
-                expert: self.store.expert(id).ok_or(FailureStatus::MissingExpert)?,
+                expert: held.expert(*id).ok_or(FailureStatus::MissingExpert)?,
                 rows: &self.rows[start..end],
                 weights: &self.weights[start..end],
             });

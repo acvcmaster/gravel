@@ -27,7 +27,7 @@ use super::card::CardError;
 use super::policy::Heat;
 use super::predict::TokenExperts;
 use super::residency::{Load, Residency};
-use super::store::HostStore;
+use super::store::{HostStore, Stager};
 use gravel_cpu::topology::pin_current_thread;
 use gravel_kernels::moe::SLOT_STRIDE;
 use gravel_kernels::moe::ahead::AheadRecords;
@@ -170,6 +170,8 @@ pub struct SwapSetup {
     pub table: Arc<DeviceBuffer>,
     /// The records of the router ahead, which the window's kernels write.
     pub ahead: Arc<MappedHost>,
+    /// Pinned memory for copies of experts that are not pinned, or `None` if all are.
+    pub stager: Option<Stager>,
 }
 
 /// The window thread's end of the swap thread.
@@ -656,6 +658,12 @@ impl Worker {
                     continue;
                 }
 
+                // A read from the SSD does not land within a layer: such an expert is read into RAM for the CPU instead.
+                if !store.in_ram(id) {
+                    store.prefetch(&[id]);
+                    continue;
+                }
+
                 self.shared.ahead_wanted.fetch_add(1, Ordering::Relaxed);
                 if self.predicted_held >= ahead.prediction.spares {
                     self.shared.ahead_no_slot.fetch_add(1, Ordering::Relaxed);
@@ -858,6 +866,12 @@ impl Worker {
                 continue;
             }
 
+            // A read from the SSD takes longer than a layer: such an expert is read into RAM for the CPU instead.
+            if !store.in_ram(id) {
+                store.prefetch(&[id]);
+                continue;
+            }
+
             let Some(load) = residency.start_load(id) else {
                 continue;
             };
@@ -881,15 +895,17 @@ impl Worker {
             slots,
             stream,
             table,
+            stager,
             ..
-        } = &self.setup;
+        } = &mut self.setup;
         let now = self.windows;
         for load in &loads {
-            // `learn` only wants experts that the store holds. Only a real copy counts as one.
-            let Some(source) = store.slot(load.expert) else {
-                continue;
-            };
-            stream.copy_frozen((slots, load.slot as usize * SLOT_STRIDE, &source))?;
+            // `learn` only wants experts that the store holds, so every load is copied. One that is not in pinned RAM goes
+            // through the stager, read from the SSD here if the cache does not have it.
+            let target = (&*stream, &**slots, load.slot as usize * SLOT_STRIDE);
+            store
+                .copy_to(((load.expert, stager.as_mut()), target))
+                .map_err(CardError::from)?;
             if is_predicted {
                 // Ordered after the copy on the same stream: a window that reads this entry finds the expert whole.
                 stream.write((table, load.expert.index() * size_of::<u32>(), &[load.slot]))?;

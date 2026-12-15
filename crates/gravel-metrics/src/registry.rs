@@ -85,6 +85,19 @@ pub struct ExpertMetrics {
     pub predicted_copies: Family<GpuId, Counter>,
     /// Those of them whose window used the expert, by card.
     pub predicted_copies_used: Family<GpuId, Counter>,
+    /// Experts that the CPU and the copies to the cards asked of a cache of experts in RAM, by whether it had them. Only
+    /// when not all experts are in RAM.
+    pub ram_lookups: Family<CacheResult, Counter>,
+    /// Experts read from the SSD, into the cache or straight for a copy to a card.
+    pub ssd_reads: Counter,
+    /// Bytes of those reads.
+    pub ssd_read_bytes: Counter,
+    /// Experts read from the SSD in advance, because they were predicted.
+    pub prefetches: Counter,
+    /// Of those, the ones that were asked for while still in RAM.
+    pub prefetch_hits: Counter,
+    /// Experts that the RAM holds: all of them, or the places of the cache.
+    pub ram_experts: Gauge,
 }
 
 /// The N-gram group.
@@ -244,6 +257,12 @@ impl Registry {
                 tier_bytes: Family::default(),
                 predicted_copies: Family::default(),
                 predicted_copies_used: Family::default(),
+                ram_lookups: Family::default(),
+                ssd_reads: Counter::default(),
+                ssd_read_bytes: Counter::default(),
+                prefetches: Counter::default(),
+                prefetch_hits: Counter::default(),
+                ram_experts: Gauge::default(),
             },
             ngram: NgramMetrics {
                 place: Family::default(),

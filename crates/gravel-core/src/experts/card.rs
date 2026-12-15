@@ -9,7 +9,7 @@ use super::counters::CardCounters;
 use super::policy::{Heat, Policy};
 use super::predict::RouterAhead;
 use super::residency::{Residency, SlotCountError};
-use super::store::HostStore;
+use super::store::{HostStore, StoreError};
 use super::swapper::{AheadPrediction, Finished, Message, Prediction, SwapSetup, Swapper};
 use gravel_cpu::{Topology, TopologyError};
 use gravel_kernels::KernelError;
@@ -65,6 +65,15 @@ pub enum CardError {
     /// A record of the router ahead is malformed.
     #[error(transparent)]
     Ahead(#[from] KernelError),
+    /// An expert could not be read or staged.
+    #[error(transparent)]
+    Store(#[from] Box<StoreError>),
+}
+
+impl From<StoreError> for CardError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(Box::new(error))
+    }
 }
 
 /// How a card holds experts.
@@ -241,6 +250,7 @@ impl CardTier {
         ahead.view().write((0, vec![0u8; ahead_bytes].as_slice()))?;
         let swaps = setup.context.stream()?;
         let capacity = residency.capacity();
+        let mut stager = setup.store.stager(setup.context)?;
         let timed = Instant::now();
         let mut copies = 0usize;
         for expert in setup
@@ -252,10 +262,8 @@ impl CardTier {
             let Some(load) = residency.start_load(*expert) else {
                 continue;
             };
-            let Some(source) = setup.store.slot(*expert) else {
-                continue;
-            };
-            swaps.copy_frozen((&slots, load.slot as usize * SLOT_STRIDE, &source))?;
+            let target = (&swaps, &*slots, load.slot as usize * SLOT_STRIDE);
+            setup.store.copy_to(((*expert, stager.as_mut()), target))?;
             residency.finish_load(load);
             copies += 1;
         }
@@ -286,6 +294,7 @@ impl CardTier {
             cpu,
             table: Arc::clone(&table),
             ahead: Arc::clone(&ahead),
+            stager,
         })?;
         Ok(Self {
             swapper,

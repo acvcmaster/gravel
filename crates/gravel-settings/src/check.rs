@@ -26,6 +26,8 @@ const FOR_SLOTS: &[&str] = &["batch-rows", "prompt-slice-tokens"];
 /// in chunks of that size too.
 const FOR_CARDS: &[&str] = &[
     "gpu-experts",
+    // The CPU mode keeps all experts in RAM for now (`ssd-experts.md`).
+    "expert-ram",
     "vram-free-mib",
     "prompt-path",
     "prompt-pass-tokens",
