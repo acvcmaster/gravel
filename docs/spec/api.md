@@ -92,6 +92,15 @@ The Anthropic API has no place for this and stays as it is. `gravel chat` shows 
 - **Two gauges per card are for the page's metrics view:** `gravel_gpu_power_limit_watts`, the limit in force, and
   `gravel_gpu_sampled_timestamp_seconds`, when the card was read. The server reads the cards every 250 ms (`SENSOR_TICK`), and the PCIe
   traffic, which takes 20 ms in each direction, every 5 s (`SUMMARY_TICK`). All values stay as they were if that fails. Only the time shows it. Their only label is `gpu`.
+- **`GET /metrics/history`** holds what the page's charts need of the last hour, so that a page that opens late or again keeps its
+  charts. A thread of the server samples about 30 series of `/metrics` every second (`HISTORY_STEP`), whether a page is open or not
+  (about 180 µs per sample with two cards, measured once on 2026-12-14). It keeps every sample of the last 5 minutes, and before them the
+  last sample of every 2 s, up to an hour: about 1 MB with two cards. Samples are dropped and never averaged, so that counters stay counters.
+  The answer is JSON, `{"start": S, "now": N, "step": 1, "series": [KEY, ...], "counters": [NAME, ...], "samples": [[AT, V, ...], ...]}`:
+  `start` is when the process was bound, in seconds since 1970, which tells one process from the next; `now` and each `AT` are seconds since
+  then; a key is the part of a line of `/metrics` before its value; a value that is not a number is `null`. `?since=SECONDS` gives only the
+  samples after that time (0, the default, gives all of them, also the one taken at the start), and a time that is not a number of seconds is refused with 400. It is public, like `/metrics`, also with an API key,
+  and holds nothing of any conversation (`gravel_metrics::History`).
 
 ## `gravel doctor`
 

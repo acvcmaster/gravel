@@ -166,8 +166,15 @@ least 4.5:1 on every ground that it is on.
 
 ## The metrics view
 
-It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` while it can be seen, keeps at most an hour, and has no
-history on the server. `/metrics` is public and holds nothing of any conversation.
+It is at `#metrics`. An answer goes on behind it. It asks for `/metrics` while it can be seen and keeps at most an hour. `/metrics` is public
+and holds nothing of any conversation.
+
+- **A reload keeps the charts.** The server keeps the last hour of what the charts need (`/metrics/history`, `api.md`). The view takes it when
+  it opens, when it can be seen again, and after a request that failed, as if it had asked for each sample then: only what came after its own
+  last sample, or all of it from a process that it does not know. It maps the server's times onto its own clock with the time that the history
+  arrived, leaves out a sample less than 0.2 s after one that it has (`JOIN_GAP`), and ends the lines where the server's `start` changes. A server
+  without a history, or one that cannot be read, leaves the view as it was. The rates of the first reading after the history are over half an
+  interval at least, because a reading just after the last sample would else have a rate over a moment.
 
 - **The reader chooses how often it asks:** every 250 ms, 500 ms, second, 2 s or 5 s, in a list beside the time shown. The browser keeps the
   choice (`gravel.metricsInterval`), and a value that is not one of these is the default. **The default is a second.** It was 2 s. Not faster,
@@ -189,7 +196,10 @@ history on the server. `/metrics` is public and holds nothing of any conversatio
 - **Rates are differences of counters.** If one goes back, the server was started again, and the lines break there. They also break where nobody
   looked for three intervals, and at least 2 s. Expert and n-gram values are over 10 s, because the engine publishes them once a second.
 - **Energy is an estimate** from the power at each reading of a card that the view gets, with straight lines between them. Nothing is added for time
-  that the view did not see. Energy per token only counts the time between readings in which tokens were generated. Both are in kilowatt-hours,
+  that nobody saw, neither the view nor the server's history. **"Energy used" and "Energy per million tokens" are over the time shown,** like the
+  predicted experts, so that they are the same after a reload. Before the history they were since the view opened; the owner decided
+  on 2026-12-15 to keep the time shown.
+  Energy per token only counts the time between readings in which tokens were generated. Both are in kilowatt-hours,
   the unit of an electricity bill, with three significant digits; the energy per token is given per million tokens, which keeps it readable.
 - **Predicted experts used** is the share of the copies that expert prediction started (`expert-prediction.md`) that their window then
   used, over the time shown, with both counts in its note. The page keeps the totals at each point and adds up how much they grew
@@ -282,8 +292,8 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
-| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval, the thinning of points and the predicted experts |
-| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a restart, hostile metrics and a key |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval, the thinning of points, the predicted experts and the server's history |
+| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a reload, a restart, hostile metrics and histories, and a key |
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
 | `node --test crates/gravel-server/tests/web/images.test.mjs` | Headers of all kinds, hostile ones too, sizes and tokens, and the conversation with images |
