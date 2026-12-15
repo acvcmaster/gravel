@@ -28,6 +28,20 @@ pub enum DecodeError {
     /// The driver failed.
     #[error(transparent)]
     Cuda(#[from] CudaError),
+    /// The card that is to run the model cannot be used.
+    #[error(
+        "cannot use card {card}: {source}. Without a usable card the model can run on the CPU alone, much more slowly: \
+         --gpu none (docs/spec/cpu-mode.md)"
+    )]
+    NoCard {
+        /// The CUDA ordinal.
+        card: u32,
+        /// What the driver said.
+        source: CudaError,
+    },
+    /// The CPU mode failed. See `crate::cpu`.
+    #[error(transparent)]
+    CpuMode(#[from] crate::cpu::CpuError),
     /// A kernel refused a launch.
     #[error(transparent)]
     Kernel(#[from] KernelError),

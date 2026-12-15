@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use gravel_metrics::{Align, Table};
 
 pub use args::{EngineOptions, Options, ServerOptions};
-pub use check::Use;
+pub use check::{Use, is_for_cards};
 pub use table::{Group, SETTINGS, Setting, Settings};
 
 /// Why settings cannot be used.

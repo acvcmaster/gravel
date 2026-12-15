@@ -49,7 +49,9 @@ pub fn files(
         return match sources.len() {
             0 => Ok(Vec::new()),
             _ => Err(refuse(
-                "this server was started without images, with --vision off".to_owned(),
+                "this server was started without images: with --vision off, or in the CPU mode (--gpu none), which \
+                 takes none"
+                    .to_owned(),
             )),
         };
     };

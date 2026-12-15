@@ -317,34 +317,53 @@ impl Value for Shares {
     }
 }
 
-/// The cards, as CUDA numbers them.
+/// The cards, as CUDA numbers them, or none: then the model runs on the CPU alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cards {
-    /// The card that runs the model.
-    pub main: u32,
+    /// The card that runs the model, or `None` for the CPU mode.
+    pub main: Option<u32>,
     /// The card that runs only experts.
     pub peer: Option<u32>,
 }
 
+impl Cards {
+    /// The word that asks for the CPU mode.
+    pub const NONE: &'static str = "none";
+
+    /// Whether the model runs on the CPU alone.
+    #[must_use]
+    pub const fn is_cpu(&self) -> bool {
+        self.main.is_none()
+    }
+}
+
 impl fmt::Display for Cards {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.peer {
-            None => self.main.fmt(formatter),
-            Some(peer) => write!(formatter, "{},{peer}", self.main),
+        match (self.main, self.peer) {
+            (None, _) => formatter.write_str(Self::NONE),
+            (Some(main), None) => main.fmt(formatter),
+            (Some(main), Some(peer)) => write!(formatter, "{main},{peer}"),
         }
     }
 }
 
 impl Value for Cards {
     fn parse(text: &str) -> Result<Self, String> {
+        if text.trim() == Self::NONE {
+            return Ok(Self {
+                main: None,
+                peer: None,
+            });
+        }
+
         let number = |text: &str| {
             text.trim()
                 .parse::<u32>()
-                .map_err(|_| format!("'{text}' is not the number of a card"))
+                .map_err(|_| format!("'{text}' is not the number of a card, nor none"))
         };
         let Some((main, peer)) = text.split_once(',') else {
             return Ok(Self {
-                main: number(text)?,
+                main: Some(number(text)?),
                 peer: None,
             });
         };
@@ -354,13 +373,13 @@ impl Value for Cards {
         }
 
         Ok(Self {
-            main,
+            main: Some(main),
             peer: Some(peer),
         })
     }
 
     fn allowed() -> String {
-        "the number of a card, or of two different ones".to_owned()
+        "the number of a card, or of two different ones, or none for the CPU alone".to_owned()
     }
 }
 
@@ -584,7 +603,14 @@ mod tests {
         #[test]
         fn are_one_or_two_different_ones() {
             accepts::<Cards>(&[("0", "0"), ("1,0", "1,0"), ("1, 0", "1,0")]);
-            refuses::<Cards>(&["", "x", "0,0", "0,1,2", "-1", "0,"]);
+            refuses::<Cards>(&["", "x", "0,0", "0,1,2", "-1", "0,", "none,1", "None"]);
+        }
+
+        #[test]
+        fn are_none_for_the_cpu_alone() {
+            accepts::<Cards>(&[("none", "none")]);
+            assert!(Cards::parse("none").unwrap().is_cpu());
+            assert!(!Cards::parse("0").unwrap().is_cpu());
         }
     }
 

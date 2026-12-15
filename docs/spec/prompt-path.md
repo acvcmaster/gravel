@@ -94,7 +94,7 @@ With `--prompt-fp4` the experts still run chunk by chunk, after each chunk's att
 
 On the 16-bit path a layer's routed experts run once per **group** of rows, `PromptSize::expert_rows`: the pass, at most
 `EXPERT_ROWS` (2,048) rounded down to whole chunks. Each expert's weights are then read once per 64 of its rows, instead of once per 8
-rows of each chunk (`gravel_kernels::moe::wide`, `kernels/moe_wide.cu`).
+rows of each chunk (`gravel_kernels::moe::wide`, `kernels/nvidia/sm_120/moe_wide.cu`).
 
 ### Why it is correct
 
@@ -263,7 +263,7 @@ in shared memory, the peer's chunks in wide tiles, and FP4 measured against `m4/
 ## The GDN recurrence of a chunk runs once
 
 A chunk of a pass is always committed whole, so the GDN layers no longer run `gdn_delta` and then `gdn_commit`, which replayed every
-row of the chunk to write the state. `gdn_delta_prompt` is the same kernel (`delta_head<true>` in `kernels/gdn.cu`): it keeps S in
+row of the chunk to write the state. `gdn_delta_prompt` is the same kernel (`delta_head<true>` in `kernels/nvidia/sm_120/gdn.cu`): it keeps S in
 registers through the rows as before, skips writing the keys, changes and decays that only the replay read, and writes its cells at
 the chunk's end. `gdn_history` then keeps the convolution's last 3 rows; it is a launch of its own because two value heads read the
 same q and k channels of the history, so no block of the recurrence may overwrite it. Decode windows keep `gdn_delta` and the commit,
@@ -314,7 +314,7 @@ is the three projections and the recurrence itself, which are not timed apart.
 
 ## Wide-tile dense products (2026-12-14)
 
-Prompt passes run the GDN and QSA projections and the shared expert on wide tiles (`kernels/dense_wide.cu`,
+Prompt passes run the GDN and QSA projections and the shared expert on wide tiles (`kernels/nvidia/sm_120/dense_wide.cu`,
 `gravel_kernels::dense_wide`): a block computes up to 128 rows for 64 tokens from shared memory, fed by a ring of four
 `cp.async` stages, instead of 16 rows for 8 tokens with weights straight to registers. Decode windows keep the narrow
 kernels. Item 4 of `basalt-prefill.md`, "What Gravel should do", in its W8A16 form: int8 weights decoded to BF16 with

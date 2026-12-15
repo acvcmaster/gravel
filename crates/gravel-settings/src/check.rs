@@ -22,6 +22,54 @@ pub enum Use {
 /// Settings that mean something only with several slots.
 const FOR_SLOTS: &[&str] = &["batch-rows", "prompt-slice-tokens"];
 
+/// Settings of the cards, which mean nothing in the CPU mode. `prompt-chunk-tokens` is not one: the CPU mode runs prompts
+/// in chunks of that size too.
+const FOR_CARDS: &[&str] = &[
+    "gpu-experts",
+    "vram-free-mib",
+    "prompt-path",
+    "prompt-pass-tokens",
+    "prompt-ring-experts",
+    "prompt-min-tokens",
+    "prompt-fp4",
+    "prompt-timeout-secs",
+    "window-rows",
+    "batch-rows",
+    "swap-policy",
+    "swap-half-life-tokens",
+    "swap-copies-per-window",
+    "expert-prediction",
+    "expert-prediction-percent",
+    "expert-prediction-experts",
+    "expert-prediction-spares",
+    "expert-prediction-margin-us",
+    "max-images",
+    "max-image-mib",
+    "max-image-megapixels",
+    "image-memory-mib",
+    "image-timeout-secs",
+];
+
+/// Settings that the CPU mode, `--gpu none`, refuses with another value than the default: those of the cards, and what
+/// it does not do.
+const NOT_IN_CPU_MODE: &[&str] = &[
+    "slots",
+    "drafter",
+    "draft-tokens",
+    "vision",
+    "prompt-slice-tokens",
+    "peer-alloc",
+    "peer-vram-free-mib",
+    "peer-deadline-ms",
+    "peer-reply",
+];
+
+/// Whether the CPU mode refuses a setting with another value than its default.
+#[must_use]
+pub fn is_for_cards(name: &str) -> bool {
+    FOR_CARDS.contains(&name) || NOT_IN_CPU_MODE.contains(&name)
+}
+
 /// Settings that mean nothing because of another one.
 struct Moot {
     /// Whether that is so.
@@ -45,9 +93,15 @@ fn refuse(problems: Vec<String>) -> Result<(), SettingsError> {
 
 impl Resolved {
     /// What makes other settings meaningless.
-    fn moot(&self) -> [Moot; 11] {
+    fn moot(&self) -> [Moot; 12] {
         let settings = &self.settings;
         [
+            Moot {
+                applies: settings.gpu.is_cpu(),
+                by: "gpu",
+                why: "is for a card, and has no effect in the CPU mode, --gpu none",
+                names: FOR_CARDS,
+            },
             Moot {
                 applies: settings.prompt_path == Switch::Off,
                 by: "prompt-path",
@@ -189,9 +243,10 @@ impl Resolved {
         };
         let rows = settings.batch_rows.get();
         let context = settings.context.get();
-        let runs_passes = settings.prompt_path == Switch::On;
-        let mut problems = Vec::new();
-        if !runs_passes && settings.vision == Switch::On {
+        let is_cpu = settings.gpu.is_cpu();
+        let runs_passes = settings.prompt_path == Switch::On && !is_cpu;
+        let mut problems = self.cpu_mismatches(by_whom);
+        if settings.prompt_path == Switch::Off && !is_cpu && settings.vision == Switch::On {
             problems.push(
                 "--prompt-path off does not work with images, which need it: give --vision off too"
                     .to_owned(),
@@ -238,6 +293,37 @@ impl Resolved {
             problems.push(format!(
                 "--default-max-tokens {most} is more than --context {context}"
             ));
+        }
+
+        problems
+    }
+
+    /// What the CPU mode, `--gpu none`, does not do. See `docs/spec/cpu-mode.md`.
+    fn cpu_mismatches(&self, by_whom: Use) -> Vec<String> {
+        let settings = &self.settings;
+        if !settings.gpu.is_cpu() {
+            return Vec::new();
+        }
+
+        let mut problems = Vec::new();
+        if settings.drafter != Drafter::Off {
+            problems.push(format!(
+                "--drafter {} needs a card: the CPU mode, --gpu none, does not draft",
+                settings.drafter
+            ));
+        }
+
+        let slots = settings.slots.get();
+        if by_whom == Use::Server && slots > 1 {
+            problems.push(format!(
+                "--slots {slots} needs a card: the CPU mode, --gpu none, runs one request at a time"
+            ));
+        }
+
+        if settings.vision == Switch::On && self.origin("vision") != Origin::Default {
+            problems.push(
+                "--vision on needs a card: the CPU mode, --gpu none, takes no images".to_owned(),
+            );
         }
 
         problems
@@ -445,6 +531,46 @@ mod tests {
                 problems(&[("drafter", "dflash2"), ("draft-tokens", "7")]),
                 ""
             );
+        }
+
+        #[test]
+        fn refuses_what_the_cpu_mode_cannot_do() {
+            assert_eq!(problems(&[("gpu", "none")]), "");
+            assert_eq!(problems(&[("gpu", "none"), ("vision", "off")]), "");
+            assert_eq!(
+                problems(&[("gpu", "none"), ("prompt-chunk-tokens", "500")]),
+                ""
+            );
+            for (pairs, parts) in [
+                (
+                    &[("gpu", "none"), ("drafter", "mtp")][..],
+                    ["--drafter mtp needs a card", "--gpu none"],
+                ),
+                (
+                    &[("gpu", "none"), ("slots", "2")],
+                    ["--slots 2 needs a card", "one request at a time"],
+                ),
+                (
+                    &[("gpu", "none"), ("vision", "on")],
+                    ["--vision on needs a card", "no images"],
+                ),
+                (
+                    &[("gpu", "none"), ("gpu-experts", "9")],
+                    ["--gpu-experts", "the CPU mode"],
+                ),
+                (
+                    &[("gpu", "none"), ("prompt-path", "off")],
+                    ["--prompt-path", "the CPU mode"],
+                ),
+            ] {
+                let found = problems(pairs);
+                for part in parts {
+                    assert!(found.contains(part), "{pairs:?}: {found}");
+                }
+            }
+
+            let alone = resolve(&[("gpu", "none"), ("slots", "2")]);
+            assert!(alone.check(Use::Alone).is_ok());
         }
 
         #[test]

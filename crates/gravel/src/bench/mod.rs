@@ -95,8 +95,11 @@ impl Machine for Local<'_> {
         &self,
         setting: &Setting,
     ) -> anyhow::Result<Box<dyn Fn() -> Option<Telemetry> + Send + Sync>> {
-        let probe = GpuProbe::open(setting.resolved.settings.gpu.main)
-            .context("cannot read the card's sensors")?;
+        // The CPU mode has no card to read.
+        let Some(card) = setting.resolved.settings.gpu.main else {
+            return Ok(Box::new(|| None));
+        };
+        let probe = GpuProbe::open(card).context(crate::source::NO_SENSORS)?;
         Ok(Box::new(move || probe.sample().ok()))
     }
 }

@@ -1,4 +1,4 @@
-//! Kernels for experts stored tile-major, the layout of a VRAM slot (`kernels/expert_tiled.cu`).
+//! Kernels for experts stored tile-major, the layout of a VRAM slot (`kernels/nvidia/sm_120/expert_tiled.cu`).
 //!
 //! A tile is 16 rows. It is a run of steps, each covering 16 consecutive columns in 144 bytes: 128 of
 //! codes, then one E4M3 block scale per row. Codes of two rows alternate every 2 bytes, so after the
@@ -431,7 +431,7 @@ pub struct Hidden<'a> {
 }
 
 /// `silu(gate) * up` with gate, up, silu and the product each rounded to BF16. The reference rounds
-/// there, and so do the kernels of the cards (`kernels/moe.cu`). The host must round in the same places,
+/// there, and so do the kernels of the cards (`kernels/nvidia/sm_120/moe.cu`). The host must round in the same places,
 /// or a row's output would depend on which tier holds its experts. Lengths are multiples of 8.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub fn hidden_bf16(job: Hidden<'_>) {

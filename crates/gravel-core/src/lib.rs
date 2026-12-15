@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod cpu;
 pub mod decode;
 pub mod doctor;
 pub mod draft;

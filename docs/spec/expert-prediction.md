@@ -9,7 +9,7 @@ comes from the cards.
 ## The time there is
 
 A layer's experts are planned by `moe_plan` once per layer and window: one thread per expert reads `residency[expert]` once and puts
-the expert on the card, the peer or the CPU (read, `kernels/moe.cu`). So an expert has to be in the table before its layer plans, and
+the expert on the card, the peer or the CPU (read, `kernels/nvidia/sm_120/moe.cu`). So an expert has to be in the table before its layer plans, and
 a table entry that changes in between is seen whole by the next layer and not at all by the layers before.
 
 On the 5070 alone, a decode window took 8.0 ms without a drafter and 14.2 ms with DFlash 2 in the traces below (measured, host's view,
@@ -185,7 +185,7 @@ after the first of each text, mean of four passes and their range. Log: `speed.l
 
 Behind `--expert-prediction router` (read, 2026-12-14, branch `p7/router-ahead`):
 
-- **The kernel** `moe_ahead` (`kernels/moe_ahead.cu`, `gravel_kernels::moe::ahead`, one `MoeAheadParams`): 16 blocks per 8 rows compute the
+- **The kernel** `moe_ahead` (`kernels/nvidia/sm_120/moe_ahead.cu`, `gravel_kernels::moe::ahead`, one `MoeAheadParams`): 16 blocks per 8 rows compute the
   logits of layer `l + 1`'s router on layer `l`'s expert input as `moe_logits` does, but keep them FP32. The last block to finish (a count in
   device memory, set back to 0 by that block) ranks each row's experts, ties to the lower index, keeps every expert that is among the best `K`
   of some row (`--expert-prediction-experts`, 1 to 32), orders them by their best rank and then by index, and writes layer `l`'s record to

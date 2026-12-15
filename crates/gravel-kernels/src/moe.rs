@@ -57,7 +57,7 @@ pub const MAX_ROWS: usize = 1024;
 const EXPERTS: usize = 256;
 /// Routed experts selected per row.
 const PER_ROW: usize = 8;
-/// Units of one job, as in `kernels/moe.cuh`.
+/// Units of one job, as in `kernels/nvidia/sm_120/moe.cuh`.
 const JOB_UNITS: u32 = 32;
 /// Blocks of an expert kernel per SM: what fits at 128 threads each, so every block can be resident.
 const BLOCKS_PER_SM: u32 = 16;

@@ -6,6 +6,8 @@
 //! claims to be `ddg`, or `exa` with the option. `GRAVEL_MOCK_LOAD`, 1 or 2, makes the metrics of so many cards move as
 //! under load, for the web page. With 2 cards there are drafts too, and predicted experts, of which the main card uses about
 //! half; with 1 prediction is off, as by default.
+//! Like the real server, it samples its metrics every second and serves them at `/metrics/history`, which the page loads
+//! when it opens.
 
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
