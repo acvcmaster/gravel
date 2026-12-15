@@ -17,6 +17,21 @@ This machine has only compute capability 12.0 cards (an RTX 5070 and an RTX 5060
 | `sm_89` | 8.9 | Compiled only, never run |
 | `sm_80` | 8.0, 8.6, 8.7, 8.8 | Compiled only; its sources ran as the `sm_120` variant, its cubin never ran |
 
+Results on 2026-12-15 (RTX 5070 unless said; evidence in the milestone's artifacts):
+
+- `answer_bits` gives 2dd0db231aabee8d a8ceb242c59a7c3d 067632fa8f7bed1b 7e59e7b9418ac93f both natively and with
+  `GRAVEL_KERNELS=sm_120`: the portable code computes the same bits through the whole model, decode and prompts.
+- The emulation check: 0 of 256, 256, 65,536, 65,536, 2^32 and 2^32 inputs differ. Broken on purpose (one input of the
+  BF16 add, and E4M3 byte 0x7e), it reported exactly those (1 input; 256 pairs, the first 126).
+- `cargo test --release -p gravel-kernels -- --ignored` on both cards, natively and forced: the same tests pass and the
+  same 48 fail in both modes. Every failure is a test opening the source checkpoint `models/Qwen4-35B-A3B-NVFP4` or the
+  version 1 pack, both removed on 2026-12-14; none reaches a kernel. With the variant forced, the five W4A4 tests report
+  "skipped" and count as passed. The passing tests include the synthetic expert parity (`parity.rs`), `batch.rs`,
+  `parity_dense_wide.rs` and `parity_moe_wide.rs` on the real pack, so the emulated copy ring ran.
+- The `sm_120a` cubins are byte for byte those of the build before this change.
+- `cuobjdump -sass` of every variant: a trap instruction appears only in the W4A4 kernels (`*_fp4`, `*_quantize*` of
+  `moe`, `moe_wide`, `expert_fp4`), never in a kernel of the default path.
+
 Every number about another architecture below that is not a hardware limit from NVIDIA's documentation is marked
 **unmeasured**.
 
