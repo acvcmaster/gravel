@@ -45,6 +45,7 @@ pub fn plan(options: &CardOptions) -> CpuPlan {
         snapshots: engine.snapshots,
         ngram: engine.ngram,
         keep_free: options.keep_free,
+        loaders: options.readers,
     })
 }
 

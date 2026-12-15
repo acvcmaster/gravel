@@ -34,6 +34,8 @@ const TOKEN_STEP: usize = 4;
 const MAX_ITEM_ROWS: usize = 512;
 /// Pool items per thread that a matrix is split into, at least, so that threads that start late still get work.
 const ITEMS_PER_THREAD: usize = 4;
+/// Bytes of BF16 values in one piece of [`DenseMatrix::read`], at most, unless one row is larger.
+pub const PIECE_BYTES: usize = 2 << 20;
 
 /// How a dense weight is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,16 +105,31 @@ fn round_row((values, codes): (&[u16], &mut [i8])) -> f32 {
     scale
 }
 
+/// Refuses a shape that the kernels cannot take: no rows or columns, or columns that are not a multiple of 8.
+fn check_shape((rows, cols): (usize, usize)) -> Result<(), ExpertError> {
+    check_len(("dense columns", cols), cols.next_multiple_of(LANES))?;
+    if rows == 0 || cols == 0 {
+        return Err(ExpertError::BadLength {
+            what: "dense shape",
+            actual: rows * cols,
+            expected: 1,
+        });
+    }
+
+    Ok(())
+}
+
 impl DenseMatrix {
     /// Takes a matrix of BF16 bit patterns, row-major, and stores it in a format.
     ///
     /// # Errors
     ///
-    /// [`ExpertError::BadLength`] if the values are not `rows * cols`, or `cols` is not a multiple of 8.
+    /// [`ExpertError::BadLength`] if the values are not `rows * cols`, there are no rows or columns, or `cols` is not a
+    /// multiple of 8.
     pub fn new(
         (values, rows, cols, format): (Vec<u16>, usize, usize, DenseFormat),
     ) -> Result<Self, ExpertError> {
-        check_len(("dense columns", cols), cols.next_multiple_of(LANES))?;
+        check_shape((rows, cols))?;
         check_len(("dense weights", values.len()), rows * cols)?;
         let storage = match format {
             DenseFormat::Bf16 => Storage::Bf16(values),
@@ -121,6 +138,63 @@ impl DenseMatrix {
                 let scales = zip(values.chunks_exact(cols), codes.chunks_exact_mut(cols))
                     .map(round_row)
                     .collect();
+                Storage::Int8 { codes, scales }
+            }
+        };
+        Ok(Self {
+            rows,
+            cols,
+            storage,
+        })
+    }
+
+    /// Rows of one piece of [`DenseMatrix::read`]: as many as fit in [`PIECE_BYTES`], and at least one.
+    #[must_use]
+    pub const fn piece_rows(cols: usize) -> usize {
+        match PIECE_BYTES.checked_div(cols * 2) {
+            None | Some(0) => 1,
+            Some(rows) => rows,
+        }
+    }
+
+    /// Makes a matrix from BF16 bit patterns that `fill` writes, row-major, a piece of whole rows at a time:
+    /// `fill((first_row, values))`. BF16 values go straight to their place; int8 rows are rounded from one reused piece.
+    /// Beyond the matrix itself, this takes at most one piece, [`PIECE_BYTES`] or one row, of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ExpertError::BadLength`] for a shape that [`DenseMatrix::new`] refuses, and what `fill` returns.
+    pub fn read<E: From<ExpertError>>(
+        (rows, cols, format): (usize, usize, DenseFormat),
+        mut fill: impl FnMut((usize, &mut [u16])) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        check_shape((rows, cols))?;
+        let piece_rows = Self::piece_rows(cols);
+        let storage = match format {
+            DenseFormat::Bf16 => {
+                let mut values = vec![0u16; rows * cols];
+                values
+                    .chunks_mut(piece_rows * cols)
+                    .enumerate()
+                    .try_for_each(|(index, piece)| fill((index * piece_rows, piece)))?;
+                Storage::Bf16(values)
+            }
+            DenseFormat::Int8Rows => {
+                let mut codes = vec![0i8; rows * cols];
+                let mut scales = Vec::with_capacity(rows);
+                let mut piece = vec![0u16; piece_rows.min(rows) * cols];
+                codes
+                    .chunks_mut(piece_rows * cols)
+                    .enumerate()
+                    .try_for_each(|(index, codes)| {
+                        let piece = &mut piece[..codes.len()];
+                        fill((index * piece_rows, &mut *piece))?;
+                        scales.extend(
+                            zip(piece.chunks_exact(cols), codes.chunks_exact_mut(cols))
+                                .map(round_row),
+                        );
+                        Ok::<(), E>(())
+                    })?;
                 Storage::Int8 { codes, scales }
             }
         };
@@ -595,6 +669,72 @@ mod tests {
             };
             assert!(matrix.product((&mut pool(1), product)).is_err());
             assert!(DenseMatrix::new((vec![0; 12], 2, 6, DenseFormat::Bf16)).is_err());
+        }
+    }
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn refuses_zero_rows_or_columns() {
+            for format in [DenseFormat::Bf16, DenseFormat::Int8Rows] {
+                assert!(DenseMatrix::new((Vec::new(), 0, 8, format)).is_err());
+                assert!(DenseMatrix::new((Vec::new(), 3, 0, format)).is_err());
+                assert!(DenseMatrix::new((vec![0; 8], 1, 8, format)).is_ok());
+            }
+        }
+    }
+
+    mod read {
+        use super::*;
+        use crate::ExpertError;
+
+        #[test]
+        fn makes_the_same_matrix_as_new_in_pieces_of_whole_rows() {
+            // Rows of 8,192 values take 16 KiB, so a piece holds 128 of them and 300 rows take three pieces.
+            let (rows, cols) = (300, 8192);
+            assert_eq!(DenseMatrix::piece_rows(cols), 128);
+            let bits: Vec<u16> = values(rows * cols, 2).into_iter().map(bf16).collect();
+            let input = values(2 * cols, 6);
+            for format in [DenseFormat::Bf16, DenseFormat::Int8Rows] {
+                let mut pieces = Vec::new();
+                let read = DenseMatrix::read((rows, cols, format), |(first, piece)| {
+                    pieces.push((first, piece.len()));
+                    piece.copy_from_slice(&bits[first * cols..][..piece.len()]);
+                    Ok::<(), ExpertError>(())
+                })
+                .unwrap();
+                assert_eq!(
+                    pieces,
+                    [(0, 128 * cols), (128, 128 * cols), (256, 44 * cols)]
+                );
+                let new = DenseMatrix::new((bits.clone(), rows, cols, format)).unwrap();
+                assert_eq!(read.bytes(), new.bytes());
+                let bits_of = |found: Vec<f32>| -> Vec<u32> {
+                    found.iter().map(|value| value.to_bits()).collect()
+                };
+                assert_eq!(
+                    bits_of(run((&read, &input, 2))),
+                    bits_of(run((&new, &input, 2))),
+                    "{format:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_zero_rows_and_passes_on_the_error_of_a_piece() {
+            let never = |_: (usize, &mut [u16])| -> Result<(), ExpertError> {
+                unreachable!("nothing to read")
+            };
+            assert!(DenseMatrix::read((0, 8, DenseFormat::Bf16), never).is_err());
+            let failed = DenseMatrix::read((4, 8, DenseFormat::Int8Rows), |_| {
+                Err(ExpertError::BadLength {
+                    what: "test",
+                    actual: 0,
+                    expected: 1,
+                })
+            });
+            assert!(failed.is_err());
         }
     }
 

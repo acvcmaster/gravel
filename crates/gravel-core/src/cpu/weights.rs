@@ -4,9 +4,11 @@
 //! either format, as they do on a card (`docs/spec/decode-contract.md`). Norm weights, convolutions, `A_log` and
 //! `dt_bias` are widened to `f32` once.
 
+use std::iter::zip;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use gravel_cpu::dense::PIECE_BYTES;
 use gravel_cpu::topology::confine_current_thread;
 use gravel_cpu::{DenseFormat, DenseMatrix, Topology};
 use gravel_model::geometry::{
@@ -178,8 +180,8 @@ impl Reader<'_> {
         self.bf16_named((&format!("{PREFIX}{name}"), values))
     }
 
-    /// A BF16 tensor by its full name.
-    fn bf16_named(&self, (full, values): (&str, usize)) -> Result<Vec<u16>, DecodeError> {
+    /// Where a BF16 tensor of so many values begins in the pack, by its full name.
+    fn locate(&self, (full, values): (&str, usize)) -> Result<u64, DecodeError> {
         let failed = |reason: String| DecodeError::Tensor {
             name: full.to_owned(),
             reason,
@@ -196,14 +198,32 @@ impl Reader<'_> {
             )));
         }
 
-        let mut bytes = vec![0; length];
-        self.pack.read((location.range.offset, &mut bytes))?;
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect())
+        Ok(location.range.offset)
+    }
+
+    /// Reads BF16 values from an offset of the pack into their place, through at most [`PIECE_BYTES`] of bytes.
+    fn read_into(&self, (offset, out): (u64, &mut [u16])) -> Result<(), DecodeError> {
+        let per_piece = PIECE_BYTES / 2;
+        let mut bytes = vec![0u8; out.len().min(per_piece) * 2];
+        out.chunks_mut(per_piece)
+            .zip((offset..).step_by(PIECE_BYTES))
+            .try_for_each(|(piece, at)| {
+                let bytes = &mut bytes[..piece.len() * 2];
+                self.pack.read((at, bytes))?;
+                for (value, pair) in zip(piece, bytes.as_chunks::<2>().0) {
+                    *value = u16::from_le_bytes(*pair);
+                }
+
+                Ok(())
+            })
+    }
+
+    /// A BF16 tensor by its full name.
+    fn bf16_named(&self, (full, values): (&str, usize)) -> Result<Vec<u16>, DecodeError> {
+        let offset = self.locate((full, values))?;
+        let mut out = vec![0; values];
+        self.read_into((offset, &mut out))?;
+        Ok(out)
     }
 
     /// A BF16 tensor widened to `f32`.
@@ -231,8 +251,19 @@ impl Reader<'_> {
         &self,
         (name, rows, cols, format): (&str, usize, usize, DenseFormat),
     ) -> Result<DenseMatrix, DecodeError> {
-        let values = self.bf16((&format!("{name}.weight"), rows * cols))?;
-        Ok(DenseMatrix::new((values, rows, cols, format))?)
+        self.matrix_named((&format!("{PREFIX}{name}.weight"), rows, cols, format))
+    }
+
+    /// A matrix in a given format by the full name of its tensor, read in pieces into its place, so that loading takes
+    /// little memory beyond the weights: at most two pieces of [`PIECE_BYTES`] per thread.
+    fn matrix_named(
+        &self,
+        (full, rows, cols, format): (&str, usize, usize, DenseFormat),
+    ) -> Result<DenseMatrix, DecodeError> {
+        let offset = self.locate((full, rows * cols))?;
+        DenseMatrix::read((rows, cols, format), |(first, piece)| {
+            self.read_into((offset + (first * cols * 2) as u64, piece))
+        })
     }
 
     /// A hyper-connection.
@@ -351,6 +382,17 @@ enum Piece {
 }
 
 impl CpuWeights {
+    /// Bytes that one loading thread takes beyond the weights, at most: a piece of bytes read from the pack, and in
+    /// int8 a piece of BF16 values to round. No row is larger than a piece.
+    #[must_use]
+    pub const fn load_bytes_per_thread(format: DenseFormat) -> u64 {
+        let pieces = match format {
+            DenseFormat::Bf16 => 1,
+            DenseFormat::Int8Rows => 2,
+        };
+        (pieces * PIECE_BYTES) as u64
+    }
+
     /// Bytes of RAM that the weights take in a format, the embedding included.
     #[must_use]
     pub fn bytes(format: DenseFormat) -> u64 {
@@ -405,8 +447,8 @@ impl CpuWeights {
                 let job = next.fetch_add(1, Ordering::Relaxed);
                 let piece = match job {
                     _ if job >= jobs => return Ok(()),
-                    _ if job == LAYERS => Piece::Head(DenseMatrix::new((
-                        reader.bf16_named(("lm_head.weight", VOCAB * HIDDEN))?,
+                    _ if job == LAYERS => Piece::Head(reader.matrix_named((
+                        "lm_head.weight",
                         VOCAB,
                         HIDDEN,
                         format,
@@ -445,6 +487,7 @@ impl CpuWeights {
     fn assemble(pieces: Vec<Piece>) -> Result<Self, DecodeError> {
         let mut layers: Vec<Option<Layer>> = (0..LAYERS).map(|_| None).collect();
         let (mut head, mut embedding, mut rest) = (None, None, None);
+        // A loop: `clippy::needless_for_each` refuses an adapter here.
         for piece in pieces {
             match piece {
                 Piece::Layer(index, layer) => layers[index] = Some(*layer),

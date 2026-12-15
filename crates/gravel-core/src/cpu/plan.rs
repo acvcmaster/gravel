@@ -26,6 +26,8 @@ pub struct CpuRequest {
     pub ngram: NgramConfig,
     /// Bytes that must stay available. The n-gram cache is taken out of them, up to the size it has by default.
     pub keep_free: u64,
+    /// Threads that load the weights.
+    pub loaders: usize,
 }
 
 /// The sizes, in bytes.
@@ -39,7 +41,7 @@ pub struct CpuPlan {
     pub cells: u64,
     /// The recurrent state and its snapshots.
     pub state: u64,
-    /// Working memory of a chunk.
+    /// Working memory of a chunk, or of loading if that is more: loading ends before a chunk's is taken.
     pub scratch: u64,
     /// The n-gram table, or 0 if it is on the SSD.
     pub table: u64,
@@ -99,11 +101,18 @@ impl CpuPlan {
             dense: CpuWeights::bytes(request.format),
             cells: Sequence::cell_bytes(request.context),
             state: Recurrent::BYTES * (1 + request.snapshots as u64),
-            scratch: CpuModel::scratch_bytes(request.chunk),
+            scratch: CpuModel::scratch_bytes(request.chunk).max(Self::loading(request)),
             table: table as u64,
             cache: cache as u64,
             keep_free: request.keep_free,
         }
+    }
+
+    /// Bytes that the threads that load the experts and then the dense weights take beyond them.
+    fn loading(request: &CpuRequest) -> u64 {
+        let per_thread = CpuWeights::load_bytes_per_thread(request.format)
+            .max(CpuExperts::LOAD_BYTES_PER_THREAD);
+        per_thread * request.loaders.max(1) as u64
     }
 
     /// Bytes that the engine takes, without what the n-gram cache has by default.
@@ -181,6 +190,7 @@ mod tests {
         snapshots: 4,
         ngram: NgramConfig::DEFAULT,
         keep_free: 2 << 30,
+        loaders: 6,
     };
 
     mod new {
@@ -200,6 +210,29 @@ mod tests {
                 ..REQUEST
             });
             assert_eq!(ram.taken() - taken, TABLE_BYTES as u64);
+        }
+    }
+
+    mod loading {
+        use super::*;
+
+        #[test]
+        fn counts_the_pieces_of_every_loading_thread_when_they_exceed_a_chunk() {
+            let plan = CpuPlan::new(&REQUEST);
+            assert_eq!(plan.scratch, CpuModel::scratch_bytes(512));
+            let many = CpuRequest {
+                format: DenseFormat::Int8Rows,
+                loaders: 256,
+                ..REQUEST
+            };
+            let piece = gravel_cpu::dense::PIECE_BYTES as u64;
+            assert_eq!(CpuPlan::new(&many).scratch, 256 * 2 * piece);
+            let bf16 = CpuRequest {
+                format: DenseFormat::Bf16,
+                ..many
+            };
+            assert!(CpuExperts::LOAD_BYTES_PER_THREAD < piece);
+            assert_eq!(CpuPlan::new(&bf16).scratch, 256 * piece);
         }
     }
 
