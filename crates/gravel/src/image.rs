@@ -132,6 +132,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            ignore = "reads /dev/zero, which only Linux has"
+        )]
         fn refuses_what_is_not_an_image_file() {
             let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
             assert!(

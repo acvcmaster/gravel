@@ -130,6 +130,16 @@ pub fn free_bytes(file: &File) -> io::Result<u64> {
     platform::file::free_bytes(file)
 }
 
+/// Flushes a directory's entries to disk, so that a finished rename survives a crash. On Windows this does nothing:
+/// NTFS journals its metadata, and [`rename_no_replace`] writes through.
+///
+/// # Errors
+///
+/// The system's error.
+pub fn sync_directory(path: &Path) -> io::Result<()> {
+    platform::file::sync_directory(path)
+}
+
 /// Renames `from` to `to`, refusing to replace a file that has the new name already.
 ///
 /// # Errors

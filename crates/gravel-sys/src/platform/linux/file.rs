@@ -59,6 +59,11 @@ pub(crate) fn free_bytes(file: &File) -> io::Result<u64> {
     Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
+/// Opens a directory and flushes it.
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
 /// Renames, refusing to replace a file that has the new name already.
 pub(crate) fn rename_no_replace((from, to): (&Path, &Path)) -> Result<(), RenameError> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {

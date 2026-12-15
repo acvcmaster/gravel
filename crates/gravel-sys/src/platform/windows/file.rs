@@ -16,7 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetDiskFreeSpaceExW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    MoveFileExW, OPEN_EXISTING, ReadFile,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, ReadFile,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
@@ -251,11 +251,21 @@ pub(crate) fn free_bytes(file: &File) -> io::Result<u64> {
     }
 }
 
-/// Renames with `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which refuses to replace, atomically.
+/// Nothing: a directory cannot be flushed without write access to it, and NTFS journals its metadata.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Linux, where it can fail"
+)]
+pub(crate) fn sync_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Renames with `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which refuses to replace, atomically, and with
+/// `MOVEFILE_WRITE_THROUGH`, which returns once the rename is on disk.
 pub(crate) fn rename_no_replace((from, to): (&Path, &Path)) -> Result<(), RenameError> {
     let (from, to) = (wide(from.as_os_str()), wide(to.as_os_str()));
     // SAFETY: both names are NUL-terminated and live through the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
         return Ok(());
     }
 
