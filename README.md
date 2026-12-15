@@ -217,7 +217,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 crates/
   gravel-sys        CUDA driver API, NVML, pinned memory, io_uring
   gravel-cpu        AVX2 and AVX-VNNI kernels for experts that are not on a card
-  gravel-kernels    builds kernels/*.cu with nvcc and embeds them
+  gravel-kernels    builds kernels/nvidia/sm_120/*.cu with nvcc and embeds them
   gravel-model      dimensions, the .gravel pack, the converter, the CPU reference
   gravel-tokenizer  tokenizer, chat format, reasoning and tool-call parsing
   gravel-core       the engine: windows, prompts, expert tiers, n-gram reads, slots
@@ -225,7 +225,7 @@ crates/
   gravel-server     HTTP, both APIs, the web page
   gravel-settings   every setting: options, config file, defaults, checks
   gravel            the command line
-kernels/            CUDA C++
+kernels/nvidia/sm_120/  CUDA C++
 ```
 
 - **Experts** live in pinned RAM, with copies of the most used ones in VRAM. If one is missing, the CPU or the second card runs it, while

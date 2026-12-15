@@ -65,7 +65,7 @@ Talk to the owner in English.
   compiled with the CUDA version pinned there, which has to be the one that the GPU tests ran with. Making a release is the owner's decision.
 - Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
 
-### Kernels (`kernels/*.cu`)
+### Kernels (`kernels/nvidia/sm_120/*.cu`)
 
 CUDA C++ is outside Clippy, so these rules are enforced by review:
 

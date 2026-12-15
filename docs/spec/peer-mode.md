@@ -8,7 +8,7 @@ measured numbers in `kernel-measurements.md`.
 
 | Part | File |
 |---|---|
-| Kernels of the exchange | `kernels/peer.cu`, and `moe_plan_peer` and `moe_combine_peer` in `kernels/moe.cu` |
+| Kernels of the exchange | `kernels/nvidia/sm_120/peer.cu`, and `moe_plan_peer` and `moe_combine_peer` in `kernels/nvidia/sm_120/moe.cu` |
 | Layout of the exchange memory, the peer's launches | `gravel-kernels/src/moe/peer.rs` |
 | The peer as a card: slots, swaps, graphs, what happens when it fails | `gravel-core/src/experts/peer.rs` |
 | Both cards behind the calls that one card has | `gravel-core/src/experts/tiers.rs` |

@@ -8,7 +8,7 @@ use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Function, Module, Stream};
 
 /// The kernels.
 const SOAK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/soak.cubin"));
-/// Threads of a block, as in `kernels/soak.cu`.
+/// Threads of a block, as in `kernels/nvidia/sm_120/soak.cu`.
 const THREADS: u32 = 256;
 /// Bytes that a block covers.
 const BLOCK_BYTES: usize = 1 << 20;

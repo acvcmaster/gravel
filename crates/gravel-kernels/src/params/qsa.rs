@@ -4,7 +4,7 @@ use super::{FieldLayout, StructLayout};
 
 param_structs! {
     /// One QSA layer over one window. Every kernel of the family takes this struct and reads the
-    /// fields it needs. Layouts are described in `kernels/qsa.cuh`.
+    /// fields it needs. Layouts are described in `kernels/nvidia/sm_120/qsa.cuh`.
     struct QsaParams {
         /// The committed token count, one word.
         position: u64 => "const unsigned *",
