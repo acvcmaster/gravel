@@ -65,6 +65,12 @@ const KEPT_LINES: &[&str] = &[
     "gravel_expert_hits_total",
     "gravel_expert_bytes_moved_total",
     "gravel_tier_allocation_experts",
+    "gravel_expert_ram_experts",
+    "gravel_expert_ram_lookups_total",
+    "gravel_expert_ssd_reads_total",
+    "gravel_expert_ssd_read_bytes_total",
+    "gravel_expert_prefetches_total",
+    "gravel_expert_prefetch_hits_total",
     "gravel_draft_proposed_tokens_total",
     "gravel_draft_accepted_tokens_total",
     "gravel_gpu_power_watts",
@@ -524,6 +530,54 @@ mod tests {
             };
             assert!(values.contains(&Some(42.0)));
             assert!(values.contains(&Some(99.0)));
+        }
+
+        #[test]
+        fn takes_the_series_of_the_experts_on_the_ssd() {
+            let registry = Registry::new();
+            let experts = &registry.experts;
+            experts.ram_experts.set(2421);
+            experts.ram_lookups.get(crate::CacheResult::Hit).add(30);
+            experts.ram_lookups.get(crate::CacheResult::Miss).add(10);
+            experts.ssd_reads.add(10);
+            experts.ssd_read_bytes.add(17_721_344);
+            experts.prefetches.add(4);
+            experts.prefetch_hits.add(3);
+            let history = History::new();
+            history.record((&registry, 1.0));
+            let json = history.to_json(HistoryView {
+                since: 0.0,
+                now: 1.0,
+                start: 0.0,
+            });
+            let (series, counters) = json.split_at(json.find("\"counters\"").unwrap());
+            for (key, value) in [
+                ("gravel_expert_ram_experts", 2421.0),
+                ("gravel_expert_ram_lookups_total{result=\\\"hit\\\"}", 30.0),
+                ("gravel_expert_ram_lookups_total{result=\\\"miss\\\"}", 10.0),
+                ("gravel_expert_ssd_reads_total", 10.0),
+                ("gravel_expert_ssd_read_bytes_total", 17_721_344.0),
+                ("gravel_expert_prefetches_total", 4.0),
+                ("gravel_expert_prefetch_hits_total", 3.0),
+            ] {
+                let first = format!("[\"{key}");
+                let index = series
+                    .trim_end_matches("\"],")
+                    .split("\",\"")
+                    .position(|part| part == key || part.ends_with(&first))
+                    .unwrap_or_else(|| panic!("{key} in {series}"));
+                assert_eq!(samples((&history, 0.0))[0].1[index], Some(value), "{key}");
+            }
+            for counter in [
+                "gravel_expert_ram_lookups_total",
+                "gravel_expert_ssd_reads_total",
+                "gravel_expert_ssd_read_bytes_total",
+                "gravel_expert_prefetches_total",
+                "gravel_expert_prefetch_hits_total",
+            ] {
+                assert!(counters.contains(&format!("\"{counter}\"")), "{counter}");
+            }
+            assert!(!counters.contains("\"gravel_expert_ram_experts\""));
         }
 
         #[test]

@@ -208,6 +208,18 @@ and holds nothing of any conversation.
   start. That is how prediction looks when it is off, its default, and also with 0 copies per window, which the server does not tell
   apart. A server without the series has no tile. A chart beside the swaps has the share over 10 s, only once something was
   predicted, and the facts since the start have both counts. Only the main card predicts.
+- **The experts on the SSD** (`ssd-experts.md`) are shown only while the tier is in use: when the RAM holds fewer than all 10,240 experts
+  (`gravel_expert_ram_experts`), or the cache of experts was asked for any. With `--expert-ram all`, or when all fit, the server exports the
+  lookups, reads and prefetches at 0 and the page is as before, and so it is for a server without the series. Then there are three tiles: **Experts in RAM**, the places of the cache as a share
+  of all experts, which is the limit that `--expert-ram` set (the server does not say how full the cache is; it fills within seconds and
+  stays full); **Read from the SSD**, bytes and experts per second over 10 s; and **Prefetched experts used**, the share of the experts read
+  ahead that were asked for while still in RAM, over the time shown, like the predicted experts, and "Off" when nothing was read ahead since
+  the start. Four charts beside the swaps: **Where experts came from**, the memory of a card, RAM or the SSD, as a share of all experts that
+  were needed over 10 s, an **estimate**: the experts that the CPU ran are split by the share of the cache's lookups that missed, and the cache
+  is also asked for the copies to the cards, which the server does not count apart; the experts and the bytes read from the SSD per
+  second; and the prefetched experts used over 10 s, only once something was read ahead. The facts since the start have the experts in RAM,
+  the cache's hits, the reads and their bytes, and the prefetches. The server's history keeps all six series, so that a reload keeps the
+  charts.
 - **Waiting requests** are those in flight beyond the slots in use. The server has no gauge for them.
 - **The power of the CPU is missing,** because only root can read its counter.
 - **Colours** are by the role of a card, blue for the main one. Dashes and the names in the legend say the same. The order was checked for colour
@@ -220,7 +232,7 @@ Strata's Monitor (`index.html`, `app.js` at the commit in the notice) was the mo
 | Speed: decode and prompt, with a small line | Changed: charts with axes. Also time to the first token and between tokens |
 | GPU load, VRAM, temperature, power with its limit, PCIe | Changed: a panel for each card and charts with all cards. VRAM also by purpose |
 | Averages of power and temperature without idle time | Changed: energy used and energy per token |
-| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier, and the predicted experts used |
+| Experts in VRAM | Changed: where they are, where they ran, swaps and bytes moved, for each tier, the predicted experts used, and the experts on the SSD |
 | Conversation cache | Changed: hits and reused tokens of the prefix cache |
 | Context fill | Left out here: KV cells of all slots instead |
 | Model state, model card | Left out: the state is in the bar, the model in About |
@@ -292,8 +304,8 @@ break clients that reach the server through a name. An API key closes `/v1/model
 |---|---|
 | `cargo test -p gravel-server` | Routes, headers, `HEAD`, caching, the option, websites, and the sources |
 | `node --test crates/gravel-server/tests/web/page.test.mjs` | The scripts: Markdown, attacks, time for hostile text, the request, the stream |
-| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval, the thinning of points, the predicted experts and the server's history |
-| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a reload, a restart, hostile metrics and histories, and a key |
+| `node --test crates/gravel-server/tests/web/metrics.test.mjs` | The metrics view without a page: the parser, rates, restarts, energy, the interval, the thinning of points, the predicted experts, the experts on the SSD and the server's history |
+| `node crates/gravel-server/tests/web/dashboard.mjs target/debug/examples/mock_server [PICTURES]` | The metrics view in Firefox, also with a reload, a restart, hostile metrics and histories, a key, and the experts on the SSD (`GRAVEL_MOCK_SSD=1`), hidden while all are in RAM |
 | `node --test crates/gravel-server/tests/web/tools.test.mjs` | Tools, the conversation with them, the figures and the colours of code, without a page |
 | `node crates/gravel-server/tests/web/tools.mjs target/debug/examples/mock_server` | Tools and the pie in Firefox, with a script as the model |
 | `node --test crates/gravel-server/tests/web/images.test.mjs` | Headers of all kinds, hostile ones too, sizes and tokens, and the conversation with images |
