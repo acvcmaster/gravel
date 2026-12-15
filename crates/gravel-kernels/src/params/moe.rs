@@ -161,6 +161,31 @@ param_structs! {
         reserved: u32 => "unsigned",
     }
 
+    /// The router of the next layer on this layer's expert input: its best experts for each row, for the host to copy in
+    /// early. The record's layout is in `moe::ahead`.
+    struct MoeAheadParams {
+        /// This layer's expert input, BF16 `[rows, 2048]`.
+        x: u64 => "const unsigned short *",
+        /// The next layer's router, BF16 `[256, 2048]`, row-major.
+        router: u64 => "const unsigned short *",
+        /// Scratch: the logits, FP32 `[rows, 256]`.
+        logits: u64 => "float *",
+        /// Scratch: blocks that have written their logits, 0 between launches.
+        arrived: u64 => "unsigned *",
+        /// The window number.
+        window: u64 => "const unsigned *",
+        /// This layer's record in mapped host memory.
+        record: u64 => "unsigned *",
+        /// Rows in the window.
+        rows: u32 => "unsigned",
+        /// The best experts of each row that the record lists, 1 to 32.
+        best: u32 => "unsigned",
+        /// The layer whose input this is.
+        layer: u32 => "unsigned",
+        /// Padding.
+        reserved: u32 => "unsigned",
+    }
+
     /// The routed experts of a prompt pass in wide tiles, `kernels/nvidia/common/moe_wide.cu`.
     struct MoeWideParams {
         /// The block's parameters for the pass's rows. Its `jobs` receive the tasks of up to 64 runs, and its

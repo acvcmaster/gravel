@@ -22,6 +22,7 @@
 //! `docs/spec/text-decoder.md`: an expert's output, its product with the router weight and the sums
 //! stay FP32 until the one rounding of the block output, as the contract asks.
 
+pub mod ahead;
 pub mod mailbox;
 pub mod peer;
 pub mod wide;

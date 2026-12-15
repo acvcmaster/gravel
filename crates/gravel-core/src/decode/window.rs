@@ -23,17 +23,20 @@ use gravel_kernels::head::{
     scratch_bytes as head_scratch,
 };
 use gravel_kernels::hyper::{HyperKernels, Read, Residual, scratch_bytes as hyper_scratch};
+use gravel_kernels::moe::ahead::{AheadKernels, AheadRecords, AheadScratch, AheadWindow};
 use gravel_kernels::moe::mailbox::MailboxLayout;
 use gravel_kernels::moe::peer::PeerLink;
 use gravel_kernels::moe::{MoeKernels, MoeScratch, MoeTier, MoeWindow};
 use gravel_kernels::params::batch::BatchWindow;
-use gravel_kernels::params::moe::MoeParams;
+use gravel_kernels::params::moe::{MoeAheadParams, MoeParams};
 use gravel_kernels::ple::{
     PleBatchCommit, PleCommit, PleForward, PleKernels, PleWindow, RowMailbox,
 };
 use gravel_kernels::qsa::{self, QsaKernels};
 use gravel_model::geometry::{HIDDEN, LAYERS, PLE_LAYER, STREAM_WIDTH};
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, GraphExec, HostView, MappedHost, Stream};
+use gravel_sys::cuda::{
+    Context, DeviceBuffer, DevicePtr, Event, GraphExec, HostView, MappedHost, Stream,
+};
 use std::time::{Duration, Instant};
 
 use super::WINDOW_ROWS;
@@ -67,6 +70,8 @@ pub(super) struct Families {
     pub dense: DenseKernels,
     /// The wide-tile products of prompt passes.
     pub wide: WideKernels,
+    /// The router ahead.
+    pub ahead: AheadKernels,
 }
 
 impl Families {
@@ -82,6 +87,7 @@ impl Families {
             ple: PleKernels::load(context)?,
             dense,
             wide: WideKernels::load(context)?,
+            ahead: AheadKernels::load(context)?,
         })
     }
 }
@@ -297,6 +303,38 @@ pub(super) struct CardWindow {
     support: Option<MappedHost>,
     /// The captured body for each number of rows, or empty before [`Self::capture`].
     graphs: Vec<GraphExec>,
+    /// The router ahead, which every layer but the last runs beside its experts while it is on.
+    ahead: Ahead,
+}
+
+/// What the router ahead needs on the card. See `gravel_kernels::moe::ahead`.
+struct Ahead {
+    /// The stream beside the window's, which the graph forks to and joins from.
+    stream: Stream,
+    /// Recorded on the window's stream once a layer's expert input is formed.
+    fork: Event,
+    /// Recorded on the side stream after the kernel.
+    join: Event,
+    /// Its scratch, whose parameters hold its addresses.
+    scratch: AheadScratch,
+    /// The device's address of the records of every layer but the last.
+    records: DevicePtr,
+    /// The parameters, `[rows - 1][layer]` for every layer but the last, or empty while it is off.
+    params: Vec<Vec<MoeAheadParams>>,
+}
+
+impl Ahead {
+    /// Allocates what it needs for windows of up to `rows` rows, off.
+    fn new((context, rows, records): (&Context, usize, &HostView)) -> Result<Self> {
+        Ok(Self {
+            stream: context.stream()?,
+            fork: context.event()?,
+            join: context.event()?,
+            scratch: AheadScratch::new((context, rows))?,
+            records: context.device_pointer(records)?,
+            params: Vec::new(),
+        })
+    }
 }
 
 /// A count far below the limit of `u32`.
@@ -393,6 +431,7 @@ impl CardWindow {
             Some(_) => qsa::Workspace::alloc_batch((context, limits))?,
             None => qsa::Workspace::alloc((context, limits))?,
         };
+        let ahead = Ahead::new((context, most, setup.card.ahead_records()))?;
         Ok(Self {
             context: context.clone(),
             stream,
@@ -417,7 +456,67 @@ impl CardWindow {
             taps: None,
             support: None,
             graphs: Vec::new(),
+            ahead,
         })
+    }
+
+    /// Runs the router ahead in every later window with the `best` experts of each row, or not at all with `None`. Captures
+    /// the graphs again if there are any.
+    pub fn set_ahead(&mut self, best: Option<u32>) -> Result<()> {
+        self.ahead.params = match best {
+            None => Vec::new(),
+            Some(best) => (1..=self.most_rows())
+                .map(|rows| {
+                    let layers = &self.weights.layers;
+                    (0..layers.len().saturating_sub(1))
+                        .map(|layer| {
+                            let window = AheadWindow {
+                                x: self.buffers.mixed.ptr(),
+                                window: self.buffers.control.ptr(),
+                                record: self.ahead.records.offset(AheadRecords::offset(layer)),
+                                rows: small(rows),
+                                best,
+                                layer: small(layer),
+                            };
+                            AheadKernels::params((
+                                &layers[layer + 1].experts,
+                                &self.ahead.scratch,
+                                &window,
+                            ))
+                        })
+                        .collect::<gravel_kernels::Result<Vec<_>>>()
+                })
+                .collect::<gravel_kernels::Result<Vec<_>>>()?,
+        };
+        if self.graphs.is_empty() {
+            return Ok(());
+        }
+
+        self.capture()
+    }
+
+    /// Queues the router ahead of a layer on the side stream, after what the window's stream has queued so far, if it is
+    /// on and the layer is not the last. Returns whether it did, and then the window's stream has to [`Self::join_ahead`]
+    /// before the layer's expert input is overwritten.
+    fn fork_ahead(&self, (index, rows): (usize, usize)) -> Result<bool> {
+        let Some(params) = self
+            .ahead
+            .params
+            .get(rows - 1)
+            .and_then(|layers| layers.get(index))
+        else {
+            return Ok(false);
+        };
+        self.ahead.fork.record(&self.stream)?;
+        self.ahead.stream.wait_event(&self.ahead.fork)?;
+        self.kernels.ahead.launch((&self.ahead.stream, params))?;
+        self.ahead.join.record(&self.ahead.stream)?;
+        Ok(true)
+    }
+
+    /// Makes the window's stream wait for the router ahead queued last.
+    fn join_ahead(&self) -> Result<()> {
+        Ok(self.stream.wait_event(&self.ahead.join)?)
     }
 
     /// The card.
@@ -682,10 +781,15 @@ impl CardWindow {
         }
 
         self.read((&layer.expert_mix, rows, true))?;
-        Ok(self
-            .kernels
+        let is_ahead = self.fork_ahead((index, rows))?;
+        self.kernels
             .moe
-            .forward((&self.stream, &self.moe[rows - 1][index]))?)
+            .forward((&self.stream, &self.moe[rows - 1][index]))?;
+        if is_ahead {
+            self.join_ahead()?;
+        }
+
+        Ok(())
     }
 
     /// Queues the final mixer.
