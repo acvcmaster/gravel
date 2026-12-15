@@ -51,7 +51,8 @@ Talk to the owner in English.
   stays behind safe APIs. Do not add a third exempt crate.
 - **`too-many-arguments-threshold = 2`, and `self` counts.** Every function and method takes at most two parameters.
   Group the rest in tuples (`fn f(db: &Db, (a, b, c): (A, B, C))`) or parameter structs. Follow the pattern rather than
-  adding `#[allow]`. Declarations of foreign functions are exempt, because their signatures are not ours.
+  adding `#[allow]`. Declarations of foreign functions are exempt, because their signatures are not ours, and so are the Rust wrappers
+  that `gravel-sys` generates for them with the same parameters (`dynamic_api!`), with an `#[allow]` that says so.
 - Doc comment (`///`) on every item, including private ones. Names with internal capitals (`OpenAI`, `PyTorch`) go in
   backticks or `doc_markdown` complains.
 - No `else if` (use `match`), early returns, iterator adapters over manual loops, blank line after closing a block.

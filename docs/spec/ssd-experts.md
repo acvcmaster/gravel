@@ -153,8 +153,10 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
 - **The token-id predictor** (`--expert-prediction`, off by default) already chooses experts at the boundary on the swap thread. An expert that it
   would copy to the card but that is not in RAM is prefetched into RAM instead (`Worker::guess`), because a read does not land within a layer.
   So with prediction on, a predicted expert that misses the card at least finds the CPU's copy in RAM.
-- **For the router ahead** (`p7/router-ahead`): its swap thread reads a record per layer; it calls `prefetch` with the record's experts that are
-  not `in_ram`, and copies those that are, as it does now. Agreed on the board with p7 (2026-12-15).
+- **The router ahead** (`--expert-prediction router`, landed from `p7/router-ahead`): its swap thread reads a record per layer
+  (`Worker::read_records`); a listed expert that is not `in_ram` is prefetched and not copied, the others are copied as before. Agreed on the
+  board with p7 (2026-12-15). Whether it pays as an SSD prefetcher is not measured: its lead is one layer, 0.2 to 0.35 ms, against 0.7 ms for a
+  read at once.
 
 ## Configuration
 

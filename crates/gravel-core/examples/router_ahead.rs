@@ -21,6 +21,7 @@
     clippy::cast_possible_truncation,
     reason = "a measurement, which may stop on a bad argument"
 )]
+#![allow(clippy::float_cmp, reason = "ties of BF16 logits are exact equalities")]
 
 use gravel_core::decode::{
     Engine, EngineConfig, Generation, GenerationOptions, HostRequest, HostWeights, PromptSize,
@@ -119,17 +120,34 @@ fn routers(pack: &Pack) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// The experts of a router on an input, best first.
-fn ranked((router, input): (&[f32], &[f32])) -> Vec<u8> {
-    let mut logits: Vec<(f32, u8)> = router
+/// The logits of a router on an input, FP32.
+fn logits((router, input): (&[f32], &[f32])) -> Vec<f32> {
+    router
         .as_chunks::<HIDDEN>()
         .0
         .iter()
-        .zip(0..=255u8)
-        .map(|(row, expert)| (row.iter().zip(input).map(|(w, x)| w * x).sum(), expert))
-        .collect();
-    logits.sort_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
-    logits.into_iter().map(|(_, expert)| expert).collect()
+        .map(|row| row.iter().zip(input).map(|(w, x)| w * x).sum())
+        .collect()
+}
+
+/// The experts of logits, best first, ties to the lower expert.
+fn order(logits: &[f32]) -> Vec<u8> {
+    let mut ranked: Vec<(f32, u8)> = logits.iter().copied().zip(0..=255u8).collect();
+    ranked.sort_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
+    ranked.into_iter().map(|(_, expert)| expert).collect()
+}
+
+/// Rounds to BF16, to nearest even, as `f32_to_bf16` of the kernels does. Both zeros are the same logit there.
+fn bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let rounded = (bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+    let value = f32::from_bits(rounded);
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// The experts of a router on an input, best first.
+fn ranked((router, input): (&[f32], &[f32])) -> Vec<u8> {
+    order(&logits((router, input)))
 }
 
 /// What one row gave: for each layer, the ranking of its own router, and of the routers ahead.
@@ -138,6 +156,10 @@ struct Row {
     ahead: Vec<Vec<Vec<u8>>>,
     /// `[layer]`: the experts of the layer's own router, best first.
     own: Vec<Vec<u8>>,
+    /// `[layer]`: the same with the logits rounded to BF16 as the card rounds them, ties to the lower expert.
+    own_bf16: Vec<Vec<u8>>,
+    /// `[layer]`: whether the eighth and ninth logits round to the same BF16 value.
+    tied: Vec<bool>,
 }
 
 /// Ranks the experts of one row of a traced window.
@@ -152,8 +174,22 @@ fn rank_row((routers, record, row): (&[Vec<f32>], &WindowRecord, usize)) -> Row 
                 .collect()
         })
         .collect();
-    let own = (0..LAYERS)
-        .map(|layer| ranked((&routers[layer], &inputs[layer])))
+    let own_logits: Vec<Vec<f32>> = (0..LAYERS)
+        .map(|layer| logits((&routers[layer], &inputs[layer])))
+        .collect();
+    let own = own_logits.iter().map(|logits| order(logits)).collect();
+    let rounded: Vec<Vec<f32>> = own_logits
+        .iter()
+        .map(|logits| logits.iter().map(|logit| bf16(*logit)).collect())
+        .collect();
+    let own_bf16: Vec<Vec<u8>> = rounded.iter().map(|logits| order(logits)).collect();
+    let tied = rounded
+        .iter()
+        .zip(&own_bf16)
+        .map(|(logits, ranks)| {
+            logits[usize::from(ranks[EXPERTS_PER_TOKEN - 1])]
+                == logits[usize::from(ranks[EXPERTS_PER_TOKEN])]
+        })
         .collect();
     let ahead = (0..LAYERS)
         .map(|layer| {
@@ -164,7 +200,12 @@ fn rank_row((routers, record, row): (&[Vec<f32>], &WindowRecord, usize)) -> Row 
                 .collect()
         })
         .collect();
-    Row { ahead, own }
+    Row {
+        ahead,
+        own,
+        own_bf16,
+        tied,
+    }
 }
 
 /// The experts that a layer really took in a row.
@@ -180,6 +221,12 @@ struct Tally {
     layers: usize,
     /// Of them, those whose own router's best 8 were the experts taken.
     own_exact: usize,
+    /// The same with the logits rounded to BF16, ties to the lower expert.
+    own_exact_bf16: usize,
+    /// Rows and layers whose eighth and ninth logits round to the same BF16 value.
+    tied: usize,
+    /// Of them, those whose own router's best 8 in FP32 were the experts taken.
+    tied_exact: usize,
     /// `[ahead][fetched]`: experts taken that were among the best, and experts taken, over the layers that have that layer ahead.
     found: [[usize; FETCHED.len()]; AHEAD.len()],
     /// `[ahead]`: experts taken.
@@ -200,9 +247,16 @@ impl Tally {
                 .map(|expert| u16::from(*expert))
                 .collect();
             own.sort_unstable();
-            if own == taken((record, layer, 0)) {
-                self.own_exact += 1;
-            }
+            let is_exact = own == taken((record, layer, 0));
+            self.own_exact += usize::from(is_exact);
+            let mut own: Vec<u16> = ranks.own_bf16[layer][..EXPERTS_PER_TOKEN]
+                .iter()
+                .map(|expert| u16::from(*expert))
+                .collect();
+            own.sort_unstable();
+            self.own_exact_bf16 += usize::from(own == taken((record, layer, 0)));
+            self.tied += usize::from(ranks.tied[layer]);
+            self.tied_exact += usize::from(ranks.tied[layer] && is_exact);
 
             for (index, ahead) in AHEAD.iter().enumerate() {
                 let Some(guess) = ranks.ahead[layer].get(index) else {
@@ -387,6 +441,15 @@ fn report(tally: &Tally) {
         "own router, best 8 = experts taken: {:.2}% of {} rows and layers",
         100.0 * tally.own_exact as f64 / tally.layers.max(1) as f64,
         tally.layers
+    );
+    say!(
+        "own router with the logits rounded to BF16, ties to the lower expert: {:.2}%",
+        100.0 * tally.own_exact_bf16 as f64 / tally.layers.max(1) as f64
+    );
+    say!(
+        "rows and layers whose eighth and ninth logits are the same in BF16: {:.2}%, of them {:.2}% exact in FP32",
+        100.0 * tally.tied as f64 / tally.layers.max(1) as f64,
+        100.0 * tally.tied_exact as f64 / tally.tied.max(1) as f64
     );
     let share = |(found, taken): (usize, usize)| 100.0 * found as f64 / taken.max(1) as f64;
     for (index, ahead) in AHEAD.iter().enumerate() {

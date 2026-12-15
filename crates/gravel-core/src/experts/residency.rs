@@ -68,6 +68,8 @@ pub struct Residency {
     finished: u64,
     /// Copies that landed and wait for a boundary.
     landed: Vec<Load>,
+    /// Copies that landed and are not wanted after all: their slots leave with the next proposal.
+    discarded: Vec<Load>,
     /// The free slots, the next one to use last.
     free: Vec<u32>,
     /// Slots that left the proposed table, which is not in force yet.
@@ -100,6 +102,7 @@ impl Residency {
             launched: 0,
             finished: 0,
             landed: Vec::new(),
+            discarded: Vec::new(),
             free: (0..count).rev().collect(),
             leaving: Vec::new(),
             retiring: VecDeque::new(),
@@ -124,6 +127,22 @@ impl Residency {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Keeps `spares` slots free for copies from now on, as [`Self::new`] does. With more than before, the next proposal
+    /// evicts the coldest residents until the table fits.
+    ///
+    /// # Errors
+    ///
+    /// Fails, and changes nothing, if no slot would be left for an expert.
+    pub fn set_spares(&mut self, spares: usize) -> Result<(), SlotCountError> {
+        let slots = self.slots.len();
+        if spares >= slots {
+            return Err(SlotCountError { slots, spares });
+        }
+
+        self.capacity = (slots - spares).min(EXPERTS_TOTAL);
+        Ok(())
     }
 
     /// Slots that a copy could start into now.
@@ -164,6 +183,24 @@ impl Residency {
         self.landed.push(load);
     }
 
+    /// Gives up a copy that landed and is not in the table yet: its slot leaves with the next proposal, as an evicted
+    /// one does, because a running window may have found it through an entry written beside the table. Returns false if
+    /// the expert has no such copy.
+    pub fn discard(&mut self, expert: ExpertId) -> bool {
+        let Some(at) = self.landed.iter().position(|load| load.expert == expert) else {
+            return false;
+        };
+        let load = self.landed.swap_remove(at);
+        self.discarded.push(load);
+        true
+    }
+
+    /// Records that a copy landed that is not wanted after all, as [`Self::finish_load`] and [`Self::discard`] do.
+    pub fn finish_unwanted(&mut self, load: Load) {
+        debug_assert_eq!(self.slots[load.slot as usize], Slot::Loading(load.expert));
+        self.discarded.push(load);
+    }
+
     /// The boundary before a launch: publishes landed copies, each evicting the coldest resident if the
     /// card is full. Returns how many entries of the table changed, which must then be uploaded on the
     /// window's stream before the window.
@@ -192,6 +229,14 @@ impl Residency {
             self.leaving.push(slot);
             self.table[expert.index()] = NOT_RESIDENT;
             self.resident -= 1;
+            changed += 1;
+        }
+
+        for load in std::mem::take(&mut self.discarded) {
+            self.slots[load.slot as usize] = Slot::Retiring;
+            self.leaving.push(load.slot);
+            self.loading[load.expert.index()] = false;
+            self.on_the_way -= 1;
             changed += 1;
         }
 
@@ -289,6 +334,14 @@ impl Residency {
             .collect()
     }
 
+    /// The score of the coldest resident, if there is one.
+    #[must_use]
+    pub fn coldest_score(&self, heat: &Heat) -> Option<f64> {
+        self.coldest((heat, 1))
+            .first()
+            .map(|(_, expert)| heat.score(*expert))
+    }
+
     /// The `count` coldest residents with their slots, coldest first.
     fn coldest(&self, (heat, count): (&Heat, usize)) -> Vec<(u32, ExpertId)> {
         if count == 0 {
@@ -354,6 +407,69 @@ mod tests {
             assert!(Residency::new((4, 4)).is_err());
             assert!(Residency::new((0, 0)).is_err());
             assert_eq!(Residency::new((20_000, 4)).unwrap().capacity(), 10_240);
+        }
+    }
+
+    mod discard {
+        use super::{full_card, id};
+
+        #[test]
+        fn frees_the_slot_only_after_the_windows_that_may_read_it() {
+            let (mut residency, heat) = full_card();
+            // A window runs that may read the entry written beside the table.
+            residency.begin_window(&heat);
+            let load = residency.start_load(id(9)).unwrap();
+            residency.finish_load(load);
+            assert!(residency.discard(id(9)));
+            assert!(!residency.discard(id(9)));
+            assert_eq!(residency.begin_window(&heat), 1);
+            assert!(!residency.is_resident(id(9)));
+            assert_eq!(residency.resident(), 3);
+            assert_eq!(residency.free_slots(), 0);
+            residency.end_window();
+            assert_eq!(residency.free_slots(), 1);
+            // It can be copied again, and given up on landing.
+            let again = residency.start_load(id(9)).unwrap();
+            residency.finish_unwanted(again);
+            residency.begin_window(&heat);
+            assert!(!residency.is_resident(id(9)));
+        }
+    }
+
+    mod coldest_score {
+        use super::{Heat, Policy, Residency, full_card, id};
+
+        #[test]
+        fn is_the_score_of_the_least_recent_resident_and_none_on_an_empty_card() {
+            let (residency, heat) = full_card();
+            assert_eq!(residency.coldest_score(&heat), Some(heat.score(id(0))));
+            assert!(heat.score(id(0)) < heat.score(id(1)));
+            let empty = Residency::new((4, 1)).unwrap();
+            assert_eq!(empty.coldest_score(&Heat::new(Policy::Lru)), None);
+        }
+    }
+
+    mod set_spares {
+        use super::{NOT_RESIDENT, full_card, id};
+
+        #[test]
+        fn evicts_the_coldest_at_the_next_proposal_and_keeps_the_slots_free() {
+            let (mut residency, mut heat) = full_card();
+            assert!(residency.set_spares(4).is_err());
+            assert_eq!(residency.capacity(), 3);
+            residency.set_spares(2).unwrap();
+            assert_eq!(residency.capacity(), 2);
+            heat.advance(1);
+            heat.touch(id(9));
+            let load = residency.start_load(id(9)).unwrap();
+            residency.finish_load(load);
+            // Expert 9 enters, and the two coldest leave to fit 2.
+            assert_eq!(residency.begin_window(&heat), 3);
+            assert_eq!(residency.resident(), 2);
+            assert_eq!(residency.table()[0], NOT_RESIDENT);
+            assert_eq!(residency.table()[1], NOT_RESIDENT);
+            residency.end_window();
+            assert_eq!(residency.free_slots(), 2);
         }
     }
 

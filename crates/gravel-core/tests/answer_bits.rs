@@ -24,12 +24,14 @@ use gravel_core::decode::{
     open_card,
 };
 use gravel_core::experts::cache::{CacheCounters, PLACE_RAM};
+use gravel_core::experts::predict::{ExpertPrediction, RouterAhead};
 use gravel_core::experts::store::ExpertShare;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
 use gravel_model::pack::Pack;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// FNV-1a, 4 bytes at a time.
 fn hash<I: IntoIterator<Item = u32>>(words: I) -> u64 {
@@ -71,6 +73,15 @@ fn answers(share: ExpertShare) -> (Vec<String>, Option<CacheCounters>) {
         slots: Some(3000),
         copies_per_window: 0,
         snapshots: 2,
+        // With `GRAVEL_TEST_ROUTER_AHEAD` set, the router ahead runs in every window. Nothing may be copied with a frozen
+        // placement, so the hashes must stay those without it.
+        prediction: std::env::var_os("GRAVEL_TEST_ROUTER_AHEAD").map(|_| {
+            ExpertPrediction::Router(RouterAhead {
+                best: 16,
+                margin: Duration::ZERO,
+                spares: 32,
+            })
+        }),
         ..EngineConfig::new(4096)
     };
     let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();

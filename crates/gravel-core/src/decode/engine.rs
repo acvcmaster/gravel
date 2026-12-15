@@ -7,6 +7,7 @@ use gravel_cpu::{CpuChoice, EngineCpus, PartialExecutor, WorkerPool};
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::ahead::MOST as AHEAD_MOST;
 use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::params::batch::{BATCH_ROWS, BATCH_SEGMENTS};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, STREAM_WIDTH, VOCAB};
@@ -36,6 +37,7 @@ use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerRows, PeerSetup
 use crate::experts::peer_pass::PassShape;
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
+use crate::experts::predict::ExpertPrediction;
 use crate::experts::service::{MissService, decode_pool};
 use crate::experts::store::{
     CachedRequest, ExpertShare, HostStore, LoadRequest, StoreError, available_bytes, stager_bytes,
@@ -292,9 +294,9 @@ pub struct EngineConfig {
     pub pass_limit: Duration,
     /// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
     pub image_limit: Duration,
-    /// Whether the main card copies in the experts that each window is likely to use before it runs, and the least chance
-    /// worth a copy. `None` leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
-    pub prediction: Option<f64>,
+    /// Whether and how the main card copies in the experts that each window is likely to use before it needs them. `None`
+    /// leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
+    pub prediction: Option<ExpertPrediction>,
 }
 
 impl EngineConfig {
@@ -335,6 +337,7 @@ impl EngineConfig {
     /// Fails with the reason.
     pub fn check(&self) -> Result<()> {
         self.check_drafter()?;
+        ahead_best(self.prediction)?;
         self.rows.check(self.sequences)?;
         if self.vision && self.prompt.is_none() {
             return Err(DecodeError::Misuse("images need the prompt path"));
@@ -565,6 +568,23 @@ pub struct Engine {
     host: Arc<HostWeights>,
 }
 
+/// The experts of each row that the router ahead lists, if a prediction uses it.
+///
+/// # Errors
+///
+/// Fails if the number is not one that the kernel can list.
+fn ahead_best(prediction: Option<ExpertPrediction>) -> Result<Option<u32>> {
+    let Some(ExpertPrediction::Router(ahead)) = prediction else {
+        return Ok(None);
+    };
+    match u32::try_from(ahead.best) {
+        Ok(best) if (1..=AHEAD_MOST).contains(&ahead.best) => Ok(Some(best)),
+        _ => Err(DecodeError::Misuse(
+            "the router ahead lists 1 to 32 experts of each row",
+        )),
+    }
+}
+
 /// Creates the context of a card.
 ///
 /// # Errors
@@ -696,8 +716,14 @@ fn load_tiers(
         order: &order,
     };
     let mut main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
-    if let Some(least) = config.prediction {
-        main.predict(Some((least, config.layers)))?;
+    match config.prediction {
+        None => {}
+        Some(ExpertPrediction::TokenIds { least }) => {
+            main.predict(Some((least, config.layers)))?;
+        }
+        Some(ExpertPrediction::Router(ahead)) => {
+            main.predict_ahead(Some((ahead, config.layers)))?;
+        }
     }
 
     demote_resident((store, main.published()));
@@ -822,6 +848,7 @@ impl Engine {
             sequences: config.sequences,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        card.set_ahead(ahead_best(config.prediction)?)?;
         let drafting = Drafting::load((pack, &mut card, config))?;
         if config.graphs {
             card.capture()?;
@@ -908,15 +935,25 @@ impl Engine {
         self.current().position
     }
 
-    /// Starts or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. Once started, it
-    /// goes on learning while it is stopped. For comparing both in one engine.
+    /// Starts, changes or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. The
+    /// prediction from token ids, once started, goes on learning while it is stopped. For comparing them in one engine.
+    /// The router ahead captures the window's graphs again when it starts, changes its experts per row or stops.
     ///
     /// # Errors
     ///
-    /// Fails if the main card's swap thread is gone.
-    pub fn set_prediction(&mut self, least: Option<f64>) -> Result<()> {
+    /// Fails if the router ahead is asked for a number of experts per row that it cannot list, a capture fails, or the main
+    /// card's swap thread is gone.
+    pub fn set_prediction(&mut self, prediction: Option<ExpertPrediction>) -> Result<()> {
         let layers = self.card.layers();
-        Ok(self.experts.predict(least.map(|least| (least, layers)))?)
+        let (least, ahead) = match prediction {
+            None => (None, None),
+            Some(ExpertPrediction::TokenIds { least }) => (Some((least, layers)), None),
+            Some(ExpertPrediction::Router(ahead)) => (None, Some((ahead, layers))),
+        };
+        self.card.stream.sync()?;
+        self.card.set_ahead(ahead_best(prediction)?)?;
+        self.experts.predict(least)?;
+        Ok(self.experts.predict_ahead(ahead)?)
     }
 
     /// Records the routes of every window and the last chunk of every pass from now on, for replaying placement
@@ -1326,9 +1363,9 @@ impl Engine {
             .flat_map(|grams| grams.tokens)
             .copied()
             .collect();
-        self.experts.begin_tokens(&tokens)?;
-        let prepared = Instant::now();
         let window = rows.words.window();
+        self.experts.begin_tokens((&tokens, window))?;
+        let prepared = Instant::now();
         rows.words.write(&self.card)?;
         self.experts
             .launch_peer((&self.card.stream, window, rows.count, None))?;
