@@ -22,7 +22,8 @@ pub struct CardCounters {
     pub copies_predicted_used: u64,
     /// Records of the router ahead that the swap thread read, one per layer but the last and window.
     pub ahead_records: u64,
-    /// Experts that those listed and that were neither on the card nor on their way.
+    /// Experts that those listed, that were neither on the card nor on their way, and that were hotter than the coldest
+    /// resident when the window began.
     pub ahead_wanted: u64,
     /// Those of them whose copy could not land before their layer planned.
     pub ahead_late: u64,

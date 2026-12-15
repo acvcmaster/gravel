@@ -17,8 +17,9 @@
 //!
 //! With [`Message::Ahead`], each layer of a window but the last writes the experts that the next layer's router ranks best
 //! on its input to a record in mapped memory (`gravel_kernels::moe::ahead`). While a window runs, this thread watches those
-//! records without sleeping, layer by layer, and copies in the listed experts that are not on the card and can land before
-//! the next layer plans, each followed by its table entry as a predicted copy is. The swaps of finished windows then wait
+//! records without sleeping, layer by layer, and copies in the listed experts that are not on the card, are hotter than the
+//! coldest resident at the window's start and can land before the next layer plans, each followed by its table entry as a
+//! predicted copy is. Copying colder ones too cost more than they saved (`docs/spec/expert-prediction.md`). The swaps of finished windows then wait
 //! in a queue and go to the link one at a time, so that a predicted copy never waits behind more than one of them.
 
 use super::ExpertId;
@@ -429,6 +430,8 @@ struct Ahead {
     listed: Vec<u8>,
     /// The experts copied for the window that runs now.
     copied: Vec<ExpertId>,
+    /// The score of the coldest resident when the window began. Only hotter experts are copied.
+    floor: f64,
 }
 
 impl Ahead {
@@ -566,6 +569,7 @@ impl Worker {
                     gaps: vec![0.0; records],
                     listed: Vec::new(),
                     copied: Vec::new(),
+                    floor: 0.0,
                 });
             }
             (None, None) => {}
@@ -589,6 +593,11 @@ impl Worker {
             ahead.window = window;
             ahead.next = 0;
             ahead.seen.fill(None);
+            ahead.floor = self
+                .setup
+                .residency
+                .coldest_score(&self.setup.heat)
+                .unwrap_or(0.0);
         }
     }
 
@@ -639,7 +648,11 @@ impl Worker {
                 let Some(id) = ExpertId::new((layer + 1, usize::from(*expert))) else {
                     continue;
                 };
-                if residency.is_resident(id) || heat.is_above(id) || !store.holds(id) {
+                if residency.is_resident(id)
+                    || heat.is_above(id)
+                    || !store.holds(id)
+                    || heat.score(id) <= ahead.floor
+                {
                     continue;
                 }
 

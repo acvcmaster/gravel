@@ -334,6 +334,14 @@ impl Residency {
             .collect()
     }
 
+    /// The score of the coldest resident, if there is one.
+    #[must_use]
+    pub fn coldest_score(&self, heat: &Heat) -> Option<f64> {
+        self.coldest((heat, 1))
+            .first()
+            .map(|(_, expert)| heat.score(*expert))
+    }
+
     /// The `count` coldest residents with their slots, coldest first.
     fn coldest(&self, (heat, count): (&Heat, usize)) -> Vec<(u32, ExpertId)> {
         if count == 0 {
@@ -425,6 +433,19 @@ mod tests {
             residency.finish_unwanted(again);
             residency.begin_window(&heat);
             assert!(!residency.is_resident(id(9)));
+        }
+    }
+
+    mod coldest_score {
+        use super::{Heat, Policy, Residency, full_card, id};
+
+        #[test]
+        fn is_the_score_of_the_least_recent_resident_and_none_on_an_empty_card() {
+            let (residency, heat) = full_card();
+            assert_eq!(residency.coldest_score(&heat), Some(heat.score(id(0))));
+            assert!(heat.score(id(0)) < heat.score(id(1)));
+            let empty = Residency::new((4, 1)).unwrap();
+            assert_eq!(empty.coldest_score(&Heat::new(Policy::Lru)), None);
         }
     }
 
