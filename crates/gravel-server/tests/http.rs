@@ -97,7 +97,11 @@ fn the_metrics_history_has_samples_that_the_server_took_on_its_own() {
         .position(|key| *key == "gravel_decode_tokens_total")
         .unwrap();
     assert!(series.contains(&"gravel_requests_in_flight"));
-    assert!(!series.iter().any(|key| key.starts_with("gravel_requests_total")));
+    assert!(
+        !series
+            .iter()
+            .any(|key| key.starts_with("gravel_requests_total"))
+    );
     assert!(
         found["counters"]
             .as_array()
@@ -106,7 +110,10 @@ fn the_metrics_history_has_samples_that_the_server_took_on_its_own() {
     );
     let samples = found["samples"].as_array().unwrap();
     let times: Vec<f64> = samples.iter().map(|row| row[0].as_f64().unwrap()).collect();
-    assert!(times.windows(2).all(|pair| pair[1] - pair[0] > 0.5), "{times:?}");
+    assert!(
+        times.windows(2).all(|pair| pair[1] - pair[0] > 0.5),
+        "{times:?}"
+    );
     assert!(times.last().unwrap() <= &found["now"].as_f64().unwrap());
     assert!(samples.iter().all(|row| row[decode + 1] == 5));
 
@@ -120,7 +127,7 @@ fn the_metrics_history_has_samples_that_the_server_took_on_its_own() {
         .iter()
         .map(|row| row[0].as_f64().unwrap())
         .collect();
-    assert!(!later_times.is_empty());
+    assert_ne!(later_times.len(), 0);
     assert!(later_times.iter().all(|at| *at > since), "{later_times:?}");
 }
 
@@ -132,7 +139,12 @@ fn the_metrics_history_refuses_a_time_that_is_not_one() {
         client.get(&format!("/metrics/history{query}"));
         let response = client.read_response();
         assert_eq!(response.head.status, 400, "{query}");
-        assert!(response.json()["error"]["message"].as_str().unwrap().contains("since"));
+        assert!(
+            response.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("since")
+        );
     }
 }
 

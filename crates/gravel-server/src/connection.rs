@@ -303,11 +303,7 @@ fn serve_one(
     // Health, metrics and the web page are not API traffic and stay out of the request metrics.
     if matches!(
         route,
-        Route::Healthz
-            | Route::Metrics
-            | Route::MetricsHistory
-            | Route::Page(_)
-            | Route::WebConfig
+        Route::Healthz | Route::Metrics | Route::MetricsHistory | Route::Page(_) | Route::WebConfig
     ) {
         if read_ignored_body(&exchange, (conn, limits)).is_err() {
             return false;
@@ -503,12 +499,10 @@ fn dispatch(exchange: &Exchange<'_>, (route, body): (Route<'_>, &[u8])) -> Finis
         | Route::Metrics
         | Route::MetricsHistory
         | Route::Page(_)
-        | Route::WebConfig => {
-            exchange.send_error(&ApiError::new(
-                ErrorKind::NotFound,
-                format!("no such endpoint: {}", exchange.head.path),
-            ))
-        }
+        | Route::WebConfig => exchange.send_error(&ApiError::new(
+            ErrorKind::NotFound,
+            format!("no such endpoint: {}", exchange.head.path),
+        )),
     }
 }
 

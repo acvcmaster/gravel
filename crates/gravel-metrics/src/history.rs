@@ -542,7 +542,9 @@ mod tests {
             let series = json[..json.find("\"counters\"").unwrap()].to_owned();
             let index = series
                 .split("\",\"")
-                .position(|key| key.ends_with("gravel_draft_proposed_tokens_total{drafter=\\\"mtp\\\"}"))
+                .position(|key| {
+                    key.ends_with("gravel_draft_proposed_tokens_total{drafter=\\\"mtp\\\"}")
+                })
                 .unwrap();
             assert_eq!(samples((&history, 0.0))[0].1[index], Some(7.0));
         }
@@ -583,9 +585,10 @@ mod tests {
 
         #[test]
         fn keeps_at_most_its_number_of_series() {
-            let lines: String = (0..MOST_SERIES + 20)
-                .map(|gpu| format!("gravel_gpu_power_watts{{gpu=\"{gpu}\"}} 1\n"))
-                .collect();
+            let lines = (0..MOST_SERIES + 20).fold(String::new(), |mut lines, gpu| {
+                let _ = writeln!(lines, "gravel_gpu_power_watts{{gpu=\"{gpu}\"}} 1");
+                lines
+            });
             let history = History::new();
             history.record_text((&lines, 1.0));
             assert_eq!(samples((&history, 0.0))[0].1.len(), MOST_SERIES);
@@ -620,12 +623,18 @@ mod tests {
             let (old, recent): (Vec<_>, Vec<_>) =
                 rows.iter().partition(|(at, _)| *at <= end - FINE_SECONDS);
             assert_eq!(recent.len(), 300);
-            assert!(recent.windows(2).all(|pair| (pair[1].0 - pair[0].0 - 1.0).abs() < 1e-9));
+            assert!(
+                recent
+                    .windows(2)
+                    .all(|pair| (pair[1].0 - pair[0].0 - 1.0).abs() < 1e-9)
+            );
             // The last old sample begins a slot that the next one ends.
             assert!(
-                old[..old.len() - 1]
-                    .windows(2)
-                    .all(|pair| (pair[1].0 - pair[0].0 - COARSE_SECONDS).abs() < 1e-9)
+                old[..old.len() - 1].windows(2).all(|pair| (pair[1].0
+                    - pair[0].0
+                    - COARSE_SECONDS)
+                    .abs()
+                    < 1e-9)
             );
             assert!(old[0].0 >= end - KEPT_SECONDS, "{}", old[0].0);
             assert!(old[0].0 <= end - KEPT_SECONDS + COARSE_SECONDS);
@@ -647,11 +656,19 @@ mod tests {
         #[test]
         fn stays_bounded_however_often_it_is_fed() {
             let history = filled((0.05, 2.0 * KEPT_SECONDS));
-            assert!(history.len() <= MOST_FINE + MOST_COARSE, "{}", history.len());
+            assert!(
+                history.len() <= MOST_FINE + MOST_COARSE,
+                "{}",
+                history.len()
+            );
             let rows = samples((&history, 0.0));
             assert!(rows[0].0 >= KEPT_SECONDS - 0.001, "{}", rows[0].0);
             // Two cards and every other kept series: well below a megabyte for the time and the bounds above.
-            assert!(history.heap_bytes() < 300 * 1024, "{}", history.heap_bytes());
+            assert!(
+                history.heap_bytes() < 300 * 1024,
+                "{}",
+                history.heap_bytes()
+            );
         }
 
         #[test]
@@ -679,8 +696,11 @@ mod tests {
         fn gives_only_what_came_after_a_time() {
             let history = filled((1.0, 20.0));
             let rows = samples((&history, 17.0));
-            assert_eq!(rows.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [18.0, 19.0, 20.0]);
-            assert!(samples((&history, 20.0)).is_empty());
+            assert_eq!(
+                rows.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+                [18.0, 19.0, 20.0]
+            );
+            assert_eq!(samples((&history, 20.0)).len(), 0);
         }
     }
 
