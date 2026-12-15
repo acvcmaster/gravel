@@ -3,6 +3,7 @@
 //! Every check uses the engine's own code and numbers where it has some, so that a machine that passes also loads.
 //! Nothing is changed: a card gets a context and the kernels for a moment, and the rest is only read.
 
+mod cpu;
 mod suggest;
 
 use std::path::Path;
@@ -22,6 +23,7 @@ use crate::experts::store::ExpertShare;
 use crate::ngram::{NgramConfig, TABLE_BYTES, TablePlace};
 use crate::ram::{RamPlan, RamRequest};
 
+pub use cpu::{CpuCheck, CpuSetup, CpuSuggestion, examine_cpu};
 pub use suggest::{Asked, CardFacts, Choice, Suggestion, Wish, format_name};
 
 /// The compute capability of Blackwell, the only one the kernels are built for.

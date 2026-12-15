@@ -9,7 +9,7 @@ comes from the cards.
 ## The time there is
 
 A layer's experts are planned by `moe_plan` once per layer and window: one thread per expert reads `residency[expert]` once and puts
-the expert on the card, the peer or the CPU (read, `kernels/moe.cu`). So an expert has to be in the table before its layer plans, and
+the expert on the card, the peer or the CPU (read, `kernels/nvidia/sm_120/moe.cu`). So an expert has to be in the table before its layer plans, and
 a table entry that changes in between is seen whole by the next layer and not at all by the layers before.
 
 On the 5070 alone, a decode window took 8.0 ms without a drafter and 14.2 ms with DFlash 2 in the traces below (measured, host's view,
@@ -192,7 +192,7 @@ and says "Off" while nothing was predicted (`web-ui.md`). "Used" is as in the ta
 - **The router ahead.** It needs, for each layer `l` below 39: the router of layer `l + 1` multiplied with the input of layer `l`'s experts
   (1 MiB of weights, the same as `moe_logits`), the best 12 or 16 of each row written to mapped memory with a word that says the layer is
   done, and a host thread that watches those words during the window and starts the copies through the mechanism above. That is new work in
-  `kernels/moe*.cu` and in the captured graph of `decode/window.rs`, both outside of this task, and it adds a kernel per layer to every window
+  `kernels/nvidia/sm_120/moe*.cu` and in the captured graph of `decode/window.rs`, both outside of this task, and it adds a kernel per layer to every window
   unless it runs beside the experts on a second stream. The replay gives it 0.4 to 0.5 ms per window on the 5070 without a drafter
   (about 6%), before the cost of 44 to 56 wasted copies per window; with DFlash 2 more, since there were 97 misses per window.
 - **The router ahead from the next layer's own mix.** Gravel's layers read their input from four streams through a learned mix. Mixing the

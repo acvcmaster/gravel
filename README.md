@@ -48,10 +48,11 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | | |
 |---|---|
 | GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
-| RAM | About 22.5 GB free, so 32 GB in total. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
+| RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
-| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram` |
+| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
 | System | Linux, with a recent NVIDIA driver |
+| Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
 
 ## Models
@@ -121,12 +122,14 @@ the same shape there, and the APIs report its name.
 | Option | Meaning |
 |---|---|
 | `--gpu N` or `--gpu MAIN,PEER` | The card to use, or two |
+| `--gpu none` | The CPU mode: the whole model on the CPU, with no card at all. Experimental and far slower, see below |
 | `--peer-alloc MAIN,PEER` | The share of the experts on each of two cards, in percent. What is left runs in RAM |
 | `--context TOKENS` | The longest conversation, 32,768 tokens by default |
 | `--dense bf16` or `--dense int8` | How the weights outside the experts are stored. `int8` is faster, and its effect on the answers has not been measured yet |
 | `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
 | `--web-search ddg` or `--web-search exa` | Only for `serve`: lets the model search the web from the chat page, once its reader turns that on. Off by default. [What leaves your machine, and when](docs/spec/web-search.md) |
 | `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
+| `--expert-ram auto`, `all` or `GIB` | RAM for the 16.9 GiB of experts. `auto`, the default, keeps all of them if they fit and otherwise as many as fit, the most used; the rest are read from the SSD. `all` refuses to start without room for all. [How](docs/spec/ssd-experts.md) |
 | `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
 | `--model-name ID` | Only for `serve`: the model id that the APIs report, instead of the one in the pack |
@@ -183,6 +186,20 @@ The server listens on `127.0.0.1` only. Before you change that with `--listen`, 
 port can use the model. Connections are plain HTTP, so put a proxy with TLS in front of it on a network you don't trust.
 [`docs/spec/api.md`](docs/spec/api.md) has the details.
 
+### Without a card
+
+`--gpu none` runs the whole model on the CPU from the same pack, with the same commands, APIs, web page and metrics. It is
+**experimental** and far slower than any card (figures below), runs one request at a time, and has no drafting and no images. Without a
+usable card Gravel does not switch to it by itself: it refuses to start and names it. `gravel doctor --gpu none` says whether your RAM
+holds it and prints the commands. [How it works and what it refuses](docs/spec/cpu-mode.md).
+
+```sh
+./target/release/gravel chat --pack models/qwen4-35b-a3b.gravel --gpu none --dense int8
+```
+
+On an i9-12900KS limited to 120 W (provisional): about 70 tokens/s reading a prompt, and 4.5 (BF16) or 7 (`--dense int8`) tokens/s
+answering, bound by the RAM's bandwidth.
+
 ## Speed
 
 Decoding, in tokens per second, with `--dense int8`. Each figure is the median of six answers of up to 512 tokens, from `gravel bench` in the order
@@ -207,6 +224,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 | | |
 |---|---|
 | ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with images, a metrics view and tools for the time and web search, a config file, the n-gram table in RAM |
+| 🧪 Experimental | The CPU mode, `--gpu none`: the whole model without a card, one request at a time, [far slower](docs/spec/cpu-mode.md) |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
 | 🧪 Experimental | Compacting a chat in the web page: a click on the context pie replaces the earlier turns with a summary that the model writes. Tested in parts, not yet with a real model in a browser ([how it works](docs/spec/web-ui.md#compaction)) |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
@@ -217,7 +235,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 crates/
   gravel-sys        CUDA driver API, NVML, pinned memory, io_uring
   gravel-cpu        AVX2 and AVX-VNNI kernels for experts that are not on a card
-  gravel-kernels    builds kernels/*.cu with nvcc and embeds them
+  gravel-kernels    builds kernels/nvidia/sm_120/*.cu with nvcc and embeds them
   gravel-model      dimensions, the .gravel pack, the converter, the CPU reference
   gravel-tokenizer  tokenizer, chat format, reasoning and tool-call parsing
   gravel-core       the engine: windows, prompts, expert tiers, n-gram reads, slots
@@ -225,11 +243,12 @@ crates/
   gravel-server     HTTP, both APIs, the web page
   gravel-settings   every setting: options, config file, defaults, checks
   gravel            the command line
-kernels/            CUDA C++
+kernels/nvidia/sm_120/  CUDA C++
 ```
 
 - **Experts** live in pinned RAM, with copies of the most used ones in VRAM. If one is missing, the CPU or the second card runs it, while
-  the placement adapts in the background.
+  the placement adapts in the background. With less RAM, only the most used experts stay in it and the others are read from the pack on the
+  SSD when needed.
 - **Prompts** run layer by layer, so that each missing expert is copied once for thousands of tokens and not once for each chunk.
 - **The n-gram table** is read with `O_DIRECT` and `io_uring`, as soon as a token is known, through a small cache.
 - **`unsafe`** is allowed in two crates only, `gravel-sys` and `gravel-cpu`, behind safe interfaces.

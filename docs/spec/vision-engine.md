@@ -1,6 +1,6 @@
 # Images in the engine (M9)
 
-How Gravel does what `vision.md` specifies. The code is `gravel_core::vision`, `gravel_kernels::vision` with `kernels/vision.cu`,
+How Gravel does what `vision.md` specifies. The code is `gravel_core::vision`, `gravel_kernels::vision` with `kernels/nvidia/sm_120/vision.cu`,
 `gravel_core::backend::images`, and small parts of `gravel_core::decode`. The reference and the arithmetic are `gravel_model::vision`.
 
 ## From a request to the model

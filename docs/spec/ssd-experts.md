@@ -166,7 +166,7 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
 - **A size in GiB** (up to two decimals): exactly that many experts' places, 1.69 MiB each. Refused if fewer than 256 (0.42 GiB), as much as all
   of them (use `all`), or if the plan does not fit; never rounded up or down to something else.
 - **The least that runs** with the defaults is the embedding (0.95 GiB pinned), 256 experts (0.42 GiB), three stagers (62 MiB), the snapshots
-  (4 x 64.5 MB), the n-gram cache and what images may hold (768 MiB), and `--ram-free-mib` (2 GiB): about **4.5 GB available**. When `auto` cannot
+  (4 x 64.5 MB), what images may hold (768 MiB), and `--ram-free-mib` (2 GiB): about **4.7 GB available** (calculated). When `auto` cannot
   reach it, the refusal prints that plan's numbers and says "That is the least that runs".
 - **A rotational disk** is refused when some experts are on the SSD, as for the n-gram table (`DirectFile::open`; `CardRunner::load` checks it
   before anything is loaded). With all experts in RAM and the n-gram table in RAM, any disk still does.

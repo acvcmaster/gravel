@@ -50,6 +50,8 @@ pub(crate) struct Head {
     pub method: String,
     /// The path without the query, the one part of the target that may be logged.
     pub path: String,
+    /// The query, after the `?` and without any fragment. Empty without one. It is never logged.
+    pub query: String,
     /// The minor HTTP version: 0 or 1.
     pub minor: u8,
     /// The headers, with lower-case names.
@@ -414,7 +416,11 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(Head, usize)>, ApiError> {
     };
     let method = request.method.unwrap_or_default().to_owned();
     let target = request.path.unwrap_or_default();
-    let path = target.split(['?', '#']).next().unwrap_or(target).to_owned();
+    let without_fragment = target.split('#').next().unwrap_or(target);
+    let (path, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let (path, query) = (path.to_owned(), query.to_owned());
     let minor = request.version.unwrap_or(1);
     let headers: Vec<(String, Vec<u8>)> = request
         .headers
@@ -424,6 +430,7 @@ fn parse_head(buffer: &[u8]) -> Result<Option<(Head, usize)>, ApiError> {
     let mut head = Head {
         method,
         path,
+        query,
         minor,
         headers,
         keep_alive: false,
@@ -707,6 +714,7 @@ mod tests {
             let (head, used) = parse_head(raw).unwrap().unwrap();
             assert_eq!(head.method, "POST");
             assert_eq!(head.path, "/v1/messages");
+            assert_eq!(head.query, "beta=true");
             assert_eq!(head.header("x-api-key"), Some(&b"k"[..]));
             assert_eq!(&raw[used..], b"rest");
             assert!(head.keep_alive);

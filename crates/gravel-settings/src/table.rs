@@ -171,10 +171,13 @@ macro_rules! settings {
 
 settings! {
     Model {
-        /// The card to use, as CUDA numbers them, or two: MAIN,PEER.
+        /// The card to use, as CUDA numbers them, or two: MAIN,PEER. none runs the model on the CPU alone.
         ///
         /// The first card runs the model. A second one runs experts that the first has no room for. Both orders work.
-        gpu: Cards, "gpu" "N[,M]" = "0";
+        ///
+        /// none is the CPU mode: the whole model in RAM, on the performance cores, far more slowly than on a card. It runs
+        /// one request at a time, without drafting and without images (docs/spec/cpu-mode.md).
+        gpu: Cards, "gpu" "N[,M]|none" = "0";
 
         /// The most tokens of a conversation, prompt and answer together.
         ///

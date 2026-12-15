@@ -48,7 +48,7 @@ const TIMES: usize = 128;
 const JOBS: usize = 192;
 /// Alignment of the arrays.
 const ALIGN: usize = 64;
-/// Blocks that answer for one row, as in `kernels/peer.cu`.
+/// Blocks that answer for one row, as in `kernels/nvidia/sm_120/peer.cu`.
 const REPLY_PARTS: u32 = 4;
 
 /// What the peer sends back.

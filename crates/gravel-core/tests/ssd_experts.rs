@@ -6,6 +6,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
     missing_docs,
     clippy::missing_docs_in_private_items,
     reason = "integration test"

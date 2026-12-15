@@ -38,8 +38,8 @@ const VISION_GIB: f64 = 0.83;
 pub struct CardOptions {
     /// The pack.
     pub pack: PathBuf,
-    /// The CUDA ordinal of the card.
-    pub card: u32,
+    /// The CUDA ordinal of the card, or `None` to run on the CPU alone: see [`crate::cpu`].
+    pub card: Option<u32>,
     /// A second card for experts.
     pub peer: Option<PeerOptions>,
     /// How to run the card, without its peer, which is the field above.
@@ -272,7 +272,13 @@ impl CardRunner {
             })?;
         }
 
-        let context = open_card(options.card)?;
+        let card = options
+            .card
+            .ok_or(DecodeError::Misuse("the CPU mode has no card"))?;
+        let context = open_card(card).map_err(|error| match error {
+            DecodeError::Cuda(source) => DecodeError::NoCard { card, source },
+            other => other,
+        })?;
         let peer = options.peer.as_ref().map(PeerOptions::open).transpose()?;
         let config = EngineConfig {
             peer,
@@ -280,7 +286,7 @@ impl CardRunner {
         };
         plan_cards((&context, &config))?;
 
-        let main_card = format!("card {}, {}", options.card, context.device().name()?);
+        let main_card = format!("card {card}, {}", context.device().name()?);
         tracing::info!("loading the model on {main_card}");
         let peer_card = match &config.peer {
             Some(peer) => Some(format!(
@@ -338,7 +344,7 @@ impl CardRunner {
             pinned: usize::try_from(pinned).unwrap_or(usize::MAX),
             table: config.ngram.table,
             engine,
-            card: options.card,
+            card,
             peer: options.peer.map(|peer| peer.card),
         })
     }

@@ -5,9 +5,10 @@ use std::path::Path;
 
 use gravel_core::backend::CardOptions;
 use gravel_core::doctor::{
-    Asked, Choice, DoctorRequest, Finding, Suggestion, Verdict, Wish, examine, format_name,
+    Asked, Choice, CpuCheck, CpuSetup, CpuSuggestion, DoctorRequest, Finding, Suggestion, Verdict,
+    Wish, examine, examine_cpu, format_name,
 };
-use gravel_settings::{Origin, Resolved, SETTINGS, ServerOptions, Use};
+use gravel_settings::{Origin, Resolved, SETTINGS, ServerOptions, Use, is_for_cards};
 
 use crate::cli::DoctorArgs;
 use crate::failure::Failure;
@@ -70,6 +71,10 @@ struct Kept {
     common: String,
     /// Those of `gravel serve` alone.
     server: String,
+    /// Those of [`Self::common`] that the CPU mode takes.
+    cpu_common: String,
+    /// Those of [`Self::server`] that the CPU mode takes.
+    cpu_server: String,
 }
 
 impl Kept {
@@ -84,6 +89,7 @@ impl Kept {
                 Failure::Usage("the path of the config file cannot be printed".to_owned())
             })?;
             kept.common = format!(" --config {path}");
+            kept.cpu_common.clone_from(&kept.common);
         }
 
         for setting in SETTINGS {
@@ -93,13 +99,15 @@ impl Kept {
             }
 
             if let Some(value) = options.given.get(setting.name) {
-                let place = if setting.group.is_for_the_server() {
-                    &mut kept.server
+                let words = [" --", setting.name, " ", &quote(value)].concat();
+                let (place, cpu) = if setting.group.is_for_the_server() {
+                    (&mut kept.server, &mut kept.cpu_server)
                 } else {
-                    &mut kept.common
+                    (&mut kept.common, &mut kept.cpu_common)
                 };
-                for word in [" --", setting.name, " ", &quote(value)] {
-                    place.push_str(word);
+                place.push_str(&words);
+                if !is_for_cards(setting.name) {
+                    cpu.push_str(&words);
                 }
             }
         }
@@ -124,6 +132,89 @@ fn commands((program, pack, choice): (&str, &str, &Choice), kept: &Kept) -> Vec<
             )
         })
         .to_vec()
+}
+
+/// The commands that run the CPU mode.
+fn cpu_commands((program, pack, setup): (&str, &str, &CpuSetup), kept: &Kept) -> Vec<String> {
+    [("chat", ""), ("serve", kept.cpu_server.as_str())]
+        .map(|(command, more)| {
+            format!(
+                "{program} {command} --pack {pack} --gpu none --context {} --dense {}{}{more}",
+                setup.context,
+                format_name(setup.format),
+                kept.cpu_common
+            )
+        })
+        .to_vec()
+}
+
+/// The path of the pack for a command, and a line about it if there is none to print.
+fn printed_pack(pack: Option<&Path>) -> (String, Option<String>) {
+    let path = pack.and_then(shell_path);
+    let missing = match (pack, &path) {
+        (None, _) => Some("no --pack was given"),
+        (Some(_), None) => Some("the path of the pack cannot be printed"),
+        _ => None,
+    };
+    let note = missing.map(|why| format!("- {why}: replace {PLACEHOLDER} with the path of yours"));
+    (path.unwrap_or_else(|| PLACEHOLDER.to_owned()), note)
+}
+
+/// The section with the commands of the CPU mode.
+fn cpu_section(
+    (suggestion, program, pack): (&CpuSuggestion, &str, Option<&Path>),
+    kept: &Kept,
+) -> String {
+    let (setup, reasons) = match suggestion {
+        CpuSuggestion::Nothing { fix } => {
+            let mut lines = vec!["The CPU mode cannot work yet. Fix this first:".to_owned()];
+            lines.extend(fix.iter().map(|text| format!("- {text}")));
+            return lines.join("\n");
+        }
+        CpuSuggestion::Fits { setup, reasons } => (setup, reasons),
+    };
+    let mut lines = vec![
+        "CPU mode (experimental; one request at a time, far slower than a card, no drafting and no images):"
+            .to_owned(),
+    ];
+    lines.extend(reasons.iter().map(|text| format!("- {text}")));
+    let (path, note) = printed_pack(pack);
+    lines.extend(note);
+    lines.push(String::new());
+    lines.extend(cpu_commands((program, &path, setup), kept));
+    lines.join("\n")
+}
+
+/// Checks the CPU mode and prints what it found and how to run it. Returns how many checks failed.
+fn report_cpu(
+    (args, resolved, options): (&DoctorArgs, &Resolved, &CardOptions),
+    (kept, pack_checks): (&Kept, bool),
+) -> anyhow::Result<usize> {
+    let options = CardOptions {
+        card: None,
+        peer: None,
+        ..options.clone()
+    };
+    let check = CpuCheck {
+        options: &options,
+        format_fixed: resolved.origin("dense") != Origin::Default,
+        pack: args
+            .pack
+            .as_deref()
+            .filter(|_| pack_checks)
+            .map(|path| (path, args.checksums)),
+    };
+    let mut bad = 0;
+    let mut written = Ok(());
+    let suggestion = examine_cpu(&check, &mut |finding| {
+        bad += usize::from(finding.verdict == Verdict::Bad);
+        let result = writeln!(io::stdout().lock(), "{}", line(&finding));
+        written = std::mem::replace(&mut written, Ok(())).and(result);
+    });
+    written?;
+    let section = cpu_section((&suggestion, &program(), args.pack.as_deref()), kept);
+    writeln!(io::stdout().lock(), "\n{section}")?;
+    Ok(bad)
 }
 
 /// The section with the commands.
@@ -151,21 +242,10 @@ fn section((suggestion, program, pack): (&Suggestion, &str, Option<&Path>), kept
         ),
     };
     lines.extend(reasons.iter().map(|text| format!("- {text}")));
-    let path = pack.and_then(shell_path);
-    let missing = match (pack, &path) {
-        (None, _) => Some("no --pack was given"),
-        (Some(_), None) => Some("the path of the pack cannot be printed"),
-        _ => None,
-    };
-    if let Some(why) = missing {
-        lines.push(format!(
-            "- {why}: replace {PLACEHOLDER} with the path of yours"
-        ));
-    }
-
+    let (path, note) = printed_pack(pack);
+    lines.extend(note);
     lines.push(String::new());
-    let path = path.as_deref().unwrap_or(PLACEHOLDER);
-    lines.extend(commands((program, path, choice), kept));
+    lines.extend(commands((program, &path, choice), kept));
     lines.join("\n")
 }
 
@@ -174,7 +254,7 @@ fn wish<'a>((resolved, options): (&Resolved, &'a CardOptions)) -> Wish<'a> {
     let is_set = |name| resolved.origin(name) != Origin::Default;
     let engine = &options.engine;
     Wish {
-        card: is_set("gpu").then_some(options.card),
+        card: options.card.filter(|_| is_set("gpu")),
         context: Asked {
             value: engine.context,
             fixed: is_set("context"),
@@ -208,6 +288,12 @@ pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let pack = args.pack.clone().unwrap_or_default();
     let options = settings.card((&pack, settings.slots.get()));
     let kept = Kept::new((&args.settings, settings.gpu.peer))?;
+    if settings.gpu.is_cpu() {
+        let bad = report_cpu((args, &resolved, &options), (&kept, true))?;
+        anyhow::ensure!(bad == 0, "{bad} of the checks failed");
+        return Ok(());
+    }
+
     let request = DoctorRequest {
         pack: args.pack.as_deref(),
         checksums: args.checksums,
@@ -224,6 +310,12 @@ pub fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     written?;
     let section = section((&suggestion, &program(), request.pack), &kept);
     writeln!(io::stdout().lock(), "\n{section}")?;
+    writeln!(
+        io::stdout().lock(),
+        "\nWithout a card, the CPU mode, --gpu none (docs/spec/cpu-mode.md):"
+    )?;
+    // Only a note here: a card was asked for.
+    report_cpu((args, &resolved, &options), (&kept, false))?;
     anyhow::ensure!(bad == 0, "{bad} of the checks failed");
     Ok(())
 }
@@ -456,6 +548,69 @@ mod tests {
             assert_eq!(given.card, Some(1));
             assert!(given.context.fixed && given.format.fixed);
             assert_eq!(given.format.value, WeightFormat::Int8Rows);
+        }
+    }
+
+    mod cpu_section {
+        use super::*;
+
+        #[test]
+        fn gives_commands_of_the_cpu_mode_without_the_options_of_cards() {
+            let line = [
+                "gravel",
+                "doctor",
+                "--gpu-experts",
+                "50%",
+                "--cpus",
+                "2-4",
+                "--slots",
+                "2",
+                "--listen",
+                "127.0.0.1:9000",
+            ];
+            let Command::Doctor(args) = Cli::try_parse_from(line).unwrap().command else {
+                panic!("parsed as another command");
+            };
+            let kept = Kept::new((&args.settings, None)).unwrap();
+            let fits = CpuSuggestion::Fits {
+                setup: CpuSetup {
+                    context: 4096,
+                    format: WeightFormat::Int8Rows,
+                },
+                reasons: vec!["why".to_owned()],
+            };
+            let text = cpu_section((&fits, "gravel", Some(Path::new("/a/b.gravel"))), &kept);
+            let [chat, serve] = commands_of(&text)[..] else {
+                panic!("{text}");
+            };
+            let common = "--gpu none --context 4096 --dense int8 --cpus 2-4";
+            assert!(chat.ends_with(common), "{chat}");
+            assert!(
+                serve.ends_with(&format!("{common} --listen 127.0.0.1:9000")),
+                "{serve}"
+            );
+            for line in [chat, serve] {
+                let words = split(line);
+                let cli = Cli::try_parse_from(&words).unwrap();
+                match cli.command {
+                    Command::Chat(args) => {
+                        resolve((&args.server.settings, Use::Alone)).unwrap();
+                    }
+                    Command::Serve(args) => {
+                        resolve((&args.settings, Use::Server)).unwrap();
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+
+            let nothing = CpuSuggestion::Nothing {
+                fix: vec!["the RAM".to_owned()],
+            };
+            let text = cpu_section((&nothing, "gravel", None), &kept);
+            assert!(
+                text.contains("the RAM") && !text.contains("--pack"),
+                "{text}"
+            );
         }
     }
 }

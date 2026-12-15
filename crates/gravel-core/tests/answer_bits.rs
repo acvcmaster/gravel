@@ -82,6 +82,7 @@ fn answers(share: ExpertShare) -> (Vec<String>, Option<CacheCounters>) {
         top_p: 0.95,
     };
     let mut lines = Vec::new();
+    let start = std::time::Instant::now();
     // Short prompts go through windows, and the last one through a pass. The second starts from what the first left.
     for (length, sampling) in [
         (100, Sampling::GREEDY),
@@ -117,6 +118,11 @@ fn answers(share: ExpertShare) -> (Vec<String>, Option<CacheCounters>) {
         lines.push(line);
     }
 
+    // One labelled time, not a measurement: it includes the prompts and the first reads of a cold cache.
+    println!(
+        "{share:?}: four answers in {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
     (lines, engine.expert_counters().ram)
 }
 
