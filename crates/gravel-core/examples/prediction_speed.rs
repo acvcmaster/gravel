@@ -3,7 +3,15 @@
 //! ```text
 //! cargo run --release -p gravel-core --example prediction_speed -- [--drafter dflash2|none] [--peer N] [--tokens N]
 //!     [--modes off,router,token-id] [--percent P] [--experts K] [--margin-us US] [--spares N] [--rounds N] [--pack PATH] [--context N]
+//!     [--expert-ram all|min|GIB] [--prompts N,N]
 //! ```
+//!
+//! `--expert-ram` keeps only that many GiB of experts in RAM (`min` is the least, 256 experts) and reads the rest from the
+//! pack on the SSD, as the setting of the same name does. Each pass then also prints what the cache did per token: experts
+//! read from the SSD, experts prefetched and those of them asked for while in RAM, the share of lookups that RAM answered and
+//! the drive's read rate over the pass. `--prompts` also times, in each pass, one prompt of each of these lengths in tokens
+//! (taken from the specification, with a different first line in every pass so that nothing of an earlier one is reused).
+//! Every pass prints the n-gram reads' mean latency and the mean time a window waited for its rows.
 //!
 //! A first pass over the texts warms the engine and counts for nobody. Then each round runs the texts once in each mode of
 //! `--modes` and once more in the reverse order (A-B-B-A, or A-B-C-C-B-A). The prediction from token ids keeps learning while
@@ -23,9 +31,12 @@ use gravel_core::decode::{
     open_card,
 };
 use gravel_core::draft::{DraftConfig, DrafterKind};
+use gravel_core::experts::cache::{CacheCounters, MIN_PLACES, PLACE_RAM};
 use gravel_core::experts::counters::ExpertSnapshot;
 use gravel_core::experts::peer::PeerConfig;
 use gravel_core::experts::predict::{ExpertPrediction, RouterAhead};
+use gravel_core::experts::store::ExpertShare;
+use gravel_core::ngram::NgramSnapshot;
 use gravel_kernels::dense::WeightFormat;
 use gravel_kernels::head::Sampling;
 use gravel_model::geometry::LAYERS;
@@ -82,15 +93,31 @@ fn load((arguments, pack): (&[String], &Pack)) -> Engine {
         arguments.get(at + 1).map(String::as_str)
     };
     let context = open_card(0).unwrap();
+    let share = match get("--expert-ram").unwrap_or("all") {
+        "all" => ExpertShare::All,
+        "min" => ExpertShare::Cached(MIN_PLACES),
+        gib => {
+            let bytes = gib.parse::<f64>().unwrap() * f64::from(1u32 << 30);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a positive size in GiB, rounded down to places as the setting does"
+            )]
+            ExpertShare::Cached(bytes as usize / PLACE_RAM)
+        }
+    };
     let host = Arc::new(
-        HostWeights::load(&HostRequest {
-            pack,
-            context: &context,
-            keep_free: 1 << 30,
-            threads: 6,
-            layers: LAYERS,
-            snapshots: 0,
-        })
+        HostWeights::load_with((
+            &HostRequest {
+                pack,
+                context: &context,
+                keep_free: 1 << 30,
+                threads: 6,
+                layers: LAYERS,
+                snapshots: 0,
+            },
+            share,
+        ))
         .unwrap(),
     );
     let drafter = match get("--drafter").unwrap_or("dflash2") {
@@ -116,7 +143,7 @@ fn load((arguments, pack): (&[String], &Pack)) -> Engine {
     };
     let engine = Engine::load((&context, pack, &host, &config)).unwrap();
     say!(
-        "{}, {arguments:?}, {} expert slots",
+        "{}, {arguments:?}, {} expert slots, experts in RAM: {share:?}",
         context.device().name().unwrap(),
         engine.plan().slots
     );
@@ -131,10 +158,45 @@ struct Pass {
     seconds: f64,
     /// The counters before and after.
     counters: [ExpertSnapshot; 2],
+    /// The n-gram counters before and after.
+    ngram: [NgramSnapshot; 2],
+    /// Each prompt of `--prompts`: its length and the seconds until its first token.
+    prompts: Vec<(usize, f64)>,
 }
 
-/// Runs every text once and times everything after the first token of each.
-fn pass((engine, tokenizer, max_tokens): (&mut Engine, &Tokenizer, usize)) -> Pass {
+/// The prompts of `--prompts`: the specification, as many tokens as asked, after a first line that differs in every pass.
+fn prompts((tokenizer, lengths, pass): (&Tokenizer, &[usize], usize)) -> Vec<Vec<u32>> {
+    const SPECIFICATION: [&str; 3] = [
+        include_str!("../../../docs/spec/text-decoder.md"),
+        include_str!("../../../docs/spec/prompt-path.md"),
+        include_str!("../../../docs/spec/decode-contract.md"),
+    ];
+    lengths
+        .iter()
+        .enumerate()
+        .map(|(index, length)| {
+            let text = format!(
+                "Pass {pass}, prompt {index}: summarise this.\n{}",
+                SPECIFICATION.concat()
+            );
+            let mut tokens = tokenizer.encode_text(&text);
+            assert!(
+                tokens.len() >= *length,
+                "the prompts have {} tokens at most",
+                tokens.len()
+            );
+            tokens.truncate(*length);
+            tokens
+        })
+        .collect()
+}
+
+/// Runs every text once and times everything after the first token of each, then times each prompt to its first token.
+fn pass(
+    (engine, tokenizer, (max_tokens, prompts)): (&mut Engine, &Tokenizer, (usize, &[Vec<u32>])),
+) -> Pass {
+    let ngram = engine.ngram_counters();
+    let ngram_before = ngram.snapshot();
     let before = engine.expert_counters();
     let mut tokens = 0;
     let mut seconds = 0.0;
@@ -162,11 +224,72 @@ fn pass((engine, tokenizer, max_tokens): (&mut Engine, &Tokenizer, usize)) -> Pa
         seconds += start.elapsed().as_secs_f64();
     }
 
+    let after = engine.expert_counters();
+    let ngram_after = ngram.snapshot();
+    let prompts = prompts
+        .iter()
+        .map(|prompt| {
+            let options = GenerationOptions {
+                sampling: Sampling::GREEDY,
+                seed: 0,
+                max_tokens: 1,
+                stop: Vec::new(),
+                images: Arc::default(),
+            };
+            let start = Instant::now();
+            let mut generation = Generation::start((&mut *engine, prompt, options)).unwrap();
+            generation.next_token(engine).unwrap();
+            (prompt.len(), start.elapsed().as_secs_f64())
+        })
+        .collect();
     Pass {
         tokens,
         seconds,
-        counters: [before, engine.expert_counters()],
+        counters: [before, after],
+        ngram: [ngram_before, ngram_after],
+        prompts,
     }
+}
+
+/// The mean of a latency histogram's growth, in microseconds.
+fn mean_us(
+    (before, after): (
+        &gravel_core::ngram::LatencySnapshot,
+        &gravel_core::ngram::LatencySnapshot,
+    ),
+) -> f64 {
+    let count: u64 = after.counts.iter().sum::<u64>() - before.counts.iter().sum::<u64>();
+    (after.sum_nanos - before.sum_nanos) as f64 / 1000.0 / count.max(1) as f64
+}
+
+/// What the cache of experts did over a pass, per token, as one tab-separated field.
+fn cache_line(
+    (pass, before, after): (&Pass, Option<CacheCounters>, Option<CacheCounters>),
+) -> String {
+    let (Some(before), Some(after)) = (before, after) else {
+        return "all experts in RAM".to_owned();
+    };
+    let tokens = pass.tokens.max(1) as f64;
+    let grew = |value: fn(&CacheCounters) -> u64| (value(&after) - value(&before)) as f64;
+    let lookups = (grew(|counters| counters.hits) + grew(|counters| counters.misses)).max(1.0);
+    format!(
+        "SSD per token: {:.2} reads ({:.2} for the cache, {:.2} for copies), {:.2} prefetched, {:.2} prefetch hits, {:.2} dropped\tRAM answered {:.1}% of {:.1} lookups per token\tdrive {:.2} GB/s, {:.0} us per read",
+        (grew(|counters| counters.reads) + grew(|counters| counters.direct_reads)) / tokens,
+        grew(|counters| counters.reads) / tokens,
+        grew(|counters| counters.direct_reads) / tokens,
+        grew(|counters| counters.prefetched) / tokens,
+        grew(|counters| counters.prefetch_hits) / tokens,
+        grew(|counters| counters.prefetch_dropped) / tokens,
+        100.0 * grew(|counters| counters.hits) / lookups,
+        lookups / tokens,
+        grew(|counters| counters.bytes) / 1e9 / pass.seconds,
+        after
+            .read_time
+            .saturating_sub(before.read_time)
+            .as_secs_f64()
+            * 1e6
+            / (grew(|counters| counters.reads) + grew(|counters| counters.direct_reads)).max(1.0),
+    )
 }
 
 /// Prints a pass and returns its speed.
@@ -189,6 +312,33 @@ fn print((name, pass): (&str, &Pass)) -> f64 {
         per_window(|counters| counters.card.ahead_wanted),
         per_window(|counters| counters.card.ahead_late),
         per_window(|counters| counters.card.ahead_no_slot),
+    );
+    let [ngram_before, ngram_after] = &pass.ngram;
+    let prompts: Vec<String> = pass
+        .prompts
+        .iter()
+        .map(|(length, seconds)| {
+            format!(
+                "{length} in {:.0} ms ({:.0} tok/s)",
+                seconds * 1000.0,
+                *length as f64 / seconds
+            )
+        })
+        .collect();
+    say!(
+        "  {name}\t{}\tCPU busy {:.2} ms per token\tn-gram: {:.1} reads per token, read {:.0} us, wait {:.0} us mean\tprompts: {}",
+        cache_line((pass, before.ram, after.ram)),
+        after
+            .host
+            .busy
+            .saturating_sub(before.host.busy)
+            .as_secs_f64()
+            * 1000.0
+            / pass.tokens.max(1) as f64,
+        (ngram_after.reads - ngram_before.reads) as f64 / pass.tokens.max(1) as f64,
+        mean_us((&ngram_before.read_latency, &ngram_after.read_latency)),
+        mean_us((&ngram_before.wait_latency, &ngram_after.wait_latency)),
+        prompts.join(", "),
     );
     speed
 }
@@ -241,16 +391,38 @@ fn main() {
         engine.set_prediction(None).unwrap();
     }
 
-    print(("warm-up", &pass((&mut engine, &tokenizer, max_tokens))));
+    let lengths: Vec<usize> = get("--prompts").map_or_else(Vec::new, |text| {
+        text.split(',')
+            .map(|length| length.parse().unwrap())
+            .collect()
+    });
+    let mut passes = 0;
+    let mut next_prompts = || {
+        passes += 1;
+        prompts((&tokenizer, &lengths, passes))
+    };
+    let warm = next_prompts();
+    print((
+        "warm-up",
+        &pass((&mut engine, &tokenizer, (max_tokens, &warm))),
+    ));
     let mut speeds: Vec<Vec<f64>> = vec![Vec::new(); modes.len()];
+    let mut prompt_speeds: Vec<Vec<Vec<f64>>> = vec![Vec::new(); modes.len()];
     let there_and_back: Vec<usize> = (0..modes.len()).chain((0..modes.len()).rev()).collect();
     for _ in 0..rounds {
         for index in &there_and_back {
             engine
                 .set_prediction(mode((modes[*index], &arguments)))
                 .unwrap();
-            let pass = pass((&mut engine, &tokenizer, max_tokens));
+            let prompts = next_prompts();
+            let pass = pass((&mut engine, &tokenizer, (max_tokens, &prompts)));
             speeds[*index].push(print((modes[*index], &pass)));
+            prompt_speeds[*index].push(
+                pass.prompts
+                    .iter()
+                    .map(|(length, seconds)| *length as f64 / seconds)
+                    .collect(),
+            );
         }
     }
 
@@ -259,5 +431,17 @@ fn main() {
         let low = speeds.iter().copied().fold(f64::INFINITY, f64::min);
         let high = speeds.iter().copied().fold(0.0, f64::max);
         say!("TOTAL\t{name}\t{mean:.1} tok/s, passes from {low:.1} to {high:.1}");
+    }
+
+    for (name, passes) in modes.iter().zip(&prompt_speeds) {
+        for (at, length) in lengths.iter().enumerate() {
+            let speeds: Vec<f64> = passes.iter().map(|pass| pass[at]).collect();
+            let mean = speeds.iter().sum::<f64>() / speeds.len().max(1) as f64;
+            let low = speeds.iter().copied().fold(f64::INFINITY, f64::min);
+            let high = speeds.iter().copied().fold(0.0, f64::max);
+            say!(
+                "PROMPT\t{name}\t{length} tokens\t{mean:.0} tok/s, passes from {low:.0} to {high:.0}"
+            );
+        }
     }
 }

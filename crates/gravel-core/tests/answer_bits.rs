@@ -75,13 +75,20 @@ fn answers(share: ExpertShare) -> (Vec<String>, Option<CacheCounters>) {
         snapshots: 2,
         // With `GRAVEL_TEST_ROUTER_AHEAD` set, the router ahead runs in every window. Nothing may be copied with a frozen
         // placement, so the hashes must stay those without it.
-        prediction: std::env::var_os("GRAVEL_TEST_ROUTER_AHEAD").map(|_| {
-            ExpertPrediction::Router(RouterAhead {
+        // With `GRAVEL_TEST_TOKEN_IDS` set, the guess from token ids runs instead; it copies nothing either, but with a share of
+        // the experts in RAM it prefetches from the SSD.
+        prediction: match (
+            std::env::var_os("GRAVEL_TEST_ROUTER_AHEAD"),
+            std::env::var_os("GRAVEL_TEST_TOKEN_IDS"),
+        ) {
+            (Some(_), _) => Some(ExpertPrediction::Router(RouterAhead {
                 best: 16,
                 margin: Duration::ZERO,
                 spares: 32,
-            })
-        }),
+            })),
+            (None, Some(_)) => Some(ExpertPrediction::TokenIds { least: 0.75 }),
+            (None, None) => None,
+        },
         ..EngineConfig::new(4096)
     };
     let mut engine = Engine::load((&context, &pack, &host, &config)).unwrap();
