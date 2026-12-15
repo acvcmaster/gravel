@@ -1,4 +1,4 @@
-//! Safe wrappers over the CUDA driver API, NVML, pinned memory, and direct file I/O.
+//! Safe wrappers over the CUDA driver API, NVML, pinned memory, direct file I/O, and the operating system.
 
 #![allow(
     unsafe_code,
@@ -10,3 +10,8 @@ pub mod direct_io;
 pub mod host_memory;
 pub mod nvml;
 pub mod pinned;
+
+pub mod file;
+mod platform;
+pub mod signals;
+pub mod stdout;

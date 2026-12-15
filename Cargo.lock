@@ -440,6 +440,7 @@ dependencies = [
  "gravel-model",
  "libc",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -503,7 +504,10 @@ version = "0.1.0"
 dependencies = [
  "gravel-metrics",
  "libc",
+ "rustix",
+ "signal-hook",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

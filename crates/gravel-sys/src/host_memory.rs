@@ -2,7 +2,14 @@
 
 use std::slice;
 
-use crate::pinned::Mapping;
+use crate::platform::memory::Mapping;
+
+/// The RAM available, in bytes: `MemAvailable` of `/proc/meminfo` on Linux, `ullAvailPhys` of `GlobalMemoryStatusEx`
+/// on Windows. `None` if it cannot be read.
+#[must_use]
+pub fn available_bytes() -> Option<u64> {
+    crate::platform::memory::available_bytes()
+}
 
 /// Zeroed memory for a large table, aligned to 2 MiB and backed by huge pages where the system has them. A random
 /// access then rarely misses the TLB as well as the caches. It is not pinned, and takes RAM only where it was touched.
@@ -15,8 +22,9 @@ pub struct HostMemory {
 }
 
 impl HostMemory {
-    /// Maps `bytes` of zeroed memory. Only address space is taken, and no RAM or swap is reserved, so this succeeds even if
-    /// the RAM is not there.
+    /// Maps `bytes` of zeroed memory. On Linux only address space is taken, and no RAM or swap is reserved, so this
+    /// succeeds even if the RAM is not there. Windows has no overcommit: the bytes are committed, which counts them
+    /// against the RAM and the page file but takes RAM only where they are touched, so more than both is refused.
     ///
     /// # Errors
     ///
@@ -59,11 +67,13 @@ mod tests {
             assert_eq!(memory.as_slice().len(), 5_000_000);
             assert_eq!(memory.as_slice().as_ptr().align_offset(2 << 20), 0);
             assert!(memory.as_slice().iter().all(|byte| *byte == 0));
+            assert!(super::super::available_bytes().unwrap() > 0);
             memory.as_mut_slice()[4_999_999] = 7;
             assert_eq!(memory.as_slice().last(), Some(&7));
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn maps_more_than_the_ram_and_swap_without_touching_it() {
             // Strict overcommit (mode 2) refuses this by design, whatever the flags.
             let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
