@@ -357,7 +357,9 @@ fn router_ahead_copies_enter_the_table_only_once_they_landed() {
             context.device().name().unwrap()
         );
         assert_eq!(counters.ahead_records, 400, "a record was missed");
-        assert!(counters.copies_predicted > 50, "too few predicted copies");
+        // Only experts hotter than the coldest resident are copied ahead, which leaves out the random four and every expert
+        // never used before: 45 copies on the 5060 Ti, where 621 were made without that rule. What matters is `early` below.
+        assert!(counters.copies_predicted > 30, "too few predicted copies");
         assert!(counters.copies_predicted_used > 0);
         assert!(early > 0, "no predicted entry was seen in a running window");
     }
