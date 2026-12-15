@@ -9,13 +9,14 @@ recorded routes, **calculated** worked out from those, **read** that it follows 
 
 | Part | File |
 |---|---|
-| The cache of experts in RAM, its readers and its prefetch queue | `gravel-core/src/experts/cache.rs` |
+| The cache of experts in RAM, its readers, its prefetch queue and the reads ahead of a prompt pass (s2) | `gravel-core/src/experts/cache.rs` |
 | The store: all experts pinned, or the cache; copies of either to a card | `gravel-core/src/experts/store.rs` |
 | Pinned staging memory for copies of experts that are not pinned | `gravel-sys/src/staging.rs` |
 | Large `O_DIRECT` reads | `DirectFile::read_exact_at`, `AlignedBuffer` in `gravel-sys/src/direct_io.rs` |
 | How much RAM the experts get, and the refusals | `gravel-core/src/ram.rs` (`ExpertRam`, `RamPlan::fit`) |
 | The setting | `--expert-ram` in `gravel-settings` |
-| Tests | `tests/ssd_experts.rs` (the cache against the pack), `tests/answer_bits.rs` (the whole model, all experts against 4 GiB) |
+| The CPU mode's experts, all in RAM or the cache (s2) | `gravel-core/src/cpu/routed.rs` |
+| Tests | `tests/ssd_experts.rs` (the cache against the pack), `tests/answer_bits.rs` (the whole model, all experts against 4 GiB), `tests/cpu_mode.rs` (the CPU mode, all experts against 1 GiB) |
 
 ## The tiers
 
@@ -70,7 +71,21 @@ first to give up their places.
 - **A card** (swaps, the initial placement, predicted copies, prompt rings): `HostStore::copy_to` copies from pinned RAM as before, or else through
   the stager, from the cache if it has the expert, or else read from the SSD on that thread straight into the stager, **past the cache**. A swap is
   of an expert that was just missed, which the cache therefore has. A prompt pass reads every expert that the card lacks, and that scan would only
-  push the hot ones out.
+  push the hot ones out, so its reads go past the cache too, but not one by one (next section).
+
+### Prompt passes read ahead (s2)
+
+A pass knows at its start every copy it will make (`RingPlan`, layer by layer). Before its first layer, `HostStore::read_ahead` hands the
+list of those experts that are not in RAM, in the order of the copies, to the cache's 4 readers (`ExpertCache::read_ahead`, `PassReads`). They
+read them into **32 buffers of their own** (`PASS_BUFFERS`, 54 MiB, made when the first pass runs and counted in the RAM plan), at most 32 ahead of
+the copies, never into the cache. The window thread's copies then take each from its buffer as it arrives (`PassReads::take` in
+`HostStore::copy_to`), and copy the experts that are in RAM from the cache as before. The readers serve, in this order: a miss that the CPU waits
+for, the pass's next read, a prefetch.
+
+So the reads of layer N+1 run while the card computes layer N, and 4 run at once instead of 1. The window thread still queues a layer's copies
+in order and may wait for a buffer, and the copies on the card wait for the layer that used each ring slot last, as before. Bits do not change:
+the same bytes reach the same slots. An expert that left the cache between the start of the pass and its copy is read on the window thread as
+before. A pass that fails or ends drops its reads; the next pass starts once no reader still writes a buffer of the last one.
 - **Can the CPU kernels run on the buffer of an `O_DIRECT` read?** Not as the pack is: they read the tiled slot layout and the pack keeps the
   checkpoint's rows, so every read is laid out by `tile_payload` into its place (the same function as the full load). A pack that stored the
   experts tiled would let a read land in its place and be copied to a card as it is. That is a permutation of the checkpoint's bytes, so whether
@@ -84,11 +99,13 @@ reads from the SSD if needed (the main card then waits beyond the 20 ms deadline
 the time of a read). With the default allocation two cards hold all 10,240 experts and the CPU ran 0.03% of the evaluations (`expert-prediction.md`),
 so **peer mode with a small `--expert-ram` loses almost nothing**: the RAM is then only the source of swaps.
 
-### The CPU mode (`p6/cpu-mode`)
+### The CPU mode (s2)
 
-It reads all experts with `O_DIRECT` into unpinned RAM (`gravel_core::cpu::experts::CpuExperts`), in the same slot layout. Once it lands, it can
-take this cache instead: `CpuExperts::expert` per expert becomes one `HostStore::hold` per layer, and `--expert-ram` then works in that mode too.
-Not done here, because that branch has not landed.
+`--gpu none` takes `--expert-ram` too (the owner, 2026-12-15). With all experts in RAM it reads them into unpinned RAM as before
+(`gravel_core::cpu::experts::CpuExperts`). With a cache it uses this same cache without a card (`HostStore::load_cached_alone`: nothing pinned, no
+stagers, no pass buffers), and each experts block takes one `HostStore::hold` for the experts its tokens chose (`gravel_core::cpu::routed`).
+`CpuPlan::fit` counts the cache instead of all experts, with the same rules as `RamPlan::fit` (auto, all, a size, at least 256, the least
+that runs), and a rotational disk is refused at start when some experts stay on the SSD. Details in `cpu-mode.md`.
 
 ## Reads
 
@@ -167,8 +184,9 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
 - **`all`:** all of them or refuse, as before. The refusal suggests `--expert-ram auto` if that would fit.
 - **A size in GiB** (up to two decimals): exactly that many experts' places, 1.69 MiB each. Refused if fewer than 256 (0.42 GiB), as much as all
   of them (use `all`), or if the plan does not fit; never rounded up or down to something else.
-- **The least that runs** with the defaults is the embedding (0.95 GiB pinned), 256 experts (0.42 GiB), three stagers (62 MiB), the snapshots
-  (4 x 64.5 MB), what images may hold (768 MiB), and `--ram-free-mib` (2 GiB): about **4.7 GB available** (calculated). When `auto` cannot
+- **The least that runs** with the defaults is the embedding (0.95 GiB pinned), 256 experts (0.42 GiB), three stagers (62 MiB), the buffers of
+  a prompt pass's reads (54 MiB), the snapshots (4 x 64.5 MB), what images may hold (768 MiB), and `--ram-free-mib` (2 GiB): about **4.8 GB
+  available** (calculated). When `auto` cannot
   reach it, the refusal prints that plan's numbers and says "That is the least that runs".
 - **A rotational disk** is refused when some experts are on the SSD, as for the n-gram table (`DirectFile::open`; `CardRunner::load` checks it
   before anything is loaded). With all experts in RAM and the n-gram table in RAM, any disk still does.
@@ -212,8 +230,7 @@ other jobs on the machine; the passes' reads one at a time (below) are a large p
 
 ## Not done
 
-- **Prompt passes read the experts that the card lacks one by one** on the window thread, past the cache: on the 5070 alone about 7,000 experts
-  per pass, about 5 s at one read at a time (calculated). They should go through the readers, 4 at a time, and the experts in RAM first; or the
-  shortest prompt for a pass (`--prompt-min-tokens`) should depend on the share in RAM.
-- The CPU mode's experts (above), the dashboard, and a measurement of the n-gram latency beside expert reads.
+- **Prompt passes** now read ahead on the 4 readers (above). Not done: copying a layer's experts that are in RAM before those still being
+  read (the copies keep the plan's order), and a shortest prompt for a pass (`--prompt-min-tokens`) that depends on the share in RAM.
+- A measurement of the n-gram latency beside expert reads.
 - A pinned cache (zero-copy swaps) for machines where most experts fit; and a tiled pack (above).

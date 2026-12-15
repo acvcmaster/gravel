@@ -15,6 +15,7 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
 | Parallel loops over disjoint chunks of buffers | `gravel-cpu/src/chunks.rs` |
 | Routed experts: the CPU tier's kernels, unchanged | `gravel-cpu/src/partial.rs`, `tiled.rs` |
 | The weights in RAM, read from the pack | `gravel-core/src/cpu/weights.rs`, `experts.rs` |
+| The routed experts: all in RAM, or the cache of `ssd-experts.md` with the rest on the SSD | `gravel-core/src/cpu/routed.rs` |
 | The forward pass over a chunk of tokens | `gravel-core/src/cpu/model.rs` |
 | The sequence, its KV cells and its snapshots for prefix reuse | `gravel-core/src/cpu/state.rs` |
 | Choosing tokens as `head_sample` does | `gravel-core/src/cpu/sample.rs` |
@@ -43,6 +44,12 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
   does on a card (`max |w| / 127` per row, ties to even). Routers, `in_proj_b` and `in_proj_a` of GDN, the shared experts' switch and the
   n-gram projections stay BF16 in both, as on a card. The 10,240 routed experts are read with `O_DIRECT` into RAM in the layout of a VRAM
   slot, which the CPU tier's kernels read, as in offload mode; nothing is pinned.
+- **Experts on the SSD** (`--expert-ram`, the owner's decision of 2026-12-15). When all experts do not fit, or `--expert-ram` gives a
+  size, only that many stay in RAM, in the same cache as with a card (`ssd-experts.md`), and the rest are read from the pack when a layer
+  needs them. Each experts block takes one `HostStore::hold` for the experts its tokens chose: those not in RAM go to the front of the 4
+  readers' queue and the block waits for them, then none of them can leave until the kernels are done. The bytes are the same as with all
+  of them in RAM, so the bits are too. The cache needs at least 256 places, the experts of a whole layer, because a chunk of 512 tokens
+  can choose all of them. The CPU mode has no prediction, so nothing is prefetched; reads are what a token waits for.
 - **The n-gram table** is the same `NgramStore` as on a card: on the SSD by default, in RAM with `--ngram-table ram`. A chunk's rows are
   collected before its first layer, into ordinary memory.
 - **Threads.** The engine's thread and its pool run on the CPUs that `gravel_cpu::topology` gives the engine (`--cpus`, `--cpu-threads`):
@@ -55,7 +62,9 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
 - **Sampling** is that of `head_sample` on a card: the best 64 logits, the lowest id first among equal ones, temperature, top-k, top-p, and the
   same random numbers per request seed.
 - **Metrics.** `/metrics` and the console get the same counters: tokens, prompt and decode rates, prefix-cache hits, n-gram reads, KV cells,
-  and every expert evaluation counted as a hit of the RAM tier, which holds 100% of the experts.
+  and every expert evaluation counted as a hit of the RAM tier, which holds all experts or the cache's share of them. With a cache,
+  `gravel_expert_ram_experts`, `gravel_expert_ram_lookups_total`, `gravel_expert_ssd_reads_total` and `gravel_expert_ssd_read_bytes_total`
+  count as with a card.
 
 ## What it does and does not do
 
@@ -71,19 +80,26 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
 | `--drafter` | **Refused** at start: no drafting |
 | Images | `--vision on` given explicitly is **refused** at start; with the default, the mode starts without images and every request with one is refused with the reason |
 | Two cards, `--peer-alloc` and the other options of a second card | **Refused**: there is no card |
-| Options of the cards: `--gpu-experts`, `--expert-ram` (for now: `ssd-experts.md`), `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`) |
+| `--expert-ram` | Yes, as with a card: what does not fit in the size given is read from the SSD |
+| Options of the cards: `--gpu-experts`, `--vram-free-mib`, `--prompt-path`, `--prompt-pass-tokens`, `--prompt-ring-experts`, `--prompt-min-tokens`, `--prompt-fp4`, `--prompt-timeout-secs`, `--window-rows`, `--batch-rows`, `--swap-*`, `--expert-prediction*`, the limits of images | **Refused** with another value than the default, as settings without an effect are (`settings.md`) |
 
 **It is never chosen by itself.** Without a usable card, `gravel serve` and the others refuse to start, with the driver's error and the
 option of the CPU mode in the same message.
 
 ## Memory
 
-All of it is known from the settings, checked as a whole before anything is read (`CpuPlan`), and refused with the numbers, with advice if
-`--ngram-table ssd` or `--dense int8` would fit.
+All of it is known from the settings, checked as a whole before anything is read (`CpuPlan::fit`), and refused with the numbers, with
+advice if `--ngram-table ssd`, `--dense int8` or `--expert-ram auto` would fit.
+
+The routed experts count as what `--expert-ram` gives them. With `auto`, the default, that is all of them if they fit beside the rest,
+and otherwise as many as fit (at least 256, 0.45 GB); `all` is all of them or a refusal; a size is that many places of 1.69 MiB, refused if
+fewer than 256, as much as all of them, or more than fits. When some experts stay on the SSD, a pack on a rotational disk is refused at
+start, before anything is read.
 
 | Part | BF16 | int8 |
 |---|---|---|
-| Routed experts | 18.1 GB | 18.1 GB |
+| Routed experts, all in RAM | 18.1 GB | 18.1 GB |
+| Routed experts with `--expert-ram`, per expert in RAM | 1.77 MB | 1.77 MB |
 | Dense weights, the embedding included | 5.7 GB | 3.4 GB |
 | KV cells and compressed keys, per token of context | 21.8 KB | 21.8 KB |
 | Recurrent state, and each snapshot | 66 MB | 66 MB |
@@ -93,13 +109,15 @@ All of it is known from the settings, checked as a whole before anything is read
 With the defaults (BF16, context 32,768, 4 snapshots, the table on the SSD) that is 25.0 GB (23.3 GiB, as `gravel doctor --gpu none`
 prints it), and `--ram-free-mib` (2 GiB) on top. On a machine with 47 GiB of RAM, about 40 GiB of it available, the
 defaults fit with room to spare, and `--ngram-table ram` does not, with either dense format: it is refused at start with the
-numbers and the advice `--ngram-table ssd`.
+numbers and the advice `--ngram-table ssd`. The least that runs, with 256 experts in RAM and the other defaults, is about 9.5 GB available
+with BF16 and 7.2 GB with `--dense int8` (calculated).
 
 ## `gravel doctor`
 
 `gravel doctor --gpu none` checks only what the CPU mode needs: the CPU's features, the threads it would run on, the pack and its drive, and
-the RAM as `CpuPlan` counts it. It prints the commands that run it, with `--dense int8` if BF16 does not fit and the dense format was not
-given. Without `--gpu none` it checks the cards as before and then adds the CPU mode's checks and commands as a section of its own, which
+the RAM as `CpuPlan::fit` counts it, with how many experts `--expert-ram` keeps in RAM and the least that runs. It prints the commands that
+run it, with `--dense int8` if BF16 does not fit, or keeps fewer experts in RAM than int8 would, and the dense format was not given. When
+some experts would stay on the SSD, a rotational disk is a failure. Without `--gpu none` it checks the cards as before and then adds the CPU mode's checks and commands as a section of its own, which
 does not count as a failure, so that a machine without a usable card still gets a command that works.
 
 ## Correctness
