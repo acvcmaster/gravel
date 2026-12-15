@@ -142,6 +142,14 @@ struct Group {
     rows: usize,
 }
 
+/// The groups of `size` rows that cover `tokens` rows, the last one perhaps shorter.
+fn groups((tokens, size): (usize, usize)) -> impl Iterator<Item = Group> {
+    (0..tokens).step_by(size).map(move |first| Group {
+        first,
+        rows: size.min(tokens - first),
+    })
+}
+
 impl Group {
     /// Whether a chunk is in it.
     fn holds(self, chunk: Chunk) -> bool {
@@ -300,7 +308,7 @@ pub(super) struct PromptPath {
     jobs: bool,
     /// The residency table of the pass.
     table: DeviceBuffer,
-    /// Where misses would go. All layers share it, as there are none.
+    /// Where misses would go, with room for a group's rows. All layers share it, as there are none.
     misses: MappedHost,
     /// Its layout.
     layout: MailboxLayout,
@@ -326,7 +334,8 @@ impl PromptPath {
         let chunk = size.chunk;
         let chunks = size.pass / chunk;
         let gdn_window = GdnWindow::new((context, chunk))?;
-        let layout = MailboxLayout::new(chunk);
+        // The wide kernels refuse a mailbox with room for fewer rows than a group.
+        let layout = MailboxLayout::new(size.expert_rows());
         let report = RouteReport::new(chunk);
         let zeroed = |bytes: usize| -> Result<MappedHost> {
             let memory = context.alloc_mapped_host(bytes)?;
@@ -480,11 +489,7 @@ impl PromptPath {
 
     /// The groups of rows of a pass whose routed experts run together.
     fn groups(&self, pass: &Pass<'_>) -> impl Iterator<Item = Group> + use<> {
-        let (tokens, size) = (pass.tokens.len(), self.size.expert_rows());
-        (0..tokens).step_by(size).map(move |first| Group {
-            first,
-            rows: size.min(tokens - first),
-        })
+        groups((pass.tokens.len(), self.size.expert_rows()))
     }
 
     /// Queues one layer of a pass on the 16-bit path: for each group of rows, the attention of its chunks, then its
@@ -1033,6 +1038,73 @@ mod tests {
             ] {
                 assert!(bad.check().is_err(), "{bad:?}");
             }
+        }
+    }
+
+    mod expert_rows {
+        use super::super::{EXPERT_ROWS, PromptSize};
+
+        /// A size of this chunk and pass.
+        fn size((chunk, pass): (usize, usize)) -> PromptSize {
+            PromptSize {
+                chunk,
+                pass,
+                ring: 256,
+                shortest: 1,
+                fp4: false,
+            }
+        }
+
+        #[test]
+        fn takes_the_pass_up_to_the_limit_in_whole_chunks_and_at_least_one_chunk() {
+            assert_eq!(size((512, 1024)).expert_rows(), 1024);
+            assert_eq!(size((512, 8192)).expert_rows(), EXPERT_ROWS);
+            // 2,048 is not a multiple of 768: two chunks fit.
+            assert_eq!(size((768, 7680)).expert_rows(), 1536);
+            assert_eq!(size((1024, 8192)).expert_rows(), 2048);
+            // A chunk above the limit is one group of its own.
+            assert_eq!(size((3072, 6144)).expert_rows(), 3072);
+        }
+    }
+
+    mod holds {
+        use super::super::{Chunk, Group};
+
+        /// A chunk that begins at `first`.
+        fn chunk(first: usize) -> Chunk {
+            Chunk {
+                index: 0,
+                first,
+                rows: 512,
+                end: first + 512,
+                all: 8192,
+            }
+        }
+
+        #[test]
+        fn holds_the_chunks_that_begin_in_it() {
+            let group = Group {
+                first: 2048,
+                rows: 2048,
+            };
+            assert!(!group.holds(chunk(1536)));
+            assert!(group.holds(chunk(2048)));
+            assert!(group.holds(chunk(3584)));
+            assert!(!group.holds(chunk(4096)));
+        }
+    }
+
+    mod groups {
+        use super::super::groups;
+
+        #[test]
+        fn covers_every_row_once_with_a_shorter_last_group() {
+            let found: Vec<(usize, usize)> = groups((5888, 2048))
+                .map(|group| (group.first, group.rows))
+                .collect();
+            assert_eq!(found, [(0, 2048), (2048, 2048), (4096, 1792)]);
+            assert_eq!(groups((2048, 2048)).count(), 1);
+            assert_eq!(groups((0, 2048)).count(), 0);
         }
     }
 }

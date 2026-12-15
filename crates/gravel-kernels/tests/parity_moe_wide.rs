@@ -53,8 +53,11 @@ const REPORTED: usize = 100;
 const SAMPLE: usize = 41;
 /// The window number.
 const WINDOW: u32 = 7;
-/// The mailbox layout of the 8-row windows; the wide kernels use only its fault line.
-const LAYOUT: MailboxLayout = MailboxLayout::new(CHUNK);
+/// The mailbox layout, with room for the rows of every pass: the wide kernels refuse a mailbox with less.
+const LAYOUT: MailboxLayout = MailboxLayout::new(TIMED_ROWS);
+/// The layer as the kernels see it: the rig loads one layer's weights, and its residency row and mailbox are the
+/// first, so that one mailbox of [`LAYOUT`] is enough.
+const RIG_LAYER: usize = 0;
 
 /// The pack: `GRAVEL_TEST_PACK` in `models/`, by default the v2 pack.
 fn open_pack() -> Pack {
@@ -121,7 +124,7 @@ struct Rig {
     residency: DeviceBuffer,
     /// The window number.
     window: DeviceBuffer,
-    /// The mailboxes of 40 layers.
+    /// The mailbox of [`RIG_LAYER`].
     host: MappedHost,
     /// The route report, `u16 [ROWS, 8]`.
     report: MappedHost,
@@ -129,8 +132,6 @@ struct Rig {
     x: DeviceBuffer,
     /// Block output.
     y: DeviceBuffer,
-    /// The layer.
-    layer: usize,
     /// Its dense weights.
     dense: MoeLayer,
     /// Each expert's payload.
@@ -151,7 +152,7 @@ impl Rig {
     /// Opens the card and loads a layer with every expert in a slot.
     fn open((pack, layer): (&Pack, usize)) -> Self {
         let context = Context::new(&Device::get(ordinal()).unwrap()).unwrap();
-        let host = context.alloc_mapped_host(40 * LAYOUT.stride()).unwrap();
+        let host = context.alloc_mapped_host(LAYOUT.stride()).unwrap();
         host.view()
             .write((0, vec![0u8; host.view().len()].as_slice()))
             .unwrap();
@@ -173,7 +174,7 @@ impl Rig {
         }
 
         let dense = with_weights((pack, layer), |weights| {
-            MoeLayer::upload((&context, u32::try_from(layer).unwrap(), weights)).unwrap()
+            MoeLayer::upload((&context, u32::try_from(RIG_LAYER).unwrap(), weights)).unwrap()
         });
         let rig = Self {
             wide: WideKernels::load(&context).unwrap(),
@@ -187,7 +188,6 @@ impl Rig {
             slots,
             stream,
             context,
-            layer,
             dense,
             payloads,
         };
@@ -208,7 +208,7 @@ impl Rig {
             })
             .collect();
         self.residency
-            .write((self.layer * 1024, row.as_slice()))
+            .write((RIG_LAYER * 1024, row.as_slice()))
             .unwrap();
     }
 
@@ -556,7 +556,7 @@ fn check_layer((pack, layer): (&Pack, usize)) {
         outputs: BTreeMap::new(),
     };
     collect((scratch.block(), 0, ROWS, &mut wide));
-    let fault = Mailbox::new((rig.host.view(), LAYOUT, layer)).fault(WINDOW);
+    let fault = Mailbox::new((rig.host.view(), LAYOUT, RIG_LAYER)).fault(WINDOW);
     assert!(fault.is_none(), "layer {layer}: {fault:?}");
     assert_eq!(wide.hidden.len(), ROWS * 8, "layer {layer}: runs");
     let differing = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
@@ -657,7 +657,7 @@ fn a_missing_expert_faults_and_leaves_the_other_rows_alone() {
     let missing = usize::from(experts[5 * 8 + 3]);
     rig.reside(&[missing]);
     rig.run_wide((&scratch, 1_000_000));
-    let fault = Mailbox::new((rig.host.view(), LAYOUT, layer)).fault(WINDOW);
+    let fault = Mailbox::new((rig.host.view(), LAYOUT, RIG_LAYER)).fault(WINDOW);
     let partial = rig.output();
     let rows_with = (0..ROWS)
         .filter(|row| experts[row * 8..][..8].contains(&u16::try_from(missing).unwrap()))

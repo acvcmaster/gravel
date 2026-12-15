@@ -13,7 +13,7 @@
 
 use super::mailbox::MailboxLayout;
 use super::{MoeFp4Scratch, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWindow, Stage};
-use crate::params::moe::MoeWideParams;
+use crate::params::moe::{MoeParams, MoeWideParams};
 use crate::{KernelError, Result};
 use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
 
@@ -29,6 +29,36 @@ const THREADS: u32 = 256;
 const BLOCKS_PER_SM: u32 = 2;
 /// Bytes of the counts: one word per expert and the number of tasks, rounded up.
 const COUNTS_BYTES: usize = 2048;
+/// Alignment of the addresses that `cp.async.bulk` copies from: the block input and the hidden values.
+const BULK_ALIGN: u64 = 16;
+
+/// Refuses a mailbox with room for fewer rows than a pass: the combine reads a row's host sum at the row's place in it.
+fn check_mailbox((layout, rows): (MailboxLayout, u32)) -> Result<()> {
+    if layout.rows() < rows as usize {
+        return Err(KernelError::Invalid {
+            kernel: "moe_wide",
+            reason: format!(
+                "the mailbox has room for {} rows, fewer than the {rows} of the pass",
+                layout.rows()
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Refuses a block input or hidden array that bulk copies cannot read: they need 16-byte-aligned addresses.
+fn check_aligned(block: &MoeParams) -> Result<()> {
+    [("block input", block.x), ("hidden values", block.hidden)]
+        .into_iter()
+        .find(|(_, address)| !address.is_multiple_of(BULK_ALIGN))
+        .map_or(Ok(()), |(what, address)| {
+            Err(KernelError::Invalid {
+                kernel: "moe_wide",
+                reason: format!("the {what} at {address:#x} is not aligned to {BULK_ALIGN} bytes"),
+            })
+        })
+}
 
 /// The device memory of a pass's expert blocks: that of [`MoeScratch`] for all of its rows, and the counts.
 #[derive(Debug)]
@@ -56,13 +86,7 @@ impl WideScratch {
     ///
     /// Fails if `rows` is 0 or above [`MAX_PASS_ROWS`], or the card has no room.
     pub fn new(context: &Context, (rows, fp4): (usize, bool)) -> Result<Self> {
-        if rows == 0 || rows > MAX_PASS_ROWS {
-            return Err(KernelError::Invalid {
-                kernel: "moe_wide",
-                reason: format!("{rows} rows is not between 1 and {MAX_PASS_ROWS}"),
-            });
-        }
-
+        Self::check_rows(rows)?;
         Ok(Self {
             block: MoeScratch {
                 buffer: context.alloc(MoeScratch::bytes(rows))?,
@@ -78,6 +102,18 @@ impl WideScratch {
                 })
                 .transpose()?,
         })
+    }
+
+    /// Refuses passes of no rows or more than [`MAX_PASS_ROWS`].
+    fn check_rows(rows: usize) -> Result<()> {
+        if rows == 0 || rows > MAX_PASS_ROWS {
+            return Err(KernelError::Invalid {
+                kernel: "moe_wide",
+                reason: format!("{rows} rows is not between 1 and {MAX_PASS_ROWS}"),
+            });
+        }
+
+        Ok(())
     }
 
     /// The FP4 arrays, for checks.
@@ -166,12 +202,14 @@ impl WideKernels {
         ]
     }
 
-    /// Builds the parameters of one layer for passes of one size. The tier's mailbox layout may be for fewer rows,
-    /// as nothing is posted to it; only its fault line is used.
+    /// Builds the parameters of one layer for passes of one size. Nothing is posted to the tier's mailbox and only its
+    /// fault line is written, but the combine reads a row's host sum there if a reply came, so it has room for the
+    /// pass's rows.
     ///
     /// # Errors
     ///
-    /// Fails if the pass has no rows or more than the scratch has room for, or the reported rows are not in it.
+    /// Fails if the pass has no rows or more than the scratch or the mailbox has room for, the reported rows are not
+    /// in it, or the block input is not aligned to 16 bytes.
     pub fn params(
         (layer, scratch, tier, window): (&MoeLayer, &WideScratch, &MoeTier<'_>, &WideWindow),
     ) -> Result<MoeWideParams> {
@@ -186,6 +224,7 @@ impl WideKernels {
             });
         }
 
+        check_mailbox((tier.layout, window.rows))?;
         let roomy = MoeTier {
             layout: MailboxLayout::new(scratch.block.rows),
             ..*tier
@@ -205,6 +244,7 @@ impl WideKernels {
         block.mailbox = tier
             .layout
             .addresses((tier.mailboxes, layer.layer as usize));
+        check_aligned(&block)?;
         Ok(MoeWideParams {
             block,
             counts: scratch.counts.ptr().0,
@@ -318,4 +358,75 @@ impl WideStage {
         Self::Down,
         Self::Combine,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod bytes {
+        use super::*;
+
+        #[test]
+        fn adds_the_counts_and_with_fp4_the_rounded_arrays() {
+            let plain = WideScratch::bytes((4096, false));
+            assert_eq!(plain, MoeScratch::bytes(4096) + COUNTS_BYTES);
+            assert_eq!(
+                WideScratch::bytes((4096, true)) - plain,
+                MoeFp4Scratch::bytes(4096)
+            );
+            // About 82 KiB a row, as documented.
+            assert!((80 * 1024..84 * 1024).contains(&(plain / 4096)), "{plain}");
+        }
+    }
+
+    mod check_rows {
+        use super::*;
+
+        #[test]
+        fn refuses_no_rows_and_more_than_a_pass_has() {
+            assert!(WideScratch::check_rows(0).is_err());
+            assert!(WideScratch::check_rows(1).is_ok());
+            assert!(WideScratch::check_rows(MAX_PASS_ROWS).is_ok());
+            assert!(WideScratch::check_rows(MAX_PASS_ROWS + 1).is_err());
+        }
+    }
+
+    mod check_mailbox {
+        use super::*;
+
+        #[test]
+        fn refuses_a_mailbox_with_room_for_fewer_rows_than_the_pass() {
+            assert!(check_mailbox((MailboxLayout::new(2048), 2048)).is_ok());
+            assert!(check_mailbox((MailboxLayout::new(4096), 1792)).is_ok());
+            let error = check_mailbox((MailboxLayout::new(512), 2048)).unwrap_err();
+            assert!(error.to_string().contains("room for 512 rows"), "{error}");
+        }
+    }
+
+    mod check_aligned {
+        use super::*;
+
+        #[test]
+        fn refuses_an_input_or_hidden_array_off_16_bytes() {
+            let aligned = MoeParams {
+                x: 0x1000,
+                hidden: 0x2_0000,
+                ..MoeParams::default()
+            };
+            assert!(check_aligned(&aligned).is_ok());
+            for block in [
+                MoeParams {
+                    x: 0x1008,
+                    ..aligned
+                },
+                MoeParams {
+                    hidden: 0x2_0002,
+                    ..aligned
+                },
+            ] {
+                assert!(check_aligned(&block).is_err(), "{block:?}");
+            }
+        }
+    }
 }
