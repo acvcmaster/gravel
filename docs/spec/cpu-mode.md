@@ -173,7 +173,14 @@ started on the machine gave similar numbers and is not used.
 **Where the time goes** (B, from the engine's own clocks). *Answers* are bound by reading weights from RAM: per token BF16 reads about 5.1 GB
 (4.6 of dense weights, 0.5 of experts) and int8 about 2.9 GB, at about 21 GB/s either way, which is what `dense_bench` measured for the
 1 GB output head alone (head with one token: 21 GB/s BF16 and int8, with and without prefetch). GDN's projections take the largest share
-(about 40%), then the head, the experts, attention and the hyper-connections. Whether this machine can read faster than 21 GB/s with
-these threads (a plain read test, and the second hardware threads) was queued and not run. *Prompts* are bound by arithmetic: at 4,096
+(about 40%), then the head, the experts, attention and the hyper-connections. *Prompts* are bound by arithmetic: at 4,096
 tokens GDN about 31% (its recurrence little), routed experts 30%, QSA 17%, hyper-connections 15%. The dense kernel reaches about 330 GMAC/s
 on 512 tokens. A card is 40 to 50 times faster.
+
+**The plain read** (2026-12-15, after the RAM was changed to 47 GiB; single runs, not A-B-B-A; same CPU at 120 W, card memory
+overclock on, nothing else running; `dense_bench --stream` and `--tokens 1`, `models/artifacts/2026-12-15/p6/stream-1.txt`). Summing
+2 GiB on the engine's 7 threads reads 28.3 and 28.1 GB/s in two runs; adding the 7 second hardware threads gives 28.5 and 28.6 GB/s, so
+the SMT pool would add no bandwidth. The one-token dense kernel on the 1 GB output head reads 29.9 GB/s in BF16 and 30.5 GB/s in int8 in
+the same job, as fast as the plain read: the kernel is not what holds answers back, and a one-row kernel has nothing to gain on large
+matrices. The smaller matrices fit in the caches and their figures are not RAM bandwidth. The head's 21 GB/s of 2026-12-14 was on the
+other RAM, or under load; the decode rates above were not measured again.
