@@ -89,7 +89,7 @@ const SUMMED_OVER: &[(&str, &str)] = &[
 ];
 
 /// One sample.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Sample {
     /// When it was taken, in seconds since the start of the server.
     at: f64,
@@ -183,6 +183,7 @@ fn push_string(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
+
     out.push('"');
 }
 
@@ -200,41 +201,42 @@ impl Kept {
     /// Reads one sample from the text of `/metrics`.
     fn read(&mut self, text: &str) -> Box<[f64]> {
         let mut values: Vec<Option<f64>> = vec![None; self.series.len()];
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("# TYPE ") {
-                for name in counters_of(rest) {
-                    if KEPT_LINES.contains(&name.as_str()) && !self.counters.contains(&name) {
-                        self.counters.push(name);
-                    }
-                }
-
-                continue;
-            }
-
-            let Some((key, value)) = line.rsplit_once(' ').filter(|_| !line.starts_with('#'))
-            else {
-                continue;
-            };
-            let Some(key) = kept_key(key) else {
-                continue;
-            };
-            let value = value.parse::<f64>().unwrap_or(f64::NAN);
-            let index = match self.series.iter().position(|known| *known == key) {
-                Some(index) => index,
-                None if self.series.len() < MOST_SERIES => {
-                    self.series.push(key);
-                    values.push(None);
-                    self.series.len() - 1
-                }
-                None => continue,
-            };
-            values[index] = Some(values[index].map_or(value, |sum| sum + value));
-        }
-
+        text.lines()
+            .for_each(|line| self.read_line((line, &mut values)));
         values
             .into_iter()
             .map(|value| value.unwrap_or(f64::NAN))
             .collect()
+    }
+
+    /// Reads one line of `/metrics` into the values of a sample, and notes the counters of a `# TYPE` line.
+    fn read_line(&mut self, (line, values): (&str, &mut Vec<Option<f64>>)) {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let new: Vec<String> = counters_of(rest)
+                .into_iter()
+                .filter(|name| KEPT_LINES.contains(&name.as_str()) && !self.counters.contains(name))
+                .collect();
+            self.counters.extend(new);
+            return;
+        }
+
+        let Some((key, value)) = line.rsplit_once(' ').filter(|_| !line.starts_with('#')) else {
+            return;
+        };
+        let Some(key) = kept_key(key) else {
+            return;
+        };
+        let value = value.parse::<f64>().unwrap_or(f64::NAN);
+        let index = match self.series.iter().position(|known| *known == key) {
+            Some(index) => index,
+            None if self.series.len() < MOST_SERIES => {
+                self.series.push(key);
+                values.push(None);
+                self.series.len() - 1
+            }
+            None => return,
+        };
+        values[index] = Some(values[index].map_or(value, |sum| sum + value));
     }
 
     /// Adds a sample, and thins and drops what is older.
@@ -368,7 +370,16 @@ impl History {
     /// and a value that is not a number is `null`.
     #[must_use]
     pub fn to_json(&self, view: HistoryView) -> String {
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        // The rows are copied under the lock and written after it, so that the sampler never waits for a reader.
+        let (series, counters, samples) = {
+            let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let samples: Vec<Sample> = kept
+                .samples()
+                .filter(|sample| sample.at > view.since || view.since <= 0.0)
+                .cloned()
+                .collect();
+            (kept.series.clone(), kept.counters.clone(), samples)
+        };
         let mut out = String::with_capacity(64 * 1024);
         let _ = write!(
             out,
@@ -378,34 +389,30 @@ impl History {
             HISTORY_STEP.as_secs_f64()
         );
         let list = |out: &mut String, names: &[String]| {
-            for (index, name) in names.iter().enumerate() {
+            names.iter().enumerate().for_each(|(index, name)| {
                 if index > 0 {
                     out.push(',');
                 }
+
                 push_string(out, name);
-            }
+            });
         };
-        list(&mut out, &kept.series);
+        list(&mut out, &series);
         out.push_str("],\"counters\":[");
-        list(&mut out, &kept.counters);
+        list(&mut out, &counters);
         out.push_str("],\"samples\":[");
-        let mut first = true;
-        for sample in kept
-            .samples()
-            .filter(|sample| sample.at > view.since || view.since <= 0.0)
-        {
-            if !first {
+        samples.iter().enumerate().for_each(|(index, sample)| {
+            if index > 0 {
                 out.push(',');
             }
-            first = false;
+
             let _ = write!(out, "[{:.3}", sample.at);
-            for value in &sample.values {
+            sample.values.iter().for_each(|value| {
                 out.push(',');
                 push_number(&mut out, *value);
-            }
+            });
             out.push(']');
-        }
-
+        });
         out.push_str("]}");
         out
     }
@@ -502,6 +509,7 @@ mod tests {
             ] {
                 assert!(json.contains(kept), "{kept} in {json}");
             }
+
             for left_out in [
                 "purpose=\\\"kv\\\"",
                 "position",
@@ -511,6 +519,7 @@ mod tests {
             ] {
                 assert!(!json.contains(left_out), "{left_out} in {json}");
             }
+
             for counter in [
                 "\"gravel_decode_tokens_total\"",
                 "\"gravel_ngram_read_seconds_count\"",
@@ -519,6 +528,7 @@ mod tests {
                 let counters = &json[json.find("\"counters\"").unwrap()..];
                 assert!(counters.contains(counter), "{counter}");
             }
+
             let [(_, values)] = &samples((&history, 0.0))[..] else {
                 panic!("not one sample");
             };
@@ -616,6 +626,7 @@ mod tests {
                 let at = index as f64 * step;
                 history.record_text((&text(((at * 10.0).round() as u64, 100.0)), at));
             }
+
             history
         }
 
@@ -685,12 +696,14 @@ mod tests {
                 });
                 registry.record_pcie((gpu, [1.0, 2.0]));
             }
+
             registry.record_vram(((crate::GpuId::new(0), crate::VramPurpose::Dense), 8));
             registry.count_predictions((crate::GpuId::new(0), [0, 0]));
             let history = History::new();
             for second in 0..4000u32 {
                 history.record((&registry, f64::from(second)));
             }
+
             let bytes = history.heap_bytes();
             assert_eq!(history.len(), 300 + 1650 + 1);
             assert!(bytes < 1200 * 1024, "{bytes}");
