@@ -98,8 +98,8 @@ fn refuse(problems: Vec<String>) -> Result<(), SettingsError> {
 }
 
 impl Resolved {
-    /// What makes other settings meaningless.
-    fn moot(&self) -> [Moot; 12] {
+    /// What makes the settings of the cards meaningless: the CPU mode, and one card.
+    fn moot_of_cards(&self) -> [Moot; 2] {
         let settings = &self.settings;
         [
             Moot {
@@ -109,6 +109,25 @@ impl Resolved {
                 names: FOR_CARDS,
                 any_source: true,
             },
+            Moot {
+                applies: settings.gpu.peer.is_none(),
+                by: "gpu",
+                why: "is about a second card, so it needs --gpu MAIN,PEER",
+                names: &[
+                    "peer-alloc",
+                    "peer-vram-free-mib",
+                    "peer-deadline-ms",
+                    "peer-reply",
+                ],
+                any_source: settings.gpu.is_cpu(),
+            },
+        ]
+    }
+
+    /// What makes other settings meaningless.
+    fn moot(&self) -> Vec<Moot> {
+        let settings = &self.settings;
+        let others = [
             Moot {
                 applies: settings.prompt_path == Switch::Off,
                 by: "prompt-path",
@@ -130,18 +149,6 @@ impl Resolved {
                 why: "has no effect with --ngram-table ram, which has no cache and no reads",
                 names: &["ngram-cache-mib", "ngram-queue-depth"],
                 any_source: false,
-            },
-            Moot {
-                applies: settings.gpu.peer.is_none(),
-                by: "gpu",
-                why: "is about a second card, so it needs --gpu MAIN,PEER",
-                names: &[
-                    "peer-alloc",
-                    "peer-vram-free-mib",
-                    "peer-deadline-ms",
-                    "peer-reply",
-                ],
-                any_source: settings.gpu.is_cpu(),
             },
             Moot {
                 applies: settings.gpu.peer.is_some(),
@@ -209,7 +216,8 @@ impl Resolved {
                 names: FOR_SLOTS,
                 any_source: false,
             },
-        ]
+        ];
+        self.moot_of_cards().into_iter().chain(others).collect()
     }
 
     /// The settings that mean nothing and have another value than the default one, each with what to say about it and
