@@ -139,6 +139,7 @@ assume Linux file semantics:
 | `gravel` `tests/complete.rs` `is_0_when_the_reader_leaves_...` | Windows cannot wait for a pipe's reader to leave |
 | `gravel` `remote::...::explains_a_request_that_is_too_large` | see below |
 | `gravel-model` `partial::...::rejects_a_file_replaced_...`, `refuses_a_replaced_partial_file_...`, `convert::...::counts_only_the_blocks_a_stale_partial_file_has` | under Wine a removed file that is still open keeps its name until the last handle closes (classic Windows semantics); Windows 10 1903 and later use POSIX deletion on NTFS, where they may pass. The last also needs a sparse file from `set_len`, which NTFS allocates. Unverified on NTFS |
+| `gravel-server` `search::https::...::refuses_broken_and_oversized_answers` | hangs under Wine: the test's stand-in server writes 3 MiB, the client closes, and the write never ends. Unverified on Windows |
 | `gravel-sys` `direct_io::...::refuses_tmpfs_...`, `a_failed_submission_stops_the_reader`, and the real-disk tests | Linux paths and `io_uring`'s single issuer (not compiled on Windows) |
 
 Differences that Gate C found, for a real machine to confirm:
