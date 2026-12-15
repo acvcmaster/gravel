@@ -192,10 +192,11 @@ dashboard of the web page does not show the new series yet.
 ## Correctness
 
 - **All experts in RAM:** the code path of the pinned store is the one from before, unchanged except that the scalars are kept beside it. The
-  test `answer_bits::prints_the_hash_of_every_answer` must give main's hashes (2dd0db231aabee8d a8ceb242c59a7c3d 067632fa8f7bed1b 7e59e7b9418ac93f on
-  the 5070).
+  test `answer_bits::prints_the_hash_of_every_answer` gave main's hashes (2dd0db231aabee8d a8ceb242c59a7c3d 067632fa8f7bed1b 7e59e7b9418ac93f) on the
+  5070 at 6db60af.
 - **A small share:** `answer_bits::a_small_share_of_experts_in_ram_gives_the_same_bits_as_all_of_them` runs the same four answers with all experts
-  and with 4 GiB (2,421 experts), in one process one after the other, and wants the same hashes of tokens and of the whole committed state. The
+  and with 4 GiB (2,421 experts), in one process one after the other, and wants the same hashes of tokens and of the whole committed state. It
+  passed on the 5070 at 6db60af: the same four answer hashes and the same four state hashes. The
   placement on the card is frozen (`copies_per_window: 0`), so the CPU runs the same experts; only where their bytes come from changes. Swaps would
   make the placement depend on timing, and then bits differ as they would with any change of timing (`peer-mode.md`, "When the bits are equal").
 - **The cache:** `ssd_experts` compares experts held, copied out and prefetched with the pack's bytes tiled independently, checks the counters,
@@ -203,7 +204,11 @@ dashboard of the web page does not show the new series yet.
 
 ## Speed
 
-No speed claims. A labelled single timing per share is in the report of the branch when it was run.
+No speed claims. One labelled time, 2026-12-15 at 6db60af, the 5070 (card 0 of the queue), int8 dense weights, 3,000 slots and a frozen
+placement, the four answers of `answer_bits` (150 tokens each, two through windows and two after a prompt pass of 1,500 tokens), in one
+process: **12.0 s with all experts pinned, 30.6 s with 4 GiB (2,421 experts)**. With 4 GiB the cache answered 86% of 156,221 lookups, read 16,375
+experts into RAM and 5,398 straight for the prompt rings (38.6 GB, 20.5 s of reads summed over the readers). One run each, with a cold cache and
+other jobs on the machine; the passes' reads one at a time (below) are a large part of it. Log: `models/artifacts/2026-12-15/s1/answer-gate.log`.
 
 ## Not done
 
