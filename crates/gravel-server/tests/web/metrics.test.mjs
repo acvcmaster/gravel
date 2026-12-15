@@ -7,7 +7,7 @@ import {
   COARSE, FINE, INTERVAL, INTERVALS, KEPT, MOST_POINTS, MOST_TEXT, cardsOf, createHistory, derive, draftersOf, format, growth, longestGap, observed,
   parseMetrics, readInterval, summary, thin, ticks, tiersOf, wasRestarted,
 } from "../../web/src/metrics.ts";
-import {PREDICTED, PREDICTED_USED, grewOver, predictionOver, runs} from "../../web/src/metrics.ts";
+import {PREDICTED, PREDICTED_USED, grewOver, leftMargin, predictionOver, runs} from "../../web/src/metrics.ts";
 import {JOIN_GAP, MOST_HISTORY_TEXT, energyOver, readHistory} from "../../web/src/metrics.ts";
 
 const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
@@ -458,5 +458,21 @@ describe("numbers", () => {
       const lines = ticks(top);
       assert.ok(lines.length >= 2 && lines.length <= 6 && lines.at(-1) >= top * 0.999, `${top}: ${lines}`);
     }
+  });
+});
+
+describe("the left margin of a chart", () => {
+  it("is never less than before, so short values look as they did", () => {
+    assert.equal(leftMargin({labels: ["0", "50", "100"], width: 800}), 66);
+  });
+
+  it("grows to fit the widest value on the axis, so no digit is cut off", () => {
+    const margin = leftMargin({labels: ["0", "2,000 tok/s", "4,000 tok/s", "8,000 tok/s"], width: 800});
+    assert.ok(margin >= "8,000 tok/s".length * 7.5 + 8, `margin ${margin}`);
+  });
+
+  it("stays within a third of a narrow chart and a fixed most", () => {
+    assert.ok(leftMargin({labels: ["123,456,789,000 tok/s"], width: 300}) <= 100);
+    assert.ok(leftMargin({labels: ["123,456,789,000 tok/s"], width: 2000}) <= 140);
   });
 });

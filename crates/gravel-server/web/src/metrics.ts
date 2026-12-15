@@ -533,6 +533,29 @@ export type Format = (value: number | null | undefined) => string;
 export const format = Object.fromEntries(Object.entries(formats).map(([name, how]) => (
   [name, (value: unknown) => (Number.isFinite(value) ? how(value as number) : "–")]))) as Record<keyof typeof formats, Format>;
 
+// Room between a value on the axis and the plot, and the widest a left margin may grow, in pixels.
+export const TICK_GAP = 8;
+const LEAST_LEFT = 66, MOST_LEFT = 140;
+
+// How wide a value on the axis is drawn, so that the left margin fits the widest one. Where there is no canvas (tests), a
+// generous width per character stands in.
+let measurer: CanvasRenderingContext2D | null | undefined;
+function tickWidth(text: string): number {
+  if (measurer === undefined) {
+    measurer = typeof document === "undefined" ? null : document.createElement("canvas").getContext("2d");
+    if (measurer) measurer.font = `12px ${getComputedStyle(document.body).fontFamily}`;
+  }
+
+  return measurer ? measurer.measureText(text).width : text.length * 7.5;
+}
+
+/** The left margin that shows the widest value on the axis whole: never less than before, and never more than a third of a
+ *  narrow chart. */
+export function leftMargin({labels, width}: {labels: string[]; width: number}): number {
+  const widest = Math.max(0, ...labels.map(tickWidth));
+  return Math.round(Math.min(Math.max(LEAST_LEFT, widest + TICK_GAP + 4), MOST_LEFT, Math.max(LEAST_LEFT, width / 3)));
+}
+
 // Round values for an axis from 0 to at least `top`.
 export function ticks(top: number, {most = 4, whole = false} = {}): number[] {
   const rough = (top > 0 ? top : 1) / most, power = 10 ** Math.floor(Math.log10(rough));

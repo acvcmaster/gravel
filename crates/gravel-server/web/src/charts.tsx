@@ -7,7 +7,7 @@
 import {useLayoutEffect, useRef, useState} from "react";
 import type {KeyboardEvent, PointerEvent} from "react";
 
-import {runs, thin, ticks} from "./metrics.ts";
+import {TICK_GAP, leftMargin, runs, thin, ticks} from "./metrics.ts";
 import type {Format, Point, Value} from "./metrics.ts";
 
 const HEIGHT = 168, LEFT = 66, RIGHT = 12, TOP = 10, BOTTOM = 24;
@@ -60,7 +60,8 @@ export function TimeChart({title, note, format, lines, points, from, now, max, d
   const has = parts.some((part) => part.length > 0);
   const measured = drawn.filter(({values}) => lines.some(({key}) => isValue(values[key])));
   const levels = ticks(max ?? Math.max(0, ...parts.flat(2).map(([, value]) => value)), {whole}), top = levels.at(-1)!;
-  const x = (time: number) => LEFT + ((time - from) / (now - from)) * (width - LEFT - RIGHT);
+  const left = leftMargin({labels: has ? levels.map((value) => format(value)) : [], width});
+  const x = (time: number) => left + ((time - from) / (now - from)) * (width - left - RIGHT);
   const y = (value: number) => HEIGHT - BOTTOM - (value / top) * (HEIGHT - TOP - BOTTOM);
   const Dot = ({at: [time, value], look}: {at: [number, number]; look: string}) => <circle className={`dot ${look}`} cx={x(time)} cy={y(value)} r={4}/>;
 
@@ -73,7 +74,7 @@ export function TimeChart({title, note, format, lines, points, from, now, max, d
   });
 
   const choose = (event: PointerEvent<SVGSVGElement>) => {
-    const inside = (event.clientX - event.currentTarget.getBoundingClientRect().left - LEFT) / Math.max(1, width - LEFT - RIGHT);
+    const inside = (event.clientX - event.currentTarget.getBoundingClientRect().left - left) / Math.max(1, width - left - RIGHT);
     setChosen(from + Math.max(0, Math.min(1, inside)) * (now - from));
   };
   const onKey = (event: KeyboardEvent) => {
@@ -100,8 +101,8 @@ export function TimeChart({title, note, format, lines, points, from, now, max, d
           {width > 0 && <>
             {(has ? levels : [0]).map((value) => (
               <g key={value}>
-                <line className={value ? "grid" : "base"} x1={LEFT} x2={width - RIGHT} y1={Math.round(y(value)) + 0.5} y2={Math.round(y(value)) + 0.5}/>
-                {has && <text className="tick" x={LEFT - 8} y={y(value) + 4} textAnchor="end">{format(value)}</text>}
+                <line className={value ? "grid" : "base"} x1={left} x2={width - RIGHT} y1={Math.round(y(value)) + 0.5} y2={Math.round(y(value)) + 0.5}/>
+                {has && <text className="tick" x={left - TICK_GAP} y={y(value) + 4} textAnchor="end">{format(value)}</text>}
               </g>))}
             {Array.from({length: steps + 1}, (_, i) => (
               <text key={i} className="tick" x={x(now - (span * i) / steps)} y={HEIGHT - 6} textAnchor={i === 0 ? "end" : i === steps ? "start" : "middle"}>

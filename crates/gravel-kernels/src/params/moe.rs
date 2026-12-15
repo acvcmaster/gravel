@@ -161,6 +161,21 @@ param_structs! {
         reserved: u32 => "unsigned",
     }
 
+    /// The routed experts of a prompt pass in wide tiles, `kernels/moe_wide.cu`.
+    struct MoeWideParams {
+        /// The block's parameters for the pass's rows. Its `jobs` receive the tasks of up to 64 runs, and its
+        /// `report` stays 0, because the route kernel would report every row.
+        block: MoeParams => "MoeParams",
+        /// Scratch: each expert's runs in the pass, `[256]`, then the number of tasks.
+        counts: u64 => "unsigned *",
+        /// Mapped host memory for the chosen experts of the reported rows, `u16 [report_rows, 8]`, or 0.
+        report: u64 => "unsigned short *",
+        /// The first reported row.
+        report_first: u32 => "unsigned",
+        /// Rows reported.
+        report_rows: u32 => "unsigned",
+    }
+
     /// Rearranging one expert into a slot.
     struct MoeTileParams {
         /// The expert as in the pack: codes, scales and scalars, in device memory.
