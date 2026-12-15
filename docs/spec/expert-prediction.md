@@ -201,7 +201,7 @@ Behind `--expert-prediction router` (read, 2026-12-14, branch `p7/router-ahead`)
   (`CardTier::begin_tokens`). The main card's swap thread, on its CPU from `gravel_cpu::topology` as before, then watches the records of that
   window without sleeping, layer by layer. For each record it estimates when the next layer plans: the running mean of the time from that
   layer's record to the next layer's record, because the next record is written beside the next plan. An expert that is listed, not on the
-  card, not on its way and held by the store is copied if the copy can land by then, less `--expert-prediction-margin-us`, counting the
+  card, not on its way, held by the store and hotter than the coldest resident at the window's start (since db54d0a) is copied if the copy can land by then, less `--expert-prediction-margin-us`, counting the
   link's queue at the measured time per copy. Each copy goes through the mechanism of phase 2: into a free slot, followed on the same stream
   by its table entry, published at the next boundary like any other.
 - **The link:** while the router ahead is on, the swaps of finished windows no longer go to the copy stream all at once (18 to 32 of them on
@@ -226,8 +226,12 @@ unused copies; log `models/artifacts/2026-12-14/router-ahead/gpu-tests-5060ti.lo
   swaps kept the link busy; since then a swap goes to the link only when it is idle, and the test waits 1 ms instead of 0.4.
 - `expert_prediction`: with a frozen placement the router ahead gave the same 96 greedy tokens as no prediction, copied nothing, and the swap
   thread read 3,978 records of 102 windows. With 32 copies per window it made 3,280 predicted copies, 1,299 used.
-- **Not run yet:** `answer_bits` on the 5070 with prediction off (against main's hashes) and with `GRAVEL_TEST_ROUTER_AHEAD=1`, and the tests
-  again after the spares and the giving up of unused copies (d3c17c6). Both were queued and stopped when the work was paused.
+- **2026-12-15, after merging `m4/prompt`** (logs in `models/artifacts/2026-12-15/p7/`): `answer_bits` on the 5070 gave main's four hashes
+  (2dd0db231aabee8d, a8ceb242c59a7c3d, 067632fa8f7bed1b, 7e59e7b9418ac93f) and the same states with prediction off and with
+  `GRAVEL_TEST_ROUTER_AHEAD=1`, at 8e44709 and again at db54d0a. On the 5060 Ti, `parity_moe_ahead` and `expert_prediction` passed. The router's table test
+  failed at d3c17c6: it still asked for 0 spares, which since then also cap the copies held, so nothing was copied. `--expert-prediction-spares`
+  now refuses 0 (c21feeb). With 8 spares it passed: 63,243 entries checked, 2,379 seen before their table was published. Since only hot experts are copied
+  (db54d0a), it makes 43 to 45 copies instead of 621, and its floor went from 50 to 30 (02b553a). It still saw 159 entries before their table was published.
 
 ### Speed, first build (03c9f3d): it does not pay
 
@@ -261,9 +265,60 @@ Why, as far as these counters say:
 - The token-id passes were also slower here than on 2026-12-14 morning (123.7 against 143.1 without a drafter), with a range of 106 to 145; the
   CPU at its thermal limit is the likely cause, so these runs are only good for the direction.
 
-**Levers built after it (d3c17c6), not measured yet:** a predicted copy that its window did not use is given up instead of entering the table
+**Levers built after it (d3c17c6), measured below:** a predicted copy that its window did not use is given up instead of entering the table
 (`Residency::discard`), so it evicts nobody; and the router ahead holds at most `--expert-prediction-spares` slots with copies that no
 proposal has taken in, so the swaps keep theirs.
+
+### Speed after giving up unused copies, and the levers (2026-12-15): it still does not pay
+
+2026-12-15, 5070 alone (whole machine), `prediction_speed --modes off,router`, A-B-B-A twice unless "once" (4 passes per mode; once is 2),
+the four texts of `draft_speed`, up to 400 tokens each, official sampling, context 32,768, int8 dense weights, 32 copies per window,
+router with the best 12, 32 spares and margin 0 unless the row says otherwise. CPU power limit 120 W, 5070 power limit 250 W, 5070 memory
+16,801 MHz and core 2,857 to 2,872 MHz under load in every run, PCIe Gen 4 x16. Commit c21feeb (the engine of 8e44709) or c21feeb plus one
+patch, each patch alone. Logs, clocks, scripts and patches: `models/artifacts/2026-12-15/p7/`. The CPU package went from 68 °C to 95 °C over
+the afternoon, and the off passes got slower with it (147 down to 130 tok/s without a drafter), so compare each row's columns only, not rows.
+
+| Run (no drafter unless named) | Off, tok/s (range) | Router, tok/s (range) | Router vs off | CPU share, off and router | Predicted, used per window |
+|---|---|---|---|---|---|
+| d3c17c6 as is | 146.2 (143.0 to 147.5) | 134.7 (133.9 to 135.4) | -7.9% | 11.3%, 12.0% | 31.4, 3.7 |
+| Margin 10,000 us: nothing copied (once) | 147.3 (146.9 to 147.7) | 143.9 (143.8 to 144.0) | -2.3% | 11.3%, 12.2% | 0, 0 |
+| The same with 1 spare | 130.6 (124.6 to 134.5) | 127.1 (116.0 to 133.4) | -2.7% | 11.4%, 12.3% | 0, 0 |
+| DFlash 2 | 189.9 (184.8 to 195.1) | 168.2 (163.2 to 173.9) | -11.5% | 12.2%, 14.1% | 32.0, 4.6 |
+| DFlash 2, best 8 (once) | 194.6 (188.6 to 200.7) | 171.9 (168.9 to 174.8) | -11.7% | 12.1%, 13.8% | 31.8, 5.6 |
+| Spares 16 | 143.5 (133.7 to 148.0) | 138.6 (137.2 to 140.7) | -3.4% | 11.3%, 11.8% | 16.0, 2.0 |
+| Spares 64 | 144.9 (140.6 to 147.7) | 121.1 (117.9 to 124.1) | -16.4% | 11.4%, 13.3% | 47.6, 6.8 |
+| Best 8 | 145.3 (142.5 to 147.6) | 125.9 (122.0 to 128.3) | -13.4% | 11.2%, 11.8% | 25.4, 4.2 |
+| Best 16 | 145.0 (141.2 to 148.0) | 133.1 (130.5 to 136.2) | -8.2% | 11.2%, 12.2% | 32.0, 3.2 |
+| Sleep 10 us instead of spinning | 144.9 (142.6 to 148.2) | 130.3 (125.9 to 132.4) | -10.1% | 11.4%, 12.1% | 30.6, 4.0 |
+| The same, nothing copied (once) | 142.9 (142.3 to 143.6) | 138.6 (137.7 to 139.5) | -3.0% | 11.3%, 12.2% | 0, 0 |
+| Side stream at the greatest priority | 130.4 (122.0 to 138.1) | 114.2 (104.8 to 121.2) | -12.4% | 11.5%, 12.6% | 31.8, 3.4 |
+| Only experts hotter than the coldest resident | 138.4 (134.1 to 140.4) | 136.9 (131.8 to 141.5) | -1.1% | 11.4%, 12.0% | 5.1, 1.6 |
+| The same with 8 spares | 135.4 (133.9 to 137.0) | 127.1 (122.1 to 130.8) | -6.1% | 11.7%, 12.6% | 2.5, 0.6 |
+| The same with 8 spares, DFlash 2 | 170.8 (162.0 to 178.9) | 168.2 (165.5 to 170.9) | -1.5% | 12.7%, 13.3% | 6.0, 1.3 |
+| **Committed, 02b553a** (hotter only, best 12, 32 spares) | 139.5 (136.6 to 142.0) | 131.3 (125.4 to 137.4) | -5.8% | 11.5%, 12.0% | 5.3, 1.6 |
+| **Committed, 02b553a,** DFlash 2 | 196.3 (190.6 to 201.5) | 184.7 (179.9 to 186.8) | -5.9% | 12.1%, 13.2% | 16.1, 4.5 |
+
+What they say:
+
+- **Giving up unused copies did not fix it.** With them given up, the router ahead still loses 8% without a drafter and 11 to 12% with DFlash 2.
+  Its copies are mostly wrong: 3.7 of 31.4 per window used without a drafter, 4.6 of 32 with DFlash 2. The cap of `--expert-prediction-spares`
+  is reached in every window.
+- **The loss grows with the number of copies,** and roughly in step with it: 0 copies -2.3%, 16 -3.4%, 31 -7.9%, 48 -16.4%. A copy that its window
+  does not use still takes 70 us of the link and 1.77 MB of the RAM's bandwidth, which the CPU's experts and the swaps need in the same window.
+  Copies that are used (2 to 7 per window) save at most about 45 us each, 1 to 4% of a window, and only if they land in time.
+- **The fixed cost is 2 to 3%** without a single copy, and the CPU share is 0.9 points higher in it: more misses, with 1 spare as with 32, so not
+  from the slots the spares take. The likely cause is that swaps wait for an idle link in router mode and land later. The kernel's branch
+  of the graph is the other candidate. Neither was measured apart.
+- **Spinning is not the fixed cost:** sleeping instead was slower, with and without copies. The priority of the side stream made fewer
+  candidates late (17.7 against 24.8 per window) but did not help; that run was on the hottest machine, with the widest spread.
+- **Best 8 lost more than best 12** with fewer copies (25 against 31). That does not fit the pattern above, and it was not looked into.
+- **Copying only experts hotter than the coldest resident** (built in db54d0a, always on in router mode) cuts the copies to 5 per window without a
+  drafter (about 30% used) and to 16 with DFlash 2 (28% used). Its first run gave -1.1%, inside the spread, but the run of the committed code
+  gave -5.8%, so that -1.1% was noise. With DFlash 2 it halves the loss, -11.5% to -5.9%. It is never ahead of off.
+- **Conclusion:** on the 5070 alone the router ahead does not beat off in any setting tried. Its ceiling here is small: the copies used, 1.6
+  per window with the filter and no drafter, are worth about 1% of a window, less than the fixed cost of 2 to 3%. It stays **off**, and the branch is
+  not worth merging for speed. To win, it would need far better precision than the router of the next layer on this layer's input gives
+  (12 to 30% of copies used), or a fixed cost near zero. The 5060 Ti alone, where a miss costs the same but a copy 250 us, is worse placed.
 
 ## In the metrics
 
