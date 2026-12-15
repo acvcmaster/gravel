@@ -99,7 +99,7 @@ The Anthropic API has no place for this and stays as it is. `gravel chat` shows 
   The answer is JSON, `{"start": S, "now": N, "step": 1, "series": [KEY, ...], "counters": [NAME, ...], "samples": [[AT, V, ...], ...]}`:
   `start` is when the process was bound, in seconds since 1970, which tells one process from the next; `now` and each `AT` are seconds since
   then; a key is the part of a line of `/metrics` before its value; a value that is not a number is `null`. `?since=SECONDS` gives only the
-  samples after that time, and a time that is not a number of seconds is refused with 400. It is public, like `/metrics`, also with an API key,
+  samples after that time (0, the default, gives all of them, also the one taken at the start), and a time that is not a number of seconds is refused with 400. It is public, like `/metrics`, also with an API key,
   and holds nothing of any conversation (`gravel_metrics::History`).
 
 ## `gravel doctor`

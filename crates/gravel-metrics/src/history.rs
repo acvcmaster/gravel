@@ -295,7 +295,8 @@ pub struct History {
 /// What [`History::to_json`] writes besides the samples.
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryView {
-    /// Only samples taken after this, in seconds since the start of the server.
+    /// Only samples taken after this, in seconds since the start of the server. At 0, all of them, also the one taken at
+    /// the start.
     pub since: f64,
     /// Now, in seconds since the start of the server.
     pub now: f64,
@@ -358,7 +359,7 @@ impl History {
         names(&kept.series) + names(&kept.counters) + samples
     }
 
-    /// The samples taken after `view.since`, as JSON:
+    /// The samples taken after `view.since`, or all of them for 0, as JSON:
     ///
     /// `{"start": S, "now": N, "step": 1, "series": [KEY, ...], "counters": [NAME, ...], "samples": [[AT, V, ...], ...]}`.
     ///
@@ -389,7 +390,10 @@ impl History {
         list(&mut out, &kept.counters);
         out.push_str("],\"samples\":[");
         let mut first = true;
-        for sample in kept.samples().filter(|sample| sample.at > view.since) {
+        for sample in kept
+            .samples()
+            .filter(|sample| sample.at > view.since || view.since <= 0.0)
+        {
             if !first {
                 out.push(',');
             }
@@ -701,6 +705,8 @@ mod tests {
                 [18.0, 19.0, 20.0]
             );
             assert_eq!(samples((&history, 20.0)).len(), 0);
+            // From the start, also the sample taken then.
+            assert_eq!(samples((&history, 0.0)).len(), 21);
         }
     }
 

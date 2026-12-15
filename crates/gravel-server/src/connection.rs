@@ -379,7 +379,7 @@ fn serve_public(exchange: &Exchange<'_>, route: Route<'_>) {
     exchange.send_json((200, &json!({"status": "ok", "model": model})));
 }
 
-/// Serves the samples of the history after `since`, seconds since the server was bound. Without it, all of them.
+/// Serves the samples of the history after `since`, seconds since the server was bound. Without it or at 0, all of them.
 fn serve_history(exchange: &Exchange<'_>) {
     let Some(since) = since_of(&exchange.head.query) else {
         let error = ApiError::new(
