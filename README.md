@@ -86,6 +86,21 @@ hf download acvcmaster/Qwen4-35B-A3B-Gravel --local-dir models
 ./target/release/gravel serve --pack models/qwen4-35b-a3b.gravel
 ```
 
+### On Windows
+
+From the next release on, each [release](https://github.com/acvcmaster/gravel/releases) also has
+`gravel-v<version>-x86_64-pc-windows-msvc.zip`, with `gravel.exe`, the licences and a quick start, and a `.sha256` file beside it.
+It needs Windows 10 or 11 (x86-64), a recent NVIDIA driver with Blackwell support (`gravel.exe` loads the driver's `nvcuda.dll`;
+nothing else needs installing), and the pack on an NVMe SSD formatted with NTFS. Then, in PowerShell:
+
+```powershell
+.\gravel.exe doctor --pack D:\packs\qwen4-35b-a3b.gravel
+.\gravel.exe serve --pack D:\packs\qwen4-35b-a3b.gravel
+```
+
+The Windows build is new and has not yet run with a card on a real machine. To build it yourself, and for what differs from Linux,
+see [docs/spec/windows.md](docs/spec/windows.md).
+
 ### Building a pack yourself
 
 `gravel convert` makes the same pack from the checkpoints, about 48 GB to download. It refuses any checkpoint whose tensors do not

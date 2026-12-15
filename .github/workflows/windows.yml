@@ -1,5 +1,4 @@
-# Checks, lints and tests the Windows build on every push to main. It builds no release: making Windows releases is the
-# owner's decision (docs/spec/windows.md).
+# Checks, lints and tests the Windows build on every push to main. The Windows release archive is built by release.yml.
 #
 # No machine here has a GPU: the tests that need one are ignored. The kernels are still compiled, because the crates embed
 # them, so nvcc and the MSVC compiler it calls are installed.
@@ -42,7 +41,7 @@ jobs:
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/cuda.exe" "$url"
           series=${CUDA_RELEASE%.*}
           # Only the compiler and what it includes; no driver, which the runner could not use anyway.
-          "$RUNNER_TEMP/cuda.exe" -s "nvcc_$series" "cudart_$series" "crt_$series" "nvvm_$series" "nvptxcompiler_$series"
+          "$RUNNER_TEMP/cuda.exe" -s "nvcc_$series" "cudart_$series"
           cuda="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v$series"
           test -x "$cuda/bin/nvcc.exe"
           echo "CUDA_PATH=$cuda" >> "$GITHUB_ENV"

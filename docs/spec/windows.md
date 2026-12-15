@@ -101,6 +101,10 @@ cargo test --workspace --target x86_64-pc-windows-gnu --no-fail-fast -- \
   --skip direct_io::tests::rotational_refusal --skip ngram::
 ```
 
+The same as one script, with its output: `models/artifacts/2026-12-15/w1/gate-c.sh` and `gate-c.txt`. Inside
+`cpu-job.sh` the whole run takes longer than the queue's 30 minutes the first time (it builds everything for the GNU
+target); run it again, or one crate at a time with `-p`.
+
 `gnu-env.sh` also needs `models/toolchains/gnu-shims/` (`libgcc_eh.a` is a copy of llvm-mingw's `libunwind.a`, `libgcc.a`
 an empty archive; Rust's GNU target asks for both). `wine-runner.sh` runs each test binary with the prefix and
 `WINEDEBUG=-all`. The two skips are the disk check, see below.
@@ -123,6 +127,29 @@ crates that needs no card. The full result is in `gate-c.txt` in the evidence di
   that check the hybrid layout use recorded byte buffers (`gravel-cpu/src/platform/records.rs`), not Wine's answer.
 - `FileStorageInfo` is not implemented by Wine; the sector size came from the `GetDiskFreeSpaceW` fallback.
 - Wine has no CUDA: nothing that opens a card ran.
+
+Tests that are ignored on Windows (with the reason in the attribute), because they test something only Linux has or
+assume Linux file semantics:
+
+| Test | Why |
+|---|---|
+| `gravel` `image::...::refuses_what_is_not_an_image_file` | reads `/dev/zero` |
+| `gravel` `doctor::...::keeps_the_other_options_where_they_exist`, `quotes_only_what_needs_it` | Unix paths, which Windows makes absolute with a drive |
+| `gravel` `tests/complete.rs` `is_130_when_interrupted` | sends `SIGINT` with `kill` |
+| `gravel` `tests/complete.rs` `is_0_when_the_reader_leaves_...` | Windows cannot wait for a pipe's reader to leave |
+| `gravel` `remote::...::explains_a_request_that_is_too_large` | see below |
+| `gravel-model` `partial::...::rejects_a_file_replaced_...`, `refuses_a_replaced_partial_file_...`, `convert::...::counts_only_the_blocks_a_stale_partial_file_has` | under Wine a removed file that is still open keeps its name until the last handle closes (classic Windows semantics); Windows 10 1903 and later use POSIX deletion on NTFS, where they may pass. The last also needs a sparse file from `set_len`, which NTFS allocates. Unverified on NTFS |
+| `gravel-sys` `direct_io::...::refuses_tmpfs_...`, `a_failed_submission_stops_the_reader`, and the real-disk tests | Linux paths and `io_uring`'s single issuer (not compiled on Windows) |
+
+Differences that Gate C found, for a real machine to confirm:
+
+- **Oversized requests to a remote server**: the client of `gravel chat --remote` may report a reset connection instead
+  of the server's 413. The server answers and then closes while the client is still sending; on Windows the reset discards
+  the answer that the client has not read yet. Not fixed (it is in `gravel-server`/`gravel` remote code).
+- **The partial file of a conversion**, as in the table above: if Windows keeps a removed open file's name, a stale
+  partial file can be taken for the current one. Only matters when two conversions race on one output.
+- Directories cannot be flushed on Windows without write access; `gravel_sys::file::sync_directory` does nothing there and
+  the rename writes through instead (`MOVEFILE_WRITE_THROUGH`).
 
 ## Building and running on a Windows machine (for the owner)
 
@@ -150,9 +177,31 @@ crates that needs no card. The full result is in `gate-c.txt` in the evidence di
    the Linux hashes of the same card, and Ctrl+C in `gravel chat` and `gravel serve`.
 
 The CI job `.github/workflows/windows.yml` runs format, check, clippy and the tests that need no card on `windows-latest`.
-It has not run yet (nothing was pushed); the CUDA installer's component names in it are unverified. Windows release
-archives are not built: `tools/release/package.sh` packs the Linux binary only, and adding Windows releases is the
-owner's decision.
+It has not run yet (nothing was pushed); the CUDA installer's component names in it (`nvcc_13.5`, `cudart_13.5`) are
+unverified.
+
+## Release archive (owner, 2026-12-15)
+
+Each release tag also builds a Windows archive: the job `windows` in `.github/workflows/release.yml`, on `windows-latest`.
+It repeats the Linux job's check that the tag is the version in `Cargo.toml` and is on `main`, installs `nvcc` and the CUDA
+runtime headers of the pinned CUDA 13.5 (nothing else of the toolkit), puts MSVC on `PATH` through `vcvars64.bat`, installs
+the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel`, and
+packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits for both archives and uploads both.
+
+- Archive: `gravel-v<version>-x86_64-pc-windows-msvc.zip` (the `v` as in the Linux name) with `gravel.exe`, `README.md`,
+  `LICENSE`, `QUICK-START.txt` (`tools/release/windows-quick-start.txt`), `notices/` and `gravel.example.toml` if it exists,
+  and `gravel-v<version>-x86_64-pc-windows-msvc.zip.sha256` beside it, in `sha256sum` form like the Linux one. Entries are
+  sorted and dated at the commit, so the same files give the same zip.
+- Licences: `notices/` as in the Linux archive, and `notices/crates.txt` made by `tools/release/licenses.py` for the Windows
+  target (new optional argument), which lists `windows-sys` and `windows-link` (MIT or Apache-2.0) with their texts instead
+  of `libc`, `rustix` and `signal-hook`. Nothing from the CUDA toolkit or Microsoft is redistributed.
+- C runtime: linked statically (`-C target-feature=+crt-static` through `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS`),
+  so `gravel.exe` needs no `vcruntime140.dll`. At run time it needs only the NVIDIA driver's `nvcuda.dll` (and `nvml.dll`
+  for sensors).
+- Checked here: `actionlint` 1.7.12 (no shellcheck installed) passes on both workflows, and `package-windows.sh` ran on Linux
+  with a stand-in binary (`GRAVEL_EXE`): layout, notices with the `windows-sys` texts, and `sha256sum -c` were right.
+  **The release job has never run**, so the CUDA installer step, `vcvars64`, the MSVC build, the static CRT and the
+  upload are all untested.
 
 ## Only compiled, never run on Windows
 
@@ -163,5 +212,5 @@ owner's decision.
 - `GetLogicalProcessorInformationEx` on a real hybrid CPU, and affinity on a machine with more than one processor group.
 - Console events from a real console (Ctrl+C, closing the window, log-off): only the handler function was called directly.
 - The `gravel` binary itself on Windows (chat, serve, convert, doctor, bench); the MSVC link; `ring` compiled by MSVC.
-- The GitHub Actions job.
+- The GitHub Actions jobs: `windows.yml` and the `windows` release job.
 - Speed of any of it.

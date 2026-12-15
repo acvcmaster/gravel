@@ -1908,6 +1908,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            windows,
+            ignore = "needs a sparse file from set_len, which NTFS allocates, and the removal of a file still open"
+        )]
         fn counts_only_the_blocks_a_stale_partial_file_has() {
             let fixture = Fixture::new("space-sparse");
             fixture.write();
