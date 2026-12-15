@@ -398,7 +398,9 @@ export function createHistory() {
     if (restarted) server = null;
     // After a change of the interval, the longer one counts once.
     if (last && (time - last.time > longestGap(Math.max(interval, last.interval)) || restarted)) cut();
-    const before = recent.at(-1) ?? null;
+    // The rates are over half an interval at least: a reading just after the last sample of the server's history would else have
+    // a rate over a moment, which is mostly noise.
+    const before = recent.findLast((entry) => time - entry.time >= interval / 2 - JOIN_GAP) ?? recent.at(-1) ?? null;
     const wide = recent.find((entry) => time - entry.time <= WIDE + interval / 2 && time - entry.time >= WIDE_LEAST) ?? null;
     energy.add(now);
     const values = {...derive({now, before: before?.sample ?? null, seconds: before ? time - before.time : 0,

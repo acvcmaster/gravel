@@ -300,6 +300,16 @@ describe("the server's history", () => {
     assert.ok(points.slice(1).every(({values}) => Math.abs(values.decode - 50) < 1e-9));
     assert.equal(history.serverStart(), 1797000000);
   });
+  it("has no rate over a moment for the first reading after it", () => {
+    // Tokens that are counted in steps of 50 every half second, and a reading 0.1 s after the last sample of the history.
+    const stepped = (time) => parseMetrics(ANY + counter("gravel_decode_tokens_total", ` ${50 * Math.floor(2 * time)}`));
+    const history = createHistory();
+    history.join({start: 1, now: 10.05, samples: [9, 10].map((at) => ({at, sample: stepped(at)}))}, 100.05);
+    history.add(stepped(10.1), 100.1, 1);
+    near(history.latest().decode, 100 / 1.1, 1e-9, "the first reading");
+    history.add(stepped(11.1), 101.1, 1);
+    near(history.latest().decode, 100, 1e-9, "the next one");
+  });
   it("fills the time that the view missed from the same process", () => {
     const history = createHistory();
     for (let time = 0; time <= 30; time++) history.add(parseMetrics(textAt(time)), 200 + time, 1);
