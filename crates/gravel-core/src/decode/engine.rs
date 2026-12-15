@@ -4,9 +4,11 @@ mod batch;
 mod images;
 
 use gravel_cpu::{CpuChoice, EngineCpus, PartialExecutor, WorkerPool};
+use gravel_kernels::arch::Variant;
 use gravel_kernels::dense::{Uploader, WeightFormat};
 use gravel_kernels::head::{INVALID_TOKEN, Sampling};
 use gravel_kernels::moe::SLOT_STRIDE;
+use gravel_kernels::moe::ahead::MOST as AHEAD_MOST;
 use gravel_kernels::moe::mailbox::Mailbox;
 use gravel_kernels::params::batch::{BATCH_ROWS, BATCH_SEGMENTS};
 use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS, STREAM_WIDTH, VOCAB};
@@ -36,8 +38,11 @@ use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerRows, PeerSetup
 use crate::experts::peer_pass::PassShape;
 use crate::experts::placement::{Placement, Room};
 use crate::experts::policy::Policy;
+use crate::experts::predict::ExpertPrediction;
 use crate::experts::service::{MissService, decode_pool};
-use crate::experts::store::{HostStore, LoadRequest, StoreError, available_bytes};
+use crate::experts::store::{
+    CachedRequest, ExpertShare, HostStore, LoadRequest, StoreError, available_bytes, stager_bytes,
+};
 use crate::experts::tiers::Tiers;
 use crate::experts::trace::{Ended, PassKind, WindowRecord};
 pub use batch::{BatchOutput, Segment};
@@ -51,6 +56,9 @@ use crate::vision::{CardVision, PromptImages};
 const HOST_MARGIN: Duration = Duration::from_secs(5);
 /// Pinned memory is accounted in steps of this.
 const PIN_STEP: usize = 2 << 20;
+/// Stagers that the engine may make when not all experts are pinned: the swaps and the prompt passes of the main card, and
+/// the swaps of a second card.
+const STAGERS: usize = 3;
 
 /// What stays in RAM: every routed expert, and the embedding table. Any number of cards can share it.
 pub struct HostWeights {
@@ -110,6 +118,20 @@ impl HostWeights {
         Snapshots::bytes((snapshots, layers))
     }
 
+    /// Bytes it takes of the RAM with a share of the experts, for a number of layers, pinned or not. With all of them, the
+    /// same as [`Self::bytes`].
+    #[must_use]
+    pub const fn bytes_with((share, layers): (ExpertShare, usize)) -> usize {
+        match share {
+            ExpertShare::All => Self::bytes(layers),
+            ExpertShare::Cached(_) => {
+                share.bytes(layers)
+                    + EMBEDDING_BYTES.next_multiple_of(PIN_STEP)
+                    + STAGERS * stager_bytes()
+            }
+        }
+    }
+
     /// Pins and fills the memory: 18.1 GB for the whole model.
     ///
     /// # Errors
@@ -117,6 +139,53 @@ impl HostWeights {
     /// Fails if the RAM does not suffice, with the numbers and before anything is pinned, or the pack cannot be
     /// read.
     pub fn load(request: &HostRequest<'_>) -> Result<Self> {
+        Self::load_with((request, ExpertShare::All))
+    }
+
+    /// As [`Self::load`], with only a share of the experts in RAM. With [`ExpertShare::Cached`] the hottest experts are
+    /// kept in a cache, which is filled in the interleaved order at first, and the others are read from the pack, which
+    /// therefore has to be on an SSD.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], and fails if the pack is on a rotational disk while not all experts are in RAM.
+    pub fn load_with((request, share): (&HostRequest<'_>, ExpertShare)) -> Result<Self> {
+        let ExpertShare::Cached(places) = share else {
+            return Self::load_pinned(request);
+        };
+        let pinned = EMBEDDING_BYTES.next_multiple_of(PIN_STEP) + STAGERS * stager_bytes();
+        let snapshots = request.snapshots * Self::snapshot_bytes((1, request.layers));
+        let available = available_bytes().ok_or(StoreError::UnknownRam)?;
+        let weights = Self::bytes_with((share, request.layers));
+        check_ram((weights, snapshots, request.keep_free, available))?;
+        let pool = PinPool::new(pinned + snapshots);
+        let embedding = pool.pin((request.context, EMBEDDING_BYTES))?;
+        load_embedding((request.pack, embedding.view()))?;
+        let order = ExpertId::interleaved();
+        let load = LoadRequest {
+            pack: request.pack,
+            context: request.context,
+            pool: &pool,
+            layers: request.layers,
+            keep_free: request.keep_free + snapshots as u64,
+            threads: request.threads,
+        };
+        let store = HostStore::load_cached((
+            &load,
+            &CachedRequest {
+                places,
+                order: &order,
+            },
+        ))?;
+        Ok(Self {
+            store: Arc::new(store),
+            embedding,
+            pool,
+        })
+    }
+
+    /// [`Self::load`] with every expert pinned, as before there was a choice.
+    fn load_pinned(request: &HostRequest<'_>) -> Result<Self> {
         let weights = Self::bytes(request.layers);
         // Each is rounded up by itself, so that the sequences and engines can share them out in any way.
         let snapshots = request.snapshots * Self::snapshot_bytes((1, request.layers));
@@ -226,9 +295,9 @@ pub struct EngineConfig {
     pub pass_limit: Duration,
     /// The longest the vision tower may take for the images of a window or a pass. The largest image took 25 s on the 5070.
     pub image_limit: Duration,
-    /// Whether the main card copies in the experts that each window is likely to use before it runs, and the least chance
-    /// worth a copy. `None` leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
-    pub prediction: Option<f64>,
+    /// Whether and how the main card copies in the experts that each window is likely to use before it needs them. `None`
+    /// leaves placement to the swaps after each window. See `docs/spec/expert-prediction.md`.
+    pub prediction: Option<ExpertPrediction>,
 }
 
 impl EngineConfig {
@@ -269,6 +338,7 @@ impl EngineConfig {
     /// Fails with the reason.
     pub fn check(&self) -> Result<()> {
         self.check_drafter()?;
+        ahead_best(self.prediction)?;
         self.rows.check(self.sequences)?;
         if self.vision && self.prompt.is_none() {
             return Err(DecodeError::Misuse("images need the prompt path"));
@@ -499,14 +569,34 @@ pub struct Engine {
     host: Arc<HostWeights>,
 }
 
-/// Creates the context of a card.
+/// The experts of each row that the router ahead lists, if a prediction uses it.
 ///
 /// # Errors
 ///
-/// Fails if the card does not exist or the driver refuses.
+/// Fails if the number is not one that the kernel can list.
+fn ahead_best(prediction: Option<ExpertPrediction>) -> Result<Option<u32>> {
+    let Some(ExpertPrediction::Router(ahead)) = prediction else {
+        return Ok(None);
+    };
+    match u32::try_from(ahead.best) {
+        Ok(best) if (1..=AHEAD_MOST).contains(&ahead.best) => Ok(Some(best)),
+        _ => Err(DecodeError::Misuse(
+            "the router ahead lists 1 to 32 experts of each row",
+        )),
+    }
+}
+
+/// Creates the context of a card, and refuses a card that no kernel variant of this build runs on.
+///
+/// # Errors
+///
+/// Fails if the card does not exist, the driver refuses, or the card's compute capability has no kernels, which the
+/// error gives with the variants of this build.
 pub fn open_card(ordinal: u32) -> Result<Context> {
     init()?;
-    Ok(Context::new(&Device::get(ordinal)?)?)
+    let context = Context::new(&Device::get(ordinal)?)?;
+    Variant::for_context(&context)?;
+    Ok(context)
 }
 
 /// Bytes free on a card.
@@ -630,10 +720,17 @@ fn load_tiers(
         order: &order,
     };
     let mut main = CardTier::with_swap_cpu((&setup, swap_cpu(context)))?;
-    if let Some(least) = config.prediction {
-        main.predict(Some((least, config.layers)))?;
+    match config.prediction {
+        None => {}
+        Some(ExpertPrediction::TokenIds { least }) => {
+            main.predict(Some((least, config.layers)))?;
+        }
+        Some(ExpertPrediction::Router(ahead)) => {
+            main.predict_ahead(Some((ahead, config.layers)))?;
+        }
     }
 
+    demote_resident((store, main.published()));
     let (Some(peer), Some(placement)) = (&config.peer, placement) else {
         return Ok(Tiers::new((main, None)));
     };
@@ -661,7 +758,22 @@ fn load_tiers(
         peer.capture()?;
     }
 
-    Ok(Tiers::new((main, Some(peer))))
+    let tiers = Tiers::new((main, Some(peer)));
+    if let Some(peer) = tiers.peer() {
+        demote_resident((store, peer.tier().published()));
+    }
+
+    Ok(tiers)
+}
+
+/// Lets the experts that a card holds be the first to leave a cache of experts in RAM: the CPU does not run them.
+fn demote_resident((store, table): (&HostStore, &[u32])) {
+    let resident: Vec<ExpertId> = ExpertId::all()
+        .zip(table)
+        .filter(|(_, slot)| **slot != gravel_kernels::moe::NOT_RESIDENT)
+        .map(|(id, _)| id)
+        .collect();
+    store.demote(&resident);
 }
 
 /// The snapshots for prefix reuse: one set for each sequence, or none if the configuration keeps no snapshots.
@@ -740,12 +852,18 @@ impl Engine {
             sequences: config.sequences,
         };
         let mut card = CardWindow::new((&setup, stream, families, weights))?;
+        card.set_ahead(ahead_best(config.prediction)?)?;
         let drafting = Drafting::load((pack, &mut card, config))?;
         if config.graphs {
             card.capture()?;
         }
 
         if config.prompt.is_some_and(|size| size.fp4) {
+            gravel_kernels::arch::require_fp4(context)?;
+            if let Some(peer) = &config.peer {
+                gravel_kernels::arch::require_fp4(&peer.context)?;
+            }
+
             super::prompt::check_fp4_scales((&host.store, config.layers))?;
         }
 
@@ -826,15 +944,25 @@ impl Engine {
         self.current().position
     }
 
-    /// Starts or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. Once started, it
-    /// goes on learning while it is stopped. For comparing both in one engine.
+    /// Starts, changes or stops predicting the experts of each window, as [`EngineConfig::prediction`] does at load. The
+    /// prediction from token ids, once started, goes on learning while it is stopped. For comparing them in one engine.
+    /// The router ahead captures the window's graphs again when it starts, changes its experts per row or stops.
     ///
     /// # Errors
     ///
-    /// Fails if the main card's swap thread is gone.
-    pub fn set_prediction(&mut self, least: Option<f64>) -> Result<()> {
+    /// Fails if the router ahead is asked for a number of experts per row that it cannot list, a capture fails, or the main
+    /// card's swap thread is gone.
+    pub fn set_prediction(&mut self, prediction: Option<ExpertPrediction>) -> Result<()> {
         let layers = self.card.layers();
-        Ok(self.experts.predict(least.map(|least| (least, layers)))?)
+        let (least, ahead) = match prediction {
+            None => (None, None),
+            Some(ExpertPrediction::TokenIds { least }) => (Some((least, layers)), None),
+            Some(ExpertPrediction::Router(ahead)) => (None, Some((ahead, layers))),
+        };
+        self.card.stream.sync()?;
+        self.card.set_ahead(ahead_best(prediction)?)?;
+        self.experts.predict(least)?;
+        Ok(self.experts.predict_ahead(ahead)?)
     }
 
     /// Records the routes of every window and the last chunk of every pass from now on, for replaying placement
@@ -855,6 +983,7 @@ impl Engine {
             card: self.experts.main().counters(),
             host: self.service.counters(),
             peer: self.experts.peer_counters(),
+            ram: self.host.store.cache_counters(),
         }
     }
 
@@ -1243,9 +1372,9 @@ impl Engine {
             .flat_map(|grams| grams.tokens)
             .copied()
             .collect();
-        self.experts.begin_tokens(&tokens)?;
-        let prepared = Instant::now();
         let window = rows.words.window();
+        self.experts.begin_tokens((&tokens, window))?;
+        let prepared = Instant::now();
         rows.words.write(&self.card)?;
         self.experts
             .launch_peer((&self.card.stream, window, rows.count, None))?;

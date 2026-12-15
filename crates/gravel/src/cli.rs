@@ -21,7 +21,7 @@ const HELP_TEMPLATE: &str = "\
 /// The header's text, in the short and the long help alike. clap does not wrap here, so the lines
 /// are broken by hand.
 const DESCRIPTION: &str = "\
-An inference engine built for one model: Qwen4-35B-A3B on NVIDIA Blackwell GPUs.
+An inference engine built for one model: Qwen4-35B-A3B on NVIDIA GPUs.
 
 Gravel runs the NVFP4 checkpoint and fine-tunes of exactly its shape, so every
 kernel is written for that shape. The model doesn't have to fit in one card:

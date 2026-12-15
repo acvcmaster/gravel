@@ -10,10 +10,10 @@ use crate::params::head::{
     HeadBatchSampleParams, HeadChoice, HeadEmbedParams, HeadGatherParams, HeadSampleParams,
 };
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Stream};
 
 /// The embedding and selection kernels.
-pub const HEAD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/head.cubin"));
+pub static HEAD_IMAGE: &crate::arch::KernelImage = &crate::arch::HEAD;
 
 /// The name errors carry.
 const FAMILY: &str = "head";
@@ -238,7 +238,7 @@ impl HeadKernels {
     ///
     /// Fails if the driver rejects the image or a kernel is missing.
     pub fn load((context, dense): (&Context, &DenseKernels)) -> Result<Self> {
-        let module = Module::load(context, HEAD_IMAGE)?;
+        let module = HEAD_IMAGE.load(context)?;
         Ok(Self {
             dense: dense.clone(),
             embed: module.function("head_embed")?,

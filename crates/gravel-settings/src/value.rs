@@ -178,6 +178,47 @@ choices! {
     }
 }
 
+/// How the main card guesses the experts that a window will use, to copy them in before they are needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guessing {
+    /// It does not.
+    Off,
+    /// From the experts that the window's tokens took before, before the window starts.
+    TokenId,
+    /// From the next layer's router on each layer's input, while the window runs.
+    Router,
+}
+
+impl fmt::Display for Guessing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "off",
+            Self::TokenId => "token-id",
+            Self::Router => "router",
+        })
+    }
+}
+
+impl Value for Guessing {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "off" => Ok(Self::Off),
+            "token-id" => Ok(Self::TokenId),
+            "router" => Ok(Self::Router),
+            // `true` of a config file reads as `on`.
+            "on" => Err(format!(
+                "'on' is not {}: the guess from token ids that it meant is token-id now",
+                Self::allowed()
+            )),
+            _ => Err(refuse::<Self>(text)),
+        }
+    }
+
+    fn allowed() -> String {
+        "off or token-id or router".to_owned()
+    }
+}
+
 choices! {
     /// The formats of the weights outside the experts.
     Dense {
@@ -390,6 +431,70 @@ impl Value for Experts {
     }
 }
 
+/// How much RAM the routed experts may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertRam {
+    /// All of them if they fit, or else as many as fit.
+    Auto,
+    /// All of them, or the engine does not start.
+    All,
+    /// This many MiB, given in GiB with up to two decimals.
+    Mib(u64),
+}
+
+impl ExpertRam {
+    /// The most GiB that may be given.
+    const MAX_GIB: u64 = 1024;
+}
+
+impl fmt::Display for ExpertRam {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => formatter.write_str("auto"),
+            Self::All => formatter.write_str("all"),
+            Self::Mib(mib) if mib % 1024 == 0 => write!(formatter, "{}", mib / 1024),
+            Self::Mib(mib) => {
+                // Up to two decimals, as typed, without trailing zeros.
+                let hundredths = (mib * 100).div_ceil(1024);
+                let text = format!("{}.{:02}", hundredths / 100, hundredths % 100);
+                formatter.write_str(text.trim_end_matches('0'))
+            }
+        }
+    }
+}
+
+impl Value for ExpertRam {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "auto" => return Ok(Self::Auto),
+            "all" => return Ok(Self::All),
+            _ => {}
+        }
+
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let digits =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits(whole) || (text.contains('.') && !digits(fraction)) || fraction.len() > 2 {
+            return Err(refuse::<Self>(text));
+        }
+
+        let whole: u64 = whole.parse().map_err(|_| refuse::<Self>(text))?;
+        let fraction: u64 = format!("{fraction:0<2}")
+            .parse()
+            .map_err(|_| refuse::<Self>(text))?;
+        let hundredths = whole.saturating_mul(100).saturating_add(fraction);
+        if hundredths == 0 || hundredths > Self::MAX_GIB * 100 {
+            return Err(refuse::<Self>(text));
+        }
+
+        Ok(Self::Mib(hundredths * 1024 / 100))
+    }
+
+    fn allowed() -> String {
+        format!("auto, all, or GiB from 0.01 to {}", Self::MAX_GIB)
+    }
+}
+
 /// Logical CPUs, in ascending order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuList(Vec<usize>);
@@ -538,6 +643,16 @@ mod tests {
             accepts::<Effort>(&[("xhigh", "xhigh")]);
             accepts::<Reply>(&[("sums", "sums"), ("outputs", "outputs")]);
             accepts::<TablePlace>(&[("ssd", "ssd"), ("ram", "ram")]);
+            accepts::<Guessing>(&[
+                ("off", "off"),
+                ("token-id", "token-id"),
+                ("router", "router"),
+            ]);
+            refuses::<Guessing>(&["", "token-ids", "Router"]);
+            assert_eq!(
+                Guessing::parse("on").unwrap_err(),
+                "'on' is not off or token-id or router: the guess from token ids that it meant is token-id now"
+            );
             refuses::<Dense>(&["", "BF16", "fp4"]);
             assert_eq!(
                 TablePlace::parse("hdd").unwrap_err(),
@@ -572,6 +687,20 @@ mod tests {
             refuses::<Experts>(&["0", "10241", "0%", "101%", "3.5%", "%", ""]);
             let count = |text| Experts::parse(text).unwrap().count();
             assert_eq!((count("100%"), count("1%"), count("77")), (10_240, 102, 77));
+        }
+    }
+
+    mod expert_ram {
+        use super::*;
+
+        #[test]
+        fn is_auto_all_or_gibibytes() {
+            accepts::<ExpertRam>(&[("auto", "auto"), ("all", "all"), ("4", "4"), ("4.5", "4.5")]);
+            accepts::<ExpertRam>(&[("0.25", "0.25"), ("1024", "1024"), ("12.10", "12.1")]);
+            refuses::<ExpertRam>(&[
+                "0", "0.0", "1025", "4.555", "-1", "4.", ".5", "4GiB", "All", "",
+            ]);
+            assert_eq!(ExpertRam::parse("4.5").unwrap(), ExpertRam::Mib(4608));
         }
     }
 

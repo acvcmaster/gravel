@@ -16,13 +16,6 @@
 /// Chunks whose loads are issued together, before the first product waits for them.
 #define DENSE_AHEAD 4
 
-/// Adds two BF16 pairs lane by lane.
-__device__ __forceinline__ unsigned add_bf16x2(unsigned a, unsigned b) {
-  unsigned lanes;
-  asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(lanes) : "r"(a), "r"(b));
-  return lanes;
-}
-
 /// Adds two FP16 pairs lane by lane.
 __device__ __forceinline__ unsigned add_f16x2(unsigned a, unsigned b) {
   unsigned lanes;

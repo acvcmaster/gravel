@@ -66,6 +66,7 @@ fn runner(chunk: usize) -> CpuRunner {
             ..EngineConfig::new(4096)
         },
         keep_free: 1 << 30,
+        expert_ram: gravel_core::ram::ExpertRam::Auto,
         readers: 6,
         requests: RequestSettings::default(),
     };

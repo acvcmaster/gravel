@@ -3,15 +3,16 @@
 //
 // The metrics view. Which panels there are was decided after the Monitor of Strata's web UI, see docs/spec/web-ui.md. The code is
 // Gravel's. Everything comes from /metrics, which is public and holds nothing of any conversation. It is only asked for while the
-// view can be seen.
+// view can be seen. The server keeps the last hour of what the charts need (/metrics/history), which the view takes when it opens,
+// and when it was away, so that a reload starts where it was.
 
 import {useEffect, useState} from "react";
 import type {ReactNode} from "react";
 
 import {KeyFill, Meter, StackedBar, TimeChart} from "./charts.tsx";
 import type {Line, Part} from "./charts.tsx";
-import {INTERVAL, INTERVALS, MOST_TEXT, PREDICTED, PREDICTED_USED, cardsOf, createHistory, draftersOf, format, isPositive, parseMetrics,
-  predictionOver, readInterval, summary, tiersOf} from "./metrics.ts";
+import {INTERVAL, INTERVALS, MOST_HISTORY_TEXT, MOST_TEXT, PREDICTED, PREDICTED_USED, cardsOf, createHistory, draftersOf, energyOver, format,
+  isPositive, parseMetrics, predictionOver, readHistory, readInterval, summary, tiersOf} from "./metrics.ts";
 import {Select} from "./parts.tsx";
 import {values as kept} from "./store.ts";
 import type {Card, Drafter, Format, History, Labels, Point, Sample, Tier, Value, Values} from "./metrics.ts";
@@ -109,7 +110,7 @@ function PredictionTile({sample, points}: {sample: Sample; points: Point[]}) {
   const {counted, off, predicted, used, share} = predictionOver(points, sample);
   if (!counted) return null;
   const hint = "Experts that the main card copied ahead because a window was predicted to use them, and the share of them that the window used. "
-    + "The server turns prediction on with --expert-prediction on";
+    + "The server turns prediction on with --expert-prediction token-id or router";
   const note = off ? "Nothing was predicted since the start. It is off by default"
     : predicted === null ? "Needs two readings"
       : !predicted ? "Nothing predicted in the time shown"
@@ -128,8 +129,8 @@ interface View {
   history: History;
 }
 
-function Tiles({sample, values, points, history}: View) {
-  const cards = cardsOf(sample), {joules, seconds, perToken} = history.energy();
+function Tiles({sample, values, points}: View) {
+  const cards = cardsOf(sample), {joules, seconds, perToken} = energyOver(points);
   const powers = cards.map(({gpu}) => values[`power/${gpu}`]).filter((value) => value !== null);
   const limits = cards.map(({gpu}) => sample.get("gravel_gpu_power_limit_watts", {gpu})).filter(isPositive);
   const fastest = summary(points, "decode"), first = points.findLast(({values: {ttft}}) => typeof ttft === "number");
@@ -139,8 +140,8 @@ function Tiles({sample, values, points, history}: View) {
       <Tile label="Generating" value={format.speed(values.decode)}>{fastest?.high ? `Highest ${format.speed(fastest.high)}` : "Nothing generated yet"}</Tile>
       <Tile label={cards.length > 1 ? "Power of the cards" : "Power of the card"} value={cards.length && powers.length === cards.length ? format.watts(total(powers)) : "–"}>
         {!cards.length ? "Not read yet" : limits.length === cards.length ? `of a limit of ${format.watts(total(limits))}` : "The limit is not known"}</Tile>
-      <Tile label="Energy used, est." value={format.energy(joules)}>{joules === null ? "Needs two readings" : `In ${format.duration(seconds)} of watching`}</Tile>
-      <Tile label="Energy per million tokens, est." value={format.energy(perToken === null ? null : perToken * 1e6)}>{perToken === null ? "Nothing generated while watching" : "With prompts, without idle time"}</Tile>
+      <Tile label="Energy used, est." value={format.energy(joules)}>{joules === null ? "Needs two readings" : `In ${format.duration(seconds)} of the time shown`}</Tile>
+      <Tile label="Energy per million tokens, est." value={format.energy(perToken === null ? null : perToken * 1e6)}>{perToken === null ? "Nothing generated in the time shown" : "With prompts, without idle time"}</Tile>
       <Tile label="Requests" value={format.count(inFlight)}>
         {slots ? `${format.count(used)} of ${format.count(slots)} slots, ${format.count(Math.max(0, (inFlight ?? 0) - (used ?? 0)))} waiting` : "The slots are not known"}</Tile>
       <Tile label="First token" value={format.duration(first?.values.ttft)}>{first ? "The latest measured" : "No stream started yet"}</Tile>
@@ -277,17 +278,34 @@ function Numbers({sample, values, points, shown}: View & {shown: SectionName[]})
   );
 }
 
-async function load(): Promise<string> {
+// The text at a path of the server, and when its answer began, by `clock`.
+async function load(path: string, {most, seconds}: {most: number; seconds: number}): Promise<{text: string; arrived: number}> {
   const gone = () => { throw new Error("The server cannot be reached."); };
-  const response = await fetch("metrics", {cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(5000)}).catch(gone);
+  const response = await fetch(path, {cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(seconds * 1000)}).catch(gone);
+  const arrived = clock();
   if (!response.ok) throw new Error(`The server answered with HTTP ${response.status}.`);
   const reader = response.body!.getReader(), decoder = new TextDecoder();
   let text = "";
   for (;;) {
     const {value, done} = await reader.read().catch(gone);
-    if (done) return text + decoder.decode();
+    if (done) return {text: text + decoder.decode(), arrived};
     text += decoder.decode(value, {stream: true});
-    if (text.length > MOST_TEXT) { void reader.cancel(); throw new Error("The server's metrics are too long."); }
+    if (text.length > most) { void reader.cancel(); throw new Error("The server's metrics are too long."); }
+  }
+}
+
+// Takes what the server kept since the last sample of the view, or all of it from a process that the view does not know. A server
+// without a history, or one that cannot be read, leaves the view as it was, and so does a view that was closed meanwhile.
+async function catchUp(history: History, isOpen: () => boolean): Promise<void> {
+  const from = history.needsFrom();
+  for (const since of from ? [from, 0] : [0]) {
+    const found = await load(`metrics/history?since=${since}`, {most: MOST_HISTORY_TEXT, seconds: 10})
+      .then(({text, arrived}) => ({loaded: readHistory(text), arrived})).catch(() => null);
+    if (!found || !isOpen()) return;
+    // Another process: all of its history, not only what came after a time of the last one.
+    if (since && found.loaded.start !== history.serverStart()) continue;
+    history.join(found.loaded, found.arrived);
+    return;
   }
 }
 
@@ -298,17 +316,22 @@ export function Dashboard({visible}: {visible: boolean}) {
   const [reading, setReading] = useState<{time: number; text: string} | null>(null), [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     if (!visible) return undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined, stopped = false;
+    // Whether the view may have missed samples: when it opens, and after the server was away.
+    let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, behind = true;
     const poll = async () => {
       const began = performance.now();
       try {
-        const sample = parseMetrics(await load());
+        if (behind) await catchUp(history, () => !stopped);
+        const {text, arrived} = await load("metrics", {most: MOST_TEXT, seconds: 5});
+        const sample = parseMetrics(text);
         if (stopped) return;
-        history.add(sample, clock(), interval);
-        setReading({time: clock(), text: new Date().toLocaleTimeString("en-GB")});
+        history.add(sample, arrived, interval);
+        behind = false;
+        setReading({time: arrived, text: new Date().toLocaleTimeString("en-GB")});
         setProblem(null);
       } catch (error) {
         if (stopped) return;
+        behind = true;
         setProblem((error as Error).message);
       }
       // A slow answer still leaves the server some time.
@@ -346,7 +369,7 @@ export function Dashboard({visible}: {visible: boolean}) {
         })}
         <Numbers {...view} shown={shown}/>
       </>}
-      <p className="note">These figures are collected only while this view is open and are gone when the page closes. They hold nothing of your conversations.</p>
+      <p className="note">The server keeps these figures for the last hour while it runs, in memory and nowhere else. They hold nothing of your conversations.</p>
     </div>
   );
 }

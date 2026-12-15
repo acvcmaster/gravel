@@ -71,7 +71,7 @@ fn open(ordinal: u32) -> Rig {
     let context = Context::new(&device).unwrap();
     Rig {
         kernels: Kernels::load(&context).unwrap(),
-        module: Module::load(&context, LIMIT_PROBE_IMAGE).unwrap(),
+        module: LIMIT_PROBE_IMAGE.load(&context).unwrap(),
         stream: context.stream().unwrap(),
         sink: context.alloc(16 << 20).unwrap(),
         device,

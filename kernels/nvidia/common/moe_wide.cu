@@ -233,30 +233,6 @@ __device__ __forceinline__ unsigned wide_items(const MoeWideParams &w) {
   return blockIdx.x < units ? ((units - 1 - blockIdx.x) / gridDim.x + 1) * Items : 0;
 }
 
-/// Starts a bulk copy of `bytes` into shared memory, completing on `bar`.
-__device__ __forceinline__ void bulk_copy(void *to, const void *from, unsigned bytes,
-                                          unsigned long long *bar) {
-  asm volatile(
-      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-      :
-      : "r"(static_cast<unsigned>(__cvta_generic_to_shared(to))), "l"(from), "r"(bytes),
-        "r"(static_cast<unsigned>(__cvta_generic_to_shared(bar)))
-      : "memory");
-}
-
-/// Waits until a stage's mbarrier has completed the phase of the given parity.
-__device__ __forceinline__ void wait_stage(unsigned long long *bar, unsigned parity) {
-  const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(bar));
-  unsigned done = 0;
-  while (done == 0) {
-    asm volatile("{ .reg .pred __$ready; mbarrier.try_wait.parity.shared::cta.b64 __$ready, [%1], %2; "
-                 "selp.u32 %0, 1, 0, __$ready; }"
-                 : "=r"(done)
-                 : "r"(address), "r"(parity)
-                 : "memory");
-  }
-}
-
 /// Starts the copies of one item into a stage, from every lane of the first warp. The weights are 8 tiles'
 /// shares of 4 k16 steps, which are one k64 step. On the 16-bit path the inputs are each run's 64 values of those
 /// steps: in gate+up from the block input, in down from the run's hidden values. The FP4 path reads its rounded
@@ -268,14 +244,7 @@ __device__ __forceinline__ void issue_item(const MoeParams &p, WideShared &share
   unsigned char *to = shared.stages[stage];
   unsigned long long *bar = &shared.full[stage];
   if (lane == 0) {
-    const unsigned bytes = WIDE_WEIGHT_BYTES + (Fp4 ? 0 : item.task.rows * WIDE_INPUT_BYTES);
-    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(bar));
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    asm volatile(
-        "{ .reg .b64 __$ignored; mbarrier.arrive.expect_tx.shared::cta.b64 __$ignored, [%0], %1; }"
-        :
-        : "r"(address), "r"(bytes)
-        : "memory");
+    ring_expect(bar, WIDE_WEIGHT_BYTES + (Fp4 ? 0 : item.task.rows * WIDE_INPUT_BYTES));
   }
 
   __syncwarp();
@@ -301,6 +270,8 @@ __device__ __forceinline__ void issue_item(const MoeParams &p, WideShared &share
              : p.x + p.runs[run].row * GRAVEL_EXPERT_INPUT + item.step * WIDE_STEPS * 16;
     bulk_copy(to + WIDE_WEIGHT_BYTES + row * WIDE_ROW_STRIDE, from, WIDE_INPUT_BYTES, bar);
   }
+
+  ring_issued(bar);
 }
 
 /// Reads this thread's B fragment of one k16 step for row `row` of the stage.
@@ -317,11 +288,10 @@ template <bool Down, bool Fp4, unsigned Parts, unsigned Items>
 __device__ __forceinline__ void start_ring(const MoeParams &p, WideShared &shared, unsigned items) {
   if (threadIdx.x == 0) {
     for (unsigned stage = 0; stage < WIDE_STAGES; ++stage) {
-      const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(&shared.full[stage]));
-      asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" : : "r"(address) : "memory");
+      ring_init(&shared.full[stage]);
     }
 
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    ring_init_done();
   }
 
   BARRIER();
@@ -342,7 +312,7 @@ __device__ __forceinline__ void run_ring(const MoeWideParams &w, WideShared &sha
   start_ring<Down, Fp4, Parts, Items>(p, shared, items);
   for (unsigned index = 0; index < items; ++index) {
     const unsigned stage = index % WIDE_STAGES;
-    wait_stage(&shared.full[stage], (index / WIDE_STAGES) & 1u);
+    ring_wait(&shared.full[stage], (index / WIDE_STAGES) & 1u);
     compute(wide_item<Parts, Items>(p, index), shared.stages[stage]);
     BARRIER();
     if (threadIdx.x < GRAVEL_WARP && index + WIDE_STAGES < items) {

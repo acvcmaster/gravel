@@ -11,6 +11,7 @@ mod dynamic;
 pub mod host_memory;
 pub mod nvml;
 pub mod pinned;
+pub mod staging;
 
 pub mod file;
 mod platform;

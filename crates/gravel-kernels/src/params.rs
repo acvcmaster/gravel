@@ -19,6 +19,14 @@ pub const DOWN_ROW_BYTES: usize = EXPERT_HIDDEN / 2;
 /// Bytes of block scales in one row of an expert's down projection.
 pub const DOWN_SCALE_BYTES: usize = EXPERT_HIDDEN / 16;
 
+/// Bytes of one layer's record of the router ahead, in mapped host memory: the done word, the count, padding, and the
+/// experts as bytes. See `moe::ahead`.
+pub const AHEAD_RECORD_BYTES: usize = 512;
+/// Where the experts of a record of the router ahead start.
+pub const AHEAD_IDS_AT: usize = 16;
+/// The most experts of each row that the router ahead lists.
+pub const AHEAD_MOST: usize = 32;
+
 /// One field of a parameter struct as C++ sees it.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldLayout {
@@ -80,6 +88,8 @@ macro_rules! param_structs {
 }
 
 // The build script includes this file by path, so each family names its file explicitly.
+#[path = "params/arch.rs"]
+pub mod arch;
 #[path = "params/batch.rs"]
 pub mod batch;
 #[path = "params/dense.rs"]
@@ -108,6 +118,7 @@ pub mod vision;
 /// The layouts of every kernel family, in header order.
 pub const FAMILIES: &[&[StructLayout]] = &[
     STRUCTS,
+    arch::STRUCTS,
     batch::STRUCTS,
     dense::STRUCTS,
     dflash::STRUCTS,
@@ -466,6 +477,9 @@ pub fn generate_header() -> String {
         ("GRAVEL_GATE_SCALE_BYTES", GATE_SCALE_BYTES),
         ("GRAVEL_DOWN_ROW_BYTES", DOWN_ROW_BYTES),
         ("GRAVEL_DOWN_SCALE_BYTES", DOWN_SCALE_BYTES),
+        ("GRAVEL_AHEAD_RECORD_BYTES", AHEAD_RECORD_BYTES),
+        ("GRAVEL_AHEAD_IDS_AT", AHEAD_IDS_AT),
+        ("GRAVEL_AHEAD_MOST", AHEAD_MOST),
     ];
     for (name, value) in constants {
         let _ = writeln!(text, "#define {name} {value}u");

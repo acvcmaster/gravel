@@ -15,8 +15,9 @@ What can be set when the engine runs, from where, with which default, and what c
 - **Nothing is adjusted.** What cannot be honoured is refused in this order, and always before the weights are read:
   1. A value outside its range, while the command line or the file is read.
   2. Values that do not go together, all of them at once (`Resolved::check`). The pack is not opened before that.
-  3. What this machine cannot do (`CardRunner::load`), one at a time: forbidden CPUs, too little RAM, n-gram reads that cannot be set up, a pack on a
-     rotational disk, and settings that do not fit into the memory of the cards. `gravel doctor` with the same options lists all of them.
+  3. What this machine cannot do (`CardRunner::load`), one at a time: forbidden CPUs, too little RAM (with the least that runs, when `--expert-ram` is
+     `auto`), n-gram reads that cannot be set up, a pack on a rotational disk while the n-gram table or some experts are read from it, and settings that do
+     not fit into the memory of the cards. `gravel doctor` with the same options lists all of them.
 - **The plan of the cards is made twice,** once before the RAM is filled and once after, because pinning it takes some MiB of a card as well. So settings at the very limit
   can still be refused after the experts were read.
 - **The engine has no defaults of its own for the commands.** `Settings::card` gives a whole `CardOptions`, and `Settings::server` a whole `ServerConfig`. The test
@@ -78,6 +79,7 @@ that it works and nothing better is known. No default was changed or tuned when 
 | `--gpu-experts` | `auto` | auto, or 1 to 10240, or 1% to 100% | As many as fit. There are 10,240. Spare slots for swaps come on top |
 | `--vram-free-mib` | `512` | 0 to 1048576 | Guessed. The card's memory limits it |
 | `--ram-free-mib` | `2048` | 0 to 1048576 | Reasoned: with 1 GiB the development machine swapped. The RAM limits it |
+| `--expert-ram` | `auto` | auto, all, or GiB from 0.01 to 1024 | Reasoned (`ssd-experts.md`): auto keeps all experts pinned, as before, whenever they fit, and otherwise as many as fit in a cache, the rest read from the SSD. A size is kept exactly: fewer than 256 experts (0.42 GiB), as much as all of them, or more than fits are refused with the numbers |
 | `--snapshots` | `auto` | auto, or 0 to 64 | Reasoned: 4 for a lone slot, 2 for each of several. 64.5 MB of pinned RAM each. 64 is only a guard against typing errors |
 
 ### N-gram table
@@ -173,8 +175,11 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `--swap-policy` | `decayed` | decayed or lru | Replayed over two texts (`policy_replay`) |
 | `--swap-half-life-tokens` | `64` | a number from 1 to 1000000 | The same. It is the best of 16 to 256 for windows of 8 on the 5070, and 3.4% from the best on the 5060 Ti |
 | `--swap-copies-per-window` | `auto` | auto, or 0 to 1024 | Measured with changing texts and the CPU at 95 W, four passes each (`drafting.md`): 8 with a second card (309 to 349 tok/s against 284 to 299 at 32) and 32 with the 5070 alone (225 to 230 against 179 to 182 at 8, nothing clearly better above 32). The 5060 Ti alone was not measured. Two spare slots each. 0 freezes the placement, which some tests and comparisons need |
-| `--expert-prediction` | `off` | on or off | Replayed over chats that change their topic and measured on the cards (`expert-prediction.md`): the guesses from token ids catch few of the experts that the CPU runs, so it stays off |
+| `--expert-prediction` | `off` | off or token-id or router | Replayed over chats that change their topic and measured on the cards (`expert-prediction.md`): the guesses from token ids catch few of the experts that the CPU runs, and the first build of the router ahead was slower on the 5070 (139 against 200 tok/s with DFlash 2), so it stays off. `on` of earlier versions is refused with a note that it is `token-id` now |
 | `--expert-prediction-percent` | `75` | 1 to 100 | Replayed (`expert-prediction.md`): lower ones copied more experts that the window did not use than they caught |
+| `--expert-prediction-experts` | `12` | 1 to 32 | Replayed (`expert-prediction.md`): 12 caught 34% of the misses and 16 36% with a quarter more wasted copies. The kernel lists at most 32 for each row |
+| `--expert-prediction-spares` | `32` | 1 to 1024 | Also the most router copies held before a table takes them in, so 0 would copy nothing. Replayed (`expert-prediction.md`): the best 12 and 16 caught most with 32 spare places on top of those of the swaps. Added to `--gpu-experts` if it is given, so that it keeps its meaning |
+| `--expert-prediction-margin-us` | `0` | 0 to 10000 | Guessed: the estimate of when a layer plans is the time between two records, which already includes the wait for the kernel |
 | `--peer-reply` | `sums` | sums or outputs | `outputs` is for checking (`peer-mode.md`) |
 
 ## Not settings
@@ -201,7 +206,8 @@ They are in a section of their own at the end of the help. They need knowledge o
 | `MAX_HEADERS`, `MAX_CHUNK_LINE`, `MAX_REFUSERS` | Guards against broken or hostile clients. No real client comes near them |
 | Anthropic's thinking budgets that count as low and medium (4,096 and 16,384) | A translation between two APIs. `--default-effort` sets what happens without one |
 | The waits of `gravel chat` and `complete` (`STALL`, `RESUME_PATIENCE`, `CONNECT_TIMEOUT` and so on) | Not the engine's. They could become options of those two commands if somebody needs it |
-| `BLACKWELL`, checks of the pack, refusing a rotational disk with `--ngram-table ssd` | Correctness, or the owner's rules |
+| The kernel variants per compute capability (`gravel_kernels::arch`), checks of the pack, refusing a rotational disk with `--ngram-table ssd` or with experts on the SSD | Correctness, or the owner's rules |
+| The cache of experts: `READERS` (4), `HALF_LIFE` (256 requests), `MIN_PLACES` (256), `STAGING_PIECES` (8), `PREFETCH_QUEUE` (512) | Measured or replayed where `ssd-experts.md` says so, the rest guessed. `--expert-ram` sets what matters |
 
 ## The n-gram table in RAM
 
@@ -223,8 +229,9 @@ They are in a section of their own at the end of the help. They need knowledge o
 - **The RAM is checked as a whole** (`gravel_core::ram::RamPlan`): experts and embedding 19.2 GB, snapshots, what the drafter pins, the table or what the n-gram cache
   has beyond 256 MiB, what images may hold (768 MiB by default, taken only while there are any), and what must stay free. If it does not fit, it is refused with all the numbers, and says so if the SSD would do. With the other defaults that is about 43 GB, so a machine with 32 GB keeps the
   table on the SSD.
-- **Any drive will do then.** While text is generated, the n-gram store is the only thing that reads the pack. The experts, the embedding, the dense weights and
-  the tokenizer are read once, at the start, and none of those reads ever refused a rotational disk. With `ssd` it is still refused.
+- **Any drive will do then,** if all experts are in RAM. While text is generated, the n-gram store is the only thing that reads the pack. The experts, the embedding,
+  the dense weights and the tokenizer are read once, at the start, and none of those reads ever refused a rotational disk. With `ssd`, or with experts that `--expert-ram` leaves
+  on the SSD, it is still refused.
 - **Images are the exception:** the vision tower reads 0.83 GiB of weights from the pack for every batch of new images, normally from the page cache. From a
   rotational disk that takes seconds (calculated, not measured), and everybody else waits. It stays correct, so it is allowed, with a warning at start.
 - **Metrics.** `gravel_ngram_table_location{location="ssd"|"ram"}` is 1 for the place in use. With `ram` the series of reads and of the row cache are absent, and the

@@ -91,6 +91,7 @@ struct Outcome {
 #[ignore = "needs a GPU, the pack and 41 GB of RAM"]
 fn the_whole_model_gives_the_same_bits_from_either_place() {
     RamPlan::new(&RamRequest {
+        experts: gravel_core::ram::ExpertRam::Auto,
         layers: 40,
         snapshots: 0,
         ngram: config(TablePlace::Ram),

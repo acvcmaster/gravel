@@ -14,6 +14,7 @@ The repository starts empty. AGENTS.md comes first.
 | CPU-only mode | **Added by the owner on 2026-12-14** ("It only makes sense to implement CPU mode"): `--gpu none` runs the same model from the same pack on the CPU alone, behind the same backend. Same single model shape, experimental, far slower than a card: `docs/spec/cpu-mode.md` |
 | Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
 | Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
+| Expert storage | All experts in RAM when they fit; otherwise a RAM cache of the hottest and the rest read from the pack on NVMe, via `--expert-ram auto\|all\|GiB` (`docs/spec/ssd-experts.md`) |
 | N-gram table | On SSD by default, in every mode. In RAM with `--ngram-table ram` (the owner allowed it on 2026-12-13) |
 | Drafting | **DFlash 2** as primary, MTP as second option |
 | Other v1 features | Continuous batching, images, tool calling |
@@ -37,7 +38,7 @@ The repository starts empty. AGENTS.md comes first.
 | BAR1 | 16 GiB on both cards |
 | CPU | i9-12900KS with AVX2 and AVX-VNNI, **no AVX-512** |
 | RAM | 31 GB |
-| Storage | NVMe. A rotational disk must be refused for the n-gram table |
+| Storage | NVMe. A rotational disk must be refused for the n-gram table and for experts on the SSD |
 | Toolchain | CUDA 13.5, nvcc |
 
 **Checkpoint** (from the safetensors headers; 46.86 GB total)
@@ -107,7 +108,7 @@ Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s
 - **Fixed counts:** adaptive swaps change which experts sit on each card, never how many.
 - **Validation:** totals over 100, or a share that doesn't fit its card after dense weights, KV and scratch, are refused at start with the numbers. Nothing is adjusted silently.
 - **Default when unset:** the main card fills first, then the peer, then RAM.
-- **Shares set where an expert runs, not where it is stored.** RAM holds a copy of every expert whatever the shares are (see below).
+- **Shares set where an expert runs, not where it is stored.** RAM holds a copy of every expert whatever the shares are, when they fit (`--expert-ram`); otherwise the hottest, the rest on the SSD (see below).
 - **Visibility:** the start line prints the percentage, count and GiB per tier, and `/metrics` exposes the same as gauges.
 - **Reduced testing need:** this flag replaces any test-only cap, because RAM spillover can be exercised directly.
 - **Benchmarks:** `gravel bench` can sweep allocations to find the best split for a given card order.
@@ -116,7 +117,7 @@ Its one peer result on this model, on 2×5060 Ti, was about 9,000–11,500 tok/s
 
 Expert weights never change, so copies can't go out of date. Basalt uses the same design by default, and we adopt it in offload and peer mode:
 
-- **RAM holds every expert** (16.9 GiB), pinned and mapped for both cards (`PORTABLE | DEVICEMAP`). Startup checks the space and refuses with the numbers if it doesn't fit.
+- **RAM holds every expert** (16.9 GiB) by default when they fit, pinned and mapped for both cards (`PORTABLE | DEVICEMAP`). Otherwise RAM holds a cache of the hottest experts and the rest are read from the pack on NVMe (`--expert-ram`, `docs/spec/ssd-experts.md`). Startup refuses with the numbers if even the minimum does not fit.
 - **VRAM holds copies.** Evicting an expert is free, and a swap is a single copy in over that card's own link. Without the RAM copy, moving an expert between cards would mean copying it out and back in, since the cards have no peer-to-peer access.
 - **The CPU can run any expert,** so a late or failed peer reply always has a fallback.
 - **Spare VRAM on the peer holds second copies of main-card experts.** In peer mode the two cards have room for about 1,800 to 2,000 more than the 10,240 experts (calculated, at small contexts). Basalt copies the main card's coldest, so growing KV doesn't push experts out to RAM. Copying hot experts, so either card can run them and balance the load, is worth comparing in M8.
@@ -129,7 +130,7 @@ Expert weights never change, so copies can't go out of date. Basalt uses the sam
 crates/
   gravel-sys        CUDA driver API, NVML, mmap, pinning, O_DIRECT/io_uring (unsafe allowed)
   gravel-cpu        AVX2/VNNI NVFP4 kernels, worker pool (unsafe allowed)
-  gravel-kernels    build.rs runs nvcc on kernels/nvidia/sm_120/*.cu and embeds the binaries
+  gravel-kernels    build.rs runs nvcc on kernels/nvidia/common/*.cu for each architecture in kernels/nvidia/<arch>/ and embeds the binaries
   gravel-model      constants, .gravel pack format, converter, CPU reference model
   gravel-tokenizer  tiktoken BPE, Qwen4 chat protocol, think/tool-call parsing
   gravel-core       sessions, decode and prompt pipelines, tiers, drafters, sampling, slots

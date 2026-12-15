@@ -22,24 +22,24 @@
 //! `docs/spec/text-decoder.md`: an expert's output, its product with the router weight and the sums
 //! stay FP32 until the one rounding of the block output, as the contract asks.
 
+pub mod ahead;
 pub mod mailbox;
 pub mod peer;
 pub mod wide;
 
+use crate::arch::Variant;
 use crate::dense::{Linear, LinearShape, RowRange, Uploader, WeightFormat};
 use crate::expert::TILED_STEP_BYTES;
 use crate::params::moe::{MoeJob, MoeParams, MoePlan, MoeRun, MoeTileParams, PeerAddresses};
 use crate::params::{EXPERT_HIDDEN, EXPERT_INPUT};
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{
-    Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream,
-};
+use gravel_sys::cuda::{Context, CudaError, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 use mailbox::MailboxLayout;
 
 /// The kernels of the expert block.
-const MOE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe.cubin"));
+static MOE_IMAGE: &crate::arch::KernelImage = &crate::arch::MOE;
 /// The slot kernels.
-const MOE_SLOTS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_slots.cubin"));
+static MOE_SLOTS_IMAGE: &crate::arch::KernelImage = &crate::arch::MOE_SLOTS;
 
 /// Bytes of one tile-major matrix of an expert.
 pub const MATRIX_BYTES: usize = 4096 * TILED_STEP_BYTES;
@@ -56,7 +56,7 @@ pub const MAX_ROWS: usize = 1024;
 const EXPERTS: usize = 256;
 /// Routed experts selected per row.
 const PER_ROW: usize = 8;
-/// Units of one job, as in `kernels/nvidia/sm_120/moe.cuh`.
+/// Units of one job, as in `kernels/nvidia/common/moe.cuh`.
 const JOB_UNITS: u32 = 32;
 /// Blocks of an expert kernel per SM: what fits at 128 threads each, so every block can be resident.
 const BLOCKS_PER_SM: u32 = 16;
@@ -586,6 +586,8 @@ pub struct MoeKernels {
     gate_up_fp4: Function,
     /// `moe_down_fp4`.
     down_fp4: Function,
+    /// Whether the card's kernel variant has the FP4 tensor core, which the `_fp4` kernels need.
+    fp4_mma: bool,
     /// Most blocks of an expert kernel.
     blocks: u32,
 }
@@ -597,8 +599,8 @@ impl MoeKernels {
     ///
     /// Fails if the driver rejects an image.
     pub fn load(context: &Context) -> Result<Self> {
-        let moe = Module::load(context, MOE_IMAGE)?;
-        let slots = Module::load(context, MOE_SLOTS_IMAGE)?;
+        let moe = MOE_IMAGE.load(context)?;
+        let slots = MOE_SLOTS_IMAGE.load(context)?;
         Ok(Self {
             logits: moe.function("moe_logits")?,
             route: moe.function("moe_route")?,
@@ -612,8 +614,36 @@ impl MoeKernels {
             quantize_fp4: moe.function("moe_quantize_fp4")?,
             gate_up_fp4: moe.function("moe_gate_up_fp4")?,
             down_fp4: moe.function("moe_down_fp4")?,
+            fp4_mma: Variant::for_context(context)?.fp4_mma,
             blocks: context.device().sm_count()?.max(1) * BLOCKS_PER_SM,
         })
+    }
+
+    /// Checks that the FP4 kernels can run: the card's variant has the FP4 tensor core, and `params` an FP4 scratch.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either is missing.
+    pub fn check_fp4(&self, params: &MoeParams) -> Result<()> {
+        if !self.fp4_mma {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: format!(
+                    "the FP4 kernels need the FP4 tensor core, which this card's kernels lack; the variants with it \
+                     are: {}",
+                    crate::arch::fp4_supported()
+                ),
+            });
+        }
+
+        if params.fp4_inputs == 0 || params.fp4_hidden == 0 {
+            return Err(KernelError::Invalid {
+                kernel: "moe",
+                reason: "the FP4 kernels need an FP4 scratch".to_owned(),
+            });
+        }
+
+        Ok(())
     }
 
     /// Returns every kernel with the size of its Rust parameter struct.
@@ -767,12 +797,7 @@ impl MoeKernels {
     ///
     /// Fails if no FP4 scratch is attached, or the driver refuses a launch.
     pub fn forward_fp4(&self, (stream, params): (&Stream, &MoeParams)) -> Result<()> {
-        if params.fp4_inputs == 0 || params.fp4_hidden == 0 {
-            return Err(KernelError::Invalid {
-                kernel: "moe",
-                reason: "the FP4 kernels need an FP4 scratch".to_owned(),
-            });
-        }
+        self.check_fp4(params)?;
 
         for stage in [Stage::Logits, Stage::Route, Stage::Plan] {
             self.stage((stream, params, stage))?;
@@ -795,12 +820,7 @@ impl MoeKernels {
             return self.stage((stream, params, Stage::Down));
         }
 
-        if params.fp4_inputs == 0 || params.fp4_hidden == 0 {
-            return Err(KernelError::Invalid {
-                kernel: "moe",
-                reason: "the FP4 kernels need an FP4 scratch".to_owned(),
-            });
-        }
+        self.check_fp4(params)?;
 
         let dims = |blocks| Dims {
             blocks,

@@ -3,7 +3,7 @@
 
 use gravel_core::ngram::TablePlace;
 
-use super::value::{Drafter, Ranking, Switch, WebSearch};
+use super::value::{Drafter, Guessing, Ranking, Switch, WebSearch};
 use super::{Origin, Resolved, SettingsError};
 
 /// The most drafts of the MTP layer.
@@ -26,6 +26,8 @@ const FOR_SLOTS: &[&str] = &["batch-rows", "prompt-slice-tokens"];
 /// in chunks of that size too.
 const FOR_CARDS: &[&str] = &[
     "gpu-experts",
+    // The CPU mode keeps all experts in RAM for now (`ssd-experts.md`).
+    "expert-ram",
     "vram-free-mib",
     "prompt-path",
     "prompt-pass-tokens",
@@ -40,6 +42,9 @@ const FOR_CARDS: &[&str] = &[
     "swap-copies-per-window",
     "expert-prediction",
     "expert-prediction-percent",
+    "expert-prediction-experts",
+    "expert-prediction-spares",
+    "expert-prediction-margin-us",
     "max-images",
     "max-image-mib",
     "max-image-megapixels",
@@ -90,7 +95,7 @@ fn refuse(problems: Vec<String>) -> Result<(), SettingsError> {
 
 impl Resolved {
     /// What makes other settings meaningless.
-    fn moot(&self) -> [Moot; 10] {
+    fn moot(&self) -> [Moot; 12] {
         let settings = &self.settings;
         [
             Moot {
@@ -152,6 +157,22 @@ impl Resolved {
                     "max-image-megapixels",
                     "image-memory-mib",
                     "image-timeout-secs",
+                ],
+            },
+            Moot {
+                applies: settings.expert_prediction != Guessing::TokenId,
+                by: "expert-prediction",
+                why: "has no effect without --expert-prediction token-id",
+                names: &["expert-prediction-percent"],
+            },
+            Moot {
+                applies: settings.expert_prediction != Guessing::Router,
+                by: "expert-prediction",
+                why: "has no effect without --expert-prediction router",
+                names: &[
+                    "expert-prediction-experts",
+                    "expert-prediction-spares",
+                    "expert-prediction-margin-us",
                 ],
             },
             Moot {

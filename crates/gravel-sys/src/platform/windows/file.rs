@@ -86,8 +86,9 @@ pub(crate) fn open_unbuffered(path: &Path) -> io::Result<File> {
 fn read_once(file: &File, (buffer, offset): (&mut [u8], u64)) -> io::Result<usize> {
     // SAFETY: no attributes and no name; a manual-reset event that starts unsignalled.
     let event = OwnedHandle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
+    // The low bit of the event keeps the completion off any completion port that the handle is on.
     let mut overlapped = OVERLAPPED {
-        hEvent: event.raw(),
+        hEvent: event.raw().map_addr(|address| address | 1),
         ..OVERLAPPED::default()
     };
     overlapped.Anonymous.Anonymous.Offset = offset as u32;

@@ -1,4 +1,4 @@
-//! The routed experts of a prompt pass in wide tiles. See `kernels/nvidia/sm_120/moe_wide.cu` and `docs/spec/prompt-path.md`.
+//! The routed experts of a prompt pass in wide tiles. See `kernels/nvidia/common/moe_wide.cu` and `docs/spec/prompt-path.md`.
 //!
 //! [`WideKernels::forward`] runs a layer's expert block over all rows of a pass at once, up to [`MAX_PASS_ROWS`]: the
 //! router, the shared expert and the combine of [`MoeKernels`], and for the routed experts four kernels of their own.
@@ -15,10 +15,10 @@ use super::mailbox::MailboxLayout;
 use super::{MoeFp4Scratch, MoeKernels, MoeLayer, MoeScratch, MoeTier, MoeWindow, Stage};
 use crate::params::moe::MoeWideParams;
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 
 /// The kernels.
-const WIDE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_wide.cubin"));
+static WIDE_IMAGE: &crate::arch::KernelImage = &crate::arch::MOE_WIDE;
 /// The most rows of a pass.
 pub const MAX_PASS_ROWS: usize = 16_384;
 /// Routed experts in a layer: one block each in the grouping kernels.
@@ -138,7 +138,7 @@ impl WideKernels {
     ///
     /// Fails if the driver rejects the image.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, WIDE_IMAGE)?;
+        let module = WIDE_IMAGE.load(context)?;
         Ok(Self {
             count: module.function("moe_wide_count")?,
             group: module.function("moe_wide_group")?,
@@ -242,6 +242,10 @@ impl WideKernels {
     ) -> Result<()> {
         let block = &params.block;
         let fp4 = block.fp4_inputs != 0;
+        if fp4 {
+            moe.check_fp4(block)?;
+        }
+
         let dims = |blocks| Dims {
             blocks,
             threads: THREADS,

@@ -3,13 +3,13 @@
 <h1 align="center">Gravel</h1>
 
 <p align="center"><b>One model. One GPU architecture. Nothing else.</b></p>
-<p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on consumer NVIDIA Blackwell cards,<br>including cards that are too small to hold it.</p>
+<p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on NVIDIA cards from Ampere on (tested on Blackwell),<br>including cards that are too small to hold it.</p>
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/github/v/release/acvcmaster/gravel?include_prereleases&label=version&color=orange">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="rust" src="https://img.shields.io/badge/rust-edition%202024-DAE516">
-  <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20Blackwell-76B900">
+  <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20sm__80%2B-76B900">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux-lightgrey">
 </p>
 
@@ -47,10 +47,10 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 
 | | |
 |---|---|
-| GPU | NVIDIA Blackwell (`sm_120`), 12 GB or more. Tested on an RTX 5070 and an RTX 5060 Ti 16 GB |
-| RAM | About 22.5 GB free, so 32 GB in total. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
+| GPU | NVIDIA, compute capability 8.0 or later (Ampere, Ada, Hopper, Blackwell), 12 GB or more. Tested only on Blackwell `sm_120` (an RTX 5070 and an RTX 5060 Ti 16 GB); the other architectures are compiled but untested. `--prompt-fp4` needs `sm_120`. See `docs/spec/gpu-archs.md` |
+| RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
-| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram` |
+| Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
 | System | Linux, with a recent NVIDIA driver. Windows 10 or 11 (x86-64) builds natively but has not yet run on a real machine: see [docs/spec/windows.md](docs/spec/windows.md) |
 | Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5. On Windows also the MSVC Build Tools, which `nvcc` and Rust both use |
@@ -144,6 +144,7 @@ the same shape there, and the APIs report its name.
 | `--drafter dflash2` or `--drafter mtp` | Speculative decoding: a small model drafts tokens, and one step of the large one checks several. Experimental, off by default, and only with one slot |
 | `--web-search ddg` or `--web-search exa` | Only for `serve`: lets the model search the web from the chat page, once its reader turns that on. Off by default. [What leaves your machine, and when](docs/spec/web-search.md) |
 | `--ngram-table ssd` or `--ngram-table ram` | Where the 20 GB n-gram table is while the model runs. `ssd` is the default |
+| `--expert-ram auto`, `all` or `GIB` | RAM for the 16.9 GiB of experts. `auto`, the default, keeps all of them if they fit and otherwise as many as fit, the most used; the rest are read from the SSD. `all` refuses to start without room for all. [How](docs/spec/ssd-experts.md) |
 | `--config FILE` | A file with any of these settings, see below |
 | `--slots N` | Only for `serve`: how many requests run at the same time, 1 to 8 |
 | `--model-name ID` | Only for `serve`: the model id that the APIs report, instead of the one in the pack |
@@ -249,7 +250,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 crates/
   gravel-sys        CUDA driver API, NVML, pinned memory, direct reads, the Linux and Windows layer
   gravel-cpu        AVX2 and AVX-VNNI kernels for experts that are not on a card
-  gravel-kernels    builds kernels/nvidia/sm_120/*.cu with nvcc and embeds them
+  gravel-kernels    builds kernels/nvidia/ with nvcc, one variant per architecture, and embeds them
   gravel-model      dimensions, the .gravel pack, the converter, the CPU reference
   gravel-tokenizer  tokenizer, chat format, reasoning and tool-call parsing
   gravel-core       the engine: windows, prompts, expert tiers, n-gram reads, slots
@@ -257,11 +258,12 @@ crates/
   gravel-server     HTTP, both APIs, the web page
   gravel-settings   every setting: options, config file, defaults, checks
   gravel            the command line
-kernels/nvidia/sm_120/  CUDA C++
+kernels/nvidia/common/  CUDA C++
 ```
 
 - **Experts** live in pinned RAM, with copies of the most used ones in VRAM. If one is missing, the CPU or the second card runs it, while
-  the placement adapts in the background.
+  the placement adapts in the background. With less RAM, only the most used experts stay in it and the others are read from the pack on the
+  SSD when needed.
 - **Prompts** run layer by layer, so that each missing expert is copied once for thousands of tokens and not once for each chunk.
 - **The n-gram table** is read with `O_DIRECT` and `io_uring`, as soon as a token is known, through a small cache.
 - **`unsafe`** is allowed in two crates only, `gravel-sys` and `gravel-cpu`, behind safe interfaces.

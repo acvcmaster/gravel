@@ -42,30 +42,6 @@ __device__ __forceinline__ unsigned hidden_value(float gate, float up) {
   return f32_to_bf16(round_bf16(silu(round_bf16(gate))) * round_bf16(up));
 }
 
-/// Decodes one byte of two E2M1 codes to BF16, low nibble to the low lane.
-__device__ __forceinline__ unsigned e2m1x2_to_bf16x2(unsigned short byte) {
-  unsigned lanes;
-  asm("{ .reg .b8 __$low, __$high; mov.b16 {__$low, __$high}, %1; "
-      "cvt.rn.bf16x2.e2m1x2 %0, __$low; }"
-      : "=r"(lanes)
-      : "h"(byte));
-  return lanes;
-}
-
-/// Decodes two E4M3 bytes to BF16, the low byte to the low lane.
-__device__ __forceinline__ unsigned e4m3x2_to_bf16x2(unsigned short bytes) {
-  unsigned lanes;
-  asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(lanes) : "h"(bytes));
-  return lanes;
-}
-
-/// Multiplies two BF16 pairs lane by lane. Exact for E2M1 times E4M3: 2 and 4 bits of significand.
-__device__ __forceinline__ unsigned mul_bf16x2(unsigned a, unsigned b) {
-  unsigned lanes;
-  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(lanes) : "r"(a), "r"(b));
-  return lanes;
-}
-
 /// Loads 16 bytes in one access.
 __device__ __forceinline__ void load_words(unsigned out[4], const void *from) {
   asm("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"

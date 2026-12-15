@@ -447,6 +447,8 @@ struct ContextOwner {
     id: u64,
     /// The device this context runs on.
     device: Device,
+    /// The device's compute capability, read once when the context was created.
+    capability: (u32, u32),
 }
 
 // SAFETY: a driver context is a process-wide object usable from any thread once made current.
@@ -476,6 +478,7 @@ impl Context {
     ///
     /// Fails if the driver cannot create a context, for example with the device out of memory.
     pub fn new(device: &Device) -> Result<Self> {
+        let capability = device.compute_capability()?;
         let mut handle: ffi::Handle = ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer, and null params request a regular context.
         let code =
@@ -487,6 +490,7 @@ impl Context {
             handle,
             id,
             device: *device,
+            capability,
         })))
     }
 
@@ -500,6 +504,12 @@ impl Context {
     #[must_use]
     pub fn device(&self) -> Device {
         self.0.device
+    }
+
+    /// Returns the compute capability of the device, such as `(12, 0)`, as read when the context was created.
+    #[must_use]
+    pub fn compute_capability(&self) -> (u32, u32) {
+        self.0.capability
     }
 
     /// Makes this context current on the calling thread.
@@ -1233,6 +1243,31 @@ impl Stream {
             ffi::cuMemcpyHtoDAsync_v2(
                 target.pointer.0 + offset as u64,
                 source.bytes().as_ptr().cast(),
+                bytes,
+                self.handle,
+            )
+        };
+        check(("cuMemcpyHtoDAsync", code))
+    }
+
+    /// Queues a copy of `bytes` of pinned host memory at `source` to `target` at byte `offset`, and returns without
+    /// waiting. [`crate::staging::StagingRing`] is the safe way to it.
+    ///
+    /// # Safety
+    ///
+    /// `source` must be pinned memory, valid for `bytes`, that nobody writes and that stays pinned until the copy has
+    /// landed.
+    pub(crate) unsafe fn copy_pinned(
+        &self,
+        (target, offset, source, bytes): (&DeviceBuffer, usize, *const u8, usize),
+    ) -> Result<()> {
+        target.check_range((offset, bytes))?;
+        self.check_copy()?;
+        // SAFETY: the caller keeps the source valid and pinned until the copy lands, and the target range was checked.
+        let code = unsafe {
+            ffi::cuMemcpyHtoDAsync_v2(
+                target.pointer.0 + offset as u64,
+                source.cast(),
                 bytes,
                 self.handle,
             )

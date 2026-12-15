@@ -698,6 +698,21 @@ fn expect(
     }
 }
 
+/// Whether the kernel variant of card 0 lacks the FP4 tensor core, in which case a W4A4 test has nothing to check
+/// and says so: the host refuses those kernels there (`gravel_kernels::arch::Variant::fp4_mma`).
+fn lacks_fp4_mma() -> bool {
+    let capability = gravel_sys::cuda::Device::get(0)
+        .unwrap()
+        .compute_capability()
+        .unwrap();
+    let variant = gravel_kernels::arch::Variant::pick(capability).unwrap();
+    if !variant.fp4_mma {
+        println!("skipped: the kernel variant {variant} has no FP4 tensor core");
+    }
+
+    !variant.fp4_mma
+}
+
 /// Fills the cache of real inputs without a GPU, so that it can run on its own. They are finite, and no
 /// row is empty.
 #[test]
@@ -1015,6 +1030,10 @@ impl Fp4Stages {
 #[test]
 #[ignore = "needs both GPUs, the pack and the checkpoint; run in release mode"]
 fn the_fp4_block_follows_the_w4a4_rule_on_real_weights() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let inputs = real_inputs();
     let pack = open_pack();
     let shape = Shape::from_dir(&checkpoint()).unwrap();

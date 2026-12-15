@@ -1,6 +1,7 @@
 //! The routed experts outside the kernels: where each one lives, and who runs it.
 //!
-//! - [`store`]: all 10,240 experts in pinned RAM, laid out as VRAM slots.
+//! - [`store`]: the experts in RAM, laid out as VRAM slots: all 10,240 pinned, or the hottest in a [`cache`].
+//! - [`cache`]: as many experts as fit in RAM, the rest read from the pack on the SSD.
 //! - [`residency`]: which expert sits in which slot of one card, and the table the device reads.
 //! - [`ring`]: slots that a prompt streams the missing experts through.
 //! - [`policy`]: which experts deserve a slot, from the routes of past windows.
@@ -21,6 +22,7 @@
 //! main card holds. The main card's kernels split a window's experts between the cards and the CPU. The design is in
 //! `docs/spec/peer-mode.md`.
 
+pub mod cache;
 pub mod card;
 pub mod counters;
 pub mod peer;

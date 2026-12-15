@@ -56,6 +56,101 @@ fn healthz_and_metrics_answer() {
     );
 }
 
+/// Reads the history of the metrics after `since`, as JSON.
+fn history((client, since): (&mut Client, &str)) -> Value {
+    client.get(&format!("/metrics/history{since}"));
+    let response = client.read_response();
+    assert_eq!(response.head.status, 200);
+    assert_eq!(
+        response.head.header("content-type"),
+        Some("application/json")
+    );
+    response.json()
+}
+
+#[test]
+fn the_metrics_history_has_samples_that_the_server_took_on_its_own() {
+    let server = TestServer::start();
+    server.metrics.pipeline.decode_tokens.add(5);
+    let mut client = server.client();
+    // The first sample is taken as the server starts, and one more every second.
+    let start = Instant::now();
+    let found = loop {
+        let found = history((&mut client, ""));
+        if found["samples"].as_array().unwrap().len() >= 2 {
+            break found;
+        }
+
+        assert!(start.elapsed() < Duration::from_secs(5), "{found}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(found["start"].as_f64().unwrap() > 1.7e9);
+    assert_eq!(found["step"], 1);
+    let series: Vec<&str> = found["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap())
+        .collect();
+    let decode = series
+        .iter()
+        .position(|key| *key == "gravel_decode_tokens_total")
+        .unwrap();
+    assert!(series.contains(&"gravel_requests_in_flight"));
+    assert!(
+        !series
+            .iter()
+            .any(|key| key.starts_with("gravel_requests_total"))
+    );
+    assert!(
+        found["counters"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gravel_decode_tokens_total"))
+    );
+    let samples = found["samples"].as_array().unwrap();
+    let times: Vec<f64> = samples.iter().map(|row| row[0].as_f64().unwrap()).collect();
+    assert!(
+        times.windows(2).all(|pair| pair[1] - pair[0] > 0.5),
+        "{times:?}"
+    );
+    assert!(times.last().unwrap() <= &found["now"].as_f64().unwrap());
+    assert!(samples.iter().all(|row| row[decode + 1] == 5));
+
+    // Without a time, also the sample taken at the start.
+    assert!(times[0] < 0.5, "{times:?}");
+
+    // Only what came after a time, and the same process.
+    let since = times[0] + 0.5;
+    let later = history((&mut client, &format!("?since={since}")));
+    assert_eq!(later["start"], found["start"]);
+    let later_times: Vec<f64> = later["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_f64().unwrap())
+        .collect();
+    assert_ne!(later_times.len(), 0);
+    assert!(later_times.iter().all(|at| *at > since), "{later_times:?}");
+}
+
+#[test]
+fn the_metrics_history_refuses_a_time_that_is_not_one() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    for query in ["?since=x", "?since=-3", "?since=inf"] {
+        client.get(&format!("/metrics/history{query}"));
+        let response = client.read_response();
+        assert_eq!(response.head.status, 400, "{query}");
+        assert!(
+            response.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("since")
+        );
+    }
+}
+
 #[test]
 fn head_has_the_length_but_no_body() {
     let server = TestServer::start();
@@ -407,12 +502,14 @@ fn the_right_key_works_with_either_header() {
 }
 
 #[test]
-fn health_and_metrics_stay_public_with_a_key() {
+fn health_metrics_and_their_history_stay_public_with_a_key() {
     let server = with_key();
     let mut client = server.client();
     client.get("/healthz");
     assert_eq!(client.read_response().head.status, 200);
     client.get("/metrics");
+    assert_eq!(client.read_response().head.status, 200);
+    client.get("/metrics/history");
     assert_eq!(client.read_response().head.status, 200);
 }
 
