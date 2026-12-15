@@ -430,6 +430,29 @@ mod tests {
         }
     }
 
+    mod variants {
+        use super::*;
+
+        #[test]
+        fn a_default_build_has_every_architecture() {
+            if option_env!("GRAVEL_CUDA_ARCHS").is_some() {
+                return;
+            }
+
+            let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.name).collect();
+            assert_eq!(
+                names,
+                ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120a", "sm_120"]
+            );
+            let fp4: Vec<&str> = VARIANTS
+                .iter()
+                .filter(|variant| variant.fp4_mma)
+                .map(|variant| variant.name)
+                .collect();
+            assert_eq!(fp4, ["sm_120a"]);
+        }
+    }
+
     mod kernel_image {
         use super::*;
 
