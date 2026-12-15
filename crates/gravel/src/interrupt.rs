@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use signal_hook::iterator::Signals;
+use gravel_sys::signals::Signals;
 
 /// How long a command may take to stop on its own.
 const GRACE: Duration = Duration::from_millis(500);
@@ -28,7 +28,7 @@ where
     std::thread::Builder::new()
         .name("gravel-signal".to_owned())
         .spawn(move || {
-            let Some(signal) = signals.forever().next() else {
+            let Some(signal) = signals.wait() else {
                 return;
             };
             (reaction.ask)(u8::try_from(signal).unwrap_or_default());
