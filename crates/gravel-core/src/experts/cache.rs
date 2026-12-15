@@ -4,7 +4,7 @@
 //! card read the same bytes from either. The design and its numbers are in `docs/spec/ssd-experts.md`.
 //!
 //! - **Who stays:** a decayed count of uses ([`Heat`], `Decayed` with [`HALF_LIFE`]), counted when the CPU runs an expert,
-//!   when it is copied to a card and when it is read in. The coldest place that nobody reads is given up for a new expert.
+//!   when it is copied to a card and when a prefetch reads it in. The coldest place that nobody reads is given up for a new expert.
 //! - **Reads:** a few threads ([`READERS`]) read whole experts with `O_DIRECT` straight from the pack, in place, and lay them
 //!   out as slots. A miss that the CPU waits for goes to the front of their queue, a prefetch to the back.
 //! - **Locks:** an index under one mutex says which place holds which expert. Each place has its own read-write lock: readers
@@ -297,7 +297,11 @@ impl Inner {
         index.place_of[job.id.index()] = u32::try_from(place).unwrap_or(NOWHERE);
         index.prefetched[place] = job.is_prefetch;
         index.queued[job.id.index()] = false;
-        index.heat.touch(job.id);
+        // A miss was counted as a use when it was asked for. A prefetch counts as one now, so that it is not the first to go.
+        if job.is_prefetch {
+            index.heat.touch(job.id);
+        }
+
         true
     }
 

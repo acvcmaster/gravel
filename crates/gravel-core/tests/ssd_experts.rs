@@ -118,7 +118,12 @@ fn gives_the_packs_bytes_keeps_its_places_and_reads_what_it_lacks() {
     while !wanted.iter().all(|id| cache.contains(*id)) {
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "prefetches arrive"
+            "prefetches arrive: {:?} {:?}",
+            cache.counters(),
+            wanted
+                .iter()
+                .map(|id| cache.contains(*id))
+                .collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(1));
     }
