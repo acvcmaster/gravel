@@ -1,4 +1,4 @@
-//! Writes `gravel_params.h` from the Rust parameter structs and compiles `kernels/*.cu` with nvcc.
+//! Writes `gravel_params.h` from the Rust parameter structs and compiles `kernels/nvidia/sm_120/*.cu` with nvcc.
 
 #![allow(
     clippy::print_stdout,
@@ -79,7 +79,7 @@ fn compile(
 fn build() -> Result<(), String> {
     let manifest = env::var("CARGO_MANIFEST_DIR").map_err(|error| error.to_string())?;
     let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|error| error.to_string())?);
-    let kernels = Path::new(&manifest).join("../../kernels");
+    let kernels = Path::new(&manifest).join("../../kernels/nvidia/sm_120");
     println!("cargo:rerun-if-changed={}", kernels.display());
     println!("cargo:rerun-if-changed=src/params.rs");
     println!("cargo:rerun-if-changed=src/params");
