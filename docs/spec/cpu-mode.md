@@ -91,7 +91,9 @@ All of it is known from the settings, checked as a whole before anything is read
 | The n-gram table with `--ngram-table ram` | 20.5 GB | 20.5 GB |
 
 With the defaults (BF16, context 32,768, 4 snapshots, the table on the SSD) that is 25.0 GB (23.3 GiB, as `gravel doctor --gpu none`
-prints it), and `--ram-free-mib` (2 GiB) on top.
+prints it), and `--ram-free-mib` (2 GiB) on top. On a machine with 47 GiB of RAM, about 40 GiB of it available, the
+defaults fit with room to spare, and `--ngram-table ram` does not, with either dense format: it is refused at start with the
+numbers and the advice `--ngram-table ssd`.
 
 ## `gravel doctor`
 
