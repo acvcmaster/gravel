@@ -34,6 +34,11 @@ use crate::pack::{
 use crate::partial::{PartialFile, free_bytes};
 use crate::safetensors::{Dtype, Error, SafetensorsIndex, io_error};
 
+mod mlx;
+
+pub(crate) use mlx::MLX_RECORD;
+pub use mlx::{MlxConvertParams, MlxConvertReport, convert_mlx, validate_mlx};
+
 /// The largest opaque file accepted. The largest real one is about 13 MiB.
 const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 /// The size of the n-gram scale, an F32.
@@ -423,6 +428,7 @@ impl Plan {
     #[cfg(test)]
     fn pack_shape(&self) -> crate::pack::PackShape {
         crate::pack::PackShape {
+            recipe: crate::recipe::Recipe::Nvfp4,
             layers: self.layers,
             experts_per_layer: self.experts_per_layer,
             ngram_rows: self.ngram_shards * self.ngram_shard_rows,
