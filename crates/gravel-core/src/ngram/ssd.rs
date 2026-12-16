@@ -453,7 +453,7 @@ pub(super) mod tests {
     use crate::ngram::cache::GramCache;
     use crate::ngram::hash::NgramContext;
     use crate::ngram::store::{NgramStore, TABLE_PAGES, TOKEN_BYTES};
-    use gravel_sys::file::write_all_at;
+    use gravel_sys::file::{make_sparse, write_all_at};
     use std::fs::File;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -490,6 +490,9 @@ pub(super) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("table.bin");
             let file = File::create(&path).unwrap();
+            // Rows are written far into the 20.5 GB file. Unless it is sparse, NTFS first writes zeros to everything
+            // below each write, gigabytes on a slow disk, which starves the reads of the tests running beside it.
+            make_sparse(&file).unwrap();
             file.set_len((FIRST_PAGE + TABLE_PAGES) * PAGE_SIZE as u64)
                 .unwrap();
             Self { dir, path, file }

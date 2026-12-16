@@ -121,6 +121,17 @@ pub fn allocated_bytes(file: &File) -> io::Result<u64> {
     platform::file::allocated_bytes(file)
 }
 
+/// Makes an open file sparse, so that growing it with `set_len` and writing far into it allocates and writes only what is
+/// written. Files on Linux filesystems are sparse already, so there this does nothing. On Windows it marks the file
+/// sparse (`FSCTL_SET_SPARSE`); without that NTFS fills everything below a write with zeros on disk first.
+///
+/// # Errors
+///
+/// The system's error, also from a filesystem without sparse files.
+pub fn make_sparse(file: &File) -> io::Result<()> {
+    platform::file::make_sparse(file)
+}
+
 /// The bytes an unprivileged user can still write to the filesystem of an open file.
 ///
 /// # Errors
@@ -162,6 +173,35 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    mod make_sparse {
+        use super::super::{allocated_bytes, make_sparse, read_exact_at, write_all_at};
+        use super::test_dir;
+
+        #[test]
+        fn grows_a_file_far_without_taking_the_disk_for_it() {
+            let dir = test_dir("sparse");
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("file"))
+                .unwrap();
+            make_sparse(&file).unwrap();
+            file.set_len(4 << 30).unwrap();
+            write_all_at(&file, (b"end", (4 << 30) - 3)).unwrap();
+            file.sync_all().unwrap();
+            assert!(allocated_bytes(&file).unwrap() < 16 << 20);
+            let mut back = [9u8; 3];
+            read_exact_at(&file, (&mut back, 1 << 30)).unwrap();
+            assert_eq!(back, [0; 3]);
+            read_exact_at(&file, (&mut back, (4 << 30) - 3)).unwrap();
+            assert_eq!(&back, b"end");
+            drop(file);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     mod read_and_write_at {
