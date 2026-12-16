@@ -180,9 +180,9 @@ and the variant is never picked unless `GRAVEL_KERNELS=sm_120_fp32` names it (`V
 
 - every parity test against the CPU reference (`cargo test --release -p gravel-kernels -- --ignored` with the
   variant forced), with the tolerances the native kernels have;
-- `cpu_accuracy gpu-record` with the native kernels, then `gpu-replay` of the same tokens, each forced: natively it
-  must give KL 0 and the same top token everywhere, and with `sm_120_fp32` it measures the portable path's mean
-  `KL(native || portable)` and top-1 agreement over whole answers;
+- `cpu_accuracy gpu-record --frozen` with the native kernels, then `gpu-replay --frozen` of the same tokens, each
+  forced: natively it must give KL 0 and the same top token everywhere, and with `sm_120_fp32` it measures the
+  portable path's mean `KL(native || portable)` and top-1 agreement over whole answers;
 - `cpu_accuracy gpu-positions` against the CPU reference's stored logits, natively and forced, as a yardstick.
 
 The cubins for 6.x, 7.0 and 7.5 are the same source compiled for another target, so what this checks is the
@@ -214,6 +214,38 @@ reach the cubins. The release workflow installs CUDA 12.9's compiler beside 13.5
 
 Every number about Pascal, Volta and Turing here that is not from NVIDIA's documentation is **unmeasured**, speed above
 all: the FP32 path does 64 fused multiply-adds and 32 shuffles per lane where one instruction did the work.
+
+### Verified
+
+On 2026-12-16, RTX 5070 unless said, memory at 17,001 MHz, driver 620.85.02 (evidence in the milestone's artifacts):
+
+- **Cubins.** Built from bf66b0e (before this change) and from the branch: of the 140 cubins of the six earlier
+  variants, 139 are byte for byte the same; the one that differs is `sm_120a/emulation_check`, the test unit that
+  gained the three checks below. So every engine kernel from sm_80 on computes exactly what it did.
+- **The emulation check** (sm_120a): the six earlier checks and the three new ones (FP32 to BF16 in integer
+  arithmetic, BF16 add and multiply through FP32), every input: 0 differ in all nine.
+- **Parity with the portable path forced** (`GRAVEL_KERNELS=sm_120_fp32`, both cards, so that the tests that open two
+  cards run): 57 passed, 45 failed. Every failure is a test opening the source checkpoint or the version 1 pack, both
+  removed on 2026-12-14 (as for `g1`); none fails a comparison. The passing tests include the synthetic expert parity
+  (`parity.rs`, 12 of 12), `batch.rs`, `parity_dense_wide.rs` and `parity_moe_wide.rs` on the real pack, with the
+  tolerances of the native kernels. The five W4A4 tests say "skipped".
+- **The 6 GB memory plan**: the two `six_gigabyte_card` tests pass (above).
+- **`answer_bits`** natively and with `GRAVEL_KERNELS=sm_120`: the four hashes 2dd0db231aabee8d a8ceb242c59a7c3d
+  067632fa8f7bed1b 7e59e7b9418ac93f both times, so the `sm_80` sources still compute the bits of sm_120a after the
+  primitives moved into `native_base.cuh`.
+- **The portable path against the native kernels**, `cpu_accuracy gpu-record --frozen` (six texts, 200 tokens of prompt
+  and 128 greedy tokens each, BF16 dense weights), then `gpu-replay --frozen` of the same tokens, each forced.
+  Natively: top-1 768 of 768, mean KL 0, largest 0, as it must be. With `GRAVEL_KERNELS=sm_120_fp32`: **top-1 722 of
+  768 (94.0%), mean `KL(native || portable)` 0.0169 nats, largest 0.42** (per text 88.3% to 100%, mean KL 0.0015 to
+  0.041; the first different top token as early as the third answer token). `--frozen` keeps the experts where the
+  engine placed them at the start, as `answer_bits` does: without it the swaps follow the timing, the CPU runs other
+  experts from run to run, and even a native replay gave top-1 99.1% and mean KL 0.0006.
+- **Against the CPU reference's stored logits** (`gpu-positions`, 128 positions of two texts, each token forced):
+  natively top-1 90.6% and 92.2%, mean KL 0.033 and 0.020; with `sm_120_fp32` 90.6% and 93.0%, mean KL 0.037 and
+  0.024. The portable path is about as far from the reference as the native kernels are, and about as far from them
+  as they are from the reference: its differences are those of another order of summation, amplified by the BF16
+  rounding between layers, not an error that grows. Whether that is close enough for Pascal, Volta and Turing is the
+  owner's call; no limit was set before the measurement.
 
 ## The build
 
