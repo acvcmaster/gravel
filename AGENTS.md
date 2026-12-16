@@ -24,6 +24,14 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   It runs the same single model shape from the same pack, on an x86-64 CPU with AVX2, FMA and F16C, behind the same backend. It
   is not a door to generic model support, and it is never chosen silently: without a usable card
   the engine refuses to start and names it.
+- **Native Windows is supported** (the owner, 2026-12-15): Windows 10 and 11 on x86-64, built with MSVC, the same model shape, pack
+  and kernel variants as on Linux. It is a platform layer, not a door to other targets: everything that differs by operating system
+  lives in `gravel-sys/src/platform/{linux,windows}` and `gravel-cpu/src/platform`, behind one safe API (`gravel_sys::file`,
+  `signals`, `stdout`, `host_memory`); other crates use that instead of `std::os::unix` or `libc` and have no `cfg(windows)` of
+  their own. No third `unsafe` crate; `windows-sys` is the only Windows dependency. Each release tag also builds
+  `gravel-v<version>-x86_64-pc-windows-msvc.zip` (job `windows` in `release.yml`); `windows.yml` runs only by hand. Only Linux runs
+  here: say plainly what a change was checked with (MSVC `check`/clippy, the GNU target under Wine) and that it never ran on real
+  Windows or with a card on Windows (`docs/spec/windows.md`).
 - **Fine-tunes of the same shape are allowed** (the owner, 2026-12-14), such as `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`: a
   checkpoint whose tensors match the converter's manifest in name, dtype and shape, with NVFP4 routed experts in the same recipe.
   The converter's manifest decides, not the checkpoint's name. A fine-tune needs no code path of its own; its pack records its name
