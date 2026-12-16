@@ -435,6 +435,12 @@ mod tests {
 
         #[test]
         fn a_default_build_has_every_architecture() {
+            if cfg!(target_os = "macos") {
+                // No NVIDIA kernels are built for macOS (`docs/spec/macos.md`).
+                assert!(VARIANTS.is_empty());
+                return;
+            }
+
             if option_env!("GRAVEL_CUDA_ARCHS").is_some() {
                 return;
             }
