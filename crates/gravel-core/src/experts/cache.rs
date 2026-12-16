@@ -7,6 +7,9 @@
 //!   when it is copied to a card and when a prefetch reads it in. The coldest place that nobody reads is given up for a new expert.
 //! - **Reads:** a few threads ([`READERS`]) read whole experts with `O_DIRECT` straight from the pack, in place, and lay them
 //!   out as slots. A miss that the CPU waits for goes to the front of their queue, a prefetch to the back.
+//! - **Prompt passes:** a pass copies every expert that the card lacks. Those not in RAM are read ahead by the same readers, in
+//!   the order of the copies, into [`PASS_BUFFERS`] buffers of their own and not into the cache, which the scan would only
+//!   empty of hot experts ([`PassReads`]). They come after the misses that the CPU waits for and before any prefetch.
 //! - **Locks:** an index under one mutex says which place holds which expert. Each place has its own read-write lock: readers
 //!   take it under the index's mutex, and a place is given up only if its write lock can be had at once, so nobody waits for
 //!   a read of the disk while holding the index.
@@ -20,7 +23,7 @@ use gravel_model::pack::{EXPERT_SCALARS_BYTES, Pack};
 use gravel_sys::direct_io::{AlignedBuffer, DirectFile, DirectIoError};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,6 +36,11 @@ pub const MIN_PLACES: usize = 256;
 /// Threads that read experts from the SSD. Measured on the development machine's drive (`ssd-experts.md`): 4 reach 96% of
 /// what 8 read, at half their latency.
 pub const READERS: usize = 4;
+/// Experts of a prompt pass that the readers may read ahead of its copies. They keep the readers busy while the copies
+/// wait for the card, and take 54 MiB of RAM, once a pass has run. Guessed: a few for each reader and the copies' stager.
+pub const PASS_BUFFERS: usize = 32;
+/// Bytes of RAM of the buffers of the reads ahead of a prompt pass.
+pub const PASS_RAM: usize = PASS_BUFFERS * PLACE_BYTES;
 /// Prefetches that may wait at most. More are dropped, because they would arrive too late to matter.
 const PREFETCH_QUEUE: usize = 512;
 /// Requests of the CPU after which a use counts half, about 6 windows of 40 layers. Replayed on the traces of
@@ -105,6 +113,34 @@ struct Job {
     is_prefetch: bool,
 }
 
+/// What a reader does next.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    /// Reads an expert into the cache.
+    Cache(Job),
+    /// Reads the expert at this position of the prompt pass's list into its buffer.
+    Pass {
+        /// The position in the list.
+        at: usize,
+        /// The expert.
+        id: ExpertId,
+    },
+}
+
+/// The reads ahead of a prompt pass.
+struct PassState {
+    /// Which pass this is.
+    generation: u64,
+    /// The experts to read, in the order of the copies.
+    ids: Vec<ExpertId>,
+    /// How many of them the readers took.
+    issued: usize,
+    /// How many of them the copies took.
+    taken: usize,
+    /// Whether each buffer holds the expert that the copies take next from it.
+    ready: [bool; PASS_BUFFERS],
+}
+
 /// Which place holds which expert.
 struct Index {
     /// The place of each expert, or [`NOWHERE`].
@@ -125,6 +161,12 @@ struct Index {
     failure: Option<String>,
     /// Whether the cache is being dropped.
     is_closing: bool,
+    /// The reads ahead of the prompt pass that runs, if one does.
+    pass: Option<PassState>,
+    /// Reads of a pass that readers are doing now.
+    pass_reads: usize,
+    /// The last pass's number.
+    passes: u64,
 }
 
 impl Index {
@@ -144,6 +186,29 @@ impl Index {
             id,
             is_prefetch: false,
         });
+    }
+
+    /// The next expert of the prompt pass to read, if a buffer is free for it.
+    fn next_pass(&mut self) -> Option<Work> {
+        let pass = self.pass.as_mut()?;
+        if pass.issued >= pass.ids.len() || pass.issued >= pass.taken + PASS_BUFFERS {
+            return None;
+        }
+
+        let at = pass.issued;
+        pass.issued += 1;
+        self.pass_reads += 1;
+        Some(Work::Pass {
+            at,
+            id: pass.ids[at],
+        })
+    }
+
+    /// The prompt pass with this number, if it still runs.
+    fn pass_mut(&mut self, generation: u64) -> Option<&mut PassState> {
+        self.pass
+            .as_mut()
+            .filter(|pass| pass.generation == generation)
     }
 }
 
@@ -188,6 +253,8 @@ struct Inner {
     counters: Counters,
     /// Whether every reader is still there.
     is_healthy: AtomicBool,
+    /// The buffers of the reads ahead of a prompt pass, [`PLACE_BYTES`] each, made when the first pass starts.
+    pass_buffers: OnceLock<Vec<Mutex<Box<[u8]>>>>,
 }
 
 /// Locks a mutex whose content stays valid even if a holder panicked.
@@ -262,6 +329,38 @@ impl Inner {
         Ok(())
     }
 
+    /// Reads the expert at position `at` of the prompt pass into its buffer, and says that it is there.
+    fn read_ahead(&self, (at, id, buffer): (usize, ExpertId, &mut AlignedBuffer)) {
+        let read = self.pass_buffers.get().map_or_else(
+            || {
+                Err(CacheError::Stopped(
+                    "a pass read without buffers".to_owned(),
+                ))
+            },
+            |buffers| {
+                let mut target = lock(&buffers[at % PASS_BUFFERS]);
+                self.read((id, buffer, &mut target[..]))
+            },
+        );
+        let mut index = lock(&self.index);
+        index.pass_reads -= 1;
+        match read {
+            Ok(()) => {
+                self.counters.direct_reads.fetch_add(1, Ordering::Relaxed);
+                // Only the pass that asked can be there: a new one starts once no read of an earlier one is left.
+                if let Some(pass) = index.pass.as_mut() {
+                    pass.ready[at % PASS_BUFFERS] = true;
+                }
+            }
+            Err(error) => {
+                index.failure.get_or_insert_with(|| error.to_string());
+            }
+        }
+
+        drop(index);
+        self.arrived.notify_all();
+    }
+
     /// Puts an expert that was read into the coldest free place, and returns whether it found one. A place that someone
     /// reads is not given up.
     fn insert(&self, (job, bytes): (Job, &[u8])) -> bool {
@@ -305,17 +404,28 @@ impl Inner {
         true
     }
 
-    /// Takes the next job, or `None` once the cache closes.
-    fn next_job(&self) -> Option<Job> {
+    /// Takes the next job, or `None` once the cache closes: a miss that the CPU waits for, else a read ahead of the prompt
+    /// pass, else a prefetch.
+    fn next_job(&self) -> Option<Work> {
         let mut index = lock(&self.index);
         loop {
             if index.is_closing {
                 return None;
             }
 
+            if index.jobs.front().is_some_and(|job| !job.is_prefetch)
+                && let Some(job) = index.jobs.pop_front()
+            {
+                return Some(Work::Cache(job));
+            }
+
+            if let Some(work) = index.next_pass() {
+                return Some(work);
+            }
+
             if let Some(job) = index.jobs.pop_front() {
                 index.prefetches -= usize::from(job.is_prefetch);
-                return Some(job);
+                return Some(Work::Cache(job));
             }
 
             index = self
@@ -329,7 +439,14 @@ impl Inner {
     fn serve(&self) {
         let mut buffer = AlignedBuffer::new(SLOT_STRIDE);
         let mut place = vec![0u8; PLACE_BYTES];
-        while let Some(job) = self.next_job() {
+        while let Some(work) = self.next_job() {
+            let job = match work {
+                Work::Cache(job) => job,
+                Work::Pass { at, id } => {
+                    self.read_ahead((at, id, &mut buffer));
+                    continue;
+                }
+            };
             let read = self.read((job.id, &mut buffer, &mut place));
             if let Err(error) = read {
                 let mut index = lock(&self.index);
@@ -424,11 +541,15 @@ impl ExpertCache {
                 heat,
                 failure: None,
                 is_closing: false,
+                pass: None,
+                pass_reads: 0,
+                passes: 0,
             }),
             arrived: Condvar::new(),
             queued: Condvar::new(),
             counters: Counters::default(),
             is_healthy: AtomicBool::new(true),
+            pass_buffers: OnceLock::new(),
         });
         fill((&inner, &first, request.threads))?;
         let readers = (0..READERS)
@@ -610,6 +731,48 @@ impl ExpertCache {
         Ok(false)
     }
 
+    /// Starts reading ahead, on the readers, the experts of a prompt pass that are not in RAM now, in the order of `ids`,
+    /// which is the order of its copies. Any earlier pass's reads end. The handle gives them to the copies.
+    #[must_use]
+    pub fn read_ahead(&self, ids: &[ExpertId]) -> PassReads {
+        let inner = &*self.inner;
+        inner.pass_buffers.get_or_init(|| {
+            (0..PASS_BUFFERS)
+                .map(|_| Mutex::new(vec![0u8; PLACE_BYTES].into_boxed_slice()))
+                .collect()
+        });
+        let mut index = lock(&inner.index);
+        index.pass = None;
+        // The buffers are the new pass's only once no reader writes into them for an earlier one.
+        while index.pass_reads > 0 && inner.is_healthy.load(Ordering::Acquire) {
+            index = inner
+                .arrived
+                .wait(index)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+
+        let ids = ids
+            .iter()
+            .copied()
+            .filter(|id| index.place_of.get(id.index()) == Some(&NOWHERE))
+            .collect();
+        index.passes += 1;
+        let generation = index.passes;
+        index.pass = Some(PassState {
+            generation,
+            ids,
+            issued: 0,
+            taken: 0,
+            ready: [false; PASS_BUFFERS],
+        });
+        drop(index);
+        inner.queued.notify_all();
+        PassReads {
+            inner: Arc::clone(&self.inner),
+            generation,
+        }
+    }
+
     /// What happened so far.
     #[must_use]
     pub fn counters(&self) -> CacheCounters {
@@ -636,6 +799,85 @@ impl Drop for ExpertCache {
         self.inner.queued.notify_all();
         for reader in self.readers.drain(..) {
             drop(reader.join());
+        }
+    }
+}
+
+/// The reads ahead of one prompt pass, from [`ExpertCache::read_ahead`]. They end when this is dropped.
+pub struct PassReads {
+    /// What the readers share.
+    inner: Arc<Inner>,
+    /// Which pass this is.
+    generation: u64,
+}
+
+impl std::fmt::Debug for PassReads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PassReads")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PassReads {
+    /// Writes an expert, laid out as a slot without its padding, into `out`, if it is the next that this pass reads ahead,
+    /// waiting for its read. Counts one use and one miss. Returns whether it was; if not, the caller copies it otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a read failed, or the readers have stopped.
+    pub fn take(&self, (id, out): (ExpertId, &mut [u8])) -> Result<bool, CacheError> {
+        let inner = &*self.inner;
+        let Some(buffers) = inner.pass_buffers.get() else {
+            return Ok(false);
+        };
+        let mut index = lock(&inner.index);
+        let buffer = loop {
+            let Some(pass) = index.pass_mut(self.generation) else {
+                return Ok(false);
+            };
+            if pass.ids.get(pass.taken) != Some(&id) {
+                return Ok(false);
+            }
+
+            let buffer = pass.taken % PASS_BUFFERS;
+            if pass.ready[buffer] {
+                break buffer;
+            }
+
+            if let Some(failure) = &index.failure {
+                return Err(CacheError::Stopped(failure.clone()));
+            }
+
+            if !inner.is_healthy.load(Ordering::Acquire) {
+                return Err(CacheError::Stopped("a reader ended".to_owned()));
+            }
+
+            index = inner
+                .arrived
+                .wait(index)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        index.heat.touch(id);
+        drop(index);
+        out[..PLACE_BYTES].copy_from_slice(&lock(&buffers[buffer])[..]);
+        inner.counters.misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(pass) = lock(&inner.index).pass_mut(self.generation) {
+            pass.ready[buffer] = false;
+            pass.taken += 1;
+        }
+
+        inner.queued.notify_all();
+        Ok(true)
+    }
+}
+
+impl Drop for PassReads {
+    fn drop(&mut self) {
+        let mut index = lock(&self.inner.index);
+        if index.pass_mut(self.generation).is_some() {
+            index.pass = None;
         }
     }
 }

@@ -1,0 +1,62 @@
+# Compiles the AMD kernel variants in AMD's ROCm container when started by hand (Actions, "Run workflow"); it never runs by
+# itself and builds no release. No runner has an AMD card: nothing here runs a kernel. See docs/spec/amd.md.
+#
+# The container is ROCm 7.2.4, the toolchain pin of the AMD variants. It has no nvcc, so the NVIDIA variants are left out
+# (GRAVEL_CUDA_ARCHS=none); release.yml builds those.
+name: amd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  amd:
+    name: Compile the AMD variants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: rocm/dev-ubuntu-24.04:7.2.4
+    env:
+      CARGO_TERM_COLOR: always
+      GRAVEL_ROCM_PATH: /opt/rocm
+      GRAVEL_CUDA_ARCHS: none
+      GRAVEL_AMD_ARCHS: gfx10_3,gfx11,gfx12,gfx11_fma,gfx12_fma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show the toolchain
+        run: |
+          /opt/rocm/lib/llvm/bin/clang --version
+          cat /opt/rocm/.info/version
+
+      - name: Install Rust
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates build-essential
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build the AMD variants
+        run: cargo build --release -p gravel-kernels
+
+      - name: List the code objects
+        run: |
+          find target -path '*/out/amd/*' -name '*.hsaco' | sort | xargs ls -l
+          find target -path '*/out/amd/*' -mindepth 1 -type d -name 'gfx*' | while read -r dir; do
+            echo "$(basename "$dir"): $(du -sh "$dir" | cut -f1)"
+          done
+
+      - name: Test the variant table and the code objects' metadata
+        run: cargo test --release -p gravel-kernels --lib && cargo test --release -p gravel-sys --lib code_object

@@ -76,6 +76,9 @@ pub(crate) const NVML: &[&str] = &[
     "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll",
 ];
 
+/// The files of AMD's HIP runtime, in the order tried (`docs/spec/amd.md`).
+pub(crate) const HIP: &[&str] = &["amdhip64_7.dll", "amdhip64_6.dll"];
+
 #[cfg(test)]
 mod tests {
     mod open {

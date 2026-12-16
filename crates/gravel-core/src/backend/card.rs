@@ -70,6 +70,10 @@ pub struct PeerOptions {
     pub form: ReplyForm,
 }
 
+/// Why peer mode is refused with an AMD card on either side (`docs/spec/amd.md`).
+const AMD_PEER: &str = "peer mode (--peer) is not available with AMD cards: across vendors the cards share no memory, and two AMD \
+     cards have not been run together";
+
 impl PeerOptions {
     /// Creates the context of the card, for the engine.
     ///
@@ -77,8 +81,13 @@ impl PeerOptions {
     ///
     /// Fails if the card does not exist or the driver refuses.
     pub fn open(&self) -> Result<PeerConfig, DecodeError> {
+        let context = open_card(self.card)?;
+        if context.vendor() == gravel_sys::cuda::Vendor::Amd {
+            return Err(DecodeError::Misuse(AMD_PEER));
+        }
+
         Ok(PeerConfig {
-            context: open_card(self.card)?,
+            context,
             shares: self.shares,
             reserve: self.reserve,
             deadline: self.deadline,
@@ -284,6 +293,10 @@ impl CardRunner {
             DecodeError::Cuda(source) => DecodeError::NoCard { card, source },
             other => other,
         })?;
+        if options.peer.is_some() && context.vendor() == gravel_sys::cuda::Vendor::Amd {
+            return Err(DecodeError::Misuse(AMD_PEER));
+        }
+
         let peer = options.peer.as_ref().map(PeerOptions::open).transpose()?;
         let config = EngineConfig {
             peer,
