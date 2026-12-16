@@ -489,7 +489,9 @@ impl ExpertCache {
                         inner.counters.misses.fetch_add(1, Ordering::Relaxed);
                     }
 
-                    if first {
+                    // Also later: an expert that arrived may have left again before this thread looked, when another read
+                    // took its place, and then nobody would read it again.
+                    if first || !index.queued[id.index()] {
                         index.urge(*id);
                         inner.queued.notify_one();
                     }
