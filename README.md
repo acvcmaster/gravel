@@ -3,13 +3,13 @@
 <h1 align="center">Gravel</h1>
 
 <p align="center"><b>One model. One GPU architecture. Nothing else.</b></p>
-<p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on NVIDIA cards from Ampere on (tested on Blackwell),<br>including cards that are too small to hold it.</p>
+<p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on NVIDIA cards from Pascal on (tested on Blackwell),<br>including cards that are too small to hold it.</p>
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/github/v/release/acvcmaster/gravel?include_prereleases&label=version&color=orange">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="rust" src="https://img.shields.io/badge/rust-edition%202024-DAE516">
-  <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20sm__80%2B-76B900">
+  <img alt="gpu" src="https://img.shields.io/badge/GPU-NVIDIA%20sm__60%2B-76B900">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux-lightgrey">
 </p>
 
@@ -47,13 +47,13 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 
 | | |
 |---|---|
-| GPU | NVIDIA, compute capability 8.0 or later (Ampere, Ada, Hopper, Blackwell), 12 GB or more. Tested only on Blackwell `sm_120` (an RTX 5070 and an RTX 5060 Ti 16 GB); the other architectures are compiled but untested. `--prompt-fp4` needs `sm_120`. See `docs/spec/gpu-archs.md` |
+| GPU | NVIDIA, compute capability 6.0 or later (Pascal, Volta, Turing, Ampere, Ada, Hopper, Blackwell), 12 GB or more; a 6 GB card fits only with `--dense int8` (by the memory plan, never run). Tested only on Blackwell `sm_120` (an RTX 5070 and an RTX 5060 Ti 16 GB); the other architectures are compiled but untested. Below 8.0 (Pascal, Volta, Turing) there is no BF16 tensor core, so the matrix products are FP32 multiply-adds: slower, and the results differ slightly from those of newer cards (measured on `sm_120` with that code forced). `--prompt-fp4` needs `sm_120`. Kepler and Maxwell are not supported. See `docs/spec/gpu-archs.md` |
 | RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
-| System | Linux, with a recent NVIDIA driver |
+| System | Linux, with an NVIDIA driver for CUDA 13.0 or later (release 580); Pascal and Volta need one for CUDA 12.8 or later (release 570) |
 | Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
-| To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5 |
+| To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5, and CUDA 12.9's `nvcc` for Pascal and Volta (`GRAVEL_NVCC_LEGACY`, or `GRAVEL_CUDA_ARCHS` to leave them out; `docs/spec/gpu-archs.md`) |
 
 ## Models
 
