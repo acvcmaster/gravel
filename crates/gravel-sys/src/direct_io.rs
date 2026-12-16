@@ -1,7 +1,9 @@
-//! Page-aligned `O_DIRECT` reads of the n-gram table, submitted in batches and collected later.
+//! Page-aligned direct reads of the n-gram table, submitted in batches and collected later.
 //!
-//! [`PageReader`] owns its page buffers and runs on `io_uring` with fixed files and registered
-//! buffers, through raw system calls. It replaced a pool of 16 blocking `pread` threads (still in
+//! [`PageReader`] owns its page buffers. On Linux it runs on `io_uring` with `O_DIRECT`, fixed files and registered
+//! buffers, through raw system calls; on Windows on an I/O completion port with unbuffered, overlapped reads (see
+//! `docs/spec/windows.md`). The ring is in `crate::platform`, everything else here is shared.
+//! The `io_uring` ring replaced a pool of 16 blocking `pread` threads (still in
 //! commit `1d4028f`). On this machine the pool had the same latency under saturating load, but about
 //! twice the latency for the first batch after an idle pause, and two to four times the process CPU
 //! time per batch at 268 to 1000 batches per second.
@@ -15,20 +17,21 @@
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
-    reason = "this target is 64-bit Linux, and the values here are bounded by the queue depth"
+    reason = "the targets are 64-bit, and the values here are bounded by the queue depth"
 )]
 
-use std::fs::{File, OpenOptions};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::platform;
+use crate::platform::ring::Ring;
 
 /// The size of one read, and the alignment of offsets and buffers.
 pub const PAGE_SIZE: usize = 4096;
 /// `PAGE_SIZE` as a file offset.
-const PAGE_BYTES: u64 = 4096;
+pub(crate) const PAGE_BYTES: u64 = 4096;
 /// Polls between looks at the clock while a collector spins.
 const POLLS_PER_CLOCK_CHECK: u32 = 16;
 
@@ -75,123 +78,25 @@ pub enum DirectIoError {
     /// A reader needs a queue depth and at least one file and thread.
     #[error("invalid reader configuration: {0}")]
     BadConfig(&'static str),
-}
-
-/// Builds the error of a failed system call from `errno`.
-fn last_error(what: &str) -> DirectIoError {
-    DirectIoError::Io {
-        what: what.to_owned(),
-        source: std::io::Error::last_os_error(),
-    }
+    /// The disk's sectors do not divide a page, so unbuffered reads of pages are impossible. Only Windows checks this:
+    /// `O_DIRECT` on Linux refuses such reads with `EINVAL` instead.
+    #[error(
+        "{path} is on a disk with sectors of {bytes} bytes, which do not divide the reads of {PAGE_SIZE} bytes"
+    )]
+    SectorSize {
+        /// The file.
+        path: PathBuf,
+        /// The sector size.
+        bytes: u64,
+    },
 }
 
 /// Builds the error of a failed file operation.
-fn io_error((what, path): (&str, &Path), source: std::io::Error) -> DirectIoError {
+pub(crate) fn io_error((what, path): (&str, &Path), source: std::io::Error) -> DirectIoError {
     DirectIoError::Io {
         what: format!("{what} {}", path.display()),
         source,
     }
-}
-
-/// A `sysfs` tree of block devices. Tests point this at a fake one.
-struct SysBlock<'a> {
-    /// The directory holding `MAJOR:MINOR` links, normally `/sys/dev/block`.
-    root: &'a Path,
-}
-
-impl SysBlock<'_> {
-    /// Finds a rotational disk under a device, following partitions, stacked devices and loops.
-    /// Returns its name, or `None` if all disks under the device are non-rotational.
-    fn rotational_disk(&self, (major, minor): (u32, u32)) -> Result<Option<String>, String> {
-        let link = self.root.join(format!("{major}:{minor}"));
-        let device =
-            std::fs::canonicalize(&link).map_err(|error| format!("{}: {error}", link.display()))?;
-        check_device_dir(&device)
-    }
-}
-
-/// [`SysBlock::rotational_disk`] for a resolved device directory.
-fn check_device_dir(device: &Path) -> Result<Option<String>, String> {
-    let disk = if device.join("partition").exists() {
-        device
-            .parent()
-            .ok_or_else(|| format!("{} has no parent disk", device.display()))?
-    } else {
-        device
-    };
-    let name = disk
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let flag_path = disk.join("queue/rotational");
-    let flag = std::fs::read_to_string(&flag_path)
-        .map_err(|error| format!("{}: {error}", flag_path.display()))?;
-    if flag.trim() != "0" {
-        return Ok(Some(name));
-    }
-
-    let Ok(lower) = std::fs::read_dir(disk.join("slaves")) else {
-        return Ok(None);
-    };
-    for entry in lower {
-        let entry = entry.map_err(|error| format!("{}: {error}", disk.display()))?;
-        let resolved = std::fs::canonicalize(entry.path())
-            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
-        if let Some(found) = check_device_dir(&resolved)? {
-            return Ok(Some(found));
-        }
-    }
-
-    Ok(None)
-}
-
-/// The source device of the longest mount point holding `path`, from `/proc/self/mountinfo` text.
-/// File systems such as btrfs report an anonymous device for files, so this is the way to the disk.
-fn mount_source(mountinfo: &str, path: &Path) -> Option<String> {
-    let mut best: Option<(usize, &str)> = None;
-    for line in mountinfo.lines() {
-        let mut fields = line.split(' ');
-        let mount_point = fields.nth(4)?;
-        let source = line.split(" - ").nth(1)?.split(' ').nth(1)?;
-        let longer = best.is_none_or(|(length, _)| mount_point.len() >= length);
-        if path.starts_with(mount_point) && longer {
-            best = Some((mount_point.len(), source));
-        }
-    }
-
-    best.map(|(_, source)| source.to_owned())
-}
-
-/// The device numbers behind a path. A block device special file gives its own number.
-fn device_numbers(path: &Path) -> Result<(u32, u32), DirectIoError> {
-    let metadata = std::fs::metadata(path).map_err(|error| io_error(("stat", path), error))?;
-    let number = if metadata.file_type().is_block_device() {
-        metadata.rdev()
-    } else {
-        metadata.dev()
-    };
-    let numbers = (libc::major(number), libc::minor(number));
-    if numbers.0 != 0 {
-        return Ok(numbers);
-    }
-
-    let unknown = |detail: String| DirectIoError::UnknownDevice {
-        path: path.to_owned(),
-        detail,
-    };
-    let resolved =
-        std::fs::canonicalize(path).map_err(|error| io_error(("resolve", path), error))?;
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|error| unknown(format!("mountinfo: {error}")))?;
-    let source = mount_source(&mountinfo, &resolved)
-        .ok_or_else(|| unknown("no mount point holds it".to_owned()))?;
-    if !source.starts_with("/dev/") {
-        return Err(unknown(format!("it is on {source}, which is not a disk")));
-    }
-
-    let source_metadata =
-        std::fs::metadata(&source).map_err(|error| unknown(format!("{source}: {error}")))?;
-    let number = source_metadata.rdev();
-    Ok((libc::major(number), libc::minor(number)))
 }
 
 /// Refuses a path on a rotational disk, or one whose disk cannot be identified.
@@ -199,17 +104,7 @@ fn device_numbers(path: &Path) -> Result<(u32, u32), DirectIoError> {
 /// # Errors
 /// [`DirectIoError::Rotational`] or [`DirectIoError::UnknownDevice`], and a stat failure.
 pub fn ensure_not_rotational(path: &Path) -> Result<(), DirectIoError> {
-    let numbers = device_numbers(path)?;
-    let sys = SysBlock {
-        root: Path::new("/sys/dev/block"),
-    };
-    let found = sys
-        .rotational_disk(numbers)
-        .map_err(|detail| DirectIoError::UnknownDevice {
-            path: path.to_owned(),
-            detail,
-        })?;
-    match found {
+    match platform::disk::rotational_disk(path)? {
         Some(device) => Err(DirectIoError::Rotational {
             path: path.to_owned(),
             device,
@@ -218,7 +113,8 @@ pub fn ensure_not_rotational(path: &Path) -> Result<(), DirectIoError> {
     }
 }
 
-/// A file opened for `O_DIRECT` reads, on a disk known not to be rotational.
+/// A file opened for direct reads (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows), on a disk known not to
+/// be rotational.
 #[derive(Debug)]
 pub struct DirectFile {
     /// The open file.
@@ -231,14 +127,17 @@ impl DirectFile {
     /// Opens a file read-only, after refusing a rotational disk.
     ///
     /// # Errors
-    /// See [`ensure_not_rotational`], and a failure to open the file with `O_DIRECT`.
+    /// See [`ensure_not_rotational`], and a failure to open the file for direct reads. On Windows also
+    /// [`DirectIoError::SectorSize`].
     pub fn open(path: &Path) -> Result<Self, DirectIoError> {
         ensure_not_rotational(path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|error| io_error(("open", path), error))?;
+        Self::open_on_any_disk(path)
+    }
+
+    /// Opens a file read-only without looking at its disk, for the tests of the reader, which must also run where the
+    /// disk cannot be identified, as under Wine.
+    fn open_on_any_disk(path: &Path) -> Result<Self, DirectIoError> {
+        let file = platform::ring::open(path)?;
         let length = file
             .metadata()
             .map_err(|error| io_error(("stat", path), error))?
@@ -254,6 +153,11 @@ impl DirectFile {
     pub fn pages(&self) -> u64 {
         self.pages
     }
+
+    /// The open file.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
 }
 
 impl DirectFile {
@@ -268,8 +172,6 @@ impl DirectFile {
         &self,
         (offset, buffer): (u64, &mut AlignedBuffer),
     ) -> Result<(), DirectIoError> {
-        use std::os::unix::fs::FileExt;
-
         let pages = buffer.len() as u64 / PAGE_BYTES;
         let page = offset / PAGE_BYTES;
         if offset % PAGE_BYTES != 0 || page.saturating_add(pages) > self.pages {
@@ -280,12 +182,12 @@ impl DirectFile {
             });
         }
 
-        self.file
-            .read_exact_at(buffer.as_mut_slice(), offset)
-            .map_err(|source| DirectIoError::Io {
+        platform::file::read_unbuffered_at(&self.file, (buffer.as_mut_slice(), offset)).map_err(
+            |source| DirectIoError::Io {
                 what: format!("reading {} bytes at {offset}", buffer.len()),
                 source,
-            })
+            },
+        )
     }
 }
 
@@ -365,7 +267,7 @@ pub enum ReadStatus {
     Complete,
     /// Fewer bytes than a page arrived.
     Short(u32),
-    /// The read failed with this `errno`.
+    /// The read failed with this `errno` on Linux, or this Win32 error code on Windows.
     Failed(i32),
 }
 
@@ -380,7 +282,7 @@ pub struct Completion {
     pub slot: BufferSlot,
 }
 
-/// How a reader runs its `io_uring`.
+/// How a reader runs its `io_uring`. Windows has one way only, and runs both alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UringMode {
     /// Completions are posted from task work, which interrupts the submitting thread.
@@ -402,7 +304,7 @@ pub struct WaitFor<'a> {
 /// An `O_DIRECT` reader with a fixed set of page buffers, one per possible read in flight.
 pub struct PageReader {
     /// The ring.
-    ring: UringRing,
+    ring: Ring,
     /// The files, in the order of [`PageRead::file`].
     files: Vec<DirectFile>,
     /// The page buffers.
@@ -439,8 +341,7 @@ impl PageReader {
         }
 
         let buffers = PageBuffers::new(queue_depth)?;
-        let fds: Vec<RawFd> = files.iter().map(|file| file.file.as_raw_fd()).collect();
-        let ring = UringRing::new((&fds, &buffers), mode)?;
+        let ring = Ring::new((&files, &buffers), mode)?;
         Ok(Self {
             ring,
             files,
@@ -614,7 +515,7 @@ impl Drop for PageReader {
 }
 
 /// Where the ring delivers completions.
-struct Sink<'a> {
+pub(crate) struct Sink<'a> {
     /// The caller's vector.
     out: &'a mut Vec<Completion>,
     /// The tag of each buffer.
@@ -627,7 +528,7 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     /// Delivers one completion from a buffer index and a `read` result or negative `errno`.
-    fn deliver(&mut self, (index, result): (u32, i32)) {
+    pub(crate) fn deliver(&mut self, (index, result): (u32, i32)) {
         let status = match result {
             4096 => ReadStatus::Complete,
             0.. => ReadStatus::Short(result.cast_unsigned()),
@@ -646,7 +547,7 @@ impl Sink<'_> {
 }
 
 /// Page-aligned memory for a reader's buffers.
-struct PageBuffers {
+pub(crate) struct PageBuffers {
     /// The first page.
     start: *mut u8,
     /// Pages allocated.
@@ -682,8 +583,22 @@ impl PageBuffers {
         })
     }
 
+    /// The first page.
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "only `io_uring` registers the whole area")
+    )]
+    pub(crate) fn start(&self) -> *mut u8 {
+        self.start
+    }
+
+    /// Pages allocated.
+    pub(crate) fn pages(&self) -> usize {
+        self.pages
+    }
+
     /// The address of one page, inside this allocation for any index below `pages`.
-    fn page(&self, index: u32) -> *mut u8 {
+    pub(crate) fn page(&self, index: u32) -> *mut u8 {
         self.start.wrapping_add(index as usize * PAGE_SIZE)
     }
 
@@ -706,524 +621,11 @@ impl Drop for PageBuffers {
     }
 }
 
-/// `io_uring_setup` flag: submit all entries even if one fails.
-const SETUP_SUBMIT_ALL: u32 = 1 << 7;
-/// `io_uring_setup` flag: start disabled, so that the first submitting thread becomes the issuer.
-const SETUP_R_DISABLED: u32 = 1 << 6;
-/// `io_uring_setup` flag: only one thread submits.
-const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
-/// `io_uring_setup` flag: post completions only when the issuer enters the kernel to ask.
-const SETUP_DEFER_TASKRUN: u32 = 1 << 13;
-/// `io_uring_setup` flag: raise `SQ_FLAG_TASKRUN` when completions wait to be posted.
-const SETUP_TASKRUN_FLAG: u32 = 1 << 9;
-/// `io_uring_enter` flag: wait for completions.
-const ENTER_GETEVENTS: u32 = 1;
-/// `io_uring_register` opcode: register buffers.
-const REGISTER_BUFFERS: u32 = 0;
-/// `io_uring_register` opcode: register files.
-const REGISTER_FILES: u32 = 2;
-/// `io_uring_register` opcode: enable a disabled ring.
-const REGISTER_ENABLE_RINGS: u32 = 12;
-/// The `mmap` offset of the submission ring.
-const OFF_SQ_RING: libc::off_t = 0;
-/// The `mmap` offset of the completion ring.
-const OFF_CQ_RING: libc::off_t = 0x800_0000;
-/// The `mmap` offset of the submission entries.
-const OFF_SQES: libc::off_t = 0x1000_0000;
-/// `io_uring_params.features`: both rings share one mapping.
-const FEAT_SINGLE_MMAP: u32 = 1;
-/// The opcode of a read into a registered buffer.
-const OP_READ_FIXED: u8 = 4;
-/// The entry's `fd` is an index into the registered files.
-const SQE_FIXED_FILE: u8 = 1;
-/// A flag in the submission ring: task work waits for the kernel to be entered.
-const SQ_FLAG_TASKRUN: u32 = 1 << 2;
-
-/// `struct io_sqring_offsets`.
-#[repr(C)]
-#[derive(Default)]
-struct SqOffsets {
-    /// Offset of the head.
-    head: u32,
-    /// Offset of the tail.
-    tail: u32,
-    /// Offset of the mask.
-    ring_mask: u32,
-    /// Offset of the entry count.
-    ring_entries: u32,
-    /// Offset of the flags.
-    flags: u32,
-    /// Offset of the dropped count.
-    dropped: u32,
-    /// Offset of the index array.
-    array: u32,
-    /// Reserved.
-    resv1: u32,
-    /// Unused here.
-    user_addr: u64,
-}
-
-/// `struct io_cqring_offsets`.
-#[repr(C)]
-#[derive(Default)]
-struct CqOffsets {
-    /// Offset of the head.
-    head: u32,
-    /// Offset of the tail.
-    tail: u32,
-    /// Offset of the mask.
-    ring_mask: u32,
-    /// Offset of the entry count.
-    ring_entries: u32,
-    /// Offset of the overflow count.
-    overflow: u32,
-    /// Offset of the entries.
-    cqes: u32,
-    /// Offset of the flags.
-    flags: u32,
-    /// Reserved.
-    resv1: u32,
-    /// Unused here.
-    user_addr: u64,
-}
-
-/// `struct io_uring_params`.
-#[repr(C)]
-#[derive(Default)]
-struct Params {
-    /// Submission entries, filled in by the kernel.
-    sq_entries: u32,
-    /// Completion entries, filled in by the kernel.
-    cq_entries: u32,
-    /// Setup flags.
-    flags: u32,
-    /// Unused here.
-    sq_thread_cpu: u32,
-    /// Unused here.
-    sq_thread_idle: u32,
-    /// Filled in by the kernel.
-    features: u32,
-    /// Unused here.
-    wq_fd: u32,
-    /// Reserved.
-    resv: [u32; 3],
-    /// Filled in by the kernel.
-    sq_off: SqOffsets,
-    /// Filled in by the kernel.
-    cq_off: CqOffsets,
-}
-
-/// `struct io_uring_sqe`, for the fields a fixed read uses.
-#[repr(C)]
-struct Sqe {
-    /// The operation.
-    opcode: u8,
-    /// `SQE_*` flags.
-    flags: u8,
-    /// I/O priority.
-    ioprio: u16,
-    /// The index of the registered file.
-    fd: i32,
-    /// The file offset.
-    off: u64,
-    /// The target address, inside the registered buffer.
-    addr: u64,
-    /// The bytes to read.
-    len: u32,
-    /// Read flags.
-    rw_flags: u32,
-    /// Returned in the completion.
-    user_data: u64,
-    /// The index of the registered buffer.
-    buf_index: u16,
-    /// Unused here.
-    personality: u16,
-    /// Unused here.
-    splice_fd_in: i32,
-    /// Unused here.
-    pad: [u64; 2],
-}
-
-/// `struct io_uring_cqe`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Cqe {
-    /// The submission's value.
-    user_data: u64,
-    /// The result or a negative `errno`.
-    res: i32,
-    /// Completion flags.
-    flags: u32,
-}
-
-/// An `mmap` of the ring, unmapped on drop.
-struct Mapping {
-    /// The start.
-    start: *mut u8,
-    /// The size.
-    size: usize,
-}
-
-impl Mapping {
-    /// Maps a part of the ring file.
-    fn new((fd, size, offset): (RawFd, usize, libc::off_t)) -> Result<Self, DirectIoError> {
-        // SAFETY: a new mapping with no fixed address disturbs nothing, and the sizes and offsets
-        // are those the kernel gave for this ring.
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_POPULATE,
-                fd,
-                offset,
-            )
-        };
-        if start == libc::MAP_FAILED {
-            return Err(last_error("mapping the io_uring"));
-        }
-
-        Ok(Self {
-            start: start.cast(),
-            size,
-        })
-    }
-
-    /// An atomic word at a kernel-given offset, valid while this mapping lives.
-    fn word(&self, offset: u32) -> *const AtomicU32 {
-        self.start.wrapping_add(offset as usize).cast_const().cast()
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: this is the mapping made in `new`, and no reference into it outlives the ring.
-        unsafe { libc::munmap(self.start.cast(), self.size) };
-    }
-}
-
-/// Reads a ring word.
-fn load_word((word, order): (*const AtomicU32, Ordering)) -> u32 {
-    // SAFETY: ring words live in a mapping that the ring keeps while it uses them, are aligned by
-    // the kernel, and are only accessed atomically by the user side.
-    unsafe { &*word }.load(order)
-}
-
-/// Writes a ring word.
-fn store_word((word, value): (*const AtomicU32, u32)) {
-    // SAFETY: as in `load_word`.
-    unsafe { &*word }.store(value, Ordering::Release);
-}
-
-/// An `io_uring` with one registered buffer area and the reader's files registered.
-struct UringRing {
-    /// The ring's file descriptor.
-    fd: RawFd,
-    /// The submission ring, kept for its mapping.
-    _sq: Mapping,
-    /// The completion ring when it is mapped separately, kept for its mapping.
-    _cq: Option<Mapping>,
-    /// The submission entries.
-    sqes: Mapping,
-    /// Submission tail.
-    sq_tail: *const AtomicU32,
-    /// Submission flags.
-    sq_flags: *const AtomicU32,
-    /// Submission mask.
-    sq_mask: u32,
-    /// Completion head.
-    cq_head: *const AtomicU32,
-    /// Completion tail.
-    cq_tail: *const AtomicU32,
-    /// Completion mask.
-    cq_mask: u32,
-    /// The first completion entry.
-    cqes: *const Cqe,
-    /// The mode.
-    mode: UringMode,
-    /// True while the ring waits to be enabled by its first submission.
-    disabled: bool,
-}
-
-// SAFETY: the raw pointers refer to mappings owned by this value. A ring in `DeferTaskrun` mode
-// binds to the thread of its first submission; before that it can move freely, and after that a
-// call from another thread fails with `EEXIST` instead of misbehaving.
-unsafe impl Send for UringRing {}
-
-impl UringRing {
-    /// Creates the ring, registers the files and buffers, and maps the queues.
-    fn new(
-        (fds, buffers): (&[RawFd], &PageBuffers),
-        mode: UringMode,
-    ) -> Result<Self, DirectIoError> {
-        let entries = buffers.pages.next_power_of_two() as u32;
-        let mut params = Params {
-            flags: match mode {
-                UringMode::Interrupt => SETUP_SUBMIT_ALL,
-                UringMode::DeferTaskrun => {
-                    SETUP_SUBMIT_ALL
-                        | SETUP_SINGLE_ISSUER
-                        | SETUP_DEFER_TASKRUN
-                        | SETUP_TASKRUN_FLAG
-                        | SETUP_R_DISABLED
-                }
-            },
-            ..Params::default()
-        };
-        // SAFETY: `params` is a valid `struct io_uring_params` that the kernel reads and fills.
-        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &raw mut params) };
-        if fd < 0 {
-            return Err(last_error("io_uring_setup"));
-        }
-
-        let fd = fd as RawFd;
-        let closer = FdGuard(fd);
-        let sq_size = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
-        let cq_size = params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>();
-        let single = params.features & FEAT_SINGLE_MMAP != 0;
-        let sq_map_size = if single {
-            sq_size.max(cq_size)
-        } else {
-            sq_size
-        };
-        let sq = Mapping::new((fd, sq_map_size, OFF_SQ_RING))?;
-        let cq = if single {
-            None
-        } else {
-            Some(Mapping::new((fd, cq_size, OFF_CQ_RING))?)
-        };
-        let sqes = Mapping::new((fd, params.sq_entries as usize * size_of::<Sqe>(), OFF_SQES))?;
-        let cq_map = cq.as_ref().unwrap_or(&sq);
-        let sq_mask = load_word((sq.word(params.sq_off.ring_mask), Ordering::Relaxed));
-        let cq_mask = load_word((cq_map.word(params.cq_off.ring_mask), Ordering::Relaxed));
-        let array = sq.word(params.sq_off.array);
-        for index in 0..params.sq_entries {
-            store_word((array.wrapping_add(index as usize), index));
-        }
-
-        let cqes: *const Cqe = cq_map
-            .start
-            .wrapping_add(params.cq_off.cqes as usize)
-            .cast_const()
-            .cast();
-        let (cq_head, cq_tail) = (
-            cq_map.word(params.cq_off.head),
-            cq_map.word(params.cq_off.tail),
-        );
-        let iovec = libc::iovec {
-            iov_base: buffers.start.cast(),
-            iov_len: buffers.pages * PAGE_SIZE,
-        };
-        // SAFETY: the kernel reads one `iovec` and pins the memory; the reader keeps the memory
-        // alive for as long as reads can target it, see `quiesce`.
-        let registered = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_register,
-                fd,
-                REGISTER_BUFFERS,
-                &raw const iovec,
-                1,
-            )
-        };
-        if registered < 0 {
-            return Err(last_error(&format!(
-                "registering {} KiB of buffers (check RLIMIT_MEMLOCK)",
-                buffers.pages * PAGE_SIZE / 1024
-            )));
-        }
-
-        // SAFETY: the kernel reads `fds.len()` descriptors from this slice.
-        let registered = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_register,
-                fd,
-                REGISTER_FILES,
-                fds.as_ptr(),
-                fds.len(),
-            )
-        };
-        if registered < 0 {
-            return Err(last_error("registering files with io_uring"));
-        }
-
-        std::mem::forget(closer);
-        Ok(Self {
-            fd,
-            sq_tail: sq.word(params.sq_off.tail),
-            sq_flags: sq.word(params.sq_off.flags),
-            sq_mask,
-            cq_head,
-            cq_tail,
-            cq_mask,
-            cqes,
-            _sq: sq,
-            _cq: cq,
-            sqes,
-            mode,
-            disabled: mode == UringMode::DeferTaskrun,
-        })
-    }
-
-    /// Calls `io_uring_enter`, retrying when interrupted.
-    fn enter(&self, (submit, wait, flags): (u32, u32, u32)) -> Result<u32, DirectIoError> {
-        loop {
-            // SAFETY: the kernel reads the ring this value owns; there is no signal mask argument.
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_io_uring_enter,
-                    self.fd,
-                    submit,
-                    wait,
-                    flags,
-                    std::ptr::null::<libc::sigset_t>(),
-                    0usize,
-                )
-            };
-            if result >= 0 {
-                return Ok(result as u32);
-            }
-
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(DirectIoError::Io {
-                    what: "io_uring_enter".to_owned(),
-                    source: error,
-                });
-            }
-        }
-    }
-
-    /// Queues reads and tells the kernel about them.
-    fn submit(
-        &mut self,
-        (reads, slots, buffers): (&[PageRead], &[u32], &PageBuffers),
-    ) -> Result<(), DirectIoError> {
-        if self.disabled {
-            // SAFETY: this ring was created disabled, and nothing is passed but the opcode.
-            let enabled = unsafe {
-                libc::syscall(
-                    libc::SYS_io_uring_register,
-                    self.fd,
-                    REGISTER_ENABLE_RINGS,
-                    std::ptr::null::<libc::c_void>(),
-                    0,
-                )
-            };
-            if enabled < 0 {
-                return Err(last_error("enabling the io_uring"));
-            }
-
-            self.disabled = false;
-        }
-
-        if reads.is_empty() {
-            return Ok(());
-        }
-
-        let mut tail = load_word((self.sq_tail, Ordering::Relaxed));
-        let base: *mut Sqe = self.sqes.start.cast();
-        for (read, slot) in reads.iter().zip(slots) {
-            let entry = Sqe {
-                opcode: OP_READ_FIXED,
-                flags: SQE_FIXED_FILE,
-                ioprio: 0,
-                fd: read.file.cast_signed(),
-                off: read.page * PAGE_BYTES,
-                addr: buffers.page(*slot) as u64,
-                len: PAGE_SIZE as u32,
-                rw_flags: 0,
-                user_data: u64::from(*slot),
-                buf_index: 0,
-                personality: 0,
-                splice_fd_in: 0,
-                pad: [0; 2],
-            };
-            let target = base.wrapping_add((tail & self.sq_mask) as usize);
-            // SAFETY: the mask keeps the index inside the entries, and the reader's buffer count
-            // bounds what is in flight to at most the ring's size, so the kernel has consumed this
-            // entry. `SUBMIT_ALL` makes `enter` take all of them in one call below.
-            unsafe { target.write(entry) };
-            tail = tail.wrapping_add(1);
-        }
-
-        store_word((self.sq_tail, tail));
-        let mut remaining = reads.len() as u32;
-        while remaining > 0 {
-            let flags = match self.mode {
-                UringMode::Interrupt => 0,
-                UringMode::DeferTaskrun => ENTER_GETEVENTS,
-            };
-            remaining -= self.enter((remaining, 0, flags))?;
-        }
-
-        Ok(())
-    }
-
-    /// Delivers finished reads.
-    fn collect(&self, sink: &mut Sink<'_>) -> Result<(), DirectIoError> {
-        if self.mode == UringMode::DeferTaskrun
-            && !self.disabled
-            && load_word((self.sq_flags, Ordering::Acquire)) & SQ_FLAG_TASKRUN != 0
-        {
-            self.enter((0, 0, ENTER_GETEVENTS))?;
-        }
-
-        let mut head = load_word((self.cq_head, Ordering::Relaxed));
-        let tail = load_word((self.cq_tail, Ordering::Acquire));
-        while head != tail {
-            let entry = self.cqes.wrapping_add((head & self.cq_mask) as usize);
-            // SAFETY: the mask keeps the index inside the completion entries, and the acquire load
-            // of the tail makes this entry visible.
-            let cqe = unsafe { entry.read() };
-            sink.deliver((cqe.user_data as u32, cqe.res));
-            head = head.wrapping_add(1);
-        }
-
-        store_word((self.cq_head, head));
-        Ok(())
-    }
-
-    /// Blocks until enough completions are available, given the caller's remaining count and what
-    /// is in flight.
-    fn block_for(&self, (remaining, in_flight): (usize, usize)) -> Result<(), DirectIoError> {
-        let wanted = remaining.min(in_flight) as u32;
-        self.enter((0, wanted, ENTER_GETEVENTS))?;
-        Ok(())
-    }
-
-    /// Waits until the kernel has finished every read in flight. Returns false if that fails.
-    fn quiesce(&self, in_flight: usize) -> bool {
-        let wanted = in_flight as u32;
-        if wanted == 0 {
-            return true;
-        }
-
-        self.enter((0, wanted, ENTER_GETEVENTS)).is_ok()
-    }
-}
-
-impl Drop for UringRing {
-    fn drop(&mut self) {
-        // SAFETY: this value owns the descriptor, and closes it once.
-        unsafe { libc::close(self.fd) };
-    }
-}
-
-/// Closes a descriptor unless it is forgotten.
-struct FdGuard(RawFd);
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        // SAFETY: the guard owns the descriptor until it is forgotten.
-        unsafe { libc::close(self.0) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         Completion, DirectFile, DirectIoError, PAGE_SIZE, PageRead, PageReader, ReadStatus,
-        SysBlock, UringMode, WaitFor, ensure_not_rotational, mount_source,
+        UringMode, WaitFor,
     };
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -1275,7 +677,8 @@ mod tests {
         fn reads_many_pages_at_once_and_refuses_what_is_outside_or_unaligned() {
             let dir = test_dir("read-exact");
             let path = numbered_file(&dir, 16);
-            let file = DirectFile::open(&path).unwrap();
+            // Any disk: the disk check has tests of its own, and Wine's drives cannot pass it.
+            let file = DirectFile::open_on_any_disk(&path).unwrap();
             let mut buffer = AlignedBuffer::new(5 * PAGE_SIZE - 7);
             assert_eq!(buffer.len(), 5 * PAGE_SIZE);
             assert_eq!(buffer.as_slice().as_ptr().align_offset(PAGE_SIZE), 0);
@@ -1306,60 +709,11 @@ mod tests {
     }
 
     mod rotational_refusal {
-        use super::{DirectFile, DirectIoError, Path, SysBlock, ensure_not_rotational, test_dir};
-        use std::os::unix::fs::symlink;
-
-        /// A fake `/sys`: an SSD with a partition, a rotational disk with a partition, and a
-        /// device-mapper device on top of each.
-        fn fake_sys(root: &Path) {
-            let disks = [
-                ("nvme0n1", "0", "259:0"),
-                ("sda", "1", "8:0"),
-                ("dm-0", "0", "253:0"),
-                ("dm-1", "0", "253:1"),
-            ];
-            let links = root.join("dev/block");
-            std::fs::create_dir_all(&links).unwrap();
-            for (name, flag, numbers) in disks {
-                let disk = root.join("devices").join(name);
-                std::fs::create_dir_all(disk.join("queue")).unwrap();
-                std::fs::write(disk.join("queue/rotational"), format!("{flag}\n")).unwrap();
-                symlink(&disk, links.join(numbers)).unwrap();
-            }
-
-            for (disk, part, numbers) in [("nvme0n1", "nvme0n1p2", "259:2"), ("sda", "sda1", "8:1")]
-            {
-                let partition = root.join("devices").join(disk).join(part);
-                std::fs::create_dir_all(&partition).unwrap();
-                std::fs::write(partition.join("partition"), "1\n").unwrap();
-                symlink(&partition, links.join(numbers)).unwrap();
-            }
-
-            for (upper, lower) in [("dm-0", "nvme0n1"), ("dm-1", "sda")] {
-                let slaves = root.join("devices").join(upper).join("slaves");
-                std::fs::create_dir_all(&slaves).unwrap();
-                symlink(root.join("devices").join(lower), slaves.join(lower)).unwrap();
-            }
-        }
-
-        #[test]
-        fn resolves_partitions_and_stacked_devices_in_a_fake_sysfs() {
-            let dir = test_dir("fake-sys");
-            fake_sys(&dir);
-            let links = dir.join("dev/block");
-            let sys = SysBlock { root: &links };
-            assert_eq!(sys.rotational_disk((259, 0)).unwrap(), None);
-            assert_eq!(sys.rotational_disk((259, 2)).unwrap(), None);
-            assert_eq!(sys.rotational_disk((8, 0)).unwrap().as_deref(), Some("sda"));
-            assert_eq!(sys.rotational_disk((8, 1)).unwrap().as_deref(), Some("sda"));
-            assert_eq!(sys.rotational_disk((253, 0)).unwrap(), None);
-            assert_eq!(
-                sys.rotational_disk((253, 1)).unwrap().as_deref(),
-                Some("sda")
-            );
-            assert!(sys.rotational_disk((9, 9)).is_err());
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
+        #[cfg(target_os = "linux")]
+        use super::super::ensure_not_rotational;
+        use super::{DirectFile, test_dir};
+        #[cfg(target_os = "linux")]
+        use super::{DirectIoError, Path};
 
         #[test]
         fn accepts_a_file_on_the_workspace_disk() {
@@ -1371,12 +725,14 @@ mod tests {
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn refuses_tmpfs_as_an_unknown_device() {
             let result = ensure_not_rotational(Path::new("/dev/shm"));
             assert!(matches!(result, Err(DirectIoError::UnknownDevice { .. })));
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         #[ignore = "needs this machine's rotational sda, whose partition is sda1"]
         fn refuses_the_real_rotational_disk_through_its_partition() {
             for path in ["/dev/sda", "/dev/sda1"] {
@@ -1386,32 +742,6 @@ mod tests {
                     other => panic!("{path} was not refused as rotational: {other:?}"),
                 }
             }
-        }
-    }
-
-    mod mount_source_lookup {
-        use super::{Path, mount_source};
-
-        /// Lines in the format of `/proc/self/mountinfo`.
-        const MOUNTINFO: &str = "\
-41 1 259:2 / / rw,noatime shared:1 - ext4 /dev/nvme0n1p2 rw
-50 41 0:42 / /data rw - btrfs /dev/sda1 rw
-51 41 0:43 / /data/fast rw - btrfs /dev/nvme0n1p3 rw
-52 41 0:44 / /tmp rw - tmpfs tmpfs rw";
-
-        #[test]
-        fn picks_the_longest_mount_point() {
-            let find = |path: &str| mount_source(MOUNTINFO, Path::new(path));
-            assert_eq!(find("/home/x").as_deref(), Some("/dev/nvme0n1p2"));
-            assert_eq!(find("/data/x").as_deref(), Some("/dev/sda1"));
-            assert_eq!(find("/data/fast/x").as_deref(), Some("/dev/nvme0n1p3"));
-            assert_eq!(find("/tmp/x").as_deref(), Some("tmpfs"));
-        }
-
-        #[test]
-        fn does_not_confuse_a_name_prefix_with_a_directory() {
-            let found = mount_source(MOUNTINFO, Path::new("/database/x"));
-            assert_eq!(found.as_deref(), Some("/dev/nvme0n1p2"));
         }
     }
 
@@ -1430,9 +760,9 @@ mod tests {
             *state
         }
 
-        /// A reader over one numbered file.
+        /// A reader over one numbered file, which may be on any disk: [`DirectFile::open`] has tests of its own.
         fn reader(path: &Path, (depth, mode): (usize, UringMode)) -> PageReader {
-            let file = DirectFile::open(path).unwrap();
+            let file = DirectFile::open_on_any_disk(path).unwrap();
             PageReader::new((vec![file], depth, mode)).unwrap()
         }
 
@@ -1631,6 +961,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn a_failed_submission_stops_the_reader() {
             let dir = test_dir("stopped");
             let path = numbered_file(&dir, 4);
@@ -1712,7 +1043,6 @@ mod tests {
         #[test]
         #[ignore = "reads a complete checkpoint shard"]
         fn reads_real_shard_pages_identical_to_buffered_reads() {
-            use std::os::unix::fs::FileExt;
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../models/Qwen4-35B-A3B-NVFP4/model-00011-of-00011.safetensors");
             let buffered = std::fs::File::open(&path).unwrap();
@@ -1739,7 +1069,7 @@ mod tests {
                         .unwrap();
                     let completion = out.pop().unwrap();
                     let mut expected = vec![0; PAGE_SIZE];
-                    buffered.read_exact_at(&mut expected, page * 4096).unwrap();
+                    crate::file::read_exact_at(&buffered, (&mut expected, page * 4096)).unwrap();
                     assert_eq!(&reader.page(&completion.slot)[..], &expected[..]);
                     reader.release(completion.slot);
                 }

@@ -5,10 +5,10 @@
 //! [`PackWriter`] computes checksums while it writes, so conversion reads the source only once.
 //! [`Pack`] returns locations rather than bytes, so callers can use direct I/O or upload to a GPU.
 
+use gravel_sys::file::{read_exact_at, write_all_at};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::geometry::{EXPERTS_PER_LAYER, LAYERS, NGRAM_ROW_VALUES, NGRAM_ROWS};
@@ -1143,9 +1143,7 @@ impl PackWriter {
 
         self.pad_file()?;
         let header = encode_header((&self.sections, validated));
-        self.file
-            .write_all_at(&header, 0)
-            .map_err(io_error(&self.path))?;
+        write_all_at(&self.file, (&header, 0)).map_err(io_error(&self.path))?;
         self.file.sync_all().map_err(io_error(&self.path))?;
         Ok(FinishedPack {
             file_bytes: self.position,
@@ -1312,7 +1310,7 @@ impl Pack {
         }
 
         let mut page = [0u8; PAGE_USIZE];
-        file.read_exact_at(&mut page, 0).map_err(io_error(path))?;
+        read_exact_at(&file, (&mut page, 0)).map_err(io_error(path))?;
         let (version, sections) = decode_header(path, &page)?;
         let validated = decode_record(&page);
         if validated != shape.validated {
@@ -1333,8 +1331,7 @@ impl Pack {
         let table = find_section(&sections, SectionKind::NgramTable);
         let scale_section = find_section(&sections, SectionKind::NgramScale);
         let mut scale = [0u8; 4];
-        file.read_exact_at(&mut scale, scale_section.offset)
-            .map_err(io_error(path))?;
+        read_exact_at(&file, (&mut scale, scale_section.offset)).map_err(io_error(path))?;
         let ngram = NgramTable {
             offset: table.offset,
             rows: table.length / NGRAM_ROW_BYTES as u64,
@@ -1451,9 +1448,7 @@ impl Pack {
     ///
     /// Fails if the read fails or runs past the end of the file.
     pub fn read(&self, (offset, out): (u64, &mut [u8])) -> Result<(), Error> {
-        self.file
-            .read_exact_at(out, offset)
-            .map_err(io_error(&self.path))
+        read_exact_at(&self.file, (out, offset)).map_err(io_error(&self.path))
     }
 
     /// Reads one section and compares its checksum.
@@ -1553,8 +1548,7 @@ fn read_name(
     }
 
     let mut bytes = vec![0; length];
-    file.read_exact_at(&mut bytes, location.range.offset)
-        .map_err(io_error(path))?;
+    read_exact_at(file, (&mut bytes, location.range.offset)).map_err(io_error(path))?;
     ModelName::from_json(&bytes).map_err(|error| pack_error(path, error.to_string()))
 }
 
@@ -1695,8 +1689,7 @@ fn check_section(path: &Path, (file, section): (&File, &Section)) -> Result<(), 
     while position < section.length {
         let take = usize::try_from(section.length - position).unwrap_or(usize::MAX);
         let chunk = &mut buffer[..take.min(STREAM_BYTES)];
-        file.read_exact_at(chunk, section.offset + position)
-            .map_err(io_error(path))?;
+        read_exact_at(file, (chunk, section.offset + position)).map_err(io_error(path))?;
         hasher.update(chunk);
         position += chunk.len() as u64;
     }
@@ -1729,8 +1722,7 @@ fn read_directory(
 
     check_section(path, (file, &section))?;
     let mut bytes = vec![0u8; usize::try_from(section.length).unwrap_or(0)];
-    file.read_exact_at(&mut bytes, section.offset)
-        .map_err(io_error(path))?;
+    read_exact_at(file, (&mut bytes, section.offset)).map_err(io_error(path))?;
     let mut cursor = DirectoryCursor(&bytes);
     let malformed = || pack_error(path, "malformed directory".to_owned());
     let count = cursor.u32().ok_or_else(malformed)?;
@@ -1872,21 +1864,21 @@ mod tests {
     fn set_version((path, version): (&Path, u32)) {
         let file = File::options().read(true).write(true).open(path).unwrap();
         let mut page = [0u8; PAGE_USIZE];
-        file.read_exact_at(&mut page, 0).unwrap();
+        read_exact_at(&file, (&mut page, 0)).unwrap();
         page[8..12].copy_from_slice(&version.to_le_bytes());
         let checksum = header_checksum(&page);
         page[HEADER_CHECKSUM_OFFSET..HEADER_CHECKSUM_OFFSET + 8]
             .copy_from_slice(&checksum.to_le_bytes());
-        file.write_all_at(&page, 0).unwrap();
+        write_all_at(&file, (&page, 0)).unwrap();
     }
 
     /// Flips one bit of a file.
     fn flip_bit(path: &Path, offset: u64) {
         let file = File::options().read(true).write(true).open(path).unwrap();
         let mut byte = [0u8];
-        file.read_exact_at(&mut byte, offset).unwrap();
+        read_exact_at(&file, (&mut byte, offset)).unwrap();
         byte[0] ^= 1;
-        file.write_all_at(&byte, offset).unwrap();
+        write_all_at(&file, (&byte, offset)).unwrap();
     }
 
     mod xxh64 {
@@ -2133,7 +2125,7 @@ mod tests {
         /// Overwrites part of a file.
         fn poke(path: &Path, (offset, bytes): (u64, &[u8])) {
             let file = File::options().write(true).open(path).unwrap();
-            file.write_all_at(bytes, offset).unwrap();
+            write_all_at(&file, (bytes, offset)).unwrap();
         }
 
         #[test]

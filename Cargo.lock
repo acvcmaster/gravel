@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "gravel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -403,11 +403,10 @@ dependencies = [
  "gravel-model",
  "gravel-server",
  "gravel-settings",
+ "gravel-sys",
  "httparse",
  "ratatui",
- "rustix",
  "serde_json",
- "signal-hook",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -417,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-cpu",
  "gravel-kernels",
@@ -427,7 +426,6 @@ dependencies = [
  "gravel-sys",
  "gravel-tokenizer",
  "image",
- "libc",
  "serde_json",
  "thiserror",
  "tracing",
@@ -435,16 +433,17 @@ dependencies = [
 
 [[package]]
 name = "gravel-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-model",
  "libc",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "gravel-kernels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-model",
  "gravel-sys",
@@ -455,23 +454,24 @@ dependencies = [
 
 [[package]]
 name = "gravel-metrics"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "gravel-model"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-metrics",
- "rustix",
+ "gravel-sys",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "gravel-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-metrics",
+ "gravel-sys",
  "httparse",
  "rustls",
  "serde_json",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "gravel-core",
@@ -499,16 +499,19 @@ dependencies = [
 
 [[package]]
 name = "gravel-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gravel-metrics",
  "libc",
+ "rustix",
+ "signal-hook",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "gravel-tokenizer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror",
 ]

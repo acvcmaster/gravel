@@ -49,7 +49,7 @@ mod ffi {
     pub const PCIE_RX: c_int = 1;
 
     crate::dynamic::dynamic_api! {
-        library &["libnvidia-ml.so.1", "libnvidia-ml.so"];
+        library crate::dynamic::NVML;
         /// `nvmlInit`.
         pub fn nvmlInit_v2() -> c_int = LIBRARY_NOT_FOUND;
         /// `nvmlShutdown`.

@@ -7,8 +7,8 @@ use gravel_server::{
     BackendError, BackendEvent, CancelToken, CompletionRequest, ContentPart, EventStream,
     FinishReason, Message, Role, Usage,
 };
+use gravel_sys::signals::INTERRUPT as SIGINT;
 use serde_json::{Value, json};
-use signal_hook::consts::SIGINT;
 
 use crate::cli::CompleteArgs;
 use crate::failure::Failure;

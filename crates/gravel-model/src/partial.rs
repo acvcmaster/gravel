@@ -8,16 +8,14 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, RenameFlags, fstatvfs, renameat_with};
-use rustix::io::Errno;
+use gravel_sys::file::{
+    RenameError, allocated_bytes, file_identity, link_count, path_identity, rename_no_replace,
+};
 
 use crate::safetensors::{Error, io_error};
 
-/// The unit of [`MetadataExt::blocks`], whatever the filesystem's block size.
-const STAT_BLOCK_BYTES: u64 = 512;
 /// How often to open the file again when its path changes meanwhile. Each time means that another
 /// conversion just ended, so running out means something is wrong with the filesystem.
 const CLAIM_ATTEMPTS: usize = 16;
@@ -87,7 +85,7 @@ impl PartialFile {
 
         // A crash between the two steps of `link_into_place` leaves a finished pack with both names.
         // Overwriting it would destroy the pack, so only this name goes, by dropping `partial`.
-        let links = partial.file.metadata().map_err(io_error(path))?.nlink();
+        let links = link_count(&partial.file).map_err(io_error(path))?;
         Ok((links == 1).then_some(partial))
     }
 
@@ -107,19 +105,18 @@ impl PartialFile {
     ///
     /// Fails if the file's metadata cannot be read.
     pub(crate) fn reclaimable_bytes(&self) -> Result<u64, Error> {
-        let metadata = self.file.metadata().map_err(io_error(&self.path))?;
-        Ok(metadata.blocks() * STAT_BLOCK_BYTES)
+        allocated_bytes(&self.file).map_err(io_error(&self.path))
     }
 
     /// Whether the path still leads to the locked file.
     fn is_current(&self) -> Result<bool, Error> {
-        let at_path = match self.path.symlink_metadata() {
-            Ok(metadata) => metadata,
+        let at_path = match path_identity(&self.path) {
+            Ok(identity) => identity,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(io_error(&self.path)(error)),
         };
-        let held = self.file.metadata().map_err(io_error(&self.path))?;
-        Ok((at_path.dev(), at_path.ino()) == (held.dev(), held.ino()))
+        let held = file_identity(&self.file).map_err(io_error(&self.path))?;
+        Ok(at_path == held)
     }
 
     /// Gives the finished file its final name, without ever replacing a file that has it already.
@@ -136,11 +133,11 @@ impl PartialFile {
             )));
         }
 
-        match renameat_with(CWD, &self.path, CWD, output, RenameFlags::NOREPLACE) {
+        match rename_no_replace((&self.path, output)) {
             Ok(()) => Ok(()),
-            Err(Errno::EXIST) => Err(Error::OutputExists(output.to_path_buf())),
-            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => self.link_into_place(output),
-            Err(error) => Err(io_error(output)(error.into())),
+            Err(RenameError::Exists) => Err(Error::OutputExists(output.to_path_buf())),
+            Err(RenameError::Unsupported) => self.link_into_place(output),
+            Err(RenameError::Io(error)) => Err(io_error(output)(error)),
         }
     }
 
@@ -172,8 +169,7 @@ impl Drop for PartialFile {
 ///
 /// Fails if the filesystem cannot be queried.
 pub(crate) fn free_bytes(file: &File) -> std::io::Result<u64> {
-    let stats = fstatvfs(file)?;
-    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    gravel_sys::file::free_bytes(file)
 }
 
 /// An error about a partial file that cannot be used.
@@ -202,6 +198,9 @@ mod tests {
             let first = PartialFile::claim(&output).unwrap();
             let error = PartialFile::claim(&output).unwrap_err();
             assert!(matches!(error, Error::ConversionRunning(held) if held == path));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 5);
+            // Windows locks are mandatory: nobody but the holder may read the held file, so only Linux reads it.
+            #[cfg(target_os = "linux")]
             assert_eq!(std::fs::read(&path).unwrap(), b"first");
             drop(first);
             assert!(!path.exists());
@@ -221,6 +220,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn refuses_a_symbolic_link() {
             let dir = TestDir::new("partial-symlink");
             let (output, path) = paths(&dir);
@@ -247,6 +247,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            windows,
+            ignore = "under Wine a removed file that is still open keeps its name; unverified on NTFS"
+        )]
         fn rejects_a_file_replaced_after_it_was_opened_and_keeps_the_new_one() {
             let dir = TestDir::new("partial-replaced");
             let (output, path) = paths(&dir);
@@ -263,6 +267,10 @@ mod tests {
         use super::*;
 
         #[test]
+        #[cfg_attr(
+            windows,
+            ignore = "under Wine a removed file that is still open keeps its name; unverified on NTFS"
+        )]
         fn refuses_a_replaced_partial_file_and_leaves_it_alone() {
             let dir = TestDir::new("partial-stolen");
             let (output, path) = paths(&dir);
@@ -312,9 +320,9 @@ mod tests {
             let dir = TestDir::new("partial-free");
             let file = File::create(dir.0.join("file")).unwrap();
             let free = super::super::free_bytes(&file).unwrap();
-            let stats = fstatvfs(&file).unwrap();
+            // The comparison with the filesystem's own numbers is in `gravel_sys::file`.
             assert!(free > 0);
-            assert!(free <= stats.f_blocks * stats.f_frsize);
+            assert!(free < 1 << 60);
         }
     }
 }

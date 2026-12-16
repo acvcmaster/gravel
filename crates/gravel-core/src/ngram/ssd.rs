@@ -453,8 +453,8 @@ pub(super) mod tests {
     use crate::ngram::cache::GramCache;
     use crate::ngram::hash::NgramContext;
     use crate::ngram::store::{NgramStore, TABLE_PAGES, TOKEN_BYTES};
+    use gravel_sys::file::{make_sparse, write_all_at};
     use std::fs::File;
-    use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -490,6 +490,9 @@ pub(super) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("table.bin");
             let file = File::create(&path).unwrap();
+            // Rows are written far into the 20.5 GB file. Unless it is sparse, NTFS first writes zeros to everything
+            // below each write, gigabytes on a slow disk, which starves the reads of the tests running beside it.
+            make_sparse(&file).unwrap();
             file.set_len((FIRST_PAGE + TABLE_PAGES) * PAGE_SIZE as u64)
                 .unwrap();
             Self { dir, path, file }
@@ -502,7 +505,7 @@ pub(super) mod tests {
             for token in window.tokens {
                 for row in context.grams(*token).iter().flat_map(|gram| gram.rows()) {
                     let offset = FIRST_PAGE * PAGE_SIZE as u64 + row * NGRAM_ROW_BYTES as u64;
-                    self.file.write_all_at(&content(row), offset).unwrap();
+                    write_all_at(&self.file, (&content(row), offset)).unwrap();
                     expected.extend(content(row));
                 }
 
@@ -679,6 +682,9 @@ pub(super) mod tests {
         }
 
         #[test]
+        // The refusal comes from `io_uring`, which takes at most 32,768 entries, and from the limit on locked memory.
+        // Overlapped reads on Windows have neither, and really can keep 65,536 reads in flight.
+        #[cfg(target_os = "linux")]
         fn names_the_option_if_the_reads_cannot_be_set_up() {
             let table = Table::new("probe-depth");
             // More than `io_uring` takes, whatever the limit on locked memory.

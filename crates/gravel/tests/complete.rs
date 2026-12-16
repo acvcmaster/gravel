@@ -458,6 +458,7 @@ mod exit_code {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "sends SIGINT with kill")]
     fn is_130_when_interrupted() {
         let fixture = Fixture::start(None);
         let mut child = fixture
@@ -513,6 +514,10 @@ mod exit_code {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "Windows cannot wait for the reader of a pipe to leave, see docs/spec/windows.md"
+    )]
     fn is_0_when_the_reader_leaves_and_nothing_more_is_written() {
         let fixture = Fixture::start(None);
         fixture
