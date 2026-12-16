@@ -183,16 +183,33 @@ Differences that Gate C found, for a real machine to confirm:
 
 The CI job `.github/workflows/windows.yml` runs format, check, clippy and the tests that need no card on `windows-latest`.
 It runs only when started by hand (`workflow_dispatch`), never on a push, so nothing Windows runs on GitHub before a tag.
-It has not run yet (nothing was pushed); the CUDA installer's component names in it (`nvcc_13.5`, `cudart_13.5`) are
-unverified.
+It has not run yet. It installs `nvcc` the same way as the release job (below).
+
+## nvcc on the Windows runners
+
+NVIDIA publishes no network installer for CUDA 13.4 or later (13.5.0 gave 404 in the release run of v0.1.0; 13.0.0 and
+12.9.1 still exist). Both Windows jobs therefore take NVIDIA's redistributable archives instead, as listed in
+`https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json`: `cuda_nvcc`, `cuda_crt`, `libnvvm` and
+`cuda_cudart`, all 13.5.37, the version of the Linux job's compiler. Each archive's path and sha256 are written in the
+workflow (`CUDA_ARCHIVES`); the step downloads each, checks it with `sha256sum -c` before unpacking it with `7z`, merges the
+four into one folder in `RUNNER_TEMP` (`bin/nvcc.exe`, `nvvm/bin/cicc.exe`, `include/crt/`, `include/cuda_runtime.h`), sets
+`CUDA_PATH` and `PATH`, and fails unless `nvcc --version` says `release 13.5, V13.5.37`. `cuda_cudart` is needed only for
+its headers: nvcc includes `cuda_runtime.h` in every unit, and without it a unit fails with `cuda_runtime.h: No such file`.
+
+Checked here (2026-12-16): the four sha256 match the JSON and the downloaded files; the merged layout is the one above;
+the extracted `nvcc.exe --version` run under Wine reports `release 13.5, V13.5.37`; the step itself ran on Linux with
+stand-ins for `cygpath` and `7z` and with nvcc under Wine, and refused a wrong expected version. The Linux archives of the
+same four parts give cubins identical to the system's CUDA 13.5.37 (`moe`, `dense`, `gdn` for `sm_80` and `sm_120a`).
+Not checked: a Windows build of the kernels with these archives and
+`cl.exe`.
 
 ## Release archive (owner, 2026-12-15)
 
 Each release tag also builds a Windows archive: the job `windows` in `.github/workflows/release.yml`, on `windows-latest`.
 It repeats the Linux job's check that the tag is the version in `Cargo.toml` and is on `main`, installs `nvcc` and the CUDA
-runtime headers of the pinned CUDA 13.5 (nothing else of the toolkit), puts MSVC on `PATH` through `vcvars64.bat`, installs
+runtime headers of the pinned CUDA 13.5.37 from NVIDIA's archives (above; nothing else of the toolkit), puts MSVC on `PATH` through `vcvars64.bat`, installs
 the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel` (all ten kernel variants, as on Linux,
-`sm_60` and `sm_70` with the nvcc of CUDA 12.9 that it also installs, `gpu-archs.md`;
+`sm_60` and `sm_70` with the nvcc of CUDA 12.9.86 that it also takes from NVIDIA's archives, `gpu-archs.md`;
 `nvcc` calls `cl.exe` for each), and
 packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits for both archives and uploads both.
 
@@ -208,7 +225,8 @@ packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits 
   for sensors).
 - Checked here: `actionlint` 1.7.12 (no shellcheck installed) passes on both workflows, and `package-windows.sh` ran on Linux
   with a stand-in binary (`GRAVEL_EXE`): layout, notices with the `windows-sys` texts, and `sha256sum -c` were right.
-  **The release job has never run**, so the CUDA installer step, `vcvars64`, the MSVC build, the static CRT and the
+  The first release run (v0.1.0) stopped at the CUDA network installer, which no longer exists for 13.5 (404); the
+  archives replaced it. Past that step the job has never run, so `vcvars64`, the MSVC build, the static CRT and the
   upload are all untested.
 
 ## Only compiled, never run on Windows
