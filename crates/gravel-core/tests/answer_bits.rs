@@ -155,9 +155,11 @@ fn prints_the_hash_of_every_answer() {
 #[test]
 #[ignore = "needs the 5070, 19 GB of RAM and the pack on an SSD; runs the model twice"]
 fn a_small_share_of_experts_in_ram_gives_the_same_bits_as_all_of_them() {
-    // 4 GiB of experts, as `--expert-ram 4` would keep. Only where the bytes come from changes: the placement on the card is
-    // frozen, so the CPU runs the same experts with the same arithmetic.
-    let places = (4usize << 30) / PLACE_RAM;
+    // 4 GiB of experts, as `--expert-ram 4` would keep, or the GiB of `GRAVEL_TEST_EXPERT_GIB`. Only where the bytes come from
+    // changes: the placement on the card is frozen, so the CPU runs the same experts with the same arithmetic.
+    let gib: usize =
+        std::env::var("GRAVEL_TEST_EXPERT_GIB").map_or(4, |text| text.parse().unwrap());
+    let places = (gib << 30) / PLACE_RAM;
     let (all, _) = answers(ExpertShare::All);
     let (cached, counters) = answers(ExpertShare::Cached(places));
     let counters = counters.unwrap();
