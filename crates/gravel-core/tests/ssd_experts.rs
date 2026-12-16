@@ -22,6 +22,7 @@ use gravel_cpu::tile_payload;
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
 use gravel_model::pack::Pack;
 use gravel_sys::direct_io::AlignedBuffer;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The pack of `GRAVEL_TEST_PACK`.
@@ -164,4 +165,72 @@ fn keeps_the_experts_in_use_over_those_used_once() {
         hot.iter().all(|id| cache.contains(*id)),
         "the hot experts stay"
     );
+}
+
+/// Holds per thread in [`every_hold_ends_while_others_hold_and_prefetch_at_once`].
+const HOLDS: usize = 300;
+
+#[test]
+#[ignore = "needs the pack on an SSD and 0.5 GB of RAM"]
+fn every_hold_ends_while_others_hold_and_prefetch_at_once() {
+    // Four threads hold up to 32 experts at a time, 128 of the 256 places at most, while a fifth prefetches: experts that
+    // a holder waits for arrive and may be pushed out again before it looks. Each hold must still end (2026-12-15: a hold
+    // waited forever for an expert that had come and gone, because it asked for it only once). The run may be slow when
+    // other work shares the drive and the cores, so it fails only when no hold ends for 30 s.
+    let pack = pack();
+    let order = ExpertId::interleaved();
+    let cache = ExpertCache::new(&CacheRequest {
+        pack: &pack,
+        places: MIN_PLACES,
+        order: &order,
+        threads: 4,
+        experts: order.len(),
+    })
+    .unwrap();
+    let ended = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for thread in 0..4u64 {
+            let (cache, ended) = (&cache, &ended);
+            scope.spawn(move || {
+                let mut state = 0x0dd_ba11_0000_0001 + thread;
+                for _ in 0..HOLDS {
+                    let count = 8 + usize::try_from(next(&mut state) % 25).unwrap();
+                    drop(cache.hold(&random_experts((&mut state, count))).unwrap());
+                    ended.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+
+        let (cache, stop) = (&cache, &stop);
+        scope.spawn(move || {
+            let mut state = 0xfe7c_4000_0000_0001;
+            while !stop.load(Ordering::Relaxed) {
+                cache.prefetch(&random_experts((&mut state, 16)));
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        let (mut seen, mut since) = (0, Instant::now());
+        while seen < 4 * HOLDS {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = ended.load(Ordering::Relaxed);
+            if now > seen {
+                (seen, since) = (now, Instant::now());
+            }
+
+            if since.elapsed() > Duration::from_secs(30) {
+                // The stuck holders never return, so end the process rather than wait for the scope.
+                eprintln!(
+                    "no hold ended for 30 s after {seen} of {}: {:?}",
+                    4 * HOLDS,
+                    cache.counters()
+                );
+                std::process::exit(1);
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+    });
+    let counters = cache.counters();
+    assert!(counters.reads > 1000, "{counters:?}");
 }
