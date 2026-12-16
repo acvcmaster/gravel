@@ -1,8 +1,10 @@
 # AMD GPUs through HIP
 
 The owner decided on 2026-12-16 that Gravel runs on AMD GPUs from RDNA 2 on, through HIP and ROCm, Linux first. OpenCL was
-rejected because it cannot reach the matrix cores. The model shape and the quantization stay fixed: the routed experts are the
-pack's NVFP4 bytes, decoded in registers as on NVIDIA. Milestone M11, branch `a1/amd-hip`.
+rejected because it cannot reach the matrix cores. The model shape stays fixed. AMD cards do not run the NVFP4 pack: by the owner's
+second decision of the same day ("a pack per platform, with no emulation", `AGENTS.md`) they run their own pack, whose routed
+experts are **int4 with group scales**, converted unchanged from a community AWQ checkpoint, so nothing on AMD decodes E2M1.
+Milestone M11, branch `a1/amd-hip`.
 
 **Status: design, toolchain and kernels compiled; never run on an AMD card.** No AMD card is on this machine or on GitHub's
 runners. Everything below that says "measured" was measured on the compiled code objects, not on a card. Every statement about
@@ -18,6 +20,64 @@ speed is unmeasured.
 - **No FP4 arithmetic without FP4 tensor cores**: RDNA has none, so `--prompt-fp4` is refused on every AMD card at startup, as on
   NVIDIA cards below sm_120, with the gfx name and the variants that have the FP4 tensor core.
 - Linux (ROCm) first. Windows (AMD's HIP SDK) is assessed below and not built.
+- **An AMD pack** (second decision, 2026-12-16): routed experts int4 with group scales (AWQ/GPTQ style), turned into BF16/FP16
+  operands for WMMA on gfx11/12 and for FP32 fused multiply-adds on gfx10.3; source a community int4 checkpoint of the same model,
+  converted unchanged by `gravel convert` with a manifest for that format, never re-encoded from NVFP4. The pack records its expert
+  format and the engine refuses a mismatch, naming the right pack. The reference for this different quantization is the NVFP4
+  engine's logits on the same prompts, recorded on an NVIDIA card.
+
+## The AMD pack
+
+### The checkpoint
+
+**`Avesed/Qwen4-35B-A3B-INT4-W4A16`, revision `884221765326a0002c6137dab4b945c0fe9fc539`** (Apache-2.0, base
+`Qwen/Qwen4-35B-A3B`, 46.9 GB). Downloaded to `models/Qwen4-35B-A3B-INT4-W4A16/` with every LFS file checked against the Hub's
+sha256 (`SHA256SUMS`, `SOURCE.txt` there). Chosen from the int4 repositories of the model on 2026-12-16 because it maps most
+directly to Gravel's layout:
+
+- **Only the routed experts are quantized.** QSA, its indexer, Gated `DeltaNet`, the shared expert, the router, the
+  hyper-connections, the MTP head, the vision tower, the embeddings and `lm_head` are BF16 as released; the n-gram table is the
+  official FP8 table, unchanged. That is the split of the NVFP4 recipe, so every non-expert kernel and the n-gram store serve it
+  as they are.
+- **Symmetric int4, group 32, BF16 scales, no zero points**, in `compressed-tensors`' `pack-quantized` form: per matrix
+  `weight_packed` (`I32 [out, in / 8]`, code `i` of a word in bits `4i` to `4i + 3`, stored as `q + 8`) and `weight_scale`
+  (`BF16 [out, in / 32]`); the weight is `(code - 8) * scale`. Measured from the safetensors headers of all shards: 10,240 expert
+  matrices of each of gate, up and down, shapes `[512, 2048]` and `[2048, 512]` as the manifest expects.
+- **AWQ**: the per-channel smoothing scales are folded into the hyper-connection mixing weights, so those BF16 tensors differ from
+  the base model's: the whole AMD pack comes from this checkpoint, nothing is mixed in from the NVFP4 one.
+- Its card reports KL 0.114 nats and 90.6% top-1 against BF16 (vLLM, 280 chat samples); not measured here.
+
+Rejected: `Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16` (same expert form, but the n-gram table re-quantized to U8 with scales),
+`Ar4ikov/...-AWQ-INT4-W4A16-ASYM` and its derivatives (asymmetric, zero points), the GPTQ repositories of 66 GB (more tensors than
+the manifest has, `g_idx` and the like), AutoRound and MLX variants (other formats).
+
+### The expert bytes
+
+An int4 matrix with its scales is `512 x 2048 / 2 + 512 x 64 x 2 = 589,824` bytes, exactly an NVFP4 matrix with its E4M3 scales.
+So an expert slot, `MOE_SLOT_STRIDE`, the expert cache, the SSD tier and the memory plan are unchanged; only the bytes inside a
+slot and the kernels that read them differ. The codes and the scales are kept byte for byte from the checkpoint and only reordered
+into tiles, as the NVFP4 pack's are. The pack's expert-format field (m1's change to `docs/pack-format.md`, shared by the Mac and
+AMD packs) names it `int4-g32-sym`; NVIDIA cards refuse such a pack and AMD cards refuse an NVFP4 pack, each naming the other.
+There is no per-tensor `weight_scale_2`.
+
+### The int4 expert kernels
+
+New units under `kernels/amd/common/` (`moe_int4.cu`, `moe_wide_int4.cu`), with the same parameter structs, work tables and
+mailboxes as `moe.cu` and `moe_wide.cu`, so `gravel-kernels`' host code changes only in which image it loads. The NVFP4 expert
+units (`moe`, `moe_wide`, `expert_e2m1`, `expert_fp4`, `expert_tiled`) are not built for AMD, and `amd_fp.cuh`'s E2M1 decode
+traps.
+
+- **Decode**: a code becomes the exact BF16 or FP16 integer `code - 8` with one OR and one subtract per pair (`int4.cuh`:
+  `0x4300 | code` is BF16 128 + code, minus 136); every value from -8 to 7 is exact in both formats.
+- **Scale after the product**: a group of 32 is two k16 steps; their products with the activations are summed in FP32 and then
+  multiplied by the group's scale, widened from BF16 exactly. So the weights enter the matrix core exactly and the scale is applied
+  once per group in FP32, instead of rounding `(code - 8) * scale` to BF16 first, as vLLM does. Both are faithful to the
+  checkpoint; the difference is rounding.
+- **gfx11/12**: the tiles are laid out for WMMA's registers directly (phase 2 below starts here, for the experts): a lane's 16 (or
+  8) k values of a row are one 32-bit word of codes (or half of one), so the loader is one load per WMMA operand, not a shuffle.
+- **gfx10.3**: the same tiles, FP32 fused multiply-adds.
+
+Not written yet; they wait for the pack's tile order, which waits for m1's format field.
 
 ## Kernels: what is shared, what is new
 
@@ -53,7 +113,8 @@ scratch, VGPRs and spills).
 | `cp.async.bulk` + mbarrier ring (`moe_wide.cu`) | 6 | plain copies by the issuing warp and an LDS arrival counter, the algorithm of `portable_bulk.cuh` | `amd_bulk.cuh` |
 | `ld.global.acquire.sys`, `st.global.release.sys` | 7 | `__hip_atomic_load`/`store` with acquire/release at system scope, on fine-grained (coherent) host memory | `amd_base.cuh` |
 | `ld/st.global.v4`, `bar.sync`, `%globaltimer` (`moe.cuh`, `ple.cu`, `probe.cu`) | 9 | 16-byte vector accesses (volatile where the PTX is), `__syncthreads`, `wall_clock64` at 100 MHz | `amd_memory.cuh`, `amd_probe.cuh` |
-| `cvt` E2M1 and E4M3 to FP16/BF16 | 3 | the emulated forms of `emulated_fp4.cuh`/`emulated_fp8.cuh` (byte permutes, one exact FP16 multiply) | `amd_fp.cuh` |
+| `cvt` E4M3 to FP16/BF16 (the FP8 n-gram table) | 2 | the emulated form of `emulated_fp8.cuh` (one exact FP16 multiply) | `amd_fp.cuh` |
+| `cvt` E2M1 to FP16/BF16 (NVFP4 experts) | 2 | `__trap()`: the AMD pack has int4 experts, and the NVFP4 expert units are not built for AMD | `amd_fp.cuh` |
 | BF16 pair add and multiply | 2 | widen, FP32, round once, as `portable_bf16x2.cuh` | `amd_fp.cuh` |
 | block-scaled FP4 `mma`, rounding to E2M1/E4M3 | W4A4 only | `__trap()`; `GRAVEL_FP4_MMA` is 0 and the host refuses `--prompt-fp4` | `amd_fp.cuh` |
 
@@ -211,14 +272,15 @@ abstraction: both use the existing `Runner` seam, AMD through the card engine. A
 1. `cargo test --release -p gravel-kernels -- --ignored`: the parity tests against the CPU reference on small random inputs,
    including the synthetic expert parity that pins the WMMA layouts. For gfx11/12, again with `GRAVEL_KERNELS=gfx11_fma` (or
    `gfx12_fma`) to separate WMMA from everything else.
-2. **`card_accuracy`** (`crates/gravel-core/tests/card_accuracy.rs`, ignored, needs the pack): the engine on the card against the
-   CPU mode on the same machine. Six texts of the KLD baseline, their first 200 tokens as a prompt, 128 greedy tokens of the card;
-   the CPU mode is fed the same tokens, each forced; top-1 agreement and mean `KL(card || CPU)` in nats, softmax in `f64`. It
-   needs only the pack and about 30 GB of RAM, so a card owner can run it without anything from us. The limits are those the
-   5070 meets against the CPU mode with margin (`cpu-mode.md`, "Correctness": 95.3%, 0.018 with BF16 dense weights): **top-1 at
-   least 92% and mean KL at most 0.03**. It runs on NVIDIA cards as well, which is how the test itself is checked here.
-3. Optionally, against NVIDIA directly: `cpu_accuracy gpu-record` on an NVIDIA card, then `gpu-replay` of that recording on the
-   AMD card (`KL(NVIDIA || AMD)`), and `gpu-positions` against the reference's stored logits if they have them.
+2. **Against the NVFP4 engine**, the reference for this quantization: `cpu_accuracy gpu-record` runs the NVFP4 pack on an NVIDIA
+   card here (six texts of the KLD baseline, 200 prompt tokens, 128 greedy tokens; tokens and the logits that chose them), and the
+   recording is handed to the card owner. On the AMD card, `cpu_accuracy gpu-replay RECORDING --pack AMD_PACK` feeds the same tokens,
+   each forced, and reports top-1 agreement and mean `KL(NVFP4 card || AMD card)` in nats, softmax in `f64`. Two quantizations of
+   the same model differ by more than rounding does, so the limits cannot be NVIDIA's own (`cpu-mode.md`: 95.3%, 0.018 between a
+   card and the CPU mode on the same pack). As a yardstick, the checkpoint's card gives KL 0.114 and 90.6% against BF16; the
+   limits are the owner's to set before the first AMD result is seen, and this note proposes **top-1 at least 85% and mean KL at
+   most 0.15** for that decision. The recording is about 380 MB of logits (768 x 248,320 BF16).
+3. Optionally `gpu-positions` against the reference's stored logits, if the card owner has them.
 
 The commands, the expected output and what to send back are in "Running the check" at the end.
 
@@ -233,8 +295,10 @@ machine with an AMD card to settle. Not built now.
 
 ## Effort
 
-- **This milestone** (a1): design; toolchain; kernels compiled for all variants; `gravel-sys` HIP loading and the vendor-neutral
-  types; build integration; startup refusals; `card_accuracy`; `amd.yml` (compile only). About two to three days of work here, but
+- **This milestone** (a1): design; toolchain; the shared kernels compiled for all variants; `gravel-sys` HIP loading and the
+  vendor-neutral types; build integration; startup refusals; the checkpoint and its manifest on m1's format field; `amd.yml`
+  (compile only). The int4 expert kernels are about a week more: two kernels of 600 to 1,000 lines each and their parity tests
+  against `gravel_model::reference` on random int4 experts. About two to three days of work here, but
   everything runs for the first time on a card owner's machine, and the first run will find problems: layouts, coherence of mapped
   memory, LDS limits, the time limits. Each round trip with a card owner is days.
 - **Phase 2**, WMMA-native tiles and tuning for RDNA: two to four weeks with a card in hand; without one, not sensible.
@@ -250,8 +314,8 @@ export GRAVEL_ROCM_PATH=/opt/rocm
 GRAVEL_AMD_ARCHS=gfx10_3,gfx11,gfx12,gfx11_fma,gfx12_fma cargo build --release
 target/release/gravel doctor                       # lists the card, its gfx name and the variant
 cargo test --release -p gravel-kernels -- --ignored --test-threads 1
-GRAVEL_TEST_PACK=/path/to/qwen4-35b-a3b.v2.gravel \
-  cargo test --release -p gravel-core --test card_accuracy -- --ignored --nocapture
+cargo run --release -p gravel-core --example cpu_accuracy -- gpu-replay /path/to/nvfp4-recording \
+  --pack /path/to/qwen4-35b-a3b-int4.gravel
 ```
 
 Send back the output of all four, with `rocminfo | grep gfx` and the ROCm version.

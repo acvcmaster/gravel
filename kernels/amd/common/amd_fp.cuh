@@ -1,7 +1,7 @@
-// The E4M3 and E2M1 weight decode and the BF16 pair arithmetic for AMD's RDNA, which has none of NVIDIA's conversion
-// instructions. The algorithms are those of NVIDIA's emulated and portable headers (`emulated_fp8.cuh`,
-// `emulated_fp4.cuh`, `portable_bf16x2.cuh`), whose bits `emulation_check.cu` compares with the instructions on the
-// cards here: every E2M1 and E4M3 value is exact in FP16 and BF16, so the decoded weights are the same bits everywhere.
+// The E4M3 decode of the FP8 n-gram table and the BF16 pair arithmetic for AMD's RDNA, which has none of NVIDIA's
+// conversion instructions. The algorithms are those of NVIDIA's emulated and portable headers (`emulated_fp8.cuh`,
+// `portable_bf16x2.cuh`), whose bits `emulation_check.cu` compares with the instructions on the cards here. Nothing on
+// AMD decodes E2M1: the AMD pack's experts are int4 (`docs/spec/amd.md`).
 //
 // There is no FP4 arithmetic (the owner's decision of 2026-12-15): RDNA has no FP4 matrix core, so `mma_fp4` and the
 // rounding of activations to E2M1 and E4M3 trap, GRAVEL_FP4_MMA is 0, and the host refuses `--prompt-fp4` on every AMD
@@ -19,24 +19,21 @@ __device__ __forceinline__ unsigned e4m3x2_to_f16x2(unsigned short bytes) {
   return (code & 0x7f00u) == 0x7f00u ? (lanes & 0x0000ffffu) | 0x7fff0000u : lanes;
 }
 
-/// Decodes one byte of two E2M1 codes to FP16, low nibble to the low lane: the 3 magnitude bits index the high bytes
-/// 0x00, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44 and 0x46 (0 to 6); the low bytes are 0, and the sign bits move to the top.
-__device__ __forceinline__ unsigned e2m1x2_to_f16x2(unsigned short byte) {
-  const unsigned code = byte;
-  const unsigned select = ((code & 0x07u) << 4) | ((code & 0x70u) << 8);
-  return __byte_perm(0x3e3c3800u, 0x46444240u, select) | ((code & 0x08u) << 12) | ((code & 0x80u) << 24);
+/// Stands in for the E2M1 weight decode. AMD cards do not run the NVFP4 pack (the owner's decision of 2026-12-16, "a
+/// pack per platform, with no emulation"): their experts are int4 with group scales, decoded by `int4.cuh`, and the
+/// NVFP4 expert units are not built for AMD. A kernel that still reached this fails loudly.
+__device__ __forceinline__ unsigned e2m1x2_to_f16x2(unsigned short) {
+  __trap();
+  return 0;
 }
 
-/// Decodes one byte of two E2M1 codes to BF16, low nibble to the low lane: two table lookups, for the high and the low
-/// bytes.
-__device__ __forceinline__ unsigned e2m1x2_to_bf16x2(unsigned short byte) {
-  const unsigned code = byte;
-  const unsigned high = __byte_perm(0x3f3f3f00u, 0x40404040u, ((code & 0x07u) << 4) | ((code & 0x70u) << 8));
-  const unsigned low = __byte_perm(0xc0800000u, 0xc0804000u, (code & 0x07u) | ((code & 0x70u) << 4));
-  return high | low | ((code & 0x08u) << 12) | ((code & 0x80u) << 24);
+/// See `e2m1x2_to_f16x2`.
+__device__ __forceinline__ unsigned e2m1x2_to_bf16x2(unsigned short) {
+  __trap();
+  return 0;
 }
 
-/// Decodes two E4M3 bytes to BF16 through FP16 and FP32, all exact.
+/// Decodes two E4M3 bytes to BF16 through FP16 and FP32, all exact. Used for the FP8 n-gram table, not for experts.
 __device__ __forceinline__ unsigned e4m3x2_to_bf16x2(unsigned short bytes) {
   const unsigned halves = e4m3x2_to_f16x2(bytes);
   return f32x2_to_bf16x2(f16_to_f32(static_cast<unsigned short>(halves & 0xffffu)),
