@@ -2,7 +2,8 @@
 # Windows release archive is built by release.yml, for a tag only.
 #
 # No machine here has a GPU: the tests that need one are ignored. The kernels are still compiled, because the crates embed
-# them, so nvcc and the MSVC compiler it calls are installed.
+# them, so nvcc and the MSVC compiler it calls are installed. Runs restore the caches that runs on main saved
+# (docs/spec/ci-cache.md).
 name: windows
 
 on:
@@ -26,6 +27,8 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
+      # Nobody reads the incremental data of a build here.
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +78,63 @@ jobs:
           rustup toolchain install
           rustup show active-toolchain
 
+      - name: Name the caches by the tools
+        id: tools
+        run: |
+          echo "key=$(tools/ci/tools-key.sh)" >> "$GITHUB_OUTPUT"
+          home=${CARGO_HOME:-$HOME/.cargo}
+          if command -v cygpath > /dev/null; then home=$(cygpath -m "$home"); fi
+          echo "registry=$home/registry" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the crates' sources
+        id: registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.registry }}/index
+            ${{ steps.tools.outputs.registry }}/cache
+          key: registry-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Restore the compiled dependencies
+        id: target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-check-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Restore the cubins
+        id: cubins
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gravel-cubins
+          key: cubins-${{ steps.tools.outputs.key }}-${{ hashFiles('kernels/nvidia/**', 'crates/gravel-kernels/build.rs', 'crates/gravel-kernels/src/params.rs', 'crates/gravel-kernels/src/params/**', 'tools/ci/nvcc-cache.sh') }}
+          # The cubins are found by a hash of what decides their bytes, so an older entry is safe: what no longer matches
+          # is never hit.
+          restore-keys: cubins-${{ steps.tools.outputs.key }}-
+
+      - name: Put the cache of cubins in front of nvcc
+        run: |
+          cache=$(cygpath -m "$HOME/.cache/gravel-cubins")
+          mkdir -p "$cache"
+          # The entries that this run does not touch are left out of the cache that it saves.
+          touch "$cache.start"
+          shims=$(cygpath -u "$RUNNER_TEMP")/nvcc-cache
+          mkdir -p "$shims/current" "$shims/legacy"
+          # build.rs starts only an .exe, so a small program runs tools/ci/nvcc-cache.sh through this bash.
+          (cd "$shims" && MSYS_NO_PATHCONV=1 cl -nologo -W4 -WX -O2 "-Fe$(cygpath -w "$shims/current/nvcc.exe")" "$(cygpath -w "$GITHUB_WORKSPACE/tools/ci/nvcc-shim.c")")
+          cygpath -w "$CUDA_PATH/bin/nvcc.exe" > "$shims/current/nvcc.target"
+          if [ -n "${GRAVEL_NVCC_LEGACY-}" ]; then
+            cp "$shims/current/nvcc.exe" "$shims/legacy/nvcc.exe"
+            cygpath -w "$GRAVEL_NVCC_LEGACY" > "$shims/legacy/nvcc.target"
+            echo "GRAVEL_NVCC_LEGACY=$(cygpath -w "$shims/legacy/nvcc.exe")" >> "$GITHUB_ENV"
+          fi
+          {
+            echo "GRAVEL_NVCC_CACHE=$cache"
+            echo "GRAVEL_NVCC_CACHE_BASH=$(cygpath -w "$(command -v bash)")"
+            echo "GRAVEL_NVCC_CACHE_SCRIPT=$(cygpath -w "$GITHUB_WORKSPACE/tools/ci/nvcc-cache.sh")"
+          } >> "$GITHUB_ENV"
+          cygpath -w "$shims/current" >> "$GITHUB_PATH"
+
       - name: Format
         run: cargo fmt --check
 
@@ -96,3 +156,54 @@ jobs:
           }
           cargo test --locked --no-fail-fast @skip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Count the cubins taken from the cache
+        if: ${{ !cancelled() }}
+        run: |
+          log=$GRAVEL_NVCC_CACHE.log
+          hits=0
+          misses=0
+          if [ -f "$log" ]; then
+            hits=$(grep -c '^hit ' "$log" || true)
+            misses=$(grep -cv '^hit ' "$log" || true)
+          fi
+          {
+            echo "Cubins from the cache: $hits; compiled by nvcc: $misses (the entry restored: ${{ steps.cubins.outputs.cache-matched-key || 'none' }})"
+            echo
+            echo "Compiled dependencies: ${{ steps.target.outputs.cache-hit == 'true' && 'restored' || 'not restored' }}"
+            echo
+            echo "Crates' sources: ${{ steps.registry.outputs.cache-hit == 'true' && 'restored' || 'not restored' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Cubin cache::$hits cubins from the cache, $misses compiled by nvcc"
+
+      # Only main saves: a cache saved by a tag or another branch can be restored by nothing else.
+      - name: Keep only the cubins of this run
+        if: github.ref == 'refs/heads/main' && steps.cubins.outputs.cache-hit != 'true'
+        run: find "$GRAVEL_NVCC_CACHE" -type f ! -newer "$GRAVEL_NVCC_CACHE.start" -delete
+
+      - name: Save the cubins
+        if: github.ref == 'refs/heads/main' && steps.cubins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gravel-cubins
+          key: ${{ steps.cubins.outputs.cache-primary-key }}
+
+      - name: Save the crates' sources
+        if: github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.registry }}/index
+            ${{ steps.tools.outputs.registry }}/cache
+          key: ${{ steps.registry.outputs.cache-primary-key }}
+
+      - name: Leave the workspace's own crates out of the compiled dependencies
+        if: github.ref == 'refs/heads/main' && steps.target.outputs.cache-hit != 'true'
+        run: tools/ci/prune-target.sh
+
+      - name: Save the compiled dependencies
+        if: github.ref == 'refs/heads/main' && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: ${{ steps.target.outputs.cache-primary-key }}
