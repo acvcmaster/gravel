@@ -73,6 +73,9 @@ pub(crate) const CUDA: &[&str] = &["libcuda.so.1", "libcuda.so"];
 /// The files of NVML, in the order tried.
 pub(crate) const NVML: &[&str] = &["libnvidia-ml.so.1", "libnvidia-ml.so"];
 
+/// The files of AMD's HIP runtime, in the order tried (`docs/spec/amd.md`).
+pub(crate) const HIP: &[&str] = &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"];
+
 #[cfg(test)]
 mod tests {
     use super::Library;

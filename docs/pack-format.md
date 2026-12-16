@@ -22,13 +22,14 @@ rounded up to a page, so a truncated file is refused at open.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Magic, `GRAVELPK` |
-| 8 | 4 | Format version, currently 2. Version 1 is still read |
+| 8 | 4 | Format version: 2 for NVFP4 packs, 3 for packs of another [recipe](#recipe). Versions 1 to 3 are read |
 | 12 | 4 | Section count |
 | 16 | 8 | XXH64 of this page, computed with this field zeroed |
 | 24 | 8 | Validation record: manifest digest |
 | 32 | 8 | Validation record: NVFP4 checkpoint tensors checked |
 | 40 | 8 | Validation record: `DFlash` 2 tensors checked |
-| 48 | 16 | Reserved, zero |
+| 48 | 4 | Version 3: the [recipe](#recipe)'s code. Before version 3: zero, and the recipe is NVFP4 |
+| 52 | 12 | Reserved, zero |
 | 64 | 32 each | Section entries, in file order |
 
 The rest of the page is zero. A section entry is:
@@ -40,6 +41,23 @@ The rest of the page is zero. A section entry is:
 | 8 | 8 | Absolute offset, a multiple of `PAGE` |
 | 16 | 8 | Length in bytes, with no padding after the section's last byte |
 | 24 | 8 | XXH64 of the section's bytes, seed 0 |
+
+### Recipe
+
+How the weights are encoded, and so which platforms run the pack (owner, 2026-12-16: a pack per platform, with no
+emulation, `AGENTS.md`). The engine refuses a pack whose recipe its runtime does not run, and names the recipe it needs.
+`gravel_model::recipe::Recipe`.
+
+| Code | Name | Checkpoint | Runs on |
+|---|---|---|---|
+| 1 | `nvfp4` | `RadixArk/Qwen4-35B-A3B-NVFP4` (and fine-tunes in the same recipe) | NVIDIA cards; the CPU mode on Linux and Windows |
+| 2 | `mlx-affine4` | `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c0174eea7d6ee46ccaefdc1b59b219800209` | Apple Silicon: MLX, and the CPU mode on macOS |
+| 3 | `int4-g32` | the AMD pack (a1, `docs/spec/amd.md`) | AMD cards |
+
+The NVFP4 converter writes version 2 without the field, so its packs are byte for byte as before; every other recipe
+writes version 3. Each recipe has its own manifest, so its own validation record, and the layout of the `Experts`,
+`NgramTable` and `NgramScale` sections below depends on it. The named sections keep the checkpoint's tensors, whatever
+their dtype, unchanged.
 
 ### Validation record
 
@@ -84,6 +102,39 @@ unchanged.
 All six code and block-scale parts start on a page boundary. Together they are the first 1,769,472 bytes (432 pages), so a
 tier can upload them with one aligned read and skip the scalar page. Giving the scalars a page in each blob costs 40 MiB
 across the model.
+
+### `Experts` of `mlx-affine4`
+
+The same order and count of blobs, with a stride of 1,769,472 bytes (432 pages). A blob holds the expert's slices of the
+layer's `model.layers.L.mlp.switch_mlp.{gate,up,down}_proj.{weight,scales,biases}` (first dimension the expert), copied
+unchanged: MLX's affine 4-bit with groups of 64, `value = code * scale + bias`, eight codes per little-endian `U32`, the
+lowest nibble first.
+
+| Offset in blob | Size | Content | Source slice |
+|---|---|---|---|
+| 0 | 524,288 | Gate codes | `gate_proj.weight`, U32 `[512, 256]` |
+| 524,288 | 524,288 | Up codes | `up_proj.weight`, U32 `[512, 256]` |
+| 1,048,576 | 524,288 | Down codes | `down_proj.weight`, U32 `[2048, 64]` |
+| 1,572,864 | 32,768 | Gate scales | `gate_proj.scales`, BF16 `[512, 32]` |
+| 1,605,632 | 32,768 | Up scales | `up_proj.scales`, BF16 `[512, 32]` |
+| 1,638,400 | 32,768 | Down scales | `down_proj.scales`, BF16 `[2048, 8]` |
+| 1,671,168 | 32,768 | Gate biases | `gate_proj.biases`, BF16 `[512, 32]` |
+| 1,703,936 | 32,768 | Up biases | `up_proj.biases`, BF16 `[512, 32]` |
+| 1,736,704 | 32,768 | Down biases | `down_proj.biases`, BF16 `[2048, 8]` |
+
+### `NgramTable` and `NgramScale` of `mlx-affine4`
+
+The checkpoint stores the table as 16 tensors, one per head, `model.layers.1.ple.ple_embedding.ngram_embedding.H.{weight,
+scales,biases}` with `NGRAM_HEAD_SIZES[H]` rows, quantized like the experts (U32 `[rows, 16]`, BF16 `[rows, 2]` twice).
+The pack concatenates the heads in order, which gives each row the index that the head offsets of `geometry` give it,
+then 498 zero rows up to `NGRAM_ROWS` (160,003,584), the padding that the NVFP4 table's last shard has. A row is 72 bytes:
+64 bytes of codes, the two scales, the two biases. 56 rows fill a page, followed by 64 zero bytes, so no row straddles a
+page; the section ends after its last row. Row `r` is at `section.offset + (r / 56) * 4096 + (r % 56) * 72`.
+`NgramScale` holds the F32 1.0: the checkpoint has no separate scale.
+
+The `Mtp` and `Dflash` sections are empty (the checkpoint has neither); `Vision` holds its BF16 vision tower, and `Blobs`
+its `README.md`, `chat_template.jinja`, `config.json`, `generation_config.json`, `merges.txt`, `tokenizer.json`,
+`tokenizer_config.json`, `vocab.json` and `preprocessor_config.json`, and `gravel/model.json`.
 
 ### `NgramTable` and `NgramScale`
 
@@ -197,3 +248,4 @@ with the same record. Run `Pack::scan_values` to check any pack.
 |---|---|
 | 1 | First format |
 | 2 | The blob `gravel/model.json` names the model, so that a fine-tune of the same shape can be told apart. Everything else is as in version 1 |
+| 3 | The header's recipe at offset 48, and the layouts of `mlx-affine4` (2026-12-16). NVFP4 packs stay version 2 |

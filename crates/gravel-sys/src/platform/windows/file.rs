@@ -18,7 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, ReadFile,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::{OwnedHandle, wide};
@@ -276,4 +277,28 @@ pub(crate) fn rename_no_replace((from, to): (&Path, &Path)) -> Result<(), Rename
         Some(ERROR_NOT_SUPPORTED) => Err(RenameError::Unsupported),
         _ => Err(RenameError::Io(error)),
     }
+}
+
+/// Marks the file sparse with `FSCTL_SET_SPARSE`, so that NTFS does not write zeros below a write past the valid data.
+pub(crate) fn make_sparse(file: &File) -> io::Result<()> {
+    let mut returned = 0u32;
+    // SAFETY: the handle is open; no input buffer means "set sparse", there is no output, and the call is synchronous
+    // (the file is not opened for overlapped I/O by `std`).
+    let status = unsafe {
+        DeviceIoControl(
+            handle(file),
+            FSCTL_SET_SPARSE,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if status == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
 }

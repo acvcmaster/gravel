@@ -81,3 +81,12 @@ pub(crate) fn read_unbuffered_at(
 ) -> io::Result<()> {
     file.read_exact_at(buffer, offset)
 }
+
+/// Nothing: a file that `set_len` grows is sparse on Linux filesystems.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Windows, where marking a file sparse can fail"
+)]
+pub(crate) fn make_sparse(_file: &File) -> io::Result<()> {
+    Ok(())
+}

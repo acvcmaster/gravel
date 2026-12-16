@@ -10,6 +10,8 @@ pub(crate) use crate::platform::library::Library;
 pub(crate) const CUDA: &[&str] = crate::platform::library::CUDA;
 /// The files of NVML, in the order tried.
 pub(crate) const NVML: &[&str] = crate::platform::library::NVML;
+/// The files of AMD's HIP runtime, in the order tried.
+pub(crate) const HIP: &[&str] = crate::platform::library::HIP;
 
 /// Declares the functions of a shared library that is opened at run time, as `unsafe fn`s of the same names and signatures.
 /// Each gives the value after its `=` if the library or one of its functions cannot be found, and `load_error` says why.
