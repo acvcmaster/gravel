@@ -1,13 +1,15 @@
-//! Safe wrappers over the CUDA driver API, NVML, pinned memory, direct file I/O, and the operating system.
+//! Safe wrappers over the CUDA driver API and AMD's HIP runtime, NVML, pinned memory, direct file I/O, and the operating system.
 
 #![allow(
     unsafe_code,
     reason = "this crate is one of the two allowed to hold unsafe code"
 )]
 
+pub mod code_object;
 pub mod cuda;
 pub mod direct_io;
 mod dynamic;
+pub mod hip;
 pub mod host_memory;
 pub mod nvml;
 pub mod pinned;
