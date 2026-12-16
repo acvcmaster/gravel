@@ -48,11 +48,11 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | | |
 |---|---|
 | GPU | NVIDIA, compute capability 8.0 or later (Ampere, Ada, Hopper, Blackwell), 12 GB or more. Tested only on Blackwell `sm_120` (an RTX 5070 and an RTX 5060 Ti 16 GB); the other architectures are compiled but untested. `--prompt-fp4` needs `sm_120`. See `docs/spec/gpu-archs.md` |
-| RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
+| RAM | At least about 4.8 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there. arm64 with NEON is in progress (Apple Silicon first) |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
 | System | Linux, with a recent NVIDIA driver. Windows 10 or 11 (x86-64) builds natively but has not yet run on a real machine: see [docs/spec/windows.md](docs/spec/windows.md). macOS on Apple Silicon, with the model on the GPU through MLX, is in progress and not yet usable: see [docs/spec/macos.md](docs/spec/macos.md). AMD GPUs from RDNA 2 on, through HIP/ROCm, are in progress and not yet usable: see [docs/spec/amd.md](docs/spec/amd.md) |
-| Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
+| Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`) to keep all experts in RAM, or from about 7.2 GB (`--dense int8`, calculated) with most of them read from an SSD, the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5. On Windows also the MSVC Build Tools, which `nvcc` and Rust both use |
 
 ## Models
@@ -206,7 +206,9 @@ port can use the model. Connections are plain HTTP, so put a proxy with TLS in f
 `--gpu none` runs the whole model on the CPU from the same pack, with the same commands, APIs, web page and metrics. It is
 **experimental** and far slower than any card (figures below), runs one request at a time, and has no drafting and no images. Without a
 usable card Gravel does not switch to it by itself: it refuses to start and names it. `gravel doctor --gpu none` says whether your RAM
-holds it and prints the commands. [How it works and what it refuses](docs/spec/cpu-mode.md).
+holds it and prints the commands. As with a card, `--expert-ram` keeps only some experts in RAM and reads the rest from the SSD; with
+the default `auto` that happens only when all of them do not fit, and every token then waits for reads. [How it works and what it
+refuses](docs/spec/cpu-mode.md).
 
 ```sh
 ./target/release/gravel chat --pack models/qwen4-35b-a3b.gravel --gpu none --dense int8

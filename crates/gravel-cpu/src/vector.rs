@@ -1,5 +1,6 @@
 //! Small vector kernels of the CPU mode: the delta rule of a GDN head, and the dot products and weighted sums of
-//! attention. They are plain loops compiled for AVX2 and FMA, which the compiler vectorizes; a sum is kept in 8 lanes
+//! attention. They are plain loops compiled for AVX2 and FMA on x86-64 and for NEON on arm64, which the compiler
+//! vectorizes; `mul_add` is one fused instruction on both, so they give the same bits; a sum is kept in 8 lanes
 //! and added up in a fixed order at the end, so a result never depends on the thread or the batch it ran in.
 
 use std::iter::zip;
@@ -12,7 +13,7 @@ const LANES: usize = 8;
 /// Keys and values of one GDN head.
 pub const DELTA_DIM: usize = 128;
 
-/// Proof that this CPU has AVX2, FMA and F16C. Every kernel here takes it.
+/// Proof that this CPU has AVX2, FMA and F16C on x86-64, or NEON on arm64. Every kernel here takes it.
 #[derive(Clone, Copy, Debug)]
 pub struct Simd(());
 
@@ -38,16 +39,16 @@ impl Simd {
     /// The proof, if this CPU has the features.
     #[must_use]
     pub fn detect() -> Option<Self> {
-        KernelVariant::Avx2.is_supported().then_some(Self(()))
+        KernelVariant::BASELINE.is_supported().then_some(Self(()))
     }
 
     /// The proof, or the error that names what is missing.
     ///
     /// # Errors
     ///
-    /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C.
+    /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C on x86-64, or NEON on arm64.
     pub fn require() -> Result<Self, ExpertError> {
-        Self::detect().ok_or(ExpertError::Unsupported(KernelVariant::Avx2))
+        Self::detect().ok_or(ExpertError::Unsupported(KernelVariant::BASELINE))
     }
 
     /// `Σ a b`. The lengths are equal by their type.
@@ -120,7 +121,8 @@ fn widen(bits: u16) -> f32 {
 }
 
 /// See [`Simd::dot`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn dot((left, right): (&[f32], &[f32])) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (left, left_rest) = left.as_chunks::<LANES>();
@@ -136,7 +138,8 @@ fn dot((left, right): (&[f32], &[f32])) -> f32 {
 }
 
 /// See [`Simd::dot_bf16`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn dot_bf16((left, right): (&[f32], &[u16])) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (left, left_rest) = left.as_chunks::<LANES>();
@@ -152,7 +155,8 @@ fn dot_bf16((left, right): (&[f32], &[u16])) -> f32 {
 }
 
 /// See [`Simd::add_scaled_bf16`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn add_scaled_bf16((sum, weight, row): (&mut [f32], f32, &[u16])) {
     for (sum, value) in zip(sum, row) {
         *sum = weight.mul_add(widen(*value), *sum);
@@ -160,7 +164,8 @@ fn add_scaled_bf16((sum, weight, row): (&mut [f32], f32, &[u16])) {
 }
 
 /// See [`Simd::delta_step`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn delta_step(step: DeltaStep<'_>) {
     let DeltaStep {
         state,

@@ -39,6 +39,9 @@ pub enum DecodeError {
         /// What the driver said.
         source: CudaError,
     },
+    /// The pack's weights are in a recipe that this runtime does not run (`AGENTS.md`, "A pack per platform").
+    #[error("{0}")]
+    WrongRecipe(String),
     /// The CPU mode failed. See `crate::cpu`.
     #[error(transparent)]
     CpuMode(#[from] crate::cpu::CpuError),

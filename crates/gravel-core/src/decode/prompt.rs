@@ -50,6 +50,9 @@ const MISS_LIMIT: Duration = Duration::from_millis(1);
 /// An exchange with the peer: what the main card's kernels need, and the exchange's index in the pass.
 type Exchange = Option<(PassLink, usize)>;
 
+/// The link and the numbers of the peer's part of a pass, if it takes part.
+type Shared = Option<(PassLink, PassNumbers)>;
+
 /// The sizes of the prompt path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptSize {
@@ -652,9 +655,23 @@ impl PromptPath {
         }
 
         place_images((stream, &self.streams, pass.images))?;
+        self.read_ahead((parts, &plan, layers))?;
+        let launched = self.launch_layers(((parts, pass, &plan), shared));
+        self.end_reads();
+        launched?;
+        Ok(shared.map(|(_, numbers)| numbers))
+    }
 
+    /// Queues the layers of a pass, after its embedding.
+    fn launch_layers(
+        &self,
+        ((parts, pass, plan), shared): ((&mut PassParts<'_>, &Pass<'_>, &RingPlan), Shared),
+    ) -> Result<()> {
+        let layers = parts.card.layers();
+        let chunks = pass.tokens.len().div_ceil(self.size.chunk);
+        let stream = &parts.card.stream;
         for layer in 0..layers {
-            self.copy_experts((parts, &plan, layer))?;
+            self.copy_experts((parts, plan, layer))?;
             if layer == PLE_LAYER {
                 self.deliver_rows((parts, pass))?;
             }
@@ -685,7 +702,45 @@ impl PromptPath {
             self.events[layer].done.record(stream)?;
         }
 
-        Ok(shared.map(|(_, numbers)| numbers))
+        Ok(())
+    }
+
+    /// Starts reading the experts of the whole pass that are not in RAM on the readers of the cache, in the order of the
+    /// copies, so that layer N+1's are read while layer N runs. Nothing happens when all experts are pinned.
+    fn read_ahead(&self, (parts, plan, layers): (&PassParts<'_>, &RingPlan, usize)) -> Result<()> {
+        if parts.store.is_pinned() {
+            return Ok(());
+        }
+
+        let mut stager = self.stager.lock().unwrap_or_else(PoisonError::into_inner);
+        if stager.is_none() {
+            *stager = parts.store.stager(&self.context)?;
+        }
+
+        if let Some(stager) = stager.as_mut() {
+            let ids: Vec<ExpertId> = plan
+                .layers
+                .iter()
+                .take(layers)
+                .flatten()
+                .map(|copy| copy.expert)
+                .collect();
+            parts.store.read_ahead((stager, &ids));
+        }
+
+        Ok(())
+    }
+
+    /// Ends the reads ahead of the pass.
+    fn end_reads(&self) {
+        if let Some(stager) = self
+            .stager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            stager.end_reads();
+        }
     }
 
     /// Starts the peer's part of a pass of `tokens` tokens and `exchanges` exchanges, if it takes part, and returns what
@@ -728,8 +783,8 @@ impl PromptPath {
                 }
             }
 
-            // Experts that are not pinned go through the stager, and those not in RAM are read from the SSD here, past
-            // the cache: a pass reads every expert that the card lacks, which would only push the hot ones out.
+            // Experts that are not pinned go through the stager. Those not in RAM were read ahead by the cache's readers,
+            // past the cache: a pass reads every expert that the card lacks, which would only push the hot ones out.
             let offset = copy.slot as usize * SLOT_STRIDE;
             let target = (&self.copies, parts.experts.slots(), offset);
             parts

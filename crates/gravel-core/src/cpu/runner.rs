@@ -9,17 +9,20 @@ use gravel_metrics::{
 };
 use gravel_model::geometry::{EXPERTS_TOTAL, VOCAB};
 use gravel_model::pack::Pack;
+use gravel_model::recipe::{Recipe, Runtime};
 use gravel_sys::direct_io::ensure_not_rotational;
 
-use super::experts::CpuExperts;
 use super::model::{CpuModel, CpuTimes, Parts};
 use super::plan::{CpuError, CpuPlan, CpuRequest};
+use super::routed::RoutedExperts;
 use super::sample::choose;
 use super::state::Sequence;
 use super::weights::CpuWeights;
 use crate::backend::{CardOptions, Runner};
 use crate::decode::{DecodeError, Finish, GenerationOptions, Step, uniform};
+use crate::experts::cache::{CacheCounters, CacheError};
 use crate::experts::service::decode_pool;
+use crate::experts::store::ExpertShare;
 use crate::ngram::{NgramSnapshot, NgramStore, TablePlace};
 use crate::vision::PromptImages;
 
@@ -34,11 +37,18 @@ fn dense_format(format: WeightFormat) -> DenseFormat {
     }
 }
 
-/// What the CPU mode takes of the RAM with these options.
+/// What the CPU mode takes of the RAM with these options, with as many experts in RAM as `--expert-ram` asks for; with
+/// `auto`, all of them. [`CpuPlan::fit`] makes it for what is available.
 #[must_use]
 pub fn plan(options: &CardOptions) -> CpuPlan {
+    CpuPlan::new(&request(options))
+}
+
+/// What the CPU mode's plan depends on with these options.
+#[must_use]
+pub fn request(options: &CardOptions) -> CpuRequest {
     let engine = &options.engine;
-    CpuPlan::new(&CpuRequest {
+    CpuRequest {
         format: dense_format(engine.format),
         context: engine.context,
         chunk: chunk(options),
@@ -46,7 +56,8 @@ pub fn plan(options: &CardOptions) -> CpuPlan {
         ngram: engine.ngram,
         keep_free: options.keep_free,
         loaders: options.readers,
-    })
+        experts: options.expert_ram,
+    }
 }
 
 /// Tokens of a chunk of a prompt.
@@ -93,6 +104,8 @@ pub struct CpuRunner {
     ngram: NgramSnapshot,
     /// Where the n-gram table is.
     table: TablePlace,
+    /// What the cache of experts had done when it was published last, if not all experts are in RAM.
+    cache: Option<CacheCounters>,
 }
 
 impl CpuRunner {
@@ -103,12 +116,29 @@ impl CpuRunner {
     /// Fails if the CPU lacks AVX2, FMA or F16C, if the CPUs cannot be had, if the RAM does not suffice, with the
     /// numbers, and if the pack or the drive fails.
     pub fn load((options, pack): (&CardOptions, &Pack)) -> Result<Self, DecodeError> {
+        if let Some(reason) = pack.recipe().refusal(Runtime::Cpu) {
+            return Err(DecodeError::WrongRecipe(reason));
+        }
+
+        if pack.recipe() == Recipe::MlxAffine4 {
+            return Err(DecodeError::WrongRecipe(
+                "the CPU mode cannot run a pack of mlx-affine4 yet: its kernels for MLX's affine 4-bit are not written \
+                 (docs/spec/macos.md)"
+                    .to_owned(),
+            ));
+        }
+
         gravel_cpu::Simd::require()?;
         let cpus = options.engine.cpus.resolve()?;
-        let plan = plan(options);
-        plan.check()?;
+        let plan = CpuPlan::resolve(&request(options))?;
         let engine = &options.engine;
         NgramStore::probe((pack, engine.ngram))?;
+        if plan.share != ExpertShare::All {
+            // The experts that are not in RAM are read from the pack while the model runs.
+            ensure_not_rotational(pack.path())
+                .map_err(|error| DecodeError::Store(CacheError::Disk(error).into()))?;
+        }
+
         if let (Err(error), TablePlace::Ram) =
             (ensure_not_rotational(pack.path()), engine.ngram.table)
         {
@@ -119,11 +149,19 @@ impl CpuRunner {
 
         let format = dense_format(engine.format);
         tracing::info!(
-            "running on the CPU alone, with {} threads on CPUs {}: {} of experts, {} of dense weights in {}, {} of \
+            "running on the CPU alone, with {} threads on CPUs {}: {} of experts{}, {} of dense weights in {}, {} of \
              KV cells for {} tokens",
             cpus.pool.len(),
             units::cpus(&cpus.pool),
             units::bytes(plan.experts),
+            match plan.share {
+                ExpertShare::All => String::new(),
+                ExpertShare::Cached(places) => format!(
+                    " ({} of {} in RAM, not pinned, the rest read from the SSD)",
+                    units::count(places as u64),
+                    units::count(EXPERTS_TOTAL as u64)
+                ),
+            },
             units::bytes(plan.dense),
             match format {
                 DenseFormat::Bf16 => "BF16",
@@ -132,7 +170,7 @@ impl CpuRunner {
             units::bytes(plan.cells),
             units::count(engine.context as u64),
         );
-        let experts = CpuExperts::load((pack, options.readers))?;
+        let experts = RoutedExperts::load((pack, plan.share, options.readers))?;
         let weights = CpuWeights::load((pack, format, options.readers))?;
         let ngram = NgramStore::open((pack, engine.ngram))?;
         let chunk = chunk(options);
@@ -160,6 +198,7 @@ impl CpuRunner {
         );
         Ok(Self {
             ngram: model.ngram().counters().snapshot(),
+            cache: model.experts().counters(),
             model,
             sequence: Sequence::new((engine.context, engine.snapshots)),
             current: None,
@@ -175,14 +214,19 @@ impl CpuRunner {
         self.sequence.context()
     }
 
-    /// Publishes what stays the same: every expert runs in RAM.
-    #[expect(clippy::cast_possible_wrap, reason = "sizes far below 2^63")]
+    /// Publishes what stays the same: every expert runs from RAM, where all or a share of them are.
+    #[expect(
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "sizes far below 2^52"
+    )]
     pub fn publish_plan(&self, metrics: &Registry) {
+        let in_ram = self.model.experts().in_ram();
         let placement = TierPlacement {
             tier: Tier::Ram,
-            percent: 100.0,
-            experts: EXPERTS_TOTAL as i64,
-            bytes: (EXPERTS_TOTAL * SLOT_STRIDE) as i64,
+            percent: 100.0 * in_ram as f64 / EXPERTS_TOTAL as f64,
+            experts: in_ram as i64,
+            bytes: (in_ram * SLOT_STRIDE) as i64,
         };
         metrics.record_placement(&placement);
         for line in format_placement(&[("RAM (CPU mode)".to_owned(), placement)]).lines() {
@@ -194,6 +238,7 @@ impl CpuRunner {
             TablePlace::Ram => NgramPlace::Ram,
         });
         metrics.memory.pinned_ram.set(0);
+        metrics.experts.ram_experts.set(in_ram as i64);
         metrics
             .memory
             .kv_cells_total
@@ -338,6 +383,32 @@ impl CpuRunner {
         };
         Ok(Some(token))
     }
+
+    /// Publishes what the cache of experts did since the last time, if not all experts are in RAM: the same series as with
+    /// a card.
+    fn publish_cache(&mut self, metrics: &Registry) {
+        let now = self.model.experts().counters();
+        let (Some(now), Some(before)) = (now, std::mem::replace(&mut self.cache, now)) else {
+            return;
+        };
+        let experts = &metrics.experts;
+        experts
+            .ram_lookups
+            .get(CacheResult::Hit)
+            .add(now.hits - before.hits);
+        experts
+            .ram_lookups
+            .get(CacheResult::Miss)
+            .add(now.misses - before.misses);
+        experts
+            .ssd_reads
+            .add((now.reads + now.direct_reads).saturating_sub(before.reads + before.direct_reads));
+        experts.ssd_read_bytes.add(now.bytes - before.bytes);
+        experts.prefetches.add(now.prefetched - before.prefetched);
+        experts
+            .prefetch_hits
+            .add(now.prefetch_hits - before.prefetch_hits);
+    }
 }
 
 impl Runner for CpuRunner {
@@ -434,6 +505,7 @@ impl Runner for CpuRunner {
             .get(Tier::Ram)
             .add(evaluations - self.evaluations);
         self.evaluations = evaluations;
+        self.publish_cache(metrics);
         let now = self.model.ngram().counters().snapshot();
         let before = std::mem::replace(&mut self.ngram, now);
         let ngram = &metrics.ngram;

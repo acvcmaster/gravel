@@ -585,7 +585,7 @@ impl PageBuffers {
 
     /// The first page.
     #[cfg_attr(
-        windows,
+        any(windows, target_os = "macos"),
         allow(dead_code, reason = "only `io_uring` registers the whole area")
     )]
     pub(crate) fn start(&self) -> *mut u8 {

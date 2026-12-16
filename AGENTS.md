@@ -45,8 +45,9 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   `gravel-sys`, so there is no third `unsafe` crate. An Intel Mac is refused at startup with the reason. The GPU and the
   experts share one unified memory, and the memory plan counts it once. Its arithmetic need not give the NVIDIA cards' bits:
   it is validated by KL divergence and top-1 agreement against the reference, not by the `answer_bits` hashes. It is built and
-  tested on GitHub's macOS runner (`macos.yml`, started by hand only); no Mac is here, so say plainly that a change never ran
-  on one, and do not build for macOS on Linux (Apple's SDK licence allows it only on Apple hardware).
+  tested on GitHub's macOS runner (`macos.yml`, started by hand only) and on the owner's M4 (16 GB) over SSH, whose setup is in
+  the session notes; say plainly where a change ran, and do not build for macOS on Linux (Apple's SDK licence allows it only on
+  Apple hardware). macOS 14.4 or later; MLX is pinned (`docs/spec/macos.md`). Rosetta is refused like an Intel Mac.
 - **A CPU-only mode exists by the owner's decision of 2026-12-14** (`--gpu none`, `gravel_core::cpu`, `docs/spec/cpu-mode.md`).
   It runs the same single model shape from the same pack, on an x86-64 CPU with AVX2, FMA and F16C, or on an arm64 CPU with
   NEON (the owner, 2026-12-16, in progress: Apple Silicon first), behind the same backend. It
@@ -80,9 +81,12 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   context size, prompts and run-to-run spread. Sanity-check every number and flag odd ones with the suspected cause. Never
   claim a target is met without such a run.
 - **Do not copy tuning constants from Basalt on faith.** Measure them here.
-- **Speed-critical threads run on P-cores only, and never on physical core 0.** The OS puts its own work on core 0, and the
+- **Speed-critical threads run on P-cores only, and never on physical core 0** (on macOS, which cannot pin threads, see the end
+  of this rule). The OS puts its own work on core 0, and the
   E-cores are slower. That covers the window thread, the expert pool and the swap thread. The choice is made in one place,
-  `gravel_cpu::topology`, from the detected topology and not from fixed CPU numbers.
+  `gravel_cpu::topology`, from the detected topology and not from fixed CPU numbers. **On macOS there is no pinning** (the
+  owner, 2026-12-16): macOS cannot bind a thread to a core, so speed-critical threads ask for the QoS class `USER_INTERACTIVE`,
+  their count leaves one P-core to the system, and an explicit `--cpus` list is refused there with the reason.
 - **Never silently adjust what the user configured.** A setting that cannot be honoured, such as a `--peer-alloc` share
   that does not fit its card, is refused at startup with the numbers.
 
