@@ -173,6 +173,11 @@ fn chosen() -> Result<Vec<&'static VariantSpec>, String> {
         return Ok(VARIANTS.iter().collect());
     };
 
+    // `none` builds no NVIDIA variant, for a build of the AMD variants only (`amd.yml`, which has no nvcc).
+    if list.trim() == "none" {
+        return Ok(Vec::new());
+    }
+
     let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.target).collect();
     let wanted: Vec<&str> = list
         .split(',')
@@ -382,7 +387,10 @@ fn build() -> Result<(), String> {
         );
     }
 
-    run_jobs((&nvcc(), jobs, &out_dir))?;
+    if !jobs.is_empty() {
+        run_jobs((&nvcc(), jobs, &out_dir))?;
+    }
+
     let kernels = Path::new(&manifest).join("../../kernels");
     let built = amd::build((&kernels, &out_dir, &units))?;
     fs::write(

@@ -531,6 +531,48 @@ mod tests {
         }
     }
 
+    mod amd_code_objects {
+        use super::*;
+
+        /// Every unit, as `images.rs` lists them.
+        fn units() -> Vec<&'static KernelImage> {
+            vec![&ARCH, &DENSE, &GDN, &HEAD, &QSA_SELECT]
+        }
+
+        #[test]
+        fn every_amd_code_object_names_its_kernels_parameter_sizes() {
+            for image in units() {
+                for (variant, object) in VARIANTS.iter().zip(image.cubins) {
+                    let Some(object) = object.filter(|_| variant.vendor == Vendor::Amd) else {
+                        continue;
+                    };
+                    let sizes =
+                        gravel_sys::code_object::parameter_sizes(object).unwrap_or_else(|| {
+                            panic!(
+                                "{} of {} has no readable metadata",
+                                image.unit, variant.name
+                            )
+                        });
+                    assert!(!sizes.is_empty(), "{} of {}", image.unit, variant.name);
+                    assert!(sizes.values().all(|&bytes| bytes > 0), "{sizes:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_arch_unit_takes_the_size_of_its_parameter_struct() {
+            for (variant, object) in VARIANTS.iter().zip(ARCH.cubins) {
+                if let Some(object) = object.filter(|_| variant.vendor == Vendor::Amd) {
+                    let sizes = gravel_sys::code_object::parameter_sizes(object).unwrap();
+                    assert_eq!(
+                        sizes.get("arch_features"),
+                        Some(&size_of::<ArchFeaturesParams>())
+                    );
+                }
+            }
+        }
+    }
+
     mod supported {
         use super::*;
 
