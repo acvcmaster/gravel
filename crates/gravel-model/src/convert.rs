@@ -35,6 +35,7 @@ use crate::partial::{PartialFile, free_bytes};
 use crate::safetensors::{Dtype, Error, SafetensorsIndex, io_error};
 
 mod mlx;
+mod tiktoken;
 
 pub(crate) use mlx::MLX_RECORD;
 pub use mlx::{MlxConvertParams, MlxConvertReport, convert_mlx, validate_mlx};

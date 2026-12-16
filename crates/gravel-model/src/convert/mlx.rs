@@ -28,6 +28,19 @@ use crate::recipe::{MLX_NGRAM_ROW_BYTES, MlxExpert, Recipe};
 use crate::safetensors::Dtype;
 use std::time::{Duration, Instant};
 
+/// The name of the tokenizer file that the converter writes from `tokenizer.json` ([`super::tiktoken`]).
+const TIKTOKEN: &str = "tiktoken.model";
+
+/// `tiktoken.model`, made from the checkpoint's `tokenizer.json`.
+fn tiktoken_blob(dir: &Path) -> Result<Vec<u8>, Error> {
+    let path = dir.join("tokenizer.json");
+    let text = std::fs::read_to_string(&path).map_err(io_error(&path))?;
+    super::tiktoken::from_tokenizer_json(&text).map_err(|problem| Error::Validation {
+        total: 1,
+        problems: vec![format!("{}: {problem}", path.display())],
+    })
+}
+
 /// What a pack of [`Recipe::MlxAffine4`] records, which [`Pack::open`](crate::pack::Pack::open) requires. A unit test
 /// recomputes it from the manifest.
 pub(crate) const MLX_RECORD: ValidationRecord = ValidationRecord {
@@ -367,6 +380,15 @@ impl MlxPlan {
             sizer.add_tensor((SectionKind::Blobs, spec));
         }
 
+        let tiktoken = [tiktoken_blob(dir)?.len()];
+        sizer.add_tensor((
+            SectionKind::Blobs,
+            TensorSpec {
+                name: TIKTOKEN,
+                dtype: Dtype::U8,
+                shape: &tiktoken,
+            },
+        ));
         let shape = [model.to_json().len()];
         sizer.add_tensor((SectionKind::Blobs, model_spec(&shape)));
         Ok(sizer.finish())
@@ -478,6 +500,13 @@ fn validate_with(
     }
 
     check_tensors(index, (&plan.checkpoint_tensors(), &mut problems));
+    if let Err(Error::Validation {
+        problems: found, ..
+    }) = tiktoken_blob(dir)
+    {
+        problems.extend(found);
+    }
+
     if problems.is_empty() {
         return Ok(plan.record());
     }
@@ -775,6 +804,13 @@ impl MlxCopier<'_, '_> {
             self.writer.write(&bytes)?;
         }
 
+        let tiktoken = tiktoken_blob(self.dir)?;
+        self.writer.begin_tensor(TensorSpec {
+            name: TIKTOKEN,
+            dtype: Dtype::U8,
+            shape: &[tiktoken.len()],
+        })?;
+        self.writer.write(&tiktoken)?;
         let name = self.model.to_json();
         self.writer.begin_tensor(model_spec(&[name.len()]))?;
         self.writer.write(&name)?;
