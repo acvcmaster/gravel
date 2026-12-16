@@ -10,6 +10,7 @@
 //! batch word; the caller publishes the batch word and then reads `sleepers`. One of them must see
 //! the other. The generation word closes the remaining gap between the recheck and the wait.
 
+use crate::platform::{futex_wait, futex_wake};
 use crate::topology::{TopologyError, pin_current_thread};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
@@ -337,34 +338,6 @@ fn spin_for_work(shared: &Shared) -> bool {
             return false;
         }
     }
-}
-
-/// Sleeps while the futex word still holds the expected value.
-fn futex_wait((word, expected): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call, and the kernel only reads it. A null timeout waits until
-    // a wake, a signal or a value mismatch, all of which the caller's loop handles.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            std::ptr::null::<libc::timespec>(),
-        )
-    };
-}
-
-/// Wakes up to `count` threads waiting on the futex word.
-fn futex_wake((word, count): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call. Wake only uses its address as a key.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-        )
-    };
 }
 
 #[cfg(test)]

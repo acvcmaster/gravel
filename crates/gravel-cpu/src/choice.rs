@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::topology::{EngineCpus, Topology, TopologyError, allowed_cpus};
+use crate::topology::{Census, EngineCpus, Topology, TopologyError, allowed_cpus};
 
 /// What the user chose. The default leaves everything to [`Topology::engine`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,7 +59,7 @@ impl CpuChoice {
     ///
     /// [`ChoiceError`] if the layout is unknown or the choice cannot be honoured.
     pub fn resolve(&self) -> Result<EngineCpus, ChoiceError> {
-        self.resolve_in((Path::new("/sys/devices"), allowed_cpus()?))
+        self.resolve_with((&Census::detect()?, allowed_cpus()?))
     }
 
     /// As [`Self::resolve`], for a sysfs `devices` directory and a process that may use the `allowed` CPUs.
@@ -71,7 +71,19 @@ impl CpuChoice {
         &self,
         (root, allowed): (&Path, &[usize]),
     ) -> Result<EngineCpus, ChoiceError> {
-        let whole = Topology::from_sysfs(root, allowed)?;
+        self.resolve_with((&Census::from_sysfs(root)?, allowed))
+    }
+
+    /// As [`Self::resolve`], for a census of the machine and a process that may use the `allowed` CPUs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve`].
+    pub fn resolve_with(
+        &self,
+        (census, allowed): (&Census, &[usize]),
+    ) -> Result<EngineCpus, ChoiceError> {
+        let whole = Topology::from_census((census, allowed))?;
         let mut cpus = match &self.cpus {
             None => whole.engine(),
             Some(chosen) => {
@@ -97,7 +109,7 @@ impl CpuChoice {
                 // Light work stays where it would be without a choice.
                 EngineCpus {
                     background: whole.engine().background,
-                    ..Topology::from_sysfs(root, chosen)?.engine()
+                    ..Topology::from_census((census, chosen))?.engine()
                 }
             }
         };

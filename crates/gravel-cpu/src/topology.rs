@@ -1,10 +1,15 @@
-//! The CPU layout, read from sysfs, and which threads run where.
+//! The CPU layout, read from sysfs on Linux and from `GetLogicalProcessorInformationEx` on Windows, and which threads
+//! run where.
 //!
 //! The owner's rule, applied here and nowhere else: a thread that matters for speed runs on a P-core, and never
 //! on the core that holds cpu0, because the system puts its own work there. [`Topology`] therefore lists that
 //! core apart, so no caller can pin to it by accident, and [`Topology::engine`] hands out the rest.
 //!
 //! Only CPUs that the process was started with count, so a cpuset or `taskset` is obeyed: see [`allowed_cpus`].
+//!
+//! On Windows a logical CPU is numbered `64 * group + bit`, the cores of the highest `EfficiencyClass` are the P-cores
+//! when the classes differ, all cores count as equally fast, and only the processor group of the calling thread counts
+//! (all of a machine with up to 64 logical CPUs). See `docs/spec/windows.md`.
 //!
 //! On a hybrid Intel CPU the kernel lists the P-cores. On any other CPU every core counts as a performance core,
 //! the fastest first by the maximum that the frequency driver reports. Only an i9-12900KS was measured. Unmeasured:
@@ -85,6 +90,64 @@ pub struct Topology {
     pub efficiency: Vec<usize>,
 }
 
+/// What the system says about its CPUs, before the affinity of the process is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Census {
+    /// The online logical CPUs.
+    pub online: Vec<usize>,
+    /// Those on performance cores.
+    pub fast: Vec<usize>,
+    /// The hardware threads of the core that holds cpu0.
+    pub reserved: Vec<usize>,
+    /// Each performance core but that one: its speed (the maximum frequency in kHz, 0 if unknown) and all its hardware
+    /// threads, the first one first.
+    pub cores: Vec<(u64, Vec<usize>)>,
+}
+
+impl Census {
+    /// Reads the layout of this machine: sysfs on Linux, `GetLogicalProcessorInformationEx` on Windows.
+    ///
+    /// # Errors
+    /// [`TopologyError`] if the system does not describe the CPU as expected.
+    pub fn detect() -> Result<Self, TopologyError> {
+        crate::platform::census()
+    }
+
+    /// Reads the layout under a sysfs `devices` directory.
+    ///
+    /// # Errors
+    /// [`TopologyError`] if a file is missing or malformed. The lists of P-cores and E-cores may both be missing,
+    /// because only hybrid CPUs have them.
+    pub fn from_sysfs(root: &Path) -> Result<Self, TopologyError> {
+        let cpu_dir = |cpu: usize| root.join(format!("system/cpu/cpu{cpu}"));
+        let threads_of =
+            |cpu: usize| read_list(&cpu_dir(cpu).join("topology/thread_siblings_list"));
+        let online = read_list(&root.join("system/cpu/online"))?;
+        let fast = performance_cpus(root, &online)?;
+        let reserved = threads_of(0)?;
+        let mut cores: Vec<(u64, Vec<usize>)> = Vec::new();
+        for cpu in fast.iter().copied() {
+            let threads = threads_of(cpu)?;
+            let is_first = threads.iter().min() == Some(&cpu);
+            if is_first && !reserved.contains(&cpu) {
+                // Without a frequency driver all cores count as equally fast.
+                let speed = std::fs::read_to_string(cpu_dir(cpu).join("cpufreq/cpuinfo_max_freq"))
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                    .unwrap_or(0);
+                cores.push((speed, threads));
+            }
+        }
+
+        Ok(Self {
+            online,
+            fast,
+            reserved,
+            cores,
+        })
+    }
+}
+
 /// Which CPUs the engine's threads are pinned to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineCpus {
@@ -112,7 +175,7 @@ impl Topology {
     /// [`TopologyError`] if sysfs does not describe the CPU as expected, and [`TopologyError::TooFew`] if the
     /// engine cannot run on what there is.
     pub fn detect() -> Result<Self, TopologyError> {
-        Self::from_sysfs(Path::new("/sys/devices"), allowed_cpus()?)
+        Self::from_census((&Census::detect()?, allowed_cpus()?))
     }
 
     /// Reads the layout under a sysfs `devices` directory, for a process that may use the `allowed` CPUs.
@@ -121,33 +184,31 @@ impl Topology {
     /// [`TopologyError`] if a file is missing or malformed. The lists of P-cores and E-cores may both be missing,
     /// because only hybrid CPUs have them. [`TopologyError::TooFew`] if the engine cannot run on what there is.
     pub fn from_sysfs(root: &Path, allowed: &[usize]) -> Result<Self, TopologyError> {
+        Self::from_census((&Census::from_sysfs(root)?, allowed))
+    }
+
+    /// The layout of a census, for a process that may use the `allowed` CPUs.
+    ///
+    /// # Errors
+    /// [`TopologyError::TooFew`] if the engine cannot run on what there is.
+    pub fn from_census((census, allowed): (&Census, &[usize])) -> Result<Self, TopologyError> {
         let usable = |cpus: &[usize]| -> Vec<usize> {
             cpus.iter()
                 .copied()
                 .filter(|cpu| allowed.contains(cpu))
                 .collect()
         };
-        let cpu_dir = |cpu: usize| root.join(format!("system/cpu/cpu{cpu}"));
-        let threads_of =
-            |cpu: usize| read_list(&cpu_dir(cpu).join("topology/thread_siblings_list"));
-        let online = read_list(&root.join("system/cpu/online"))?;
-        let fast = performance_cpus(root, &online)?;
-        let reserved = threads_of(0)?;
-        let mut cores: Vec<(u64, Vec<usize>)> = Vec::new();
-        for cpu in fast.iter().copied() {
-            let threads = threads_of(cpu)?;
-            let is_first = threads.iter().min() == Some(&cpu);
-            let threads = usable(&threads);
-            if is_first && !threads.is_empty() && !reserved.contains(&cpu) {
-                // Without a frequency driver all cores count as equally fast.
-                let speed = std::fs::read_to_string(cpu_dir(cpu).join("cpufreq/cpuinfo_max_freq"))
-                    .ok()
-                    .and_then(|text| text.trim().parse().ok())
-                    .unwrap_or(0);
-                cores.push((speed, threads));
-            }
-        }
-
+        let Census {
+            online,
+            fast,
+            reserved,
+            cores: all_cores,
+        } = census;
+        let mut cores: Vec<(u64, Vec<usize>)> = all_cores
+            .iter()
+            .map(|(speed, threads)| (*speed, usable(threads)))
+            .filter(|(_, threads)| !threads.is_empty())
+            .collect();
         cores.sort_by_key(|(speed, threads)| (std::cmp::Reverse(*speed), threads[0]));
         let found = cores.iter().map(|(_, threads)| threads.len()).sum();
         if found < NEEDED {
@@ -156,16 +217,16 @@ impl Topology {
                 online: online.len(),
                 performance: fast.len(),
                 reserved: reserved.len(),
-                allowed: usable(&online).len(),
+                allowed: usable(online).len(),
             });
         }
 
-        let efficiency = usable(&online)
+        let efficiency = usable(online)
             .into_iter()
             .filter(|cpu| !fast.contains(cpu) && !reserved.contains(cpu))
             .collect();
         Ok(Self {
-            reserved: usable(&reserved),
+            reserved: usable(reserved),
             performance: cores.iter().map(|(_, threads)| threads[0]).collect(),
             siblings: cores
                 .iter()
@@ -289,18 +350,7 @@ pub fn allowed_cpus() -> Result<&'static [usize], TopologyError> {
 
 /// The CPUs the calling thread may use now.
 fn current_affinity() -> Result<Vec<usize>, TopologyError> {
-    // SAFETY: an all-zero `cpu_set_t` is a valid empty set.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: the pointer and size describe the local set, and pid 0 is the calling thread.
-    let status = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
-    if status != 0 {
-        return Err(TopologyError::Affinity(std::io::Error::last_os_error()));
-    }
-
-    Ok((0..8 * size_of::<libc::cpu_set_t>())
-        // SAFETY: the index is below the number of bits of the set.
-        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
-        .collect())
+    crate::platform::current_affinity()
 }
 
 /// Pins the calling thread to one logical CPU.
@@ -311,7 +361,8 @@ pub fn pin_current_thread(cpu: usize) -> Result<(), TopologyError> {
     confine_current_thread(&[cpu])
 }
 
-/// Lets the calling thread, and the threads it starts from now on, run only on these logical CPUs.
+/// Lets the calling thread, and the threads it starts from now on, run only on these logical CPUs. On Windows a new
+/// thread does not inherit this, and the CPUs must be in one processor group.
 ///
 /// # Errors
 /// [`TopologyError::Pin`] with the first CPU of the list if the kernel refuses, and [`TopologyError::Affinity`]
@@ -319,24 +370,7 @@ pub fn pin_current_thread(cpu: usize) -> Result<(), TopologyError> {
 pub fn confine_current_thread(cpus: &[usize]) -> Result<(), TopologyError> {
     // Remember the affinity of the process before this changes it for the thread.
     allowed_cpus()?;
-    // SAFETY: an all-zero `cpu_set_t` is a valid empty set.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for cpu in cpus {
-        // SAFETY: `CPU_SET` checks the index against the size of the set and writes inside it.
-        unsafe { libc::CPU_SET(*cpu, &mut set) };
-    }
-
-    // SAFETY: the pointer and size describe the local set, and pid 0 is the calling thread.
-    let status =
-        unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set) };
-    if status != 0 {
-        return Err(TopologyError::Pin {
-            cpu: cpus.first().copied().unwrap_or_default(),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-
-    Ok(())
+    crate::platform::set_affinity(cpus)
 }
 
 #[cfg(test)]

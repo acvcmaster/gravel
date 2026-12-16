@@ -51,9 +51,9 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 | RAM | At least about 4.7 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
 | CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
-| System | Linux, with an NVIDIA driver for CUDA 13.0 or later (release 580); Pascal and Volta need one for CUDA 12.8 or later (release 570) |
+| System | Linux, with an NVIDIA driver for CUDA 13.0 or later (release 580); Pascal and Volta need one for CUDA 12.8 or later (release 570). Windows 10 or 11 (x86-64) builds natively but has not yet run on a real machine: see [docs/spec/windows.md](docs/spec/windows.md) |
 | Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`), the same CPU features, and much more patience. See below |
-| To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5, and CUDA 12.9's `nvcc` for Pascal and Volta (`GRAVEL_NVCC_LEGACY`, or `GRAVEL_CUDA_ARCHS` to leave them out; `docs/spec/gpu-archs.md`) |
+| To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5, and CUDA 12.9's `nvcc` for Pascal and Volta (`GRAVEL_NVCC_LEGACY`, or `GRAVEL_CUDA_ARCHS` to leave them out; `docs/spec/gpu-archs.md`). On Windows also the MSVC Build Tools, which `nvcc` and Rust both use |
 
 ## Models
 
@@ -85,6 +85,21 @@ hf download acvcmaster/Qwen4-35B-A3B-Gravel --local-dir models
 # 4. Run it, and open http://127.0.0.1:8080
 ./target/release/gravel serve --pack models/qwen4-35b-a3b.gravel
 ```
+
+### On Windows
+
+From the next release on, each [release](https://github.com/acvcmaster/gravel/releases) also has
+`gravel-v<version>-x86_64-pc-windows-msvc.zip`, with `gravel.exe`, the licences and a quick start, and a `.sha256` file beside it.
+It needs Windows 10 or 11 (x86-64), a recent NVIDIA driver with Blackwell support (`gravel.exe` loads the driver's `nvcuda.dll`;
+nothing else needs installing), and the pack on an NVMe SSD formatted with NTFS. Then, in PowerShell:
+
+```powershell
+.\gravel.exe doctor --pack D:\packs\qwen4-35b-a3b.gravel
+.\gravel.exe serve --pack D:\packs\qwen4-35b-a3b.gravel
+```
+
+The Windows build is new and has not yet run with a card on a real machine. To build it yourself, and for what differs from Linux,
+see [docs/spec/windows.md](docs/spec/windows.md).
 
 ### Building a pack yourself
 
@@ -233,7 +248,7 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 
 ```
 crates/
-  gravel-sys        CUDA driver API, NVML, pinned memory, io_uring
+  gravel-sys        CUDA driver API, NVML, pinned memory, direct reads, the Linux and Windows layer
   gravel-cpu        AVX2 and AVX-VNNI kernels for experts that are not on a card
   gravel-kernels    builds kernels/nvidia/ with nvcc, one variant per architecture, and embeds them
   gravel-model      dimensions, the .gravel pack, the converter, the CPU reference

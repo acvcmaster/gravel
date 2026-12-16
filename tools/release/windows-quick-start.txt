@@ -1,0 +1,22 @@
+Gravel for Windows: quick start
+===============================
+
+Gravel runs Qwen4-35B-A3B on NVIDIA Blackwell cards (sm_120). This archive holds gravel.exe for Windows 10 and 11, x86-64.
+The Windows build is new: it was built and tested without a card, and has had little use on real machines yet. The
+details, and what was checked, are in docs/spec/windows.md of the repository.
+
+What it needs
+- Windows 10 or 11, 64-bit, and a CPU with AVX2, FMA and F16C.
+- A recent NVIDIA driver with Blackwell support. gravel.exe loads nvcuda.dll and nvml.dll from the driver at run time;
+  nothing else needs installing. The C runtime is linked into gravel.exe.
+- The pack (a .gravel file) on an NVMe SSD formatted with NTFS. The n-gram table is read from it at run time, and a disk
+  that reports a seek penalty, or that Windows cannot identify (a network drive, a RAM disk), is refused unless you give
+  --ngram-table ram.
+- RAM as in README.md: about 22.5 GB free.
+
+First steps, in PowerShell or a command prompt
+  gravel.exe doctor --pack D:\packs\qwen4-35b-a3b.v2.gravel
+  gravel.exe serve --pack D:\packs\qwen4-35b-a3b.v2.gravel
+  then open http://127.0.0.1:8080
+
+Ctrl+C stops it. README.md has every option; LICENSE and notices\ have the licences.

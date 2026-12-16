@@ -51,7 +51,7 @@ pub(crate) mod ffi {
     pub const NOT_LOADED: CuResult = -1;
 
     crate::dynamic::dynamic_api! {
-        library &["libcuda.so.1", "libcuda.so"];
+        library crate::dynamic::CUDA;
         /// `cuInit`.
         pub fn cuInit(flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuDriverGetVersion`.
@@ -199,7 +199,7 @@ mod version_ffi {
     /// What the call returns if the library cannot be loaded, as in [`super::ffi`].
     const NOT_LOADED: super::ffi::CuResult = super::ffi::NOT_LOADED;
     crate::dynamic::dynamic_api! {
-        library &["libcuda.so.1", "libcuda.so"];
+        library crate::dynamic::CUDA;
         /// `cuDriverGetVersion`.
         pub fn cuDriverGetVersion(version: *mut c_int) -> super::ffi::CuResult = NOT_LOADED;
     }
