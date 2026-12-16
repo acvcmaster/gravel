@@ -11,8 +11,11 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 /// Alignment of mappings, as on Linux, where it lets huge pages back them.
 const HUGE_PAGE: usize = 2 << 20;
 
-/// `ullAvailPhys` of `GlobalMemoryStatusEx`, in bytes, or `None` if it cannot be read. Like `MemAvailable` on Linux it
-/// counts the cache that can be dropped (the standby list).
+/// The smaller of `ullAvailPhys` and `ullAvailPageFile` of `GlobalMemoryStatusEx`, in bytes, or `None` if it cannot be
+/// read. `ullAvailPhys`, like `MemAvailable` on Linux, counts the cache that can be dropped (the standby list).
+/// `ullAvailPageFile` is what this process can still commit (the commit limit, RAM plus page file, less the commit
+/// charge of all processes). Windows has no overcommit, so every allocation here is committed in full when it is made
+/// ([`Mapping::new`], and the memory the CUDA driver pins), and RAM that cannot be committed cannot be used.
 pub(crate) fn available_bytes() -> Option<u64> {
     let mut status = MEMORYSTATUSEX {
         dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).ok()?,
@@ -21,7 +24,7 @@ pub(crate) fn available_bytes() -> Option<u64> {
     // SAFETY: `status` is a valid out-structure with its length set, for the duration of the call.
     match unsafe { GlobalMemoryStatusEx(&raw mut status) } {
         0 => None,
-        _ => Some(status.ullAvailPhys),
+        _ => Some(status.ullAvailPhys.min(status.ullAvailPageFile)),
     }
 }
 

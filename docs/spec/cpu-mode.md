@@ -54,7 +54,8 @@ other agents built and ran jobs on it at the same time, and the CPU power limit 
   collected before its first layer, into ordinary memory.
 - **Threads.** The engine's thread and its pool run on the CPUs that `gravel_cpu::topology` gives the engine (`--cpus`, `--cpu-threads`):
   one thread on each performance core but that of CPU 0. Loading may use every CPU, as it does with a card. Without AVX2, FMA and F16C the
-  engine refuses to start; AVX-VNNI is used for the experts where it is there.
+  engine refuses to start; AVX-VNNI is used for the experts where it is there. arm64 with NEON is being added (the owner, 2026-12-16,
+  Apple Silicon first; `docs/spec/macos.md`); until it lands, arm64 is not supported.
 - **Prefix reuse.** One slot keeps its sequence and up to `--snapshots` snapshots (4 by default) of the state that cannot be cut back: GDN's
   recurrent state and convolution inputs, the n-gram block's convolution inputs and the indexer's incomplete group, about 64 MB each. KV
   cells and compressed indexer keys are cut back to any length. A snapshot is taken before the last token of every prompt, which serves the
