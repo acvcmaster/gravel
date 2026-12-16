@@ -8,113 +8,81 @@ This note is the design, written before the large code. **Nothing here has run o
 SDK licence rules out building for macOS on Linux, so every macOS line is checked by GitHub's macOS runner
 (`.github/workflows/macos.yml`, started by hand) or not at all. The status of each part is at the end.
 
-## 1. Does MLX express NVFP4 as the pack stores it? Yes.
+## 1. The Mac's pack: MLX's affine 4-bit (owner, 2026-12-16)
 
-Pinned versions: **mlx-c v0.8.0** (MIT, `Copyright (c) 2023 ml-explore`), which pins **MLX v0.32.4** (MIT, `Copyright © 2023
-Apple Inc.`) in its CMake file. Read from the sources at those tags on 2026-12-16 (`mlx/ops.cpp`, `mlx/backend/metal/quantized.cpp`,
-`mlx/backend/metal/kernels/fp_quantized.h`, `mlx/c/ops.h`):
+The owner decided after the first draft of this note that **the Mac does not run the NVFP4 pack** ("A pack per platform,
+with no emulation", `AGENTS.md`). It gets its own pack, of the recipe `mlx-affine4` (`docs/pack-format.md`), converted
+unchanged by `gravel convert --recipe mlx-affine4` from a community MLX checkpoint and never re-encoded from NVFP4. On a
+Mac the CPU mode reads that pack too; the engine refuses a pack of another recipe and names the right one
+(`gravel_model::recipe`, `DecodeError::WrongRecipe`).
 
-- `quantized_matmul` and `gather_qmm` take `mode = "nvfp4"`: group size 16, 4 bits, **E2M1 codes packed eight to a
-  `uint32`, the low nibble first**, and **one E4M3 scale byte per 16 values** (`uint8` array, decoded through
-  `fp8_e4m3`). The Metal kernels dequantize `code * scale` and accumulate in `f32`.
-- The pack's expert blob (`docs/pack-format.md`) is exactly that: gate codes `U8 [512, 1024]` are `uint32 [512, 256]` read
-  little-endian, element 0 in the low nibble of byte 0, which is also the checkpoint's order (`text-decoder.md`: "low nibble
-  first"). Gate scales `F8_E4M3 [512, 128]` are MLX's `uint8 [512, 128]` scales for K = 2048. Down: codes `[2048, 256]` =
-  `uint32 [2048, 64]`, scales `[2048, 32]` for K = 512. **No conversion of bytes.**
-- `gather_qmm(x, w, scales, lhs_indices, rhs_indices, transpose = true, mode = "nvfp4")` with `w` of shape
-  `[slots, N, K/8]` is the MoE product: `rhs_indices` names each token's expert (slot). It runs on Metal. It is in mlx-c
-  v0.8.0 (`mlx_gather_qmm`).
-- **`weight_scale_2` (the per-tensor F32 scale) is applied after the product, not through MLX's `global_scale`.** MLX's
-  `global_scale` (NVFP4 "3-tier") is the *encoding* amax: the kernel multiplies each block scale by
-  `global_scale / (448 * 6)`, so passing the checkpoint's `weight_scale_2` would need `weight_scale_2 * 2688` and two
-  roundings that the reference does not have. Instead the product runs with `x` in `f32` (BF16 inputs are exact in `f32`),
-  its `f32` output is multiplied by `weight_scale_2` of the slot (gathered with the same indices), and then rounded to BF16,
-  which is the reference's order: sum, global factor, BF16 rounding (`text-decoder.md`, `cpu-mode.md`). MLX's
-  global-scale paths had bugs on Metal in 2026 (issues 3550, 3557, 3911, all closed by v0.32); this design does not use them.
-- `e2m1 * e4m3` has at most 2 + 4 significant bits, so the dequantized weight is exact in BF16, `f16` or `f32` (the smallest
-  E4M3 subnormal is 2^-9; the product stays far inside every format's range). The only difference from the reference is
-  then the order of the `f32` additions.
-- `input_scale` (activation scale of W4A4) is not used: Macs run W4A16 only. `--prompt-fp4` is refused on macOS as on
-  every card without the FP4 tensor core (`AGENTS.md`).
+**The checkpoint: `mlx-community/Qwen4-35B-A3B-4bit` at `8f55c0174eea7d6ee46ccaefdc1b59b219800209`** (Apache-2.0, base
+model `Qwen/Qwen4-35B-A3B`, 32.2 GB, 2,604 tensors; downloaded to `models/mlx-community-Qwen4-35B-A3B-4bit`). Read from
+its headers:
 
-So: **no load-time conversion of the expert bytes and no custom NVFP4 kernel are needed.** What is needed is a different
-*arrangement* in memory: `gather_qmm` wants each of the six parts as one array over all slots of a layer
-(`[slots, 512, 256]` gate codes, ...), while the pack keeps the six parts of one expert together in one blob. The loader
-copies each part of each blob into its slot of the layer's arrays: the same bytes, regrouped, in memory only; the pack is
-unchanged. A check runs at load in debug builds and in a test: the bytes of a slot equal the pack's bytes.
+| Part | Encoding |
+|---|---|
+| Routed experts (`switch_mlp`, all 256 of a layer in one tensor) | affine 4-bit, groups of 64, BF16 scale and bias |
+| Every other projection: GDN, QSA and its indexer, shared experts and their gate, hyper-connection gates, PLE, the embedding, the head | affine 4-bit, groups of 64 |
+| The n-gram table | affine 4-bit, groups of 64, one tensor per head (no padding rows, no separate scale) |
+| Routers (`mlp.gate`), norms, convolutions, `A_log`, `dt_bias` | BF16 |
+| Vision tower | BF16 |
+| MTP, `DFlash`, the n-gram hash buffers | absent (the buffers' values are `geometry`'s constants) |
 
-If a later MLX stops accepting this layout, the fallback is a Metal kernel of our own through `mlx_fast_metal_kernel`
-(MLX's custom-kernel API, in mlx-c), reading the pack's blob as it is. Not needed now.
+Its hyper-connections join the 4 rows of `block_inject_weight` to `input_mix_weight_down` (260 rows), as mlx-lm does;
+the pack keeps them joined and the engine has to take them apart (which 4 rows, from mlx-lm's code, is still to check).
+
+Rejected: `unsloth/Qwen4-35B-A3B-MLX-4bit` (`ee9d2107`): its `down_proj` experts are 5-bit and its dense layers 8-bit, so
+its experts are not the 4-bit recipe the owner named, although its names follow the original checkpoint and it has MTP.
+Both requantize the FP8 n-gram table to 4-bit, as every MLX checkpoint does.
+
+**Memory on the M4 here (16 GB):** experts 18.1 GB in this recipe (1.69 MiB each, as NVFP4), the dense 4-bit tensors
+about 2.5 GB, the n-gram table 11.5 GB. So on 16 GB the experts come mostly from the SSD (`--expert-ram auto`), and the
+table stays on the SSD.
+
+### How MLX runs it (the engine that is still to be written)
+
+Everything is MLX's own affine 4-bit, which `quantized_matmul` and `gather_qmm` (mode `affine`, bits 4, group 64, with
+`biases`) run on Metal natively, so no kernel of ours decodes weights:
+
+- **Experts:** `gather_qmm(x, w, scales, biases, rhs_indices = slots)` over per-layer slot arrays `[slots, N, K/8]`
+  filled from the pack's blobs (the parts of a blob are exactly the slices of the checkpoint's `switch_mlp` tensors).
+- **Dense projections, embedding, head:** `quantized_matmul` (embedding: `take` of the codes, then `dequantize` of those
+  rows).
+- **Routers, norms, GDN's convolution and decay:** BF16 MLX ops. The GDN delta rule: a Metal kernel of ours through
+  `mlx_fast_metal_kernel` (MLX 0.32 has none built in).
+- **QSA and its indexer:** MLX ops and `fast::scaled_dot_product_attention` on the chosen cells.
+- **The n-gram block:** rows read from the pack (72 bytes each) by the CPU, uploaded per chunk and dequantized by MLX.
+
+MLX v0.32.4 through mlx-c v0.8.0, pinned. The NVFP4 reading of section 1 of the first draft (MLX's `nvfp4` mode in
+`gather_qmm`) is no longer needed.
 
 ## 2. How each part of the model maps
 
-The forward pass is the reference's (`text-decoder.md`) with the CPU mode's choices of where to round (`cpu-mode.md`). On
-Metal the sums are `f32` in MLX's orders, so **bit equality with Linux is not expected**; validation is by KL divergence and
-top-1 agreement (section 7).
-
-| Part | On MLX | Notes |
-|---|---|---|
-| Embedding, 4 hyper-connection streams, mixer | `take`, `matmul`, element-wise ops in `f32`, BF16 roundings where the reference rounds | Small |
-| Dense layers (BF16) | `matmul` with BF16 weights from the pack's tensors, `f32` accumulation, BF16 output | Zero-copy is not attempted: weights are copied once into MLX arrays (5.7 GB) |
-| `--dense int8` | **Refused at first.** MLX's affine int8 needs groups of 32 to 128 columns; one scale per row (the cards' format) is not an MLX mode. A row-scaled kernel through `mlx_fast_metal_kernel` later | Refused with the reason, never replaced by MLX's grouped int8 |
-| GDN (30 layers): projections, short convolution, delta rule, gated norm | Projections and convolution with MLX ops; **the delta rule as a Metal kernel of our own** (`kernels/apple/gdn_delta.metal`, through `mlx_fast_metal_kernel`), one threadgroup per head, state `[128, 128]` in `f32` | MLX 0.32 has no built-in delta rule (mlx-lm writes its own Metal kernel too) |
-| QSA attention (10 layers) and its indexer | Indexer scores and group choice with MLX ops (`matmul`, `argpartition` with an explicit lowest-index tie rule), attention over the chosen cells with `fast::scaled_dot_product_attention` on gathered keys, or a kernel of our own if the gather costs too much | KV cells in MLX arrays, cut back for prefix reuse as in `cpu/state.rs` |
-| PLE / n-gram block (layer 1) | Rows read from the table (SSD or RAM) by the existing `NgramStore` on the CPU, uploaded as one small array per chunk | The table never enters the GPU's working set |
-| Router | Softmax and top-8 with MLX ops; ties broken to the lowest index as the reference does | Checked against `cpu::model`'s router in a test |
-| Routed experts | `gather_qmm` nvfp4 over the layer's slot arrays, `f32` in and out, × `weight_scale_2`, BF16; `silu(gate) * up` with the four BF16 roundings of `tiled::hidden_bf16`; down the same way; weighted sum in `f32` in the order of the experts | Section 1 |
-| Shared expert and its switch | BF16 `matmul` | |
-| Head and sampling | BF16 `matmul` to 248,320 logits; the best 64 and sampling on the CPU from the logits, the code of `cpu/sample.rs` | Same random numbers per seed as every other mode |
-| Drafter (`DFlash`, MTP) | **Refused at first**, as in the CPU mode | Later, once the base model is validated |
-| Vision | **Refused at first**, as in the CPU mode | |
-| Several slots | One at first; batching is MLX's leading dimension later | |
-
-The whole layer is one MLX graph, evaluated once per chunk or token (`mlx_eval`); MLX fuses element-wise work with
-`compile`. Prompts run in chunks of `--prompt-chunk-tokens`, as in the CPU mode.
-
-### Backend interface
-
-The MLX engine is a new `Runner` beside `CpuRunner` (`gravel-core/src/cpu/runner.rs`), in a new module
-`gravel-core/src/apple/` that exists only on macOS. It reuses `cpu/state.rs` for the sequence and snapshots, `cpu/sample.rs`,
-`cpu/plan.rs`'s accounting and the n-gram store, so `serve`, `chat`, `complete`, `bench` and `doctor` work unchanged. The
-setting is `--gpu 0` on macOS (the Mac's only GPU) and `--gpu none` for the CPU mode. Peer mode and the card options
-(`--peer-alloc`, `--gpu-experts`, `--prompt-path`, `--swap-*`, ...) are refused on macOS with the reason, as the CPU mode
-refuses them.
+The forward pass is the reference's (`text-decoder.md`) on this checkpoint's weights. The weights differ from NVFP4's,
+so **neither bit equality with Linux nor with the x86-64 CPU mode is possible**; validation is by KL divergence and
+top-1 agreement (section 7). The backend is a new `Runner` beside `CpuRunner`, in `gravel-core/src/apple/` (macOS only),
+reusing `cpu/state.rs`, `cpu/sample.rs`, the plan's accounting and the n-gram store, so `serve`, `chat`, `complete`,
+`bench` and `doctor` work unchanged. `--gpu 0` is the Mac's GPU, `--gpu none` the CPU mode. Refused at first, with the
+reason: `--dense int8` (the pack is already 4-bit), `--prompt-fp4`, `--drafter` (no MTP or `DFlash` in the pack),
+images, several slots, peer mode and the options of NVIDIA cards.
 
 ## 3. The expert cache in unified memory
 
 On a Mac the GPU and the CPU share one RAM. There is **no VRAM tier and no RAM tier: one pool**, and the memory plan
 must not count an expert twice.
 
-- **All experts resident** (`--expert-ram all`, and `auto` when they fit): per layer, six MLX arrays of 256 slots each, filled
-  once from the pack; `rhs_indices` are the experts' ids. No synchronisation per layer. 18.1 GB.
-- **Fewer slots than experts** (`--expert-ram auto` when they do not fit, or a size in GiB): the slot arrays hold `S < 256`
-  experts per layer and a slot table maps experts to slots, the same `Heat` policy as the RAM cache (`ssd-experts.md`). The
-  router's choices are needed on the CPU before the layer's experts run, so a layer with misses ends its graph after the
-  router, reads the choices back (one `mlx_eval` and a few hundred bytes), reads the missing experts from the SSD into their
-  slots, and continues. This costs one synchronisation per layer, which is why it is phase 2 and why the all-resident case
-  never pays it. A slot is written only when no evaluated graph still reads it (`mlx_synchronize` before the write).
-- Writes into a slot go through the array's data pointer (unified memory) after `mlx_synchronize`, from a buffer read with
-  the macOS reader pool (section 5). That is a write MLX does not see: safe only because nothing in flight reads the slot.
-  The safe wrapper in `gravel-sys` enforces it by taking `&mut` of the slot arrays and synchronizing first.
+- **All experts resident** when they fit: per layer, nine MLX arrays of 256 slots, filled once from the pack;
+  `rhs_indices` are the experts' ids. No synchronisation per layer.
+- **Fewer slots than experts** (`--expert-ram auto` on 16 to 32 GB): the slot arrays hold `S < 256` experts per layer and
+  a slot table maps experts to slots, with the `Heat` policy of `ssd-experts.md`. A layer with misses ends its graph after
+  the router, reads the choices back (one `mlx_eval`), reads the missing blobs from the SSD (the macOS reader pool,
+  `F_NOCACHE`) into their slots, and continues: one synchronisation per layer with misses. A slot is written only after
+  `mlx_synchronize`, when nothing in flight reads it.
 
-### The memory plan
-
-One budget, from `hw.memsize` and the available memory of `host_statistics64` (free, inactive, purgeable and speculative
-pages), minus `--ram-free-mib`:
-
-`dense weights + expert slots + KV cells and indexer keys + recurrent state and snapshots + MLX working memory of a chunk
-+ the n-gram table if --ngram-table ram`.
-
-Two limits apply, and the plan is refused with the numbers if either fails, never shrunk silently:
-
-1. The sum must fit the available memory (as `CpuPlan` does).
-2. The GPU's share (everything but the n-gram table and the CPU's buffers) must fit Metal's
-   `recommendedMaxWorkingSetSize` (read through `mlx_metal_device_info`, typically about 65 to 75% of RAM). MLX can keep
-   more resident with a wired limit (`iogpu.wired_limit_mb`, a system setting that needs root): Gravel never changes it; the
-   refusal says which setting would make it fit, and the owner of the Mac decides.
-
-With the defaults (BF16, context 32,768, 4 snapshots, table on the SSD) that is the CPU mode's 25.0 GB plus MLX's working
-memory: a 32 GB Mac does not fit all experts (phase 2 runs it with slots), 48 GB and above do. Calculated, not measured.
+The plan: one budget from `hw.memsize` and `host_statistics64`, minus `--ram-free-mib`, for dense weights, expert slots,
+KV cells, recurrent state and snapshots, MLX's working memory and the table if `--ngram-table ram`. The GPU's share must
+also fit Metal's `recommendedMaxWorkingSetSize`; Gravel never raises `iogpu.wired_limit_mb`, it refuses with the numbers.
 
 ## 4. Building and linking mlx-c
 
@@ -163,6 +131,11 @@ under Rosetta: use the arm64 build". No x86-64 macOS build is made or shipped.
 
 ## 6. The CPU mode on arm64 (NEON)
 
+**After the owner's decision of 2026-12-16 this section serves Linux on arm64:** there the CPU mode reads the NVFP4 pack,
+and the NEON kernels below give it the bits of x86-64. On a Mac the CPU mode reads the `mlx-affine4` pack, which needs
+kernels for MLX's affine 4-bit (dense and experts alike); they are not written yet, and the CPU mode refuses that pack
+with this reason until they are.
+
 The CPU kernels become per architecture, not per OS: `gravel-cpu` keeps the x86-64 code as it is behind
 `cfg(target_arch = "x86_64")` and adds `cfg(target_arch = "aarch64")` with NEON. **So Linux on arm64 (Graviton, Ampere,
 Grace) gets the CPU mode too**, with the Linux platform layer as it is. (CUDA on Linux arm64 is another question: the
@@ -188,49 +161,54 @@ NEON on arm64". The doctor and the error messages name the right one.
 
 ## 7. Validating results on a Mac
 
-Bit hashes (`answer_bits`) are for the CUDA path on Linux. A Mac is judged as g2's architectures below sm_80 are, by
-**KL divergence and top-1 agreement**:
+A Mac is judged by **KL divergence and top-1 agreement**, never by `answer_bits`. Its weights are a different quantization
+of the same model, so two yardsticks are used, and a report says which:
 
-- **Against the reference's stored logits** (`models/reference-logits/kld-baseline/base-*.bf16`, the BF16 graph): the example
-  `cpu_accuracy reference` already does this for the CPU mode; it runs on a Mac with `--gpu none` once the platform layer
-  and NEON kernels are in, and gains `--engine mlx` for the MLX engine. The Mac owner copies the pack, `tokens.json` and the
-  `.bf16` files of the texts used (64 MB per 128 positions).
-- **Against a card** (`cpu_accuracy gpu-record` on Linux, then `... compare --engine mlx` on the Mac): the recorded tokens and
-  logits are fed to the Mac, each token forced.
-- Pass marks: those of the CPU mode against the reference (`cpu-mode.md`: top-1 above 90% on prose and code, mean KL
-  around the reference's own rounding noise, 0.02 to 0.04 nats). They are not limits set by this milestone: whoever sets the
-  KLD limits sets them.
-- An `#[ignore]`d test `gravel-core/tests/apple_accuracy.rs` runs a short version (prose and code, 128 positions) and fails
-  above the CPU mode's measured figures plus a margin, for a Mac owner to run with
-  `GRAVEL_TEST_PACK=... cargo test --release -p gravel-core --test apple_accuracy -- --ignored`.
-- The arm64 CPU mode should give the x86-64 CPU mode's bits; `cpu_mode.rs` records a hash of the logits that a Mac (or
-  Linux arm64) run is compared with, and any difference is a bug to find, not noise.
+- **The NVFP4 engine on card 0** (the 5070): `cpu_accuracy gpu-record` writes the tokens and logits of the KLD baseline's
+  six texts (prompt 200, 128 greedy tokens); the Mac's engine is fed the same tokens, each forced, and compared. This
+  measures how far the Mac's model is from what the cards give.
+- **The BF16 reference's stored logits** (`models/reference-logits/kld-baseline/base-*.bf16`, prose and code, 128 to 2,560
+  positions), as `cpu_accuracy reference` does for the CPU mode. This measures both packs against the unquantized model, so
+  the Mac's 4-bit can be compared with NVFP4's own distance (`cpu-mode.md`: top-1 91.8% prose, 94.5% code, mean KL 0.042 and
+  0.016).
+- The tool is `cpu_accuracy` with an engine choice (`--engine mlx`), run on the Mac with the pack, `tests/golden/kld-baseline/
+  tokens.json` and the recorded `.bf16` files copied there (64 MB per 128 positions); and an `#[ignore]`d test
+  `gravel-core/tests/apple_accuracy.rs` with a short version. Both come with the MLX engine. Pass marks are not set by
+  this milestone.
+
+**Not run yet:** no engine runs the `mlx-affine4` pack (MLX engine and the CPU mode's affine kernels are unwritten), so
+there is no KL or top-1 figure for the Mac. The NVFP4 recording on card 0 can be made now; it was not, to keep the card
+for gated work until an engine exists to compare.
 
 ## 8. What can only be checked on a real Mac
 
-- Everything MLX on Metal: speed, the JIT, memory under pressure, the working-set limit, `gather_qmm` nvfp4 on the GPU. The
-  macOS runner on GitHub is a virtual machine with a paravirtual GPU that MLX may not use; the CI runs MLX tests on MLX's
-  **CPU** stream (which shares the op semantics, including nvfp4 in `gather_qmm` without `global_scale`), and the GPU tests
-  are `#[ignore]`d.
-- The disk check on a real external HDD; `F_NOCACHE` read speed and the reader count; QoS placement on P-cores.
-- KL and top-1 of the MLX engine, and the arm64 CPU mode on the real model.
+The owner's M4 (4 P + 6 E cores, 10-core GPU, 16 GB, macOS 27.0.1) is reachable since 2026-12-16 and was used; see Status.
+Still to check there: everything MLX on Metal (the JIT without Xcode's `metal` compiler, which the Command Line Tools do
+not have, so `MLX_METAL_JIT=ON` is required, not only preferred), memory under pressure, the working-set limit, speed;
+the disk check on an external HDD; `F_NOCACHE` read speed and the reader count; QoS placement.
 
 ## 9. Effort (honest)
 
-| Part | Estimate | In this milestone |
+| Part | Estimate | State |
 |---|---|---|
-| This note | done | yes |
-| arm64 NEON kernels with cross-architecture bit tests (qemu) | 2 to 3 days | yes |
-| macOS platform layer (`gravel-sys`, `gravel-cpu`), type-checked here, tested on the runner | 3 to 5 days | yes |
-| `gravel-kernels` without nvcc on macOS, Intel refusal, `macos.yml` | 1 day | yes |
-| mlx-c pinned build, safe wrapper, nvfp4 `gather_qmm` check against `gravel_model::nvfp4` on MLX's CPU stream | 3 to 5 days | started: build script and wrapper |
-| MLX engine: dense, GDN with its Metal kernel, QSA and indexer, hyper-connections, PLE, MoE, head; prefix reuse | **3 to 5 weeks**, mostly checking each layer against `cpu::model` | no: next milestone |
-| Expert slots with SSD reads on MLX (phase 2), memory plan with the working-set limit | 1 to 2 weeks | no |
-| Validation and tuning on a real Mac | needs a Mac; unknown | no |
+| This note | done | done |
+| arm64 NEON kernels for NVFP4, bit-equal to x86-64 | 2 to 3 days | done; now for Linux arm64 |
+| macOS platform layer | 3 to 5 days | done, tested on the M4 |
+| `gravel-kernels` without nvcc on macOS, Intel refusal, `macos.yml` | 1 day | done; `macos.yml` never ran |
+| Pack recipe field, `mlx-affine4` converter and pack | 2 days | done; pack made and checked byte for byte |
+| mlx-c pinned build and safe wrapper in `gravel-sys` | 3 to 5 days | not started |
+| MLX engine on the `mlx-affine4` pack | **3 to 5 weeks** | not started |
+| CPU mode on the `mlx-affine4` pack (NEON affine 4-bit, dense and experts) | 1 to 2 weeks | not started |
+| Expert slots with SSD reads on MLX, unified-memory plan | 1 to 2 weeks | not started |
+| KL and top-1 on the M4 against both yardsticks | days, once an engine runs | not started |
 
-The CPU mode on macOS arm64 is the first thing a Mac can run: it needs only the platform layer and the NEON kernels.
-The MLX engine is the larger part and comes after, on the same platform layer.
+## Status (2026-12-16)
 
-## Status
-
-Written 2026-12-16, before the code. Updated as parts land.
+| Part | Compiled for | Ran on |
+|---|---|---|
+| NEON kernels (`gravel-cpu` `dense/aarch64.rs`, `tiled/aarch64.rs`, `vector.rs`) | `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` | qemu-user 10.0.13 (all `gravel-cpu` tests, and the six hashes of `tests/same_bits.rs` equal to x86-64's); the M4 natively (same tests) |
+| macOS platform layer (`gravel-sys` `platform/macos/`, `gravel-cpu` `platform/macos.rs`) | `aarch64-apple-darwin` | the M4: the reader pool, `F_NOCACHE`, the `diskutil` check, `host_statistics64`, the census, QoS and `os_sync_wait_on_address` through the crates' tests |
+| Whole workspace | `aarch64-apple-darwin` (on the M4), `aarch64-unknown-linux-musl` (check here) | the M4: `cargo fmt --check`, `clippy -D warnings` clean; `cargo test`: 70 programs, 1,176 passed, 237 ignored, 1 failed (`duckduckgo` request test expects version 0.1.0 after main's bump to 0.1.1; not macOS) |
+| `mlx-affine4` converter | Linux | here: 32,363,806,720-byte pack in 50 s; `tests/mlx_pack.rs` compares experts, n-gram rows and all 1,863 text tensors with the checkpoint |
+| `macos.yml` | | never ran on GitHub |
+| MLX engine, CPU mode on `mlx-affine4` | | not written |
