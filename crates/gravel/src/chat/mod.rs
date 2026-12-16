@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use gravel_server::{BackendEvent, ChatRequest};
+use gravel_sys::signals::{HANG_UP as SIGHUP, INTERRUPT as SIGINT, TERMINATE as SIGTERM};
 use ratatui::crossterm::event::{self, Event};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::cli::ChatArgs;
 use crate::failure::Failure;

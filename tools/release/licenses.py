@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Writes the licences of every crate that is linked into the `gravel` binary, for the archive of a release.
 
-    licenses.py OUTPUT
+    licenses.py OUTPUT [TARGET]
 
+TARGET is the Rust target of the binary, x86_64-unknown-linux-gnu by default; the Windows archive passes x86_64-pc-windows-msvc, whose
+binary links windows-sys instead of libc and rustix.
 The texts are the files that each crate ships. Nothing is downloaded beyond what the build already has. It fails if a crate has no
 licence expression. A crate that ships no text is listed with its expression, authors and repository.
 """
@@ -13,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-TARGET = "x86_64-unknown-linux-gnu"
+TARGET = sys.argv[2] if len(sys.argv) > 2 else "x86_64-unknown-linux-gnu"
 NAMES = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense)", re.IGNORECASE)
 
 
@@ -72,6 +74,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     main()

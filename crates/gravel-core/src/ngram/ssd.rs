@@ -453,8 +453,8 @@ pub(super) mod tests {
     use crate::ngram::cache::GramCache;
     use crate::ngram::hash::NgramContext;
     use crate::ngram::store::{NgramStore, TABLE_PAGES, TOKEN_BYTES};
+    use gravel_sys::file::write_all_at;
     use std::fs::File;
-    use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -502,7 +502,7 @@ pub(super) mod tests {
             for token in window.tokens {
                 for row in context.grams(*token).iter().flat_map(|gram| gram.rows()) {
                     let offset = FIRST_PAGE * PAGE_SIZE as u64 + row * NGRAM_ROW_BYTES as u64;
-                    self.file.write_all_at(&content(row), offset).unwrap();
+                    write_all_at(&self.file, (&content(row), offset)).unwrap();
                     expected.extend(content(row));
                 }
 

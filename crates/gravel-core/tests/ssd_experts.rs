@@ -22,7 +22,6 @@ use gravel_cpu::tile_payload;
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
 use gravel_model::pack::Pack;
 use gravel_sys::direct_io::AlignedBuffer;
-use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 /// The pack of `GRAVEL_TEST_PACK`.
@@ -38,7 +37,7 @@ fn expected((pack, id): (&Pack, ExpertId)) -> Vec<u8> {
     let location = pack.expert((id.layer(), id.expert())).unwrap();
     let mut blob = vec![0u8; SLOT_STRIDE];
     let file = std::fs::File::open(pack.path()).unwrap();
-    file.read_exact_at(&mut blob, location.offset).unwrap();
+    gravel_sys::file::read_exact_at(&file, (&mut blob, location.offset)).unwrap();
     let mut out = vec![0u8; PLACE_BYTES];
     tile_payload((&blob[..SLOT_SCALARS], &mut out[..SLOT_SCALARS])).unwrap();
     out[SLOT_SCALARS..].copy_from_slice(&blob[SLOT_SCALARS..PLACE_BYTES]);

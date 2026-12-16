@@ -2,7 +2,6 @@
 //! path's ring of expert slots, one block's weights at a time. The weights come from the pack whenever images arrive.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt as _;
 use std::time::Duration;
 
 use gravel_kernels::dense::StagedRows;
@@ -96,7 +95,7 @@ impl Source {
             .map(|(_, (offset, _))| *offset)
             .ok_or_else(|| TowerError::Tensor(format!("{PREFIX}{name}"), values))?;
         let mut bytes = vec![0; values * 2];
-        self.file.read_exact_at(&mut bytes, offset)?;
+        gravel_sys::file::read_exact_at(&self.file, (&mut bytes, offset))?;
         Ok(bytes)
     }
 }

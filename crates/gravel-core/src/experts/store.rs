@@ -19,15 +19,12 @@ use gravel_model::geometry::{EXPERTS_PER_LAYER, LAYERS};
 use gravel_model::pack::{EXPERT_SCALARS_BYTES, Pack};
 use gravel_sys::cuda::{Context, DeviceBuffer, Stream};
 use gravel_sys::direct_io::AlignedBuffer;
+pub(crate) use gravel_sys::file::DIRECT_ALIGN;
+use gravel_sys::file::UnbufferedFile;
 use gravel_sys::pinned::{FrozenRange, FrozenRegion, PinError, PinPool};
 use gravel_sys::staging::{StagingError, StagingRing};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-/// Alignment that `O_DIRECT` needs for buffers and offsets.
-pub(crate) const DIRECT_ALIGN: usize = 4096;
 
 /// A failure loading the experts.
 #[derive(Debug, thiserror::Error)]
@@ -231,14 +228,9 @@ pub const fn stager_bytes() -> usize {
     (STAGING_PIECES * PLACE_BYTES).next_multiple_of(2 << 20) + SLOT_STRIDE
 }
 
-/// Reads `MemAvailable` in bytes.
+/// The RAM available in bytes (`MemAvailable` on Linux).
 pub(crate) fn available_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
+    gravel_sys::host_memory::available_bytes()
 }
 
 /// Refuses a load that would leave too little RAM.
@@ -256,7 +248,7 @@ fn check_ram((needed, keep_free, available): (u64, u64, u64)) -> Result<(), Stor
 
 /// Reads one expert directly from the disk and lays it out as a slot. Returns its six scalars.
 pub(crate) fn fill_slot(
-    (pack, file, id): (&Pack, &File, ExpertId),
+    (pack, file, id): (&Pack, &UnbufferedFile, ExpertId),
     (buffer, slot): (&mut [u8], &mut [u8]),
 ) -> Result<[f32; 6], StoreError> {
     let failed = |source: std::io::Error| StoreError::Read {
@@ -268,7 +260,7 @@ pub(crate) fn fill_slot(
     let location = pack
         .expert((id.layer(), id.expert()))
         .ok_or(StoreError::Layers(id.layer() + 1))?;
-    file.read_exact_at(buffer, location.offset)
+    file.read_exact_at((buffer, location.offset))
         .map_err(failed)?;
     tile_payload((&buffer[..SLOT_SCALARS], &mut slot[..SLOT_SCALARS]))?;
     let raw = &buffer[SLOT_SCALARS..SLOT_SCALARS + EXPERT_SCALARS_BYTES];
@@ -365,16 +357,12 @@ impl HostStore {
         let mut memory = pool.pin_bytes((context, bytes))?;
         let pin_time = start.elapsed();
         let start = Instant::now();
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(pack.path())
-            .map_err(|source| StoreError::Read {
-                layer: 0,
-                expert: 0,
-                path: pack.path().display().to_string(),
-                source,
-            })?;
+        let file = UnbufferedFile::open(pack.path()).map_err(|source| StoreError::Read {
+            layer: 0,
+            expert: 0,
+            path: pack.path().display().to_string(),
+            source,
+        })?;
         let mut globals = vec![[0.0f32; 3]; layers * EXPERTS_PER_LAYER];
         let mut all_scalars = vec![[0.0f32; 6]; layers * EXPERTS_PER_LAYER];
         {

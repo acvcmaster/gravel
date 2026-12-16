@@ -493,6 +493,10 @@ mod chat {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "a reset connection on Windows drops the 413 response that the client has not read yet"
+    )]
     fn explains_a_request_that_is_too_large() {
         let mock = MockBackend::new();
         let server = Server::bind(ServerParts {

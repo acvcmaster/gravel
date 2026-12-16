@@ -11,7 +11,7 @@ use gravel_metrics::{Registry, SummaryTracker};
 use gravel_server::{ApiKey, DuckDuckGo, Exa, ExaKey, SearchError, Server, ServerParts, WebSearch};
 use gravel_settings::Use;
 use gravel_settings::value::{Switch, WebSearch as Choice};
-use signal_hook::consts::{SIGINT, SIGTERM};
+use gravel_sys::signals::{INTERRUPT as SIGINT, TERMINATE as SIGTERM};
 
 use crate::cli::ServeArgs;
 use crate::failure::Failure;
