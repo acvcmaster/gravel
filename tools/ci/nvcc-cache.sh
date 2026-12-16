@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Stands in for nvcc in the builds of main on GitHub, never in a release (docs/spec/ci-cache.md). Usage:
+# Stands in for nvcc in the builds on GitHub, on Linux and, through nvcc-shim.c, on Windows (docs/spec/ci-cache.md). Usage:
 #   nvcc-cache.sh REAL_NVCC ARGUMENTS...
 # A compile to a cubin (--cubin, -o FILE, one .cu source) is looked up in GRAVEL_NVCC_CACHE by a hash of what decides its
-# bytes: this script's format, the output of `REAL_NVCC --version` and of the host compiler's `--version`, nvcc's
-# variables of the environment, the arguments without the output and include paths, and the source as nvcc's device pass
-# preprocesses it for that target, with the line markers left out. A hit copies the stored cubin; a miss runs nvcc and
-# stores what it wrote. Everything else, and anything this script cannot hash, goes straight to nvcc. Every lookup adds
-# a line to GRAVEL_NVCC_CACHE.log, which the workflow counts.
+# bytes: this script's format, the output of `REAL_NVCC --version` and the versions of the host compilers (gcc and g++,
+# or cl on Windows), nvcc's variables of the environment, the arguments without the output and include paths, and the
+# source as nvcc's device pass preprocesses it for that target, with the line markers left out. A hit copies the stored
+# cubin; a miss runs nvcc and stores what it wrote. Everything else, and anything this script cannot hash, goes straight
+# to nvcc. Every lookup adds a line to GRAVEL_NVCC_CACHE.log, which the workflow counts.
 set -euo pipefail
 
 real=$1
@@ -66,13 +66,25 @@ if ! "$real" "${preprocess[@]}" -E > "$work/source.ii" 2> /dev/null; then
   exit 0
 fi
 
-key=$(
+# The versions of the compilers, worked out once per job and compiler, because starting programs is slow on Windows.
+tools=$cache.tools/$(printf '%s' "$real" | sha256sum | cut -c1-16)
+if [ ! -f "$tools" ]; then
+  mkdir -p "${tools%/*}"
   {
-    echo "gravel nvcc cache 1"
     "$real" --version
     for host in gcc g++; do
       if command -v "$host" > /dev/null; then "$host" --version; fi
     done
+    # cl prints its version only with its usage, on stderr.
+    if command -v cl > /dev/null; then cl 2>&1 || true; fi
+  } > "$tools.$$"
+  mv "$tools.$$" "$tools"
+fi
+
+key=$(
+  {
+    echo "gravel nvcc cache 2"
+    cat "$tools"
     printf '%s\n' "NVCC_PREPEND_FLAGS=${NVCC_PREPEND_FLAGS-}" "NVCC_APPEND_FLAGS=${NVCC_APPEND_FLAGS-}" "NVCC_CCBIN=${NVCC_CCBIN-}"
     printf '%s\n' "${keyed[@]}"
     grep -Ev '^# [0-9]+ "|^#line ' "$work/source.ii" || true
