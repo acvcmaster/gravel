@@ -359,6 +359,7 @@ impl CardTier {
                     margin: router.margin,
                     layers: layers.max(1),
                     spares: router.spares,
+                    cold_prefetch: router.cold_prefetch,
                 }
             })))
     }

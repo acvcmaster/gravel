@@ -37,6 +37,10 @@ pub struct RouterAhead {
     pub margin: Duration,
     /// Slots kept free for its copies on top of those for the swaps, out of the slots for experts.
     pub spares: usize,
+    /// Whether listed experts that are only on the SSD are read into RAM even when they are colder than the card's coldest
+    /// resident, the bar for a copy to the card. Off by default; measured in `expert-prediction.md` ("Prediction with experts
+    /// on the SSD").
+    pub cold_prefetch: bool,
 }
 
 /// Experts kept for each token and layer. A row takes 8 in each layer, so 16 keeps every expert with a chance of

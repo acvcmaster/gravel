@@ -306,6 +306,7 @@ fn router_ahead_copies_enter_the_table_only_once_they_landed() {
             margin: Duration::ZERO,
             // Also the most predicted copies held at once: with 0 nothing would be copied.
             spares: 8,
+            cold_prefetch: false,
         };
         card.predict_ahead(Some((ahead, 3))).unwrap();
         let windows = context.stream().unwrap();
