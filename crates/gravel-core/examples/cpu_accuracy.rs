@@ -4,12 +4,12 @@
 //! cargo run --release -p gravel-core --example cpu_accuracy -- reference REFERENCE_DIR [--pack PATH] [--int8]
 //!     [--positions TEXT:COUNT,...] [--samples TEXT:LENGTH,...]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-record OUT [--pack PATH] [--int8] [--card N]
-//!     [--texts TEXT,...] [--prompt TOKENS] [--tokens COUNT]
+//!     [--frozen] [--texts TEXT,...] [--prompt TOKENS] [--tokens COUNT]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-compare OUT [--pack PATH] [--int8]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-positions REFERENCE_DIR [--pack PATH] [--int8]
 //!     [--card N] [--positions TEXT:COUNT,...]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-replay OUT [--pack PATH] [--int8] [--card N]
-//!     [--texts TEXT,...]
+//!     [--frozen] [--texts TEXT,...]
 //! ```
 //!
 //! `reference`: `REFERENCE_DIR` holds the reference's logits of every position of the texts of
@@ -24,6 +24,8 @@
 //! `reference --positions` does, on a card, as the yardstick for the CPU mode's figures. `gpu-replay` does what
 //! `gpu-compare` does with the engine on a card instead of the CPU mode: run with `GRAVEL_KERNELS=sm_120_fp32`, it
 //! measures the portable kernels below `sm_80` against the native ones that recorded (`docs/spec/gpu-archs.md`).
+//! `--frozen` keeps the experts where the engine placed them at the start, as `answer_bits` does: otherwise the swaps
+//! follow the timing, the CPU runs other experts from run to run, and even the same kernels do not give the same logits.
 //!
 //! Figures: agreement of the top token, and the mean Kullback-Leibler divergence `KL(reference || CPU)` or
 //! `KL(card || CPU)` in nats, with softmax in `f64`.
@@ -354,6 +356,11 @@ fn card_engine((arguments, pack_path, format): (&[String], &Path, WeightFormat))
             shortest: 320,
             fp4: false,
         }),
+        copies_per_window: if arguments.iter().any(|argument| argument == "--frozen") {
+            0
+        } else {
+            EngineConfig::new(8192).copies_per_window
+        },
         ..EngineConfig::new(8192)
     };
     let engine = Engine::load((&context, &pack, &host, &config)).unwrap();
