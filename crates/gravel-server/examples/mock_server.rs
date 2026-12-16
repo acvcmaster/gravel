@@ -5,7 +5,9 @@
 //! GPU metrics are made-up values to exercise the exposition. The web search is made up too and uses no network. It
 //! claims to be `ddg`, or `exa` with the option. `GRAVEL_MOCK_LOAD`, 1 or 2, makes the metrics of so many cards move as
 //! under load, for the web page. With 2 cards there are drafts too, and predicted experts, of which the main card uses about
-//! half; with 1 prediction is off, as by default.
+//! half; with 1 prediction is off, as by default. `GRAVEL_MOCK_SSD=1` beside it keeps 2,421 experts in RAM and reads the
+//! others from a made-up SSD, with a quarter of the lookups missing the cache and three of four prefetched experts used; without
+//! it, all experts are in RAM, as by default.
 //! Like the real server, it samples its metrics every second and serves them at `/metrics/history`, which the page loads
 //! when it opens.
 
@@ -26,8 +28,23 @@ use gravel_server::{
 /// One GiB.
 const GIB: i64 = 1 << 30;
 
+/// All routed experts of the model, as the engine counts them.
+const EXPERTS_TOTAL: i64 = 10_240;
+
+/// The bytes of one routed expert, about 1.69 MiB.
+const EXPERT_BYTES: u64 = 1_771_776;
+
+/// What the mock's metrics pretend that the server has.
+#[derive(Clone, Copy, Debug)]
+struct Load {
+    /// The cards, 1 or 2.
+    cards: usize,
+    /// Whether some experts are on the SSD.
+    ssd: bool,
+}
+
 /// Publishes what stays the same: the placement and the memory.
-fn place((metrics, cards): (&Registry, usize)) {
+fn place((metrics, Load { cards, ssd }): (&Registry, Load)) {
     let tiers = [
         (Tier::Main, 40, true),
         (Tier::Peer, 35, cards > 1),
@@ -56,13 +73,17 @@ fn place((metrics, cards): (&Registry, usize)) {
     }
 
     metrics.count_predictions((GpuId::new(0), [0, 0]));
+    metrics
+        .experts
+        .ram_experts
+        .set(if ssd { 2421 } else { EXPERTS_TOTAL });
     metrics.memory.pinned_ram.set(18 * GIB);
     metrics.memory.kv_cells_total.set(4096);
     metrics.pipeline.slots_total.set(1);
 }
 
 /// Moves the metrics by a half second of work. Every power is a whole number, so that a test can recognize it.
-fn advance((metrics, cards, step): (&Registry, usize, u32)) {
+fn advance((metrics, Load { cards, ssd }, step): (&Registry, Load, u32)) {
     let wave = f64::from(step % 40) / 40.0;
     metrics.pipeline.decode_tokens.add(50);
     metrics.pipeline.prefill_tokens.add(200);
@@ -87,6 +108,15 @@ fn advance((metrics, cards, step): (&Registry, usize, u32)) {
         metrics.drafting.accepted.get(labels).add(30);
         metrics.drafting.windows.get(Drafter::Mtp).add(20);
         metrics.count_predictions((GpuId::new(0), [4, u64::from(1 + step % 3)]));
+    }
+
+    if ssd {
+        experts.ram_lookups.get(CacheResult::Hit).add(75);
+        experts.ram_lookups.get(CacheResult::Miss).add(25);
+        experts.ssd_reads.add(25);
+        experts.ssd_read_bytes.add(25 * EXPERT_BYTES);
+        experts.prefetches.add(4);
+        experts.prefetch_hits.add(u64::from(2 + step % 3));
     }
 
     let ngram = &metrics.ngram;
@@ -117,12 +147,12 @@ fn advance((metrics, cards, step): (&Registry, usize, u32)) {
 }
 
 /// Keeps the metrics moving until the process ends.
-fn keep_moving((metrics, cards): (Arc<Registry>, usize)) {
-    place((&metrics, cards));
+fn keep_moving((metrics, load): (Arc<Registry>, Load)) {
+    place((&metrics, load));
     std::thread::spawn(move || {
         let mut step = 0u32;
         loop {
-            advance((&metrics, cards, step));
+            advance((&metrics, load, step));
             step = step.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -151,7 +181,8 @@ fn main() -> Result<(), ServerError> {
         .ok()
         .and_then(|cards| cards.parse().ok());
     if let Some(cards) = load {
-        keep_moving((Arc::clone(&metrics), cards));
+        let ssd = std::env::var("GRAVEL_MOCK_SSD").is_ok_and(|on| on == "1");
+        keep_moving((Arc::clone(&metrics), Load { cards, ssd }));
     }
 
     let server = Server::bind(ServerParts {

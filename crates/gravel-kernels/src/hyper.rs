@@ -8,10 +8,10 @@ use crate::dense::{Linear, LinearShape, MAX_TOKENS, WeightFormat};
 use crate::dense_wide::WideKernels;
 use crate::params::hyper::{HyperInjectParams, HyperReadParams};
 use crate::{KernelError, Result, TILE_ROWS, TILE_TOKENS, WARP};
-use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DevicePtr, Dims, Function, Stream};
 
 /// The hyper-connection kernels.
-pub const HYPER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hyper.cubin"));
+pub static HYPER_IMAGE: &crate::arch::KernelImage = &crate::arch::HYPER;
 
 /// The name errors carry.
 const FAMILY: &str = "hyper";
@@ -158,7 +158,7 @@ impl HyperKernels {
     ///
     /// Fails if the driver rejects the image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, HYPER_IMAGE)?;
+        let module = HYPER_IMAGE.load(context)?;
         Ok(Self {
             norm: module.function("hyper_norm")?,
             down_bf16: module.function("hyper_down_bf16")?,

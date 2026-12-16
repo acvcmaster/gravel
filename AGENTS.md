@@ -2,17 +2,27 @@
 
 Guidance for coding agents working on **Gravel** (binary `gravel`, crates `gravel-*`, variable prefix `GRAVEL_`), a
 highly specialized inference engine in Rust. It runs one model shape, **Qwen4-35B-A3B**, in one quantization recipe,
-that of `RadixArk/Qwen4-35B-A3B-NVFP4`, on one GPU architecture, **NVIDIA Blackwell (sm_120)**. This file covers what is not
+that of `RadixArk/Qwen4-35B-A3B-NVFP4`, on **every NVIDIA GPU architecture from compute capability 8.0 on** (the owner,
+2026-12-15; tested on Blackwell sm_120, the others compiled only). This file covers what is not
 obvious from reading the code. The roadmap is in `docs/plan.md`; the model and reference notes are in `docs/spec/`.
 
 ## Non-negotiable rules
 
-- **One target.** No other model shape, quantization of the routed experts or GPU architecture. Dimensions are compile-time
-  constants (`gravel_model::geometry`). Do not add generic paths, dispatch or configuration for other shapes.
-  The only exception is `gravel_model::reference`, a verification tool that also runs small random models from tests.
+- **One model shape, one quantization, every NVIDIA architecture.** No other model shape and no other quantization of the
+  routed experts. Dimensions are compile-time constants (`gravel_model::geometry`). Do not add generic paths, dispatch or
+  configuration for other shapes. The only exception is `gravel_model::reference`, a verification tool that also runs
+  small random models from tests.
+- **GPU architectures** (the owner, 2026-12-15): every NVIDIA architecture from compute capability 8.0 (BF16 tensor cores)
+  on, through one kernel variant per architecture (`docs/spec/gpu-archs.md`). A card without a variant is refused at
+  startup with its compute capability and the list. Other vendors are not built; `kernels/nvidia/` leaves room for them.
+  Only sm_120 cards are here: say plainly which architectures a change was compiled for and which it ran on.
+- **No FP4 arithmetic without FP4 tensor cores** (the owner, 2026-12-15). The W4A4 paths (`--prompt-fp4`) need the
+  block-scaled FP4 `mma` of compute capability 12.0; elsewhere they are refused at startup with the compute capability and
+  the variants that have it, never switched off silently, and there is no W4A4 fallback. Other architectures replace only
+  the E2M1 and E4M3 decode instructions with software that gives the same bits.
 - **A CPU-only mode exists by the owner's decision of 2026-12-14** (`--gpu none`, `gravel_core::cpu`, `docs/spec/cpu-mode.md`).
   It runs the same single model shape from the same pack, on an x86-64 CPU with AVX2, FMA and F16C, behind the same backend. It
-  is not a door to generic model support or to other GPU architectures, and it is never chosen silently: without a usable card
+  is not a door to generic model support, and it is never chosen silently: without a usable card
   the engine refuses to start and names it.
 - **Fine-tunes of the same shape are allowed** (the owner, 2026-12-14), such as `TheUnderscore/Swift-Qwen4-35B-A3B-NVFP4`: a
   checkpoint whose tensors match the converter's manifest in name, dtype and shape, with NVFP4 routed experts in the same recipe.
@@ -73,16 +83,24 @@ Talk to the owner in English.
   compiled with the CUDA version pinned there, which has to be the one that the GPU tests ran with. Making a release is the owner's decision.
 - Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
 
-### Kernels (`kernels/nvidia/sm_120/*.cu`)
+### Kernels (`kernels/nvidia/`)
 
 CUDA C++ is outside Clippy, so these rules are enforced by review:
 
 - Each kernel takes **one parameter struct**, defined as `#[repr(C)]` in Rust. The C++ header is generated from Rust, and a
   test catches any drift. Never hand-edit the generated header.
-- Built by `crates/gravel-kernels/build.rs` with nvcc for `sm_120a`, embedded in the binary and loaded through the CUDA
-  driver API.
-- Each kernel has a parity test against the CPU reference on **both** local cards. The 5060 Ti has only 36 SMs: never
-  assume a minimum number of blocks or SMs.
+- **Layout:** `kernels/nvidia/common/` holds every unit and the shared headers; `kernels/nvidia/<arch>/arch.cuh` (`sm_80`,
+  `sm_89`, `sm_90`, `sm_100`, `sm_120`) picks native or emulated forms of the few primitives that differ by architecture.
+  An arch directory may add units of its own. Write new kernels in `common/` against those primitives; an instruction
+  newer than sm_80 goes behind a primitive with an emulated form that gives the same bits, checked by
+  `emulation_check.cu`.
+- Built by `crates/gravel-kernels/build.rs` with nvcc, one cubin per variant and unit (the variant table is there), embedded
+  in the binary and loaded through the CUDA driver API for the variant the card's compute capability picks.
+  `GRAVEL_CUDA_ARCHS` limits a local build to some variants.
+- The `sm_120a` cubins of the engine's kernels must not change by accident: `answer_bits` gives the same hashes.
+- Each kernel has a parity test against the CPU reference on the local cards, run natively and with
+  `GRAVEL_KERNELS=sm_120`, which runs the portable `sm_80` sources on them. Never assume a minimum number of blocks or
+  SMs: the 5060 Ti has only 36, and other architectures differ again. Tuning measured here is unmeasured elsewhere.
 
 ### The `.gravel` pack
 

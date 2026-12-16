@@ -62,6 +62,8 @@ const tile = (name) => [...document.querySelectorAll(".tile")].find((element) =>
 const chartIndex = (title) => [...document.querySelectorAll(".chart")].findIndex((element) => element.querySelector("strong").textContent === title);
 const headings = () => [...document.querySelectorAll(".metrics-section:not([hidden]) h2")].map((element) => element.textContent);
 const problem = () => { const element = document.querySelector("#metrics .problem"); return element.hidden ? "" : element.textContent; };
+const SSD_TILES = ["Experts in RAM", "Read from the SSD", "Prefetched experts used"];
+const SSD_CHARTS = ["Where experts came from", "Experts read from the SSD", "Bytes read from the SSD", "Prefetched experts used"];
 const later = async (tab) => { const reads = proxy.reads; while (proxy.reads < reads + 2) await sleep(100); await tab.run(() => new Promise(requestAnimationFrame)); };
 
 const checks = {
@@ -89,6 +91,10 @@ const checks = {
     assert.ok(await tab.run(chartIndex, "Predicted experts used") >= 0);
     const index = await tab.run(chartIndex, "Power");
     assert.equal(await tab.run((at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length, index), 2);
+    // All experts are in RAM, as by default, so nothing of the SSD is shown.
+    for (const name of SSD_TILES) assert.equal(await tab.run(tile, name) ?? null, null, name);
+    for (const title of SSD_CHARTS) assert.equal(await tab.run(chartIndex, title), -1, title);
+    assert.doesNotMatch(await tab.run(() => document.getElementById("metrics").innerText), /RAM cache|Prefetch|Experts in RAM|came from/);
   },
 
   async "keeps the charts and the figures of the time shown over a reload"(tab) {
@@ -256,6 +262,46 @@ const checks = {
     const low = await tab.run(() => [...document.querySelectorAll(".numbers tbody tr")][0].innerText);
     assert.doesNotMatch(low, /-\d/);
     proxy.port = port;
+  },
+
+  async "shows the experts on the SSD, also after a reload"(tab) {
+    proxy.port = await startServer({GRAVEL_MOCK_LOAD: "1", GRAVEL_MOCK_SSD: "1"});
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    // The mock keeps 2,421 of 10,240 experts in RAM, and reads 50 experts of 1.77 MB a second from the SSD.
+    await tab.until("the experts in RAM", () => [...document.querySelectorAll(".tile")].some((element) => element.firstChild.textContent === "Experts in RAM"));
+    assert.equal(await tab.run(tile, "Experts in RAM"), "24%");
+    assert.match(await tab.run(() => document.querySelector(".tile[title^='The RAM keeps']").innerText), /2,421 of 10,240, the rest on the SSD/);
+    await tab.until("the reads", () => / MB\/s$/.test([...document.querySelectorAll(".tile")]
+      .find((element) => element.firstChild.textContent === "Read from the SSD").querySelector(".tile-value").textContent));
+    const speed = parseFloat(await tab.run(tile, "Read from the SSD"));
+    assert.ok(speed > 60 && speed < 120, `${speed} MB/s`);
+    // Two to four of each four prefetched experts are used.
+    await tab.until("the prefetches", () => /^\d+(?:\.\d)?%$/.test([...document.querySelectorAll(".tile")]
+      .find((element) => element.firstChild.textContent === "Prefetched experts used")?.querySelector(".tile-value").textContent ?? ""));
+    const used = parseFloat(await tab.run(tile, "Prefetched experts used"));
+    assert.ok(used >= 60 && used <= 90, `${used}`);
+    for (const title of SSD_CHARTS) assert.ok(await tab.run(chartIndex, title) >= 0, title);
+    const from = await tab.run(chartIndex, "Where experts came from");
+    await tab.until("three lines of where experts came from", (at) => document.querySelectorAll(".chart")[at].querySelectorAll("path.line").length === 3, from);
+    assert.match(await tab.run(() => document.getElementById("metrics").innerText), /Found in the RAM cache\s+75%/);
+    // The CPU runs 1 of 8 experts, and a quarter of the cache's lookups miss: 3.1% of them come from the SSD.
+    await tab.run(() => { document.querySelector(".numbers").open = true; });
+    await tab.until("the table", () => /Where experts came from, SSD/.test(document.querySelector(".numbers tbody")?.innerText ?? ""));
+    const row = await tab.run(() => [...document.querySelectorAll(".numbers tbody tr")].find((element) => /came from, SSD/.test(element.innerText)).innerText);
+    const ssd = Number(/came from, SSD\s+([\d.]+)%/.exec(row)?.[1] ?? NaN);
+    assert.ok(ssd >= 2.5 && ssd <= 3.8, row);
+    // The server's history has the reads, so that the line is there with the first reading after a reload, before the view has
+    // 4 s of its own.
+    await sleep(2000);
+    await tab.open("about:blank");
+    await tab.open(`${origin}/#metrics`);
+    await tab.until("the first reading", () => document.querySelectorAll(".chart").length > 0);
+    const points = await tab.run((title) => {
+      const chart = [...document.querySelectorAll(".chart")].find((element) => element.querySelector("strong").textContent === title);
+      return chart?.querySelector("path.line")?.getAttribute("d").split(/[ML]/).length - 1 || 0;
+    }, "Experts read from the SSD");
+    assert.ok(points >= 2, `${points} points`);
   },
 
   async "shows what is missing as missing"(tab) {

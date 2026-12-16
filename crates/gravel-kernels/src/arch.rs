@@ -1,0 +1,477 @@
+//! The kernel variants of this build and the choice among them by compute capability. See
+//! `docs/spec/gpu-archs.md`.
+//!
+//! `build.rs` compiles the units of `kernels/nvidia/common/` with each variant's `kernels/nvidia/<arch>/` and embeds
+//! one cubin per variant and unit. A card runs the variant that [`Variant::for_context`] picks from the compute
+//! capability its [`Context`] read once, when it was created. A card that no variant runs on is refused, with its
+//! compute capability and the list.
+
+use std::fmt;
+use std::sync::OnceLock;
+
+use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Module};
+
+use crate::params::arch::{ArchFeaturesParams, EmulationCheckParams};
+use crate::{KernelError, Result};
+
+/// The variable that makes every card run one named variant instead of the best one, for checking the portable code
+/// on a card that has a native variant. Unset in normal use.
+pub const FORCE_VARIABLE: &str = "GRAVEL_KERNELS";
+
+/// One set of sources compiled for one nvcc target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// The nvcc target, such as `sm_120a`, which is also the variant's name.
+    pub name: &'static str,
+    /// The directory under `kernels/nvidia/` that joins `common/`.
+    pub sources: &'static str,
+    /// The lowest compute capability the cubins run on.
+    pub capability: (u32, u32),
+    /// Whether the cubins run only on exactly [`Variant::capability`], as an `a` target's do.
+    pub specific: bool,
+    /// Whether the sources have the FP4 tensor core, which the W4A4 paths need.
+    pub fp4_mma: bool,
+}
+
+/// The cubins of one unit, one per variant of [`VARIANTS`], absent where the variant does not have the unit.
+#[derive(Debug)]
+pub struct KernelImage {
+    /// The unit, the file name of its `.cu` without the extension.
+    pub unit: &'static str,
+    /// A cubin per variant, in the order of [`VARIANTS`].
+    cubins: &'static [Option<&'static [u8]>],
+}
+
+include!(concat!(env!("OUT_DIR"), "/images.rs"));
+
+impl Variant {
+    /// Returns whether the cubins run on a card of this compute capability: the same, or for a variant that is
+    /// not `specific`, a later minor version of the same major one.
+    #[must_use]
+    pub fn runs_on(&self, capability: (u32, u32)) -> bool {
+        if self.specific {
+            return capability == self.capability;
+        }
+
+        capability.0 == self.capability.0 && capability.1 >= self.capability.1
+    }
+
+    /// Picks the variant for a compute capability: the one [`FORCE_VARIABLE`] names if it is set, otherwise a
+    /// `specific` variant before the others, then the highest minor version.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no variant of this build runs on the card, or the forced one does not.
+    pub fn pick(capability: (u32, u32)) -> Result<&'static Self> {
+        Self::choose((capability, forced())).ok_or_else(|| KernelError::Unsupported {
+            capability,
+            forced: forced().map(str::to_owned),
+            supported: supported(),
+        })
+    }
+
+    /// The choice of [`Variant::pick`], with the forced name passed in.
+    fn choose((capability, forced): ((u32, u32), Option<&str>)) -> Option<&'static Self> {
+        let candidates = VARIANTS
+            .iter()
+            .filter(|variant| variant.runs_on(capability));
+        match forced {
+            Some(name) => candidates
+                .filter(|variant| variant.name == name)
+                .max_by_key(|variant| variant.capability),
+            None => candidates.max_by_key(|variant| (variant.specific, variant.capability)),
+        }
+    }
+
+    /// Picks the variant for the card of `context`, from the compute capability read when it was created.
+    ///
+    /// # Errors
+    ///
+    /// As [`Variant::pick`].
+    pub fn for_context(context: &Context) -> Result<&'static Self> {
+        Self::pick(context.compute_capability())
+    }
+
+    /// The position of this variant in [`VARIANTS`].
+    fn index(&self) -> Option<usize> {
+        VARIANTS.iter().position(|variant| variant == self)
+    }
+}
+
+impl fmt::Display for Variant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (major, minor) = self.capability;
+        let upper = if self.specific {
+            String::new()
+        } else {
+            format!(" to {major}.x")
+        };
+        write!(
+            formatter,
+            "{} (compute capability {major}.{minor}{upper})",
+            self.name
+        )?;
+        if self.sources == self.name.trim_end_matches('a') {
+            return Ok(());
+        }
+
+        write!(formatter, ", from the {} sources", self.sources)
+    }
+}
+
+/// The variant named by [`FORCE_VARIABLE`], read once.
+fn forced() -> Option<&'static str> {
+    /// The value, read at the first pick.
+    static FORCED: OnceLock<Option<String>> = OnceLock::new();
+    FORCED
+        .get_or_init(|| {
+            std::env::var(FORCE_VARIABLE)
+                .ok()
+                .filter(|name| !name.is_empty())
+        })
+        .as_deref()
+}
+
+/// The variants of this build in words, for errors.
+#[must_use]
+pub fn supported() -> String {
+    VARIANTS
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The variants of this build that have the FP4 tensor core, in words, for refusing the W4A4 paths elsewhere.
+#[must_use]
+pub fn fp4_supported() -> String {
+    let list: Vec<String> = VARIANTS
+        .iter()
+        .filter(|variant| variant.fp4_mma)
+        .map(ToString::to_string)
+        .collect();
+    if list.is_empty() {
+        return "none in this build".to_owned();
+    }
+
+    list.join("; ")
+}
+
+/// Refuses the W4A4 paths (`--prompt-fp4`) on a card whose variant lacks the FP4 tensor core, with the card's compute
+/// capability and the variants that have it. The owner's decision of 2026-12-15: no FP4 arithmetic without it, and
+/// never silently off.
+///
+/// # Errors
+///
+/// Fails if the card has no variant, or its variant has no FP4 tensor core.
+pub fn require_fp4(context: &Context) -> Result<()> {
+    let variant = Variant::for_context(context)?;
+    if variant.fp4_mma {
+        return Ok(());
+    }
+
+    let (major, minor) = context.compute_capability();
+    Err(KernelError::Invalid {
+        kernel: "--prompt-fp4",
+        reason: format!(
+            "W4A4 needs the FP4 tensor core, and this card (compute capability {major}.{minor}, kernels {}) has none; \
+             the variants with it are: {}",
+            variant.name,
+            fp4_supported()
+        ),
+    })
+}
+
+impl KernelImage {
+    /// Returns the cubin for the card of `context`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no variant runs on the card, or the variant that does lacks this unit.
+    pub fn cubin(&self, context: &Context) -> Result<&'static [u8]> {
+        let variant = Variant::for_context(context)?;
+        variant
+            .index()
+            .and_then(|index| self.cubins.get(index).copied().flatten())
+            .ok_or(KernelError::MissingUnit {
+                unit: self.unit,
+                variant: variant.name,
+            })
+    }
+
+    /// Loads the cubin for the card of `context`.
+    ///
+    /// # Errors
+    ///
+    /// As [`KernelImage::cubin`], or if the driver rejects the cubin.
+    pub fn load(&self, context: &Context) -> Result<Module> {
+        Ok(Module::load(context, self.cubin(context)?)?)
+    }
+}
+
+/// Runs `arch_features` and returns its word: bit 0 is the FP4 tensor core. A test compares it with
+/// [`Variant::fp4_mma`].
+///
+/// # Errors
+///
+/// Fails if the module does not load or the driver refuses.
+pub fn compiled_features(context: &Context) -> Result<u32> {
+    let module = ARCH.load(context)?;
+    let function = module.function("arch_features")?;
+    let stream = context.stream()?;
+    let out = context.alloc(size_of::<u32>())?;
+    let params = ArchFeaturesParams {
+        features: out.ptr().0,
+    };
+    let dims = Dims {
+        blocks: 1,
+        threads: 32,
+        shared_bytes: 0,
+    };
+    stream.launch((&function, dims, &params))?;
+    stream.sync()?;
+    let mut word = [0u32];
+    out.read((0, word.as_mut_slice()))?;
+    Ok(word[0])
+}
+
+/// One comparison of an emulated primitive with its instruction, as `emulation_check.cu` runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulationCheck {
+    /// What is compared.
+    pub name: &'static str,
+    /// Inputs: every input of the primitive.
+    pub inputs: u64,
+}
+
+impl EmulationCheck {
+    /// Every check, in the order of `agrees` in `emulation_check.cu`.
+    pub const ALL: [Self; 6] = [
+        Self {
+            name: "E2M1 pair to FP16",
+            inputs: 1 << 8,
+        },
+        Self {
+            name: "E2M1 pair to BF16",
+            inputs: 1 << 8,
+        },
+        Self {
+            name: "E4M3 pair to FP16",
+            inputs: 1 << 16,
+        },
+        Self {
+            name: "E4M3 pair to BF16",
+            inputs: 1 << 16,
+        },
+        Self {
+            name: "BF16 pair add",
+            inputs: 1 << 32,
+        },
+        Self {
+            name: "BF16 pair multiply",
+            inputs: 1 << 32,
+        },
+    ];
+}
+
+/// What one check found: the inputs that differ and the smallest of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulationResult {
+    /// The check.
+    pub check: EmulationCheck,
+    /// Inputs where the emulated form gave other bits.
+    pub differ: u64,
+    /// The smallest such input, if any.
+    pub first: Option<u64>,
+}
+
+/// Runs every [`EmulationCheck`] on a card whose variant has the `emulation_check` unit (`sm_120a`).
+///
+/// # Errors
+///
+/// Fails if the variant lacks the unit or the driver refuses.
+pub fn emulation_check(context: &Context) -> Result<Vec<EmulationResult>> {
+    let module = EMULATION_CHECK.load(context)?;
+    let function = module.function("emulation_check")?;
+    let stream = context.stream()?;
+    let words = EmulationCheck::ALL.len();
+    let counts = context.alloc(words * size_of::<u64>())?;
+    let firsts = context.alloc(words * size_of::<u64>())?;
+    counts.write((0, vec![0u64; words].as_slice()))?;
+    firsts.write((0, vec![u64::MAX; words].as_slice()))?;
+    let blocks = context.device().sm_count()?.max(1) * 8;
+    for (check, entry) in (0u32..).zip(EmulationCheck::ALL) {
+        let params = EmulationCheckParams {
+            counts: counts.ptr().0,
+            firsts: firsts.ptr().0,
+            inputs: entry.inputs,
+            check,
+            reserved: 0,
+        };
+        let dims = Dims {
+            blocks,
+            threads: 256,
+            shared_bytes: 0,
+        };
+        stream.launch((&function, dims, &params))?;
+    }
+
+    stream.sync()?;
+    let read = |buffer: &DeviceBuffer| -> Result<Vec<u64>> {
+        let mut out = vec![0u64; words];
+        buffer.read((0, out.as_mut_slice()))?;
+        Ok(out)
+    };
+    let (counts, firsts) = (read(&counts)?, read(&firsts)?);
+    Ok(EmulationCheck::ALL
+        .iter()
+        .zip(counts.iter().zip(&firsts))
+        .map(|(&check, (&differ, &first))| EmulationResult {
+            check,
+            differ,
+            first: (first != u64::MAX).then_some(first),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The variant of this build with that name, if it was built.
+    fn built(name: &str) -> Option<&'static Variant> {
+        VARIANTS.iter().find(|variant| variant.name == name)
+    }
+
+    mod runs_on {
+        use super::*;
+
+        #[test]
+        fn a_specific_variant_runs_only_on_its_own_capability() {
+            let variant = Variant {
+                name: "sm_120a",
+                sources: "sm_120",
+                capability: (12, 0),
+                specific: true,
+                fp4_mma: true,
+            };
+            assert!(variant.runs_on((12, 0)));
+            assert!(!variant.runs_on((12, 1)));
+            assert!(!variant.runs_on((10, 0)));
+        }
+
+        #[test]
+        fn a_plain_variant_runs_on_later_minors_of_its_major_only() {
+            let variant = Variant {
+                name: "sm_80",
+                sources: "sm_80",
+                capability: (8, 0),
+                specific: false,
+                fp4_mma: false,
+            };
+            assert!(variant.runs_on((8, 0)));
+            assert!(variant.runs_on((8, 6)));
+            assert!(variant.runs_on((8, 9)));
+            assert!(!variant.runs_on((7, 5)));
+            assert!(!variant.runs_on((9, 0)));
+        }
+    }
+
+    mod choose {
+        use super::*;
+
+        #[test]
+        fn blackwell_takes_the_specific_variant_before_the_portable_one() {
+            if let Some(native) = built("sm_120a") {
+                assert_eq!(Variant::choose(((12, 0), None)), Some(native));
+            }
+
+            if let Some(portable) = built("sm_120") {
+                assert_eq!(Variant::choose(((12, 1), None)), Some(portable));
+                assert_eq!(Variant::choose(((12, 0), Some("sm_120"))), Some(portable));
+            }
+        }
+
+        #[test]
+        fn ampere_and_ada_take_the_highest_minor_that_runs() {
+            if let (Some(floor), Some(ada)) = (built("sm_80"), built("sm_89")) {
+                assert_eq!(Variant::choose(((8, 6), None)), Some(floor));
+                assert_eq!(Variant::choose(((8, 9), None)), Some(ada));
+                assert_eq!(Variant::choose(((8, 9), Some("sm_80"))), Some(floor));
+            }
+        }
+
+        #[test]
+        fn cards_without_a_variant_get_none() {
+            assert_eq!(Variant::choose(((7, 5), None)), None);
+            assert_eq!(Variant::choose(((11, 0), None)), None);
+            assert_eq!(Variant::choose(((12, 0), Some("sm_90"))), None);
+        }
+    }
+
+    mod supported {
+        use super::*;
+
+        #[test]
+        fn lists_every_variant_with_its_capabilities() {
+            let text = supported();
+            for variant in VARIANTS {
+                assert!(text.contains(variant.name), "{text}");
+            }
+
+            if built("sm_120").is_some() {
+                assert!(
+                    text.contains(
+                        "sm_120 (compute capability 12.0 to 12.x), from the sm_80 sources"
+                    ),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    mod variants {
+        use super::*;
+
+        #[test]
+        fn a_default_build_has_every_architecture() {
+            if option_env!("GRAVEL_CUDA_ARCHS").is_some() {
+                return;
+            }
+
+            let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.name).collect();
+            assert_eq!(
+                names,
+                ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120a", "sm_120"]
+            );
+            let fp4: Vec<&str> = VARIANTS
+                .iter()
+                .filter(|variant| variant.fp4_mma)
+                .map(|variant| variant.name)
+                .collect();
+            assert_eq!(fp4, ["sm_120a"]);
+        }
+    }
+
+    mod kernel_image {
+        use super::*;
+
+        #[test]
+        fn every_image_has_one_entry_per_variant_and_common_units_have_all() {
+            for image in [&MOE, &MOE_WIDE, &EXPERT_TILED, &ARCH] {
+                assert_eq!(image.cubins.len(), VARIANTS.len(), "{}", image.unit);
+                assert!(image.cubins.iter().all(Option::is_some), "{}", image.unit);
+            }
+
+            assert_eq!(LIMIT_PROBE.cubins.len(), VARIANTS.len());
+            for (variant, cubin) in VARIANTS.iter().zip(LIMIT_PROBE.cubins) {
+                assert_eq!(
+                    cubin.is_some(),
+                    variant.name == "sm_120a",
+                    "{}",
+                    variant.name
+                );
+            }
+        }
+    }
+}

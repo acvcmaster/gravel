@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arch;
 pub mod dense;
 pub mod dense_wide;
 pub mod dflash;
@@ -22,7 +23,7 @@ pub mod qsa;
 pub mod soak;
 pub mod vision;
 
-use gravel_sys::cuda::{Context, CudaError, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, CudaError, Dims, Function, Stream};
 use params::{
     DoorbellParams, DownE2m1Params, DownFp4Params, EXPERT_HIDDEN, EXPERT_INPUT, GateUpE2m1Params,
     GateUpFp4Params, GroupParams, HostTrafficParams, NoopParams, QuantizeF16Params,
@@ -33,17 +34,16 @@ use params::{
 pub const GENERATED_HEADER: &str = include_str!(concat!(env!("OUT_DIR"), "/gravel_params.h"));
 
 /// The decode-shape expert kernels.
-pub const EXPERT_E2M1_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_e2m1.cubin"));
+pub static EXPERT_E2M1_IMAGE: &arch::KernelImage = &arch::EXPERT_E2M1;
 /// The W4A4 expert kernels.
-pub const EXPERT_FP4_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/expert_fp4.cubin"));
+pub static EXPERT_FP4_IMAGE: &arch::KernelImage = &arch::EXPERT_FP4;
 /// The measurement kernels.
-pub const PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.cubin"));
+pub static PROBE_IMAGE: &arch::KernelImage = &arch::PROBE;
 
 /// The tile-major group kernels of the decode path.
-pub const EXPERT_TILED_IMAGE: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/expert_tiled.cubin"));
+pub static EXPERT_TILED_IMAGE: &arch::KernelImage = &arch::EXPERT_TILED;
 /// Kernels that measure what limits expert throughput; the engine does not use them.
-pub const LIMIT_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/limit_probe.cubin"));
+pub static LIMIT_PROBE_IMAGE: &arch::KernelImage = &arch::LIMIT_PROBE;
 
 /// Threads per block of every tile kernel: exactly one warp, as `mma.sync` requires.
 const WARP: u32 = 32;
@@ -62,6 +62,29 @@ pub enum KernelError {
     /// The driver refused.
     #[error(transparent)]
     Cuda(#[from] CudaError),
+    /// No kernel variant of this build runs on the card.
+    #[error(
+        "no kernel variant{} runs on compute capability {}.{}; this build has: {supported}",
+        forced_note(forced.as_deref()),
+        capability.0,
+        capability.1
+    )]
+    Unsupported {
+        /// The card's compute capability.
+        capability: (u32, u32),
+        /// The variant that `GRAVEL_KERNELS` asked for, if it is set.
+        forced: Option<String>,
+        /// The variants of this build, in words.
+        supported: String,
+    },
+    /// The variant picked for the card does not have a unit, such as a measurement kernel built for one variant.
+    #[error("the kernel variant {variant} has no {unit}.cu")]
+    MissingUnit {
+        /// The unit.
+        unit: &'static str,
+        /// The variant.
+        variant: &'static str,
+    },
     /// A launch was asked to do something its kernel does not support.
     #[error("{kernel}: {reason}")]
     Invalid {
@@ -70,6 +93,13 @@ pub enum KernelError {
         /// What was wrong.
         reason: String,
     },
+}
+
+/// Names the variant that `GRAVEL_KERNELS` forced, for [`KernelError::Unsupported`].
+fn forced_note(forced: Option<&str>) -> String {
+    forced.map_or_else(String::new, |name| {
+        format!(" named {name} (by {})", arch::FORCE_VARIABLE)
+    })
 }
 
 /// The result of a kernel operation.
@@ -140,10 +170,10 @@ impl Kernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let e2m1 = Module::load(context, EXPERT_E2M1_IMAGE)?;
-        let fp4 = Module::load(context, EXPERT_FP4_IMAGE)?;
-        let probe = Module::load(context, PROBE_IMAGE)?;
-        let tiled = Module::load(context, EXPERT_TILED_IMAGE)?;
+        let e2m1 = EXPERT_E2M1_IMAGE.load(context)?;
+        let fp4 = EXPERT_FP4_IMAGE.load(context)?;
+        let probe = PROBE_IMAGE.load(context)?;
+        let tiled = EXPERT_TILED_IMAGE.load(context)?;
         Ok(Self {
             gate_up_e2m1: e2m1.function("expert_gate_up_e2m1")?,
             down_e2m1: e2m1.function("expert_down_e2m1")?,

@@ -88,6 +88,8 @@ macro_rules! param_structs {
 }
 
 // The build script includes this file by path, so each family names its file explicitly.
+#[path = "params/arch.rs"]
+pub mod arch;
 #[path = "params/batch.rs"]
 pub mod batch;
 #[path = "params/dense.rs"]
@@ -116,6 +118,7 @@ pub mod vision;
 /// The layouts of every kernel family, in header order.
 pub const FAMILIES: &[&[StructLayout]] = &[
     STRUCTS,
+    arch::STRUCTS,
     batch::STRUCTS,
     dense::STRUCTS,
     dflash::STRUCTS,

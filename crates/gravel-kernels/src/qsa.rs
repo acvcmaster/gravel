@@ -11,7 +11,7 @@
 //! `c` reads. So `commit(n)` is adding `n` to the position word, and rejected rows are overwritten later.
 //! Truncation is lowering the word; [`State::can_truncate`] says which counts are safe.
 
-use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, Stream};
 
 use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
@@ -23,11 +23,11 @@ use crate::params::qsa::{QsaBatchParams, QsaParams, QsaPlaceParams, QsaSlotMemor
 use crate::{KernelError, Result};
 
 /// The kernels that append to the state.
-const STATE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qsa_state.cubin"));
+static STATE_IMAGE: &crate::arch::KernelImage = &crate::arch::QSA_STATE;
 /// The kernels that score and select groups.
-const SELECT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qsa_select.cubin"));
+static SELECT_IMAGE: &crate::arch::KernelImage = &crate::arch::QSA_SELECT;
 /// The kernels that attend.
-const ATTEND_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qsa_attend.cubin"));
+static ATTEND_IMAGE: &crate::arch::KernelImage = &crate::arch::QSA_ATTEND;
 
 /// Hidden width.
 const HIDDEN: usize = 2048;
@@ -656,9 +656,9 @@ impl QsaKernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load(context: &Context) -> Result<Self> {
-        let state = Module::load(context, STATE_IMAGE)?;
-        let select = Module::load(context, SELECT_IMAGE)?;
-        let attend = Module::load(context, ATTEND_IMAGE)?;
+        let state = STATE_IMAGE.load(context)?;
+        let select = SELECT_IMAGE.load(context)?;
+        let attend = ATTEND_IMAGE.load(context)?;
         Ok(Self {
             linear: DenseKernels::load(context)?,
             rotations: state.function("qsa_rotations")?,

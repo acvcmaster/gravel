@@ -447,6 +447,8 @@ struct ContextOwner {
     id: u64,
     /// The device this context runs on.
     device: Device,
+    /// The device's compute capability, read once when the context was created.
+    capability: (u32, u32),
 }
 
 // SAFETY: a driver context is a process-wide object usable from any thread once made current.
@@ -476,6 +478,7 @@ impl Context {
     ///
     /// Fails if the driver cannot create a context, for example with the device out of memory.
     pub fn new(device: &Device) -> Result<Self> {
+        let capability = device.compute_capability()?;
         let mut handle: ffi::Handle = ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer, and null params request a regular context.
         let code =
@@ -487,6 +490,7 @@ impl Context {
             handle,
             id,
             device: *device,
+            capability,
         })))
     }
 
@@ -500,6 +504,12 @@ impl Context {
     #[must_use]
     pub fn device(&self) -> Device {
         self.0.device
+    }
+
+    /// Returns the compute capability of the device, such as `(12, 0)`, as read when the context was created.
+    #[must_use]
+    pub fn compute_capability(&self) -> (u32, u32) {
+        self.0.capability
     }
 
     /// Makes this context current on the calling thread.

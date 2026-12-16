@@ -4,11 +4,11 @@
 
 use crate::params::soak::SoakParams;
 use crate::{KernelError, Result};
-use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Function, Module, Stream};
+use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Function, Stream};
 
 /// The kernels.
-const SOAK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/soak.cubin"));
-/// Threads of a block, as in `kernels/nvidia/sm_120/soak.cu`.
+static SOAK_IMAGE: &crate::arch::KernelImage = &crate::arch::SOAK;
+/// Threads of a block, as in `kernels/nvidia/common/soak.cu`.
 const THREADS: u32 = 256;
 /// Bytes that a block covers.
 const BLOCK_BYTES: usize = 1 << 20;
@@ -150,7 +150,7 @@ impl SoakKernels {
     ///
     /// Fails if the driver rejects the image.
     pub fn load(context: &Context) -> Result<Self> {
-        let module = Module::load(context, SOAK_IMAGE)?;
+        let module = SOAK_IMAGE.load(context)?;
         Ok(Self {
             fill: module.function("soak_fill")?,
             check: module.function("soak_check")?,

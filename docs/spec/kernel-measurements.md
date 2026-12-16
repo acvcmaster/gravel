@@ -239,7 +239,7 @@ landed; both later runs completed.
 
 ## Wide-tile dense products of prompt passes (2026-12-14)
 
-`kernels/nvidia/sm_120/dense_wide.cu` (see `prompt-path.md`, "Wide-tile dense products"), timed with `bench_dense_wide 512`: one launch of each
+`kernels/nvidia/common/dense_wide.cu` (see `prompt-path.md`, "Wide-tile dense products"), timed with `bench_dense_wide 512`: one launch of each
 product of a prompt chunk of 512 tokens, weights cycled through 192 MiB so that they come from device memory, median of 9 passes, in
 microseconds per launch. RTX 5070, 250 W, memory 16,801 MHz and graphics 2,820 to 2,872 MHz under load, CPU limit 120 W, the tree of
 `4793bb4` (run `tiles-512-c`; runs `tiles-512` and `-b` before it agree within 2% on the plain shapes). One run: figures, not a

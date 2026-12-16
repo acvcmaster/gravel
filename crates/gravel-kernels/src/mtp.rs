@@ -14,9 +14,7 @@
 //! images. The embedding of the token after a row can be replaced by a row of the caller's, which is what an image's tokens
 //! have in the target's input.
 
-use gravel_sys::cuda::{
-    Context, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Module, Stream,
-};
+use gravel_sys::cuda::{Context, DeviceBuffer, DevicePtr, Dims, Function, MappedHost, Stream};
 
 use crate::dense::{
     Activations, DenseKernels, Linear, LinearShape, Output, Product, RowRange, Uploader,
@@ -34,7 +32,7 @@ use crate::qsa::{self, NO_PLACE, QsaKernels, Stage};
 use crate::{KernelError, Result};
 
 /// The compiled kernels.
-const MTP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mtp.cubin"));
+static MTP_IMAGE: &crate::arch::KernelImage = &crate::arch::MTP;
 
 /// Values of a stream.
 const HIDDEN: usize = 2048;
@@ -637,7 +635,7 @@ impl MtpKernels {
     ///
     /// Fails if the driver rejects an image or a kernel is missing.
     pub fn load((context, dense, head): (&Context, &DenseKernels, &HeadKernels)) -> Result<Self> {
-        let module = Module::load(context, MTP_IMAGE)?;
+        let module = MTP_IMAGE.load(context)?;
         Ok(Self {
             dense: dense.clone(),
             head: head.clone(),

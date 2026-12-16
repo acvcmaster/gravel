@@ -541,6 +541,21 @@ fn check_layer_fp4((pack, layer): (&Pack, usize)) {
     assert_eq!(outputs_differing, 0, "layer {layer}: weighted outputs");
 }
 
+/// Whether the kernel variant of card 0 lacks the FP4 tensor core, in which case a W4A4 test has nothing to check
+/// and says so: the host refuses those kernels there (`gravel_kernels::arch::Variant::fp4_mma`).
+fn lacks_fp4_mma() -> bool {
+    let capability = gravel_sys::cuda::Device::get(0)
+        .unwrap()
+        .compute_capability()
+        .unwrap();
+    let variant = gravel_kernels::arch::Variant::pick(capability).unwrap();
+    if !variant.fp4_mma {
+        println!("skipped: the kernel variant {variant} has no FP4 tensor core");
+    }
+
+    !variant.fp4_mma
+}
+
 /// Runs a layer both ways and compares them bit for bit and against the CPU.
 fn check_layer((pack, layer): (&Pack, usize)) {
     let rig = Rig::open((pack, layer));
@@ -633,6 +648,10 @@ fn a_pass_gives_the_bits_of_8_row_jobs_and_stays_in_the_cpu_bounds() {
 #[test]
 #[ignore = "needs a GPU and the pack; run in release mode"]
 fn fp4_passes_give_the_bits_of_8_row_jobs() {
+    if lacks_fp4_mma() {
+        return;
+    }
+
     let pack = open_pack();
     for layer in [0, 3, 39] {
         check_layer_fp4((&pack, layer));
