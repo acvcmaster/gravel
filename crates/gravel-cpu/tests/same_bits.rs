@@ -134,18 +134,24 @@ mod vector_kernels {
         let simd = Simd::require().unwrap();
         let mut rng = Rng(0x5eed_0fd0);
         let mut all = Vec::new();
-        for length in [8, 131, 256, 1000] {
-            let left: Vec<f32> = (0..length).map(|_| rng.float()).collect();
-            let right: Vec<f32> = (0..length).map(|_| rng.float()).collect();
-            let row: Vec<u16> = (0..length).map(|_| rng.bf16(2.0)).collect();
-            all.push(simd.dot((&left, &right)));
-            all.push(simd.dot_bf16((&left, &row)));
-            let mut sum = right.clone();
-            simd.add_scaled_bf16((&mut sum, rng.float(), &row));
-            all.extend(sum);
-        }
+        vectors::<8>(simd, (&mut rng, &mut all));
+        vectors::<131>(simd, (&mut rng, &mut all));
+        vectors::<256>(simd, (&mut rng, &mut all));
+        vectors::<1000>(simd, (&mut rng, &mut all));
 
         check(("vector", hash(&all), 0x9662_736a_ead0_f465));
+    }
+
+    /// Adds to `all` the results of the vector operations on random rows of `N` values, which the kernels take as arrays.
+    fn vectors<const N: usize>(simd: Simd, (rng, all): (&mut Rng, &mut Vec<f32>)) {
+        let left: [f32; N] = std::array::from_fn(|_| rng.float());
+        let right: [f32; N] = std::array::from_fn(|_| rng.float());
+        let row: [u16; N] = std::array::from_fn(|_| rng.bf16(2.0));
+        all.push(simd.dot((&left, &right)));
+        all.push(simd.dot_bf16((&left, &row)));
+        let mut sum = right;
+        simd.add_scaled_bf16((&mut sum, rng.float(), &row));
+        all.extend(sum);
     }
 
     #[test]

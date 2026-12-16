@@ -55,6 +55,7 @@ pub fn request(options: &CardOptions) -> CpuRequest {
         snapshots: engine.snapshots,
         ngram: engine.ngram,
         keep_free: options.keep_free,
+        loaders: options.readers,
         experts: options.expert_ram,
     }
 }

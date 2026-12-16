@@ -7,12 +7,12 @@
 
 #![allow(
     clippy::unwrap_used,
-    clippy::print_stdout,
     missing_docs,
     clippy::missing_docs_in_private_items,
     reason = "integration test"
 )]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -137,10 +137,13 @@ fn reuse_and_other_chunks_give_the_bits_of_a_cold_run() {
         cold_short_large.2 == cold_short.2,
         "chunks of 512 against chunks of 64"
     );
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "tokens {} and {}, both equal in every way",
-        cold_short.1, cold_long.1
-    );
+        cold_short.1,
+        cold_long.1
+    )
+    .unwrap();
 }
 
 /// Runs a prompt and answers it greedily with `tokens` tokens. Returns the tokens and the bits of the logits of the last.

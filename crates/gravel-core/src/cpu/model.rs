@@ -90,7 +90,7 @@ fn float(count: usize) -> f32 {
 
 /// `1 / sqrt(mean(x²) + ε)`.
 fn inverse_rms((simd, values): (Simd, &[f32])) -> f32 {
-    let mean = simd.dot((values, values)) / float(values.len());
+    let mean = simd.squares(values) / float(values.len());
     1.0 / (mean + EPSILON).sqrt()
 }
 
@@ -141,7 +141,7 @@ fn rotate((head, rotation): (&mut [f32], &[[f32; FREQUENCIES]; 2])) {
 
 /// `x / sqrt(Σx² + ε)`.
 fn l2_normalize((simd, head): (Simd, &mut [f32])) {
-    let scale = 1.0 / (simd.dot((head, head)) + EPSILON).sqrt();
+    let scale = 1.0 / (simd.squares(head) + EPSILON).sqrt();
     for value in head {
         *value *= scale;
     }
@@ -1134,8 +1134,9 @@ fn attend_heads((simd, group): (Simd, HeadGroup<'_>), out: &mut [f32]) {
     let scale = 1.0 / float(QSA_HEAD_DIM).sqrt();
     let at = |cell: u32| cell as usize * QSA_KV + kv * QSA_HEAD_DIM;
     let mut weights = vec![0.0f32; heads * length];
+    let keys = cells.keys.as_chunks::<QSA_HEAD_DIM>().0;
     for (index, cell) in chosen.iter().enumerate() {
-        let key = &cells.keys[at(*cell)..][..QSA_HEAD_DIM];
+        let key = &keys[at(*cell) / QSA_HEAD_DIM];
         for (head, query) in queries.as_chunks::<QSA_HEAD_DIM>().0.iter().enumerate() {
             weights[head * length + index] = round(round(simd.dot_bf16((query, key))) * scale);
         }
@@ -1154,8 +1155,9 @@ fn attend_heads((simd, group): (Simd, HeadGroup<'_>), out: &mut [f32]) {
     }
 
     out.fill(0.0);
+    let values = cells.values.as_chunks::<QSA_HEAD_DIM>().0;
     for (index, cell) in chosen.iter().enumerate() {
-        let value = &cells.values[at(*cell)..][..QSA_HEAD_DIM];
+        let value = &values[at(*cell) / QSA_HEAD_DIM];
         for (head, out) in out.as_chunks_mut::<QSA_HEAD_DIM>().0.iter_mut().enumerate() {
             simd.add_scaled_bf16((out, weights[head * length + index], value));
         }
@@ -1377,7 +1379,7 @@ mod tests {
                 logits[expert] = value;
             }
 
-            // Experts 3 and 4 tie with every other zero, and win on their index.
+            // Experts 0 and 3 tie with every other zero, and win on their index.
             let (mut ids, mut weights) = ([0u32; 8], [0.0f32; 8]);
             route((&logits, &mut ids, &mut weights));
             assert_eq!(ids, [0, 1, 2, 3, 5, 7, 9, 200]);

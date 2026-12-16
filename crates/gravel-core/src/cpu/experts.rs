@@ -27,6 +27,8 @@ pub(super) struct CpuExperts {
 impl CpuExperts {
     /// Bytes of RAM that they take.
     pub const BYTES: u64 = (EXPERTS_TOTAL * SLOT_STRIDE) as u64;
+    /// Bytes that one loading thread takes beyond them: a buffer of one slot for direct reads, and its alignment.
+    pub const LOAD_BYTES_PER_THREAD: u64 = (SLOT_STRIDE + DIRECT_ALIGN) as u64;
 
     /// Reads them with `O_DIRECT` on `threads` threads, which may use every CPU because nothing else runs yet. Whether
     /// they fit is for the caller to check first.

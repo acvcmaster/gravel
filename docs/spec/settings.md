@@ -45,7 +45,8 @@ prompt-path = true        # the same as "on"
 
 One with a value of its own that means nothing is refused, for example `--ngram-cache-mib 1024` with `--ngram-table ram`. The default value is accepted, as it asks for
 nothing. A setting of the file that an option on the command line made meaningless is left alone, so that `--ngram-table ram` can be tried
-without taking `ngram-cache-mib` out of the file.
+without taking `ngram-cache-mib` out of the file. The CPU mode is the exception: with `--gpu none`, the settings of the cards are refused
+from the file too (`cpu-mode.md`), because the file would otherwise be honoured in part without a word.
 
 ### What is in effect
 

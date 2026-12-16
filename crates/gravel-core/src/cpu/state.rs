@@ -213,9 +213,9 @@ impl Sequence {
     fn cut(&mut self, length: usize) {
         self.tokens.truncate(length);
         let groups = length / GROUP;
-        for cells in &mut self.cells {
-            cells.compressed.truncate(groups * INDEXER_HEAD_DIM);
-        }
+        self.cells
+            .iter_mut()
+            .for_each(|cells| cells.compressed.truncate(groups * INDEXER_HEAD_DIM));
     }
 
     /// Saves the state at the current position, in place of the one used least recently if all are taken. Does nothing
