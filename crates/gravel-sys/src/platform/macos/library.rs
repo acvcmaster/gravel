@@ -77,6 +77,8 @@ impl Library {
 pub(crate) const CUDA: &[&str] = &[];
 /// The files of NVML: none on macOS.
 pub(crate) const NVML: &[&str] = &[];
+/// No HIP runtime on macOS: AMD cards run on Linux (`docs/spec/amd.md`).
+pub(crate) const HIP: &[&str] = &[];
 
 #[cfg(test)]
 mod tests {
