@@ -3,6 +3,7 @@
 // gives this emulated code real coverage (`GRAVEL_KERNELS=sm_120`).
 #pragma once
 
+#include "native_base.cuh"
 #include "emulated_fp8.cuh"
 #include "emulated_fp4.cuh"
 #include "emulated_bf16x2.cuh"

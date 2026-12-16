@@ -164,7 +164,7 @@ __device__ uint3 find_bin(const unsigned *bins, unsigned *sums, unsigned needed,
     before_warp = sums[lane];
   }
 
-  before_warp = __reduce_add_sync(0xffffffffu, before_warp);
+  before_warp = warp_add(before_warp);
   __syncthreads();
   unsigned before = before_warp + running - mine;
 #pragma unroll
@@ -421,7 +421,7 @@ __device__ __forceinline__ void select_row(const QsaParams &p, unsigned block) {
 
   __syncthreads();
   unsigned before = t % 32 < t / 32 ? sums[t % 32] : 0;
-  before = __reduce_add_sync(0xffffffffu, before) + running - mine;
+  before = warp_add(before) + running - mine;
   for (unsigned word = t * run; word < min((t + 1) * run, words); ++word) {
     for (unsigned kept = bitmap[word]; kept != 0; kept &= kept - 1) {
       if (before < QSA_BUDGET) {

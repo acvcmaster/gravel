@@ -34,28 +34,6 @@ struct Tile {
   unsigned d0, d1, d2, d3;
 };
 
-/// D = A * B + D with FP16 A and B, m16n8k16.
-__device__ __forceinline__ void mma_f16(Tile &c, const unsigned a[4], const unsigned b[2]) {
-  unsigned d0, d1, d2, d3;
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
-      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c.d0), "r"(c.d1),
-        "r"(c.d2), "r"(c.d3));
-  c = Tile{d0, d1, d2, d3};
-}
-
-/// D = A * B + D with BF16 A and B, m16n8k16.
-__device__ __forceinline__ void mma_bf16(Tile &c, const unsigned a[4], const unsigned b[2]) {
-  unsigned d0, d1, d2, d3;
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
-      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c.d0), "r"(c.d1),
-        "r"(c.d2), "r"(c.d3));
-  c = Tile{d0, d1, d2, d3};
-}
-
 /// Multiplies two FP16 pairs lane by lane.
 __device__ __forceinline__ unsigned mul_f16x2(unsigned a, unsigned b) {
   unsigned lanes;
@@ -77,8 +55,8 @@ __device__ __forceinline__ float f16_to_f32(unsigned short half) {
   return value;
 }
 
-// The primitives that differ by architecture: the E2M1 and E4M3 conversions, BF16 pair arithmetic, the
-// FP4 tensor core and bulk copies. Each `kernels/nvidia/<arch>/arch.cuh` defines them, natively or emulated.
+// The primitives that differ by architecture: the 16-bit tensor core products and the other sm_80 instructions
+// (`native_base.cuh`), the E2M1 and E4M3 conversions, BF16 pair arithmetic, the FP4 tensor core and bulk copies. Each `kernels/nvidia/<arch>/arch.cuh` defines them, natively or emulated.
 #include "arch.cuh"
 
 /// Rounds a block of 16 activations, already multiplied by 1 / input_scale, to NVFP4: an E4M3 scale of

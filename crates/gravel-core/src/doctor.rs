@@ -143,15 +143,24 @@ fn cpu_layout(cpus: &CpuChoice) -> Result<String, ChoiceError> {
 
 /// Whether the CPU can run experts.
 fn cpu_kernels() -> Result<String, &'static str> {
-    if !KernelVariant::Avx2.is_supported() {
-        return Err("this CPU lacks AVX2, FMA or F16C, which missed experts need");
+    if !KernelVariant::BASELINE.is_supported() {
+        return Err(if cfg!(target_arch = "x86_64") {
+            "this CPU lacks AVX2, FMA or F16C, which missed experts need"
+        } else {
+            "this CPU lacks NEON, which missed experts need"
+        });
     }
 
     if KernelVariant::AvxVnni.is_supported() {
         return Ok("AVX2 with AVX-VNNI".to_owned());
     }
 
-    Ok("AVX2".to_owned())
+    Ok(if cfg!(target_arch = "x86_64") {
+        "AVX2"
+    } else {
+        "NEON"
+    }
+    .to_owned())
 }
 
 /// Whether the RAM holds what the engine takes, and leaves something, and how many experts `--expert-ram` puts in it.
@@ -288,9 +297,22 @@ fn cards(wish: &Wish<'_>, report: Report<'_>) -> Vec<CardFacts> {
     found
 }
 
-/// The versions of the driver.
+/// The versions of the driver: NVIDIA's, else AMD's HIP runtime on a machine without NVIDIA's driver.
 fn driver() -> Result<String, DecodeError> {
-    let cuda = driver_version()?;
+    let cuda = match driver_version() {
+        Ok(cuda) => cuda,
+        Err(error) => {
+            let Ok(hip) = gravel_sys::cuda::hip_version() else {
+                return Err(error.into());
+            };
+            return Ok(format!(
+                "HIP runtime {}.{}.{}",
+                hip / 10_000_000,
+                hip / 100_000 % 100,
+                hip % 100_000
+            ));
+        }
+    };
     let driver = Nvml::init()?.driver_version()?;
     Ok(format!(
         "{driver}, with CUDA {}.{}",
@@ -306,7 +328,13 @@ fn driver() -> Result<String, DecodeError> {
 /// Fails if the driver does.
 pub fn describe_machine() -> Result<String, DecodeError> {
     let cards = (0..device_count()?)
-        .map(|ordinal| Ok(format!("{ordinal}: {}", Device::get(ordinal)?.name()?)))
+        .map(|ordinal| {
+            let device = Device::get(ordinal)?;
+            Ok(match device.gfx_name()? {
+                Some(gfx) => format!("{ordinal}: {} ({gfx})", device.name()?),
+                None => format!("{ordinal}: {}", device.name()?),
+            })
+        })
         .collect::<Result<Vec<_>, DecodeError>>()?;
     Ok(format!("driver {}, {}", driver()?, cards.join(", ")))
 }
@@ -319,7 +347,15 @@ fn card(ordinal: u32) -> Result<CardFacts, String> {
         Ok((device, device.name()?, device.compute_capability()?))
     };
     let (device, name, found) = read(ordinal).map_err(text)?;
-    Variant::pick(found).map_err(|error| format!("{name}: {error}"))?;
+    let gfx = device.gfx_name().map_err(|error| text(error.into()))?;
+    match &gfx {
+        Some(gfx) => Variant::pick_amd((gfx, found)).map(|_| ()),
+        None => Variant::pick(found).and_then(|variant| {
+            let version = driver_version()?;
+            variant.check_driver(version)
+        }),
+    }
+    .map_err(|error| format!("{name}: {error}"))?;
 
     let rest = || -> Result<_, DecodeError> {
         Ok((
@@ -420,6 +456,18 @@ fn pack((path, checksums, table, cached): (&Path, bool, TablePlace, bool), repor
             pack.model_name().owned_by()
         )),
     )));
+    if pack.recipe() != gravel_model::recipe::Recipe::Nvfp4 {
+        report(Finding {
+            subject: "pack weights".to_owned(),
+            verdict: Verdict::Note,
+            detail: format!(
+                "{}, which runs on {}",
+                pack.recipe().name(),
+                pack.recipe().platforms()
+            ),
+        });
+    }
+
     if !checksums {
         report(Finding {
             subject: "pack contents".to_owned(),

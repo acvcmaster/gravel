@@ -196,6 +196,9 @@ fn invalid(reason: String) -> KernelError {
     }
 }
 
+/// The shape that fits the shared memory of every card from Pascal on: 32 KiB with BF16 weights.
+pub const FITS_EVERY_CARD: Tiles = Tiles::new((64, 64));
+
 /// The block shape for a launch, measured on the 5070 with chunks of 512 tokens (`docs/spec/kernel-measurements.md`,
 /// "Wide-tile dense products"). Blocks of 128 rows by 64 tokens were the fastest or within 2% of it for every plain
 /// shape in both formats; wider ones lose because a block of 8 warps holds a whole SM's registers.
@@ -208,13 +211,16 @@ fn best(finish: Finish) -> Tiles {
 }
 
 impl WideKernels {
-    /// Loads the kernels on `context`, and lets those that need it use more than 48 KiB of shared memory.
+    /// Loads the kernels on `context`, and lets those that need it use more than 48 KiB of shared memory. Shapes that
+    /// need more than the card allows a block (Pascal's 48 KiB, Turing's 64 KiB) are left out, and a launch that would
+    /// pick one takes [`FITS_EVERY_CARD`] instead: the bits are the same in every shape.
     ///
     /// # Errors
     ///
     /// Fails if the driver rejects the image, a kernel is missing, or the card has too little shared memory.
     pub fn load(context: &Context) -> Result<Self> {
         let module = DENSE_WIDE_IMAGE.load(context)?;
+        let limit = context.device().shared_per_block_optin()?;
         let mut kernels = Vec::new();
         for finish in Finish::ALL {
             for format in [WeightFormat::Bf16, WeightFormat::Int8Rows] {
@@ -227,6 +233,10 @@ impl WideKernels {
                         tiles.tokens
                     );
                     let bytes = tiles.shared_bytes(format);
+                    if bytes > limit.max(DEFAULT_SHARED) {
+                        continue;
+                    }
+
                     let function = if bytes > DEFAULT_SHARED {
                         module.function_with_shared((&name, bytes))?
                     } else {
@@ -246,6 +256,10 @@ impl WideKernels {
         for format in [WeightFormat::Bf16, WeightFormat::Int8Rows] {
             let name = format!("dense_wide_{}_hyper_down_split", format_name(format));
             let bytes = Tiles::SPLIT.shared_bytes(format);
+            if bytes > limit.max(DEFAULT_SHARED) {
+                continue;
+            }
+
             kernels.push(Kernel {
                 finish: Finish::HyperDown,
                 format,
@@ -258,6 +272,20 @@ impl WideKernels {
             kernels,
             forced: None,
         })
+    }
+
+    /// The measured best shape for `finish`, or [`FITS_EVERY_CARD`] if the card's shared memory left it out.
+    fn best_loaded(&self, (finish, format): (Finish, WeightFormat)) -> Tiles {
+        let tiles = best(finish);
+        let loaded = self
+            .kernels
+            .iter()
+            .any(|kernel| (kernel.finish, kernel.format, kernel.tiles) == (finish, format, tiles));
+        if loaded {
+            return tiles;
+        }
+
+        FITS_EVERY_CARD
     }
 
     /// The same kernels, with every launch that names no shape in `tiles` instead of the measured best one. For
@@ -310,7 +338,9 @@ impl WideKernels {
             )));
         }
 
-        let tiles = tiles.or(self.forced).unwrap_or_else(|| best(finish));
+        let tiles = tiles
+            .or(self.forced)
+            .unwrap_or_else(|| self.best_loaded((finish, format)));
         if tiles == Tiles::SPLIT && !share.is_multiple_of(SPLIT_STEP) {
             return Err(invalid(format!(
                 "split blocks take chains of a multiple of {SPLIT_STEP} columns, not {share}"
@@ -515,6 +545,14 @@ mod tests {
                     .iter()
                     .all(|tiles| tiles.shared_bytes(WeightFormat::Bf16) <= 99 << 10)
             );
+        }
+
+        #[test]
+        fn the_fallback_shape_fits_pascal_in_both_formats() {
+            assert!(Tiles::ALL.contains(&crate::dense_wide::FITS_EVERY_CARD));
+            for format in [WeightFormat::Bf16, WeightFormat::Int8Rows] {
+                assert!(crate::dense_wide::FITS_EVERY_CARD.shared_bytes(format) <= 48 << 10);
+            }
         }
     }
 

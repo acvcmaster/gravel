@@ -32,6 +32,7 @@ use super::weights::{DenseWeights, EMBEDDING_BYTES, STAGING_BYTES, Target, load_
 use super::window::{CardWindow, ControlWords, Families, HeadRows, WindowSetup};
 use crate::draft::DraftConfig;
 use crate::experts::ExpertId;
+use crate::experts::cache::PASS_RAM;
 use crate::experts::card::{CardSetup, CardTier, RouteReport};
 use crate::experts::counters::ExpertSnapshot;
 use crate::experts::peer::{PeerCard, PeerConfig, PeerMemory, PeerRows, PeerSetup};
@@ -119,7 +120,7 @@ impl HostWeights {
     }
 
     /// Bytes it takes of the RAM with a share of the experts, for a number of layers, pinned or not. With all of them, the
-    /// same as [`Self::bytes`].
+    /// same as [`Self::bytes`]; with a cache, the cache, the embedding, the stagers and the buffers of a prompt pass's reads.
     #[must_use]
     pub const fn bytes_with((share, layers): (ExpertShare, usize)) -> usize {
         match share {
@@ -128,6 +129,7 @@ impl HostWeights {
                 share.bytes(layers)
                     + EMBEDDING_BYTES.next_multiple_of(PIN_STEP)
                     + STAGERS * stager_bytes()
+                    + PASS_RAM
             }
         }
     }
@@ -596,11 +598,16 @@ pub fn open_card(ordinal: u32) -> Result<Context> {
     init()?;
     let context = Context::new(&Device::get(ordinal)?)?;
     Variant::for_context(&context)?;
+    gravel_kernels::arch::check_card(&context)?;
     Ok(context)
 }
 
-/// Bytes free on a card.
+/// Bytes free on a card: from NVML on NVIDIA's, from HIP on AMD's, which have no NVML.
 fn free_bytes(context: &Context) -> Result<usize> {
+    if context.vendor() == gravel_sys::cuda::Vendor::Amd {
+        return Ok(context.memory_info()?.0);
+    }
+
     let nvml = Nvml::init()?;
     let sample = nvml.gpu(&context.device().pci_bus_id()?)?.sample()?;
     let free = sample.memory_total.saturating_sub(sample.memory_used);

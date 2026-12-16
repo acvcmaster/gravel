@@ -26,8 +26,6 @@ const FOR_SLOTS: &[&str] = &["batch-rows", "prompt-slice-tokens"];
 /// in chunks of that size too.
 const FOR_CARDS: &[&str] = &[
     "gpu-experts",
-    // The CPU mode keeps all experts in RAM for now (`ssd-experts.md`).
-    "expert-ram",
     "vram-free-mib",
     "prompt-path",
     "prompt-pass-tokens",
@@ -82,6 +80,10 @@ struct Moot {
     why: &'static str,
     /// The others.
     names: &'static [&'static str],
+    /// Whether they are refused from any source. Otherwise a setting of the config file is left alone if the command
+    /// line made it meaningless. The CPU mode refuses the settings of the cards wherever they come from: a file made
+    /// for a card would otherwise be honoured in part without a word.
+    any_source: bool,
 }
 
 /// Turns what was found into a result.
@@ -94,8 +96,8 @@ fn refuse(problems: Vec<String>) -> Result<(), SettingsError> {
 }
 
 impl Resolved {
-    /// What makes other settings meaningless.
-    fn moot(&self) -> [Moot; 12] {
+    /// What makes the settings of the cards meaningless: the CPU mode, and one card.
+    fn moot_of_cards(&self) -> [Moot; 2] {
         let settings = &self.settings;
         [
             Moot {
@@ -103,7 +105,27 @@ impl Resolved {
                 by: "gpu",
                 why: "is for a card, and has no effect in the CPU mode, --gpu none",
                 names: FOR_CARDS,
+                any_source: true,
             },
+            Moot {
+                applies: settings.gpu.peer.is_none(),
+                by: "gpu",
+                why: "is about a second card, so it needs --gpu MAIN,PEER",
+                names: &[
+                    "peer-alloc",
+                    "peer-vram-free-mib",
+                    "peer-deadline-ms",
+                    "peer-reply",
+                ],
+                any_source: settings.gpu.is_cpu(),
+            },
+        ]
+    }
+
+    /// What makes other settings meaningless.
+    fn moot(&self) -> Vec<Moot> {
+        let settings = &self.settings;
+        let others = [
             Moot {
                 applies: settings.prompt_path == Switch::Off,
                 by: "prompt-path",
@@ -117,35 +139,28 @@ impl Resolved {
                     "prompt-slice-tokens",
                     "prompt-timeout-secs",
                 ],
+                any_source: false,
             },
             Moot {
                 applies: settings.ngram_table == TablePlace::Ram,
                 by: "ngram-table",
                 why: "has no effect with --ngram-table ram, which has no cache and no reads",
                 names: &["ngram-cache-mib", "ngram-queue-depth"],
-            },
-            Moot {
-                applies: settings.gpu.peer.is_none(),
-                by: "gpu",
-                why: "is about a second card, so it needs --gpu MAIN,PEER",
-                names: &[
-                    "peer-alloc",
-                    "peer-vram-free-mib",
-                    "peer-deadline-ms",
-                    "peer-reply",
-                ],
+                any_source: false,
             },
             Moot {
                 applies: settings.gpu.peer.is_some(),
                 by: "gpu",
                 why: "is for one card: with two, --peer-alloc says how many experts each of them holds",
                 names: &["gpu-experts"],
+                any_source: false,
             },
             Moot {
                 applies: settings.swap_policy == Ranking::Lru,
                 by: "swap-policy",
                 why: "has no effect with --swap-policy lru",
                 names: &["swap-half-life-tokens"],
+                any_source: false,
             },
             Moot {
                 applies: settings.vision == Switch::Off,
@@ -158,12 +173,14 @@ impl Resolved {
                     "image-memory-mib",
                     "image-timeout-secs",
                 ],
+                any_source: false,
             },
             Moot {
                 applies: settings.expert_prediction != Guessing::TokenId,
                 by: "expert-prediction",
                 why: "has no effect without --expert-prediction token-id",
                 names: &["expert-prediction-percent"],
+                any_source: false,
             },
             Moot {
                 applies: settings.expert_prediction != Guessing::Router,
@@ -174,30 +191,36 @@ impl Resolved {
                     "expert-prediction-spares",
                     "expert-prediction-margin-us",
                 ],
+                any_source: false,
             },
             Moot {
                 applies: settings.drafter == Drafter::Off,
                 by: "drafter",
                 why: "has no effect without a --drafter",
                 names: &["draft-tokens"],
+                any_source: false,
             },
             Moot {
                 applies: settings.web_ui == Switch::Off,
                 by: "web-ui",
                 why: "is for the web page, which --no-web-ui turns off, so it would do nothing",
                 names: &["web-search"],
+                any_source: false,
             },
             Moot {
                 applies: settings.slots.get() == 1,
                 by: "slots",
                 why: "has no effect with one slot",
                 names: FOR_SLOTS,
+                any_source: false,
             },
-        ]
+        ];
+        self.moot_of_cards().into_iter().chain(others).collect()
     }
 
-    /// The settings that mean nothing and have another value than the default one, each with what to say about it. The
-    /// default value asks for nothing, so nobody misses it.
+    /// The settings that mean nothing and have another value than the default one, each with what to say about it and
+    /// the origin of the setting that makes it meaningless, or [`Origin::Default`] if it is refused from any source.
+    /// The default value asks for nothing, so nobody misses it.
     fn without_effect(&self) -> Vec<(&'static str, &'static str, Origin)> {
         let differs = |name: &str| {
             self.iter()
@@ -207,9 +230,12 @@ impl Resolved {
             .iter()
             .filter(|moot| moot.applies)
             .flat_map(|moot| {
-                moot.names
-                    .iter()
-                    .map(|name| (*name, moot.why, self.origin(moot.by)))
+                let by = if moot.any_source {
+                    Origin::Default
+                } else {
+                    self.origin(moot.by)
+                };
+                moot.names.iter().map(move |name| (*name, moot.why, by))
             })
             .filter(|(name, ..)| differs(name))
             .collect()
@@ -222,7 +248,8 @@ impl Resolved {
     }
 
     /// What was asked for and cannot happen. A setting of the config file is left alone if the command line made it
-    /// meaningless: the command line wins, and the file is still right without it.
+    /// meaningless: the command line wins, and the file is still right without it. The settings of the cards in the CPU
+    /// mode are the exception (see [`Moot::any_source`]).
     fn unheard(&self, by_whom: Use) -> Vec<String> {
         let is_used =
             |name| by_whom == Use::Server || !FOR_SLOTS.contains(&name) && name != "web-search";
@@ -443,6 +470,35 @@ mod tests {
                     .unwrap()
                     .check(Use::Server)
                     .is_err()
+            );
+        }
+
+        #[test]
+        fn refuses_settings_of_the_cards_in_the_file_when_the_command_line_asks_for_the_cpu_mode() {
+            let file = given(&[
+                ("gpu", "0,1"),
+                ("gpu-experts", "9"),
+                ("peer-alloc", "1,1"),
+                ("prompt-fp4", "on"),
+            ]);
+            let line = given(&[("gpu", "none")]);
+            let refused = Resolved::new((&file, &line))
+                .unwrap()
+                .check(Use::Server)
+                .unwrap_err()
+                .to_string();
+            for part in ["--gpu-experts", "--peer-alloc", "--prompt-fp4"] {
+                assert!(refused.contains(part), "{part}: {refused}");
+            }
+
+            // A second card that the command line drops is still the user's to decide without the CPU mode.
+            let one = given(&[("gpu", "0")]);
+            let file = given(&[("gpu", "0,1"), ("peer-alloc", "1,1")]);
+            assert!(
+                Resolved::new((&file, &one))
+                    .unwrap()
+                    .check(Use::Server)
+                    .is_ok()
             );
         }
 

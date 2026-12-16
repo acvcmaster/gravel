@@ -9,8 +9,10 @@ use gravel_sys::pinned::available_kib;
 
 use super::{Finding, Report, Verdict, format_name, judge, pack};
 use crate::backend::CardOptions;
-use crate::cpu::{CpuPlan, plan};
+use crate::cpu::{CpuError, CpuPlan, request};
 use crate::decode::EngineConfig;
+use crate::experts::store::ExpertShare;
+use gravel_model::geometry::EXPERTS_TOTAL;
 
 /// What to check.
 #[derive(Clone, Copy, Debug)]
@@ -49,15 +51,21 @@ pub enum CpuSuggestion {
     },
 }
 
-/// The plan of the CPU mode in another dense format.
-fn plan_as((options, format): (&CardOptions, WeightFormat)) -> CpuPlan {
-    plan(&CardOptions {
-        engine: EngineConfig {
-            format,
-            ..options.engine.clone()
-        },
-        ..options.clone()
-    })
+/// The plan of the CPU mode in another dense format for what is available, with as many experts in RAM as
+/// `--expert-ram` gives.
+fn plan_as(
+    ((options, format), available): ((&CardOptions, WeightFormat), u64),
+) -> Result<CpuPlan, CpuError> {
+    CpuPlan::fit((
+        &request(&CardOptions {
+            engine: EngineConfig {
+                format,
+                ..options.engine.clone()
+            },
+            ..options.clone()
+        }),
+        available,
+    ))
 }
 
 /// The line of the RAM: what the plan takes and what is available.
@@ -66,8 +74,18 @@ fn ram_line((plan, available): (&CpuPlan, u64)) -> String {
         0 => String::new(),
         bytes => format!(", the n-gram table {}", units::bytes(bytes)),
     };
+    let share = match plan.share {
+        ExpertShare::All => String::new(),
+        ExpertShare::Cached(places) => format!(
+            " ({} of {} in RAM, the rest read from the SSD; the least that runs takes {})",
+            units::count(places as u64),
+            units::count(EXPERTS_TOTAL as u64),
+            units::bytes(plan.least().taken())
+        ),
+    };
     format!(
-        "{} are available; the CPU mode takes {}: experts {}, dense weights {}, KV cells {}{table}, and leaves {} free",
+        "{} are available; the CPU mode takes {}: experts {}{share}, dense weights {}, KV cells {}{table}, and leaves {} \
+         free",
         units::bytes(available),
         units::bytes(plan.taken()),
         units::bytes(plan.experts),
@@ -87,15 +105,20 @@ pub fn examine_cpu(request: &CpuCheck<'_>, report: Report<'_>) -> CpuSuggestion 
 
         report(finding);
     };
-    let kernels = if KernelVariant::Avx2.is_supported() {
-        let vnni = if KernelVariant::AvxVnni.is_supported() {
-            ", and AVX-VNNI for the experts"
-        } else {
-            ""
-        };
-        Ok(format!("AVX2, FMA and F16C{vnni}"))
-    } else {
-        Err("this CPU lacks AVX2, FMA or F16C, which the CPU mode needs")
+    let kernels = match (
+        KernelVariant::BASELINE.is_supported(),
+        cfg!(target_arch = "x86_64"),
+    ) {
+        (true, _) => {
+            let vnni = if KernelVariant::AvxVnni.is_supported() {
+                ", and AVX-VNNI for the experts"
+            } else {
+                ""
+            };
+            Ok(format!("{}{vnni}", KernelVariant::BASELINE.features()))
+        }
+        (false, true) => Err("this CPU lacks AVX2, FMA or F16C, which the CPU mode needs"),
+        (false, false) => Err("this CPU lacks NEON, which the CPU mode needs"),
     };
     needed(judge(("cpu mode kernels", kernels)));
     let options = request.options;
@@ -108,51 +131,68 @@ pub fn examine_cpu(request: &CpuCheck<'_>, report: Report<'_>) -> CpuSuggestion 
         )
     });
     needed(judge(("cpu mode threads", threads)));
-    if let Some((path, checksums)) = request.pack {
-        pack(
-            (path, checksums, options.engine.ngram.table, false),
-            &mut needed,
-        );
-    }
-
     let available = available_kib() * 1024;
     let asked = options.engine.format;
-    let wanted = plan_as((options, asked));
-    let int8 = plan_as((options, WeightFormat::Int8Rows));
+    let wanted = plan_as(((options, asked), available));
+    let int8 = plan_as(((options, WeightFormat::Int8Rows), available));
     let setup = |format| CpuSetup {
         context: options.engine.context,
         format,
     };
-    let (chosen, reasons) = match (
-        wanted.check_against(available),
-        int8.check_against(available),
-    ) {
-        (Ok(()), _) => (Some(setup(asked)), Vec::new()),
-        (Err(_), Ok(())) if !request.format_fixed => (
-            Some(setup(WeightFormat::Int8Rows)),
+    // BF16 with experts on the SSD fits where int8 with all of them in RAM would too, but every token then waits for reads:
+    // int8 is chosen first when it keeps more experts in RAM, unless the format was given.
+    let more_in_ram =
+        |(wanted, int8): (&CpuPlan, &CpuPlan)| int8.experts_in_ram() > wanted.experts_in_ram();
+    let (chosen, reasons, failure) = match (wanted, int8) {
+        (Ok(wanted), Ok(int8)) if !request.format_fixed && more_in_ram((&wanted, &int8)) => (
+            Some((setup(WeightFormat::Int8Rows), int8)),
             vec![format!(
-                "--dense {} needs {} more RAM than there is; int8 rows fit",
+                "--dense {} keeps only {} of {} experts in RAM; int8 rows keep {}",
                 format_name(asked),
-                units::bytes(wanted.needed().saturating_sub(available))
+                units::count(wanted.experts_in_ram() as u64),
+                units::count(EXPERTS_TOTAL as u64),
+                units::count(int8.experts_in_ram() as u64)
             )],
+            None,
         ),
-        (Err(error), _) => {
-            needed(Finding {
-                subject: "cpu mode ram".to_owned(),
-                verdict: Verdict::Bad,
-                detail: error.to_string(),
-            });
-            (None, Vec::new())
-        }
+        (Ok(wanted), _) => (Some((setup(asked), wanted)), Vec::new(), None),
+        (Err(_), Ok(int8)) if !request.format_fixed => (
+            Some((setup(WeightFormat::Int8Rows), int8)),
+            vec![format!(
+                "--dense {} does not fit in RAM; int8 rows fit",
+                format_name(asked)
+            )],
+            None,
+        ),
+        (Err(error), _) => (None, Vec::new(), Some(error)),
     };
-    if let Some(chosen) = chosen {
-        let plan = plan_as((options, chosen.format));
+    if let Some((path, checksums)) = request.pack {
+        let cached = chosen
+            .as_ref()
+            .is_some_and(|(_, plan)| plan.share != ExpertShare::All);
+        pack(
+            (path, checksums, options.engine.ngram.table, cached),
+            &mut needed,
+        );
+    }
+
+    if let Some(error) = failure {
+        needed(Finding {
+            subject: "cpu mode ram".to_owned(),
+            verdict: Verdict::Bad,
+            detail: error.to_string(),
+        });
+    }
+
+    if let Some((_, plan)) = &chosen {
         needed(Finding {
             subject: "cpu mode ram".to_owned(),
             verdict: Verdict::Good,
-            detail: ram_line((&plan, available)),
+            detail: ram_line((plan, available)),
         });
     }
+
+    let chosen = chosen.map(|(setup, _)| setup);
 
     match chosen {
         Some(setup) if fix.is_empty() => CpuSuggestion::Fits { setup, reasons },
@@ -168,6 +208,8 @@ mod tests {
         #[test]
         fn gives_the_parts_and_the_table_only_in_ram() {
             let plan = CpuPlan {
+                share: crate::experts::store::ExpertShare::All,
+                asked: crate::ram::ExpertRam::Auto,
                 experts: 1 << 30,
                 dense: 2 << 30,
                 cells: 3 << 20,

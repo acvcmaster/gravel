@@ -1,4 +1,9 @@
-//! Safe RAII wrappers over the CUDA driver API.
+//! Safe RAII wrappers over the CUDA driver API, which also serve AMD cards through HIP.
+//!
+//! A card is NVIDIA's or AMD's ([`Vendor`]). HIP's runtime API maps one to one onto the driver calls made here, so
+//! [`crate::hip`] implements them over HIP, and every call goes to the library of the vendor of the process's cards: the
+//! first [`Context`] decides it, and a context on the other vendor's card is refused. Device queries go to the device's
+//! own vendor, so every card can be listed. See `docs/spec/amd.md`.
 //!
 //! Every handle keeps its [`Context`] alive, so destruction order cannot go wrong. Calls make the
 //! owning context current on the calling thread first, at the cost of one thread-local comparison
@@ -15,6 +20,58 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// Declares the driver's functions once: as the CUDA driver's, opened at run time (`nv`), and as functions of the same
+/// names and signatures that call the CUDA driver or, for AMD cards, [`crate::hip::cu`] (see [`vendor`]).
+macro_rules! driver_api {
+    (
+        $(
+            $(#[$meta:meta])*
+            pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $missing:expr;
+        )*
+    ) => {
+        /// The CUDA driver's functions, opened at run time.
+        pub(crate) mod nv {
+            #[allow(clippy::wildcard_imports, reason = "the types of the declarations, which are the parent's")]
+            use super::*;
+
+            crate::dynamic::dynamic_api! {
+                library crate::dynamic::CUDA;
+                $(
+                    $(#[$meta])*
+                    pub fn $name($($arg: $ty),*) -> $ret = $missing;
+                )*
+            }
+        }
+
+        $(
+            $(#[$meta])*
+            ///
+            /// # Safety
+            ///
+            /// As for the C function.
+            #[allow(non_snake_case, reason = "the names of the C functions")]
+            #[allow(clippy::too_many_arguments, reason = "the signature of a C function, which is not ours")]
+            pub unsafe fn $name($($arg: $ty),*) -> $ret {
+                match super::vendor() {
+                    // SAFETY: the caller keeps the C function's contract.
+                    super::Vendor::Nvidia => unsafe { nv::$name($($arg),*) },
+                    // SAFETY: as above; `hip::cu` keeps the same contract over HIP.
+                    super::Vendor::Amd => unsafe { crate::hip::cu::$name($($arg),*) },
+                }
+            }
+        )*
+
+        /// Why the library of the current vendor cannot be used, if it cannot.
+        #[must_use]
+        pub fn load_error() -> Option<&'static str> {
+            match super::vendor() {
+                super::Vendor::Nvidia => nv::load_error(),
+                super::Vendor::Amd => crate::hip::load_error(),
+            }
+        }
+    };
+}
 
 /// Raw declarations from `cuda.h`, using the versioned symbols its macros select.
 pub(crate) mod ffi {
@@ -33,6 +90,8 @@ pub(crate) mod ffi {
     pub const ATTRIBUTE_CAPABILITY_MAJOR: c_int = 75;
     /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
     pub const ATTRIBUTE_CAPABILITY_MINOR: c_int = 76;
+    /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`.
+    pub const ATTRIBUTE_SHARED_PER_BLOCK_OPTIN: c_int = 97;
     /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
     pub const FUNC_MAX_DYNAMIC_SHARED: c_int = 8;
     /// `CU_MEMHOSTALLOC_PORTABLE` and `CU_MEMHOSTREGISTER_PORTABLE`.
@@ -48,8 +107,7 @@ pub(crate) mod ffi {
     /// What a call returns if the driver's library cannot be loaded. No `CUresult` has this value.
     pub const NOT_LOADED: CuResult = -1;
 
-    crate::dynamic::dynamic_api! {
-        library crate::dynamic::CUDA;
+    driver_api! {
         /// `cuInit`.
         pub fn cuInit(flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuDriverGetVersion`.
@@ -69,6 +127,8 @@ pub(crate) mod ffi {
         -> CuResult = NOT_LOADED;
         /// `cuDeviceGetPCIBusId`.
         pub fn cuDeviceGetPCIBusId(id: *mut c_char, len: c_int, device: c_int) -> CuResult = NOT_LOADED;
+        /// `cuMemGetInfo`.
+        pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CuResult = NOT_LOADED;
         /// `cuCtxCreate`.
         pub fn cuCtxCreate_v4(
             context: *mut Handle,
@@ -185,6 +245,79 @@ pub(crate) mod ffi {
     }
 }
 
+/// `cuDriverGetVersion` alone, from its own lookup: a driver too old for [`ffi`]'s newest entry point still answers
+/// it, so the refusal can say which CUDA version the driver has.
+#[allow(
+    dead_code,
+    reason = "the macro also writes `load_error`, which only the full table needs"
+)]
+mod version_ffi {
+    use std::ffi::c_int;
+
+    /// What the call returns if the library cannot be loaded, as in [`super::ffi`].
+    const NOT_LOADED: super::ffi::CuResult = super::ffi::NOT_LOADED;
+    crate::dynamic::dynamic_api! {
+        library crate::dynamic::CUDA;
+        /// `cuDriverGetVersion`.
+        pub fn cuDriverGetVersion(version: *mut c_int) -> super::ffi::CuResult = NOT_LOADED;
+    }
+}
+
+/// The oldest driver that has every entry point Gravel loads, as `cuDriverGetVersion` reports it
+/// (`1000 * major + 10 * minor`): `cuEventElapsedTime_v2` arrived with CUDA 12.8, in driver release 570, which
+/// also covers Pascal and Volta (their last driver branch is 580). From NVIDIA's API documentation; no driver this
+/// old was run here.
+pub const MIN_DRIVER_API: u32 = 12_080;
+
+/// A CUDA version as `cuDriverGetVersion` reports it, in words: `12080` is `12.8`.
+#[must_use]
+pub fn version_text(version: u32) -> String {
+    format!("{}.{}", version / 1000, version % 1000 / 10)
+}
+
+/// The maker of a card, which decides the library its calls go to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vendor {
+    /// NVIDIA, through the CUDA driver.
+    Nvidia,
+    /// AMD, through the HIP runtime.
+    Amd,
+}
+
+impl std::fmt::Display for Vendor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Nvidia => "NVIDIA",
+            Self::Amd => "AMD",
+        })
+    }
+}
+
+/// The vendor of the cards this process computes on, set by its first [`Context`].
+static PROCESS_VENDOR: OnceLock<Vendor> = OnceLock::new();
+
+thread_local! {
+    /// The vendor of the device whose query this thread is making, which overrides [`PROCESS_VENDOR`] for it.
+    static QUERY_VENDOR: Cell<Option<Vendor>> = const { Cell::new(None) };
+}
+
+/// The vendor whose library a driver call goes to: the queried device's, else the process's, else NVIDIA, which is
+/// what every call went to before AMD cards existed here.
+fn vendor() -> Vendor {
+    QUERY_VENDOR
+        .get()
+        .or_else(|| PROCESS_VENDOR.get().copied())
+        .unwrap_or(Vendor::Nvidia)
+}
+
+/// Runs `call` with the driver calls of this thread going to `vendor`'s library.
+fn as_vendor<R>((vendor, call): (Vendor, impl FnOnce() -> R)) -> R {
+    let before = QUERY_VENDOR.replace(Some(vendor));
+    let result = call();
+    QUERY_VENDOR.set(before);
+    result
+}
+
 /// An error from the driver or from a check these wrappers make before calling it.
 #[derive(Debug, thiserror::Error)]
 pub enum CudaError {
@@ -230,6 +363,30 @@ pub enum CudaError {
     /// A dimension does not fit the driver's parameter type.
     #[error("value {0} does not fit the driver's parameter type")]
     TooLarge(usize),
+    /// The driver is older than the entry points Gravel loads.
+    #[error(
+        "the NVIDIA driver supports CUDA {}, and Gravel needs CUDA {} or later (driver release 570 or later): {missing}",
+        version_text(*found),
+        version_text(MIN_DRIVER_API)
+    )]
+    DriverTooOld {
+        /// The version the driver reports.
+        found: u32,
+        /// Why the full set of entry points did not load.
+        missing: String,
+    },
+    /// A context on one vendor's card, in a process that already computes on the other's.
+    #[error(
+        "this process computes on {process} cards and cannot also open the {asked} card {ordinal}"
+    )]
+    MixedVendors {
+        /// The vendor of the process's first context.
+        process: Vendor,
+        /// The vendor of the card asked for.
+        asked: Vendor,
+        /// The card's ordinal.
+        ordinal: u32,
+    },
 }
 
 /// The result of a CUDA operation.
@@ -242,13 +399,25 @@ pub(crate) fn check((call, code): (&'static str, ffi::CuResult)) -> Result<()> {
     }
 
     if code == ffi::NOT_LOADED {
+        let library = match vendor() {
+            Vendor::Nvidia => "the CUDA driver's library",
+            Vendor::Amd => "the HIP runtime's library",
+        };
         return Err(CudaError::Driver {
             call,
             code,
             message: format!(
-                "the CUDA driver's library cannot be loaded ({})",
+                "{library} cannot be loaded ({})",
                 ffi::load_error().unwrap_or("unknown reason")
             ),
+        });
+    }
+
+    if vendor() == Vendor::Amd {
+        return Err(CudaError::Driver {
+            call,
+            code,
+            message: format!("HIP runtime: {}", crate::hip::describe(code)),
         });
     }
 
@@ -279,11 +448,80 @@ pub(crate) fn check((call, code): (&'static str, ffi::CuResult)) -> Result<()> {
 ///
 /// Fails if the driver cannot be initialized, for example with no NVIDIA kernel module loaded.
 pub fn init() -> Result<()> {
-    /// The status of the first `cuInit`.
-    static STATUS: OnceLock<ffi::CuResult> = OnceLock::new();
-    // SAFETY: `cuInit` takes no pointers, and flags must be 0.
-    let code = *STATUS.get_or_init(|| unsafe { ffi::cuInit(0) });
-    check(("cuInit", code))
+    let (nvidia, amd) = statuses();
+    if nvidia == 0 || amd == 0 {
+        return Ok(());
+    }
+
+    if let Some(too_old) = nvidia_too_old() {
+        return Err(too_old);
+    }
+
+    as_vendor((Vendor::Nvidia, || check(("cuInit", nvidia))))
+}
+
+/// An NVIDIA driver whose library opens but lacks an entry point Gravel loads, because it is older than
+/// [`MIN_DRIVER_API`]; `cuDriverGetVersion` alone still answers, so the refusal names its CUDA version.
+fn nvidia_too_old() -> Option<CudaError> {
+    let missing = as_vendor((Vendor::Nvidia, ffi::load_error))?;
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid out-pointer for the duration of the call.
+    let code = unsafe { version_ffi::cuDriverGetVersion(&raw mut version) };
+    let found = u32::try_from(version).unwrap_or(0);
+    (code == 0 && found < MIN_DRIVER_API).then(|| CudaError::DriverTooOld {
+        found,
+        missing: missing.to_owned(),
+    })
+}
+
+/// The status of the first `cuInit` and of the first `hipInit`, which may each fail for want of the library or a card.
+fn statuses() -> (ffi::CuResult, ffi::CuResult) {
+    /// The statuses of the first calls.
+    static STATUS: OnceLock<(ffi::CuResult, ffi::CuResult)> = OnceLock::new();
+    *STATUS.get_or_init(|| {
+        // SAFETY: `cuInit` takes no pointers, and flags must be 0.
+        let init = || unsafe { ffi::cuInit(0) };
+        (
+            as_vendor((Vendor::Nvidia, init)),
+            as_vendor((Vendor::Amd, init)),
+        )
+    })
+}
+
+/// The number of cards of one vendor whose library initialized, 0 for one that did not.
+fn count_of(vendor: Vendor) -> Result<u32> {
+    let (nvidia, amd) = statuses();
+    let status = match vendor {
+        Vendor::Nvidia => nvidia,
+        Vendor::Amd => amd,
+    };
+    if status != 0 {
+        return Ok(0);
+    }
+
+    as_vendor((vendor, || {
+        let mut count: c_int = 0;
+        // SAFETY: `count` is a valid out-pointer for the duration of the call.
+        let code = unsafe { ffi::cuDeviceGetCount(&raw mut count) };
+        check(("cuDeviceGetCount", code))?;
+        Ok(u32::try_from(count).unwrap_or(0))
+    }))
+}
+
+/// Returns the version of AMD's HIP runtime, as `10,000,000 * major + 100,000 * minor + patch`.
+///
+/// # Errors
+///
+/// Fails if the runtime cannot be loaded or initialized.
+pub fn hip_version() -> Result<u32> {
+    init()?;
+    as_vendor((Vendor::Amd, || {
+        let mut version: c_int = 0;
+        // SAFETY: `version` is a valid out-pointer for the duration of the call.
+        let code = unsafe { ffi::cuDriverGetVersion(&raw mut version) };
+        check(("hipRuntimeGetVersion", code))?;
+        Ok(u32::try_from(version).unwrap_or(0))
+    }))
 }
 
 /// Returns the newest CUDA version the driver supports, as `1000 * major + 10 * minor`.
@@ -293,25 +531,23 @@ pub fn init() -> Result<()> {
 /// Fails if the driver cannot be initialized or queried.
 pub fn driver_version() -> Result<u32> {
     init()?;
-    let mut version: c_int = 0;
-    // SAFETY: `version` is a valid out-pointer for the duration of the call.
-    let code = unsafe { ffi::cuDriverGetVersion(&raw mut version) };
-    check(("cuDriverGetVersion", code))?;
-    Ok(u32::try_from(version).unwrap_or(0))
+    as_vendor((Vendor::Nvidia, || {
+        let mut version: c_int = 0;
+        // SAFETY: `version` is a valid out-pointer for the duration of the call.
+        let code = unsafe { ffi::cuDriverGetVersion(&raw mut version) };
+        check(("cuDriverGetVersion", code))?;
+        Ok(u32::try_from(version).unwrap_or(0))
+    }))
 }
 
-/// Returns the number of CUDA devices.
+/// Returns the number of cards: NVIDIA's, then AMD's, which is the order of their ordinals.
 ///
 /// # Errors
 ///
-/// Fails if the driver cannot be initialized or queried.
+/// Fails if neither library can be initialized, or one that was cannot be queried.
 pub fn device_count() -> Result<u32> {
     init()?;
-    let mut count: c_int = 0;
-    // SAFETY: `count` is a valid out-pointer for the duration of the call.
-    let code = unsafe { ffi::cuDeviceGetCount(&raw mut count) };
-    check(("cuDeviceGetCount", code))?;
-    Ok(u32::try_from(count).unwrap_or(0))
+    Ok(count_of(Vendor::Nvidia)? + count_of(Vendor::Amd)?)
 }
 
 /// One physical GPU.
@@ -319,30 +555,85 @@ pub fn device_count() -> Result<u32> {
 pub struct Device {
     /// The driver's device handle.
     handle: c_int,
-    /// The CUDA ordinal this device was opened by.
+    /// The ordinal this device was opened by: NVIDIA's cards first, then AMD's.
     ordinal: u32,
+    /// Who made it, which decides the library its calls go to.
+    vendor: Vendor,
 }
 
 impl Device {
-    /// Opens the device with this CUDA ordinal.
+    /// Opens the device with this ordinal: NVIDIA's cards come first, then AMD's.
     ///
     /// # Errors
     ///
     /// Fails if the ordinal does not exist.
     pub fn get(ordinal: u32) -> Result<Self> {
         init()?;
-        let index = c_int::try_from(ordinal).map_err(|_| CudaError::TooLarge(ordinal as usize))?;
-        let mut handle: c_int = 0;
-        // SAFETY: `handle` is a valid out-pointer for the duration of the call.
-        let code = unsafe { ffi::cuDeviceGet(&raw mut handle, index) };
-        check(("cuDeviceGet", code))?;
-        Ok(Self { handle, ordinal })
+        let nvidia = count_of(Vendor::Nvidia)?;
+        let (vendor, local) = if ordinal < nvidia || count_of(Vendor::Amd)? == 0 {
+            (Vendor::Nvidia, ordinal)
+        } else {
+            (Vendor::Amd, ordinal - nvidia)
+        };
+        let index = c_int::try_from(local).map_err(|_| CudaError::TooLarge(ordinal as usize))?;
+        as_vendor((vendor, || {
+            let mut handle: c_int = 0;
+            // SAFETY: `handle` is a valid out-pointer for the duration of the call.
+            let code = unsafe { ffi::cuDeviceGet(&raw mut handle, index) };
+            check(("cuDeviceGet", code))?;
+            Ok(Self {
+                handle,
+                ordinal,
+                vendor,
+            })
+        }))
     }
 
-    /// Returns the CUDA ordinal.
+    /// Returns the ordinal.
     #[must_use]
     pub fn ordinal(&self) -> u32 {
         self.ordinal
+    }
+
+    /// Returns who made the card.
+    #[must_use]
+    pub fn vendor(&self) -> Vendor {
+        self.vendor
+    }
+
+    /// Returns the AMD architecture name, such as `gfx1100`, without feature suffixes; `None` for an NVIDIA card.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the runtime query fails.
+    pub fn gfx_name(&self) -> Result<Option<String>> {
+        if self.vendor == Vendor::Nvidia {
+            return Ok(None);
+        }
+
+        as_vendor((Vendor::Amd, || {
+            crate::hip::arch_name(self.handle)
+                .map(Some)
+                .or_else(|code| check(("hipGetDeviceProperties", code)).map(|()| None))
+        }))
+    }
+
+    /// Returns the rate of the constant wall clock that AMD kernels time waits with, in kHz; `None` for an NVIDIA card.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the runtime query fails.
+    pub fn wall_clock_khz(&self) -> Result<Option<u32>> {
+        if self.vendor == Vendor::Nvidia {
+            return Ok(None);
+        }
+
+        as_vendor((Vendor::Amd, || {
+            match crate::hip::attribute((self.handle, crate::hip::ffi::ATTRIBUTE_WALL_CLOCK_RATE)) {
+                Ok(rate) => Ok(Some(u32::try_from(rate).unwrap_or(0))),
+                Err(code) => check(("hipDeviceGetAttribute", code)).map(|()| None),
+            }
+        }))
     }
 
     /// Returns the marketing name.
@@ -352,9 +643,11 @@ impl Device {
     /// Fails if the driver query fails.
     pub fn name(&self) -> Result<String> {
         let mut text = [0 as c_char; 256];
-        // SAFETY: the buffer is writable for the length passed.
-        let code = unsafe { ffi::cuDeviceGetName(text.as_mut_ptr(), 256, self.handle) };
-        check(("cuDeviceGetName", code))?;
+        as_vendor((self.vendor, || {
+            // SAFETY: the buffer is writable for the length passed.
+            let code = unsafe { ffi::cuDeviceGetName(text.as_mut_ptr(), 256, self.handle) };
+            check(("cuDeviceGetName", code))
+        }))?;
         // SAFETY: on success the driver wrote a NUL-terminated string into the buffer.
         Ok(unsafe { CStr::from_ptr(text.as_ptr()) }
             .to_string_lossy()
@@ -368,9 +661,11 @@ impl Device {
     /// Fails if the driver query fails.
     pub fn total_memory(&self) -> Result<usize> {
         let mut bytes = 0usize;
-        // SAFETY: `bytes` is a valid out-pointer for the duration of the call.
-        let code = unsafe { ffi::cuDeviceTotalMem_v2(&raw mut bytes, self.handle) };
-        check(("cuDeviceTotalMem", code))?;
+        as_vendor((self.vendor, || {
+            // SAFETY: `bytes` is a valid out-pointer for the duration of the call.
+            let code = unsafe { ffi::cuDeviceTotalMem_v2(&raw mut bytes, self.handle) };
+            check(("cuDeviceTotalMem", code))
+        }))?;
         Ok(bytes)
     }
 
@@ -395,6 +690,16 @@ impl Device {
         ))
     }
 
+    /// Returns the most shared memory one block may use when its kernel asks for it, in bytes: 48 KiB on Pascal,
+    /// 96 KiB on Volta, 64 KiB on Turing, 99 KiB on the cards here.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver query fails.
+    pub fn shared_per_block_optin(&self) -> Result<u32> {
+        self.attribute(ffi::ATTRIBUTE_SHARED_PER_BLOCK_OPTIN)
+    }
+
     /// Returns the width of the memory bus, in bits.
     ///
     /// # Errors
@@ -407,9 +712,11 @@ impl Device {
     /// Reads an attribute that is a count.
     fn attribute(&self, attribute: c_int) -> Result<u32> {
         let mut value: c_int = 0;
-        // SAFETY: `value` is a valid out-pointer for the duration of the call.
-        let code = unsafe { ffi::cuDeviceGetAttribute(&raw mut value, attribute, self.handle) };
-        check(("cuDeviceGetAttribute", code))?;
+        as_vendor((self.vendor, || {
+            // SAFETY: `value` is a valid out-pointer for the duration of the call.
+            let code = unsafe { ffi::cuDeviceGetAttribute(&raw mut value, attribute, self.handle) };
+            check(("cuDeviceGetAttribute", code))
+        }))?;
         Ok(u32::try_from(value).unwrap_or(0))
     }
 
@@ -420,9 +727,11 @@ impl Device {
     /// Fails if the driver query fails.
     pub fn pci_bus_id(&self) -> Result<String> {
         let mut text = [0 as c_char; 64];
-        // SAFETY: the buffer is writable for the length passed.
-        let code = unsafe { ffi::cuDeviceGetPCIBusId(text.as_mut_ptr(), 64, self.handle) };
-        check(("cuDeviceGetPCIBusId", code))?;
+        as_vendor((self.vendor, || {
+            // SAFETY: the buffer is writable for the length passed.
+            let code = unsafe { ffi::cuDeviceGetPCIBusId(text.as_mut_ptr(), 64, self.handle) };
+            check(("cuDeviceGetPCIBusId", code))
+        }))?;
         // SAFETY: on success the driver wrote a NUL-terminated string into the buffer.
         Ok(unsafe { CStr::from_ptr(text.as_ptr()) }
             .to_string_lossy()
@@ -478,6 +787,15 @@ impl Context {
     ///
     /// Fails if the driver cannot create a context, for example with the device out of memory.
     pub fn new(device: &Device) -> Result<Self> {
+        let process = *PROCESS_VENDOR.get_or_init(|| device.vendor);
+        if process != device.vendor {
+            return Err(CudaError::MixedVendors {
+                process,
+                asked: device.vendor,
+                ordinal: device.ordinal,
+            });
+        }
+
         let capability = device.compute_capability()?;
         let mut handle: ffi::Handle = ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer, and null params request a regular context.
@@ -506,10 +824,31 @@ impl Context {
         self.0.device
     }
 
-    /// Returns the compute capability of the device, such as `(12, 0)`, as read when the context was created.
+    /// Returns the compute capability of the device, such as `(12, 0)`, as read when the context was created. For an
+    /// AMD card it is HIP's, such as `(11, 0)` for gfx1100.
     #[must_use]
     pub fn compute_capability(&self) -> (u32, u32) {
         self.0.capability
+    }
+
+    /// Returns who made the card.
+    #[must_use]
+    pub fn vendor(&self) -> Vendor {
+        self.0.device.vendor
+    }
+
+    /// Returns the bytes free and in all on the card.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver query fails.
+    pub fn memory_info(&self) -> Result<(usize, usize)> {
+        self.make_current()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: both out-pointers are valid for the duration of the call.
+        let code = unsafe { ffi::cuMemGetInfo_v2(&raw mut free, &raw mut total) };
+        check(("cuMemGetInfo", code))?;
+        Ok((free, total))
     }
 
     /// Makes this context current on the calling thread.
@@ -1553,6 +1892,29 @@ mod tests {
     use super::{
         Context, CudaError, Device, HostRange, Module, check, device_count, is_complete_elf,
     };
+
+    mod version_text {
+        use super::super::{CudaError, MIN_DRIVER_API, version_text};
+
+        #[test]
+        fn writes_major_and_minor() {
+            assert_eq!(version_text(12_080), "12.8");
+            assert_eq!(version_text(13_000), "13.0");
+            assert_eq!(version_text(MIN_DRIVER_API), "12.8");
+        }
+
+        #[test]
+        fn a_driver_too_old_is_refused_with_both_versions() {
+            let error = CudaError::DriverTooOld {
+                found: 12_060,
+                missing: String::from("no symbol cuEventElapsedTime_v2"),
+            };
+            let text = error.to_string();
+            assert!(text.contains("CUDA 12.6"), "{text}");
+            assert!(text.contains("CUDA 12.8 or later"), "{text}");
+            assert!(text.contains("cuEventElapsedTime_v2"), "{text}");
+        }
+    }
 
     mod check_result {
         use super::{CudaError, check};

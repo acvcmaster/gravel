@@ -31,9 +31,7 @@ __device__ __forceinline__ unsigned emulated_e4m3x2_to_bf16x2(unsigned short byt
   const unsigned halves = e4m3x2_to_f16x2(bytes);
   const float low = f16_to_f32(static_cast<unsigned short>(halves & 0xffffu));
   const float high = f16_to_f32(static_cast<unsigned short>(halves >> 16));
-  unsigned lanes;
-  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lanes) : "f"(high), "f"(low));
-  return lanes;
+  return f32x2_to_bf16x2(low, high);
 }
 
 #ifndef GRAVEL_EMULATION_CHECK

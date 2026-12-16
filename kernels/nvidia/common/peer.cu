@@ -16,11 +16,7 @@ __device__ __forceinline__ unsigned wait_for_doorbell(const MoeParams &p) {
   const unsigned long long limit = *p.peer.late == window ? 0 : p.timeout_ns;
   const unsigned long long start = now_ns();
   do {
-    unsigned long long bell;
-    asm volatile("ld.global.acquire.sys.b64 %0, [%1];"
-                 : "=l"(bell)
-                 : "l"(p.peer.doorbell)
-                 : "memory");
+    const unsigned long long bell = load_acquire_sys(p.peer.doorbell);
     if (static_cast<unsigned>(bell) == window) {
       p.peer.times[3] = now_ns();
       return static_cast<unsigned>(bell >> 32);
@@ -130,8 +126,5 @@ extern "C" __global__ void peer_reply(MoeParams p) {
   __threadfence_system();
   p.peer.times[4] = now_ns();
   p.peer.reply[1] = 0;
-  asm volatile("st.global.release.sys.b32 [%0], %1;"
-               :
-               : "l"(p.peer.reply), "r"(*p.window)
-               : "memory");
+  STORE_RELEASE_SYS_32(p.peer.reply, *p.window);
 }

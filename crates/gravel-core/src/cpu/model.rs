@@ -21,7 +21,7 @@ use gravel_model::geometry::{
 use gravel_model::nvfp4::decode_e4m3;
 use gravel_model::reference::{Precision, bf16_round};
 
-use super::experts::CpuExperts;
+use super::routed::RoutedExperts;
 use super::state::{GDN_HISTORY, GROUP, PLE_HISTORY, Sequence};
 use super::weights::{
     Attention, CpuWeights, GDN_QKV, GDN_VALUES, Gdn, Hyper, INDEX_OUT, Moe, QSA_KV, QSA_OUT, QSA_Q,
@@ -90,7 +90,7 @@ fn float(count: usize) -> f32 {
 
 /// `1 / sqrt(mean(x²) + ε)`.
 fn inverse_rms((simd, values): (Simd, &[f32])) -> f32 {
-    let mean = simd.dot((values, values)) / float(values.len());
+    let mean = simd.squares(values) / float(values.len());
     1.0 / (mean + EPSILON).sqrt()
 }
 
@@ -141,7 +141,7 @@ fn rotate((head, rotation): (&mut [f32], &[[f32; FREQUENCIES]; 2])) {
 
 /// `x / sqrt(Σx² + ε)`.
 fn l2_normalize((simd, head): (Simd, &mut [f32])) {
-    let scale = 1.0 / (simd.dot((head, head)) + EPSILON).sqrt();
+    let scale = 1.0 / (simd.squares(head) + EPSILON).sqrt();
     for value in head {
         *value *= scale;
     }
@@ -292,7 +292,7 @@ pub(super) struct CpuModel {
     /// The dense weights.
     weights: CpuWeights,
     /// The routed experts.
-    experts: CpuExperts,
+    experts: RoutedExperts,
     /// Runs experts, and its pool everything else.
     executor: PartialExecutor,
     /// The n-gram table.
@@ -320,7 +320,7 @@ pub(super) struct Parts {
     /// The dense weights.
     pub weights: CpuWeights,
     /// The routed experts.
-    pub experts: CpuExperts,
+    pub experts: RoutedExperts,
     /// The executor, with a pool on the engine's CPUs.
     pub executor: PartialExecutor,
     /// The n-gram table.
@@ -381,6 +381,11 @@ impl CpuModel {
     /// The n-gram table, for its counters.
     pub fn ngram(&self) -> &NgramStore {
         &self.ngram
+    }
+
+    /// The routed experts, for their counters.
+    pub fn experts(&self) -> &RoutedExperts {
+        &self.experts
     }
 
     /// Runs a chunk of tokens after those of the sequence, and writes the logits of the last one if asked for. The
@@ -1129,8 +1134,9 @@ fn attend_heads((simd, group): (Simd, HeadGroup<'_>), out: &mut [f32]) {
     let scale = 1.0 / float(QSA_HEAD_DIM).sqrt();
     let at = |cell: u32| cell as usize * QSA_KV + kv * QSA_HEAD_DIM;
     let mut weights = vec![0.0f32; heads * length];
+    let keys = cells.keys.as_chunks::<QSA_HEAD_DIM>().0;
     for (index, cell) in chosen.iter().enumerate() {
-        let key = &cells.keys[at(*cell)..][..QSA_HEAD_DIM];
+        let key = &keys[at(*cell) / QSA_HEAD_DIM];
         for (head, query) in queries.as_chunks::<QSA_HEAD_DIM>().0.iter().enumerate() {
             weights[head * length + index] = round(round(simd.dot_bf16((query, key))) * scale);
         }
@@ -1149,8 +1155,9 @@ fn attend_heads((simd, group): (Simd, HeadGroup<'_>), out: &mut [f32]) {
     }
 
     out.fill(0.0);
+    let values = cells.values.as_chunks::<QSA_HEAD_DIM>().0;
     for (index, cell) in chosen.iter().enumerate() {
-        let value = &cells.values[at(*cell)..][..QSA_HEAD_DIM];
+        let value = &values[at(*cell) / QSA_HEAD_DIM];
         for (head, out) in out.as_chunks_mut::<QSA_HEAD_DIM>().0.iter_mut().enumerate() {
             simd.add_scaled_bf16((out, weights[head * length + index], value));
         }
@@ -1201,7 +1208,7 @@ struct MoeJob<'a> {
     /// The router and the shared expert.
     moe: &'a Moe,
     /// The routed experts.
-    experts: &'a CpuExperts,
+    experts: &'a RoutedExperts,
     /// The layer.
     layer: usize,
     /// Tokens.
@@ -1319,11 +1326,17 @@ fn moe_block(
         }
     }
 
-    let groups = (0..EXPERTS_PER_LAYER)
+    let used: Vec<usize> = (0..EXPERTS_PER_LAYER)
         .filter(|expert| !rows[*expert].is_empty())
-        .map(|expert| {
+        .collect();
+    // With some experts on the SSD, those of the layer that are not in RAM are read here, and none leaves it before the
+    // kernels are done.
+    let held = experts.hold((layer, &used))?;
+    let groups = used
+        .iter()
+        .map(|&expert| {
             Ok(ExpertRows {
-                expert: experts.expert((layer, expert))?,
+                expert: held.expert((layer, expert))?,
                 rows: &rows[expert],
                 weights: &weights[expert],
             })
@@ -1366,7 +1379,7 @@ mod tests {
                 logits[expert] = value;
             }
 
-            // Experts 3 and 4 tie with every other zero, and win on their index.
+            // Experts 0 and 3 tie with every other zero, and win on their index.
             let (mut ids, mut weights) = ([0u32; 8], [0.0f32; 8]);
             route((&logits, &mut ids, &mut weights));
             assert_eq!(ids, [0, 1, 2, 3, 5, 7, 9, 200]);

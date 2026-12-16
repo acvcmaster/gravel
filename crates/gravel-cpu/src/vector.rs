@@ -1,5 +1,6 @@
 //! Small vector kernels of the CPU mode: the delta rule of a GDN head, and the dot products and weighted sums of
-//! attention. They are plain loops compiled for AVX2 and FMA, which the compiler vectorizes; a sum is kept in 8 lanes
+//! attention. They are plain loops compiled for AVX2 and FMA on x86-64 and for NEON on arm64, which the compiler
+//! vectorizes; `mul_add` is one fused instruction on both, so they give the same bits; a sum is kept in 8 lanes
 //! and added up in a fixed order at the end, so a result never depends on the thread or the batch it ran in.
 
 use std::iter::zip;
@@ -12,7 +13,7 @@ const LANES: usize = 8;
 /// Keys and values of one GDN head.
 pub const DELTA_DIM: usize = 128;
 
-/// Proof that this CPU has AVX2, FMA and F16C. Every kernel here takes it.
+/// Proof that this CPU has AVX2, FMA and F16C on x86-64, or NEON on arm64. Every kernel here takes it.
 #[derive(Clone, Copy, Debug)]
 pub struct Simd(());
 
@@ -38,34 +39,44 @@ impl Simd {
     /// The proof, if this CPU has the features.
     #[must_use]
     pub fn detect() -> Option<Self> {
-        KernelVariant::Avx2.is_supported().then_some(Self(()))
+        KernelVariant::BASELINE.is_supported().then_some(Self(()))
     }
 
     /// The proof, or the error that names what is missing.
     ///
     /// # Errors
     ///
-    /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C.
+    /// [`ExpertError::Unsupported`] without AVX2, FMA and F16C on x86-64, or NEON on arm64.
     pub fn require() -> Result<Self, ExpertError> {
-        Self::detect().ok_or(ExpertError::Unsupported(KernelVariant::Avx2))
+        Self::detect().ok_or(ExpertError::Unsupported(KernelVariant::BASELINE))
     }
 
-    /// `Σ a b`. The lengths must be equal.
+    /// `Σ a b`. The lengths are equal by their type.
     #[must_use]
-    pub fn dot(self, (left, right): (&[f32], &[f32])) -> f32 {
+    pub fn dot<const N: usize>(self, (left, right): (&[f32; N], &[f32; N])) -> f32 {
         // SAFETY: `self` proves the features.
         unsafe { dot((left, right)) }
     }
 
-    /// `Σ a b` with `b` as BF16 bit patterns. The lengths must be equal.
+    /// `Σ a²`, the [`Simd::dot`] of a vector of any length with itself.
     #[must_use]
-    pub fn dot_bf16(self, (left, right): (&[f32], &[u16])) -> f32 {
+    pub fn squares(self, values: &[f32]) -> f32 {
+        // SAFETY: `self` proves the features.
+        unsafe { dot((values, values)) }
+    }
+
+    /// `Σ a b` with `b` as BF16 bit patterns. The lengths are equal by their type.
+    #[must_use]
+    pub fn dot_bf16<const N: usize>(self, (left, right): (&[f32; N], &[u16; N])) -> f32 {
         // SAFETY: `self` proves the features.
         unsafe { dot_bf16((left, right)) }
     }
 
-    /// `sum += weight * row` with `row` as BF16 bit patterns. The lengths must be equal.
-    pub fn add_scaled_bf16(self, (sum, weight, row): (&mut [f32], f32, &[u16])) {
+    /// `sum += weight * row` with `row` as BF16 bit patterns. The lengths are equal by their type.
+    pub fn add_scaled_bf16<const N: usize>(
+        self,
+        (sum, weight, row): (&mut [f32; N], f32, &[u16; N]),
+    ) {
         // SAFETY: `self` proves the features.
         unsafe { add_scaled_bf16((sum, weight, row)) };
     }
@@ -110,7 +121,8 @@ fn widen(bits: u16) -> f32 {
 }
 
 /// See [`Simd::dot`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn dot((left, right): (&[f32], &[f32])) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (left, left_rest) = left.as_chunks::<LANES>();
@@ -126,7 +138,8 @@ fn dot((left, right): (&[f32], &[f32])) -> f32 {
 }
 
 /// See [`Simd::dot_bf16`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn dot_bf16((left, right): (&[f32], &[u16])) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (left, left_rest) = left.as_chunks::<LANES>();
@@ -142,7 +155,8 @@ fn dot_bf16((left, right): (&[f32], &[u16])) -> f32 {
 }
 
 /// See [`Simd::add_scaled_bf16`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn add_scaled_bf16((sum, weight, row): (&mut [f32], f32, &[u16])) {
     for (sum, value) in zip(sum, row) {
         *sum = weight.mul_add(widen(*value), *sum);
@@ -150,7 +164,8 @@ fn add_scaled_bf16((sum, weight, row): (&mut [f32], f32, &[u16])) {
 }
 
 /// See [`Simd::delta_step`].
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn delta_step(step: DeltaStep<'_>) {
     let DeltaStep {
         state,
@@ -280,32 +295,50 @@ mod tests {
     mod dot_bf16 {
         use super::*;
 
+        /// Compares the three kernels with sums in `f64` for vectors of `N` values.
+        fn check<const N: usize>() {
+            let simd = Simd::detect().unwrap();
+            let left: [f32; N] = values(N, 3).try_into().unwrap();
+            let right: [u16; N] = values(N, 4)
+                .iter()
+                .map(|value| u16::try_from(value.to_bits() >> 16).unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let widened = right.map(|bits| f32::from_bits(u32::from(bits) << 16));
+            let exact: f64 = left
+                .iter()
+                .zip(&widened)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            assert!((f64::from(simd.dot_bf16((&left, &right))) - exact).abs() < 1e-4);
+            assert!((f64::from(simd.dot((&left, &widened))) - exact).abs() < 1e-4);
+            let mut sum = [1.0; N];
+            simd.add_scaled_bf16((&mut sum, 2.0, &right));
+            for (sum, value) in sum.iter().zip(&widened) {
+                assert_eq!(*sum, 2.0f32.mul_add(*value, 1.0));
+            }
+        }
+
         #[test]
         fn matches_the_sum_of_products() {
+            check::<8>();
+            check::<13>();
+            check::<256>();
+        }
+    }
+
+    mod squares {
+        use super::*;
+
+        #[test]
+        fn is_the_dot_product_of_a_vector_with_itself() {
             let simd = Simd::detect().unwrap();
-            for length in [8, 13, 256] {
-                let left = values(length, 3);
-                let right: Vec<u16> = values(length, 4)
-                    .iter()
-                    .map(|value| u16::try_from(value.to_bits() >> 16).unwrap())
-                    .collect();
-                let widened: Vec<f32> = right
-                    .iter()
-                    .map(|bits| f32::from_bits(u32::from(*bits) << 16))
-                    .collect();
-                let exact: f64 = left
-                    .iter()
-                    .zip(&widened)
-                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                    .sum();
-                assert!((f64::from(simd.dot_bf16((&left, &right))) - exact).abs() < 1e-4);
-                assert!((f64::from(simd.dot((&left, &widened))) - exact).abs() < 1e-4);
-                let mut sum = vec![1.0; length];
-                simd.add_scaled_bf16((&mut sum, 2.0, &right));
-                for (sum, value) in sum.iter().zip(&widened) {
-                    assert_eq!(*sum, 2.0f32.mul_add(*value, 1.0));
-                }
-            }
+            let left: [f32; 13] = values(13, 5).try_into().unwrap();
+            assert_eq!(
+                simd.squares(&left).to_bits(),
+                simd.dot((&left, &left)).to_bits()
+            );
         }
     }
 }

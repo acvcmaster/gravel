@@ -45,7 +45,8 @@ prompt-path = true        # the same as "on"
 
 One with a value of its own that means nothing is refused, for example `--ngram-cache-mib 1024` with `--ngram-table ram`. The default value is accepted, as it asks for
 nothing. A setting of the file that an option on the command line made meaningless is left alone, so that `--ngram-table ram` can be tried
-without taking `ngram-cache-mib` out of the file.
+without taking `ngram-cache-mib` out of the file. The CPU mode is the exception: with `--gpu none`, the settings of the cards are refused
+from the file too (`cpu-mode.md`), because the file would otherwise be honoured in part without a word.
 
 ### What is in effect
 
@@ -79,7 +80,7 @@ that it works and nothing better is known. No default was changed or tuned when 
 | `--gpu-experts` | `auto` | auto, or 1 to 10240, or 1% to 100% | As many as fit. There are 10,240. Spare slots for swaps come on top |
 | `--vram-free-mib` | `512` | 0 to 1048576 | Guessed. The card's memory limits it |
 | `--ram-free-mib` | `2048` | 0 to 1048576 | Reasoned: with 1 GiB the development machine swapped. The RAM limits it |
-| `--expert-ram` | `auto` | auto, all, or GiB from 0.01 to 1024 | Reasoned (`ssd-experts.md`): auto keeps all experts pinned, as before, whenever they fit, and otherwise as many as fit in a cache, the rest read from the SSD. A size is kept exactly: fewer than 256 experts (0.42 GiB), as much as all of them, or more than fits are refused with the numbers |
+| `--expert-ram` | `auto` | auto, all, or GiB from 0.01 to 1024 | Reasoned (`ssd-experts.md`): auto keeps all experts pinned, as before, whenever they fit, and otherwise as many as fit in a cache, the rest read from the SSD. A size is kept exactly: fewer than 256 experts (0.42 GiB), as much as all of them, or more than fits are refused with the numbers. The CPU mode takes it too (the owner, 2026-12-15), with all experts in ordinary RAM instead of pinned |
 | `--snapshots` | `auto` | auto, or 0 to 64 | Reasoned: 4 for a lone slot, 2 for each of several. 64.5 MB of pinned RAM each. 64 is only a guard against typing errors |
 
 ### N-gram table
@@ -207,7 +208,8 @@ They are in a section of their own at the end of the help. They need knowledge o
 | Anthropic's thinking budgets that count as low and medium (4,096 and 16,384) | A translation between two APIs. `--default-effort` sets what happens without one |
 | The waits of `gravel chat` and `complete` (`STALL`, `RESUME_PATIENCE`, `CONNECT_TIMEOUT` and so on) | Not the engine's. They could become options of those two commands if somebody needs it |
 | The kernel variants per compute capability (`gravel_kernels::arch`), checks of the pack, refusing a rotational disk with `--ngram-table ssd` or with experts on the SSD | Correctness, or the owner's rules |
-| The cache of experts: `READERS` (4), `HALF_LIFE` (256 requests), `MIN_PLACES` (256), `STAGING_PIECES` (8), `PREFETCH_QUEUE` (512) | Measured or replayed where `ssd-experts.md` says so, the rest guessed. `--expert-ram` sets what matters |
+| `GRAVEL_KERNELS`, which forces a kernel variant, such as `sm_120` (the `sm_80` sources) or `sm_120_fp32` (the FP32 path below sm_80) on a 12.0 card, and the build variables `GRAVEL_CUDA_ARCHS` and `GRAVEL_NVCC_LEGACY` | For tests and builds (`gpu-archs.md`). `sm_120_fp32` changes the results slightly, so it is never chosen without being named |
+| The cache of experts: `READERS` (4), `HALF_LIFE` (256 requests), `MIN_PLACES` (256), `STAGING_PIECES` (8), `PREFETCH_QUEUE` (512), `PASS_BUFFERS` (32) | Measured or replayed where `ssd-experts.md` says so, the rest guessed. `--expert-ram` sets what matters |
 
 ## The n-gram table in RAM
 

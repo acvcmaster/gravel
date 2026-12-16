@@ -3,6 +3,7 @@
 // emulated, and the W4A4 paths are off. Compiled only, never run here.
 #pragma once
 
+#include "native_base.cuh"
 #include "native_fp8.cuh"
 #include "emulated_fp4.cuh"
 #include "native_bf16x2.cuh"

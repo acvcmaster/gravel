@@ -50,6 +50,9 @@ const MISS_LIMIT: Duration = Duration::from_millis(1);
 /// An exchange with the peer: what the main card's kernels need, and the exchange's index in the pass.
 type Exchange = Option<(PassLink, usize)>;
 
+/// The link and the numbers of the peer's part of a pass, if it takes part.
+type Shared = Option<(PassLink, PassNumbers)>;
+
 /// The sizes of the prompt path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptSize {
@@ -140,6 +143,14 @@ struct Group {
     first: usize,
     /// How many.
     rows: usize,
+}
+
+/// The groups of `size` rows that cover `tokens` rows, the last one perhaps shorter.
+fn groups((tokens, size): (usize, usize)) -> impl Iterator<Item = Group> {
+    (0..tokens).step_by(size).map(move |first| Group {
+        first,
+        rows: size.min(tokens - first),
+    })
 }
 
 impl Group {
@@ -300,7 +311,7 @@ pub(super) struct PromptPath {
     jobs: bool,
     /// The residency table of the pass.
     table: DeviceBuffer,
-    /// Where misses would go. All layers share it, as there are none.
+    /// Where misses would go, with room for a group's rows. All layers share it, as there are none.
     misses: MappedHost,
     /// Its layout.
     layout: MailboxLayout,
@@ -330,7 +341,8 @@ impl PromptPath {
         let chunk = size.chunk;
         let chunks = size.pass / chunk;
         let gdn_window = GdnWindow::new((context, chunk))?;
-        let layout = MailboxLayout::new(chunk);
+        // The wide kernels refuse a mailbox with room for fewer rows than a group.
+        let layout = MailboxLayout::new(size.expert_rows());
         let report = RouteReport::new(chunk);
         let zeroed = |bytes: usize| -> Result<MappedHost> {
             let memory = context.alloc_mapped_host(bytes)?;
@@ -486,11 +498,7 @@ impl PromptPath {
 
     /// The groups of rows of a pass whose routed experts run together.
     fn groups(&self, pass: &Pass<'_>) -> impl Iterator<Item = Group> + use<> {
-        let (tokens, size) = (pass.tokens.len(), self.size.expert_rows());
-        (0..tokens).step_by(size).map(move |first| Group {
-            first,
-            rows: size.min(tokens - first),
-        })
+        groups((pass.tokens.len(), self.size.expert_rows()))
     }
 
     /// Queues one layer of a pass on the 16-bit path: for each group of rows, the attention of its chunks, then its
@@ -647,9 +655,23 @@ impl PromptPath {
         }
 
         place_images((stream, &self.streams, pass.images))?;
+        self.read_ahead((parts, &plan, layers))?;
+        let launched = self.launch_layers(((parts, pass, &plan), shared));
+        self.end_reads();
+        launched?;
+        Ok(shared.map(|(_, numbers)| numbers))
+    }
 
+    /// Queues the layers of a pass, after its embedding.
+    fn launch_layers(
+        &self,
+        ((parts, pass, plan), shared): ((&mut PassParts<'_>, &Pass<'_>, &RingPlan), Shared),
+    ) -> Result<()> {
+        let layers = parts.card.layers();
+        let chunks = pass.tokens.len().div_ceil(self.size.chunk);
+        let stream = &parts.card.stream;
         for layer in 0..layers {
-            self.copy_experts((parts, &plan, layer))?;
+            self.copy_experts((parts, plan, layer))?;
             if layer == PLE_LAYER {
                 self.deliver_rows((parts, pass))?;
             }
@@ -680,7 +702,45 @@ impl PromptPath {
             self.events[layer].done.record(stream)?;
         }
 
-        Ok(shared.map(|(_, numbers)| numbers))
+        Ok(())
+    }
+
+    /// Starts reading the experts of the whole pass that are not in RAM on the readers of the cache, in the order of the
+    /// copies, so that layer N+1's are read while layer N runs. Nothing happens when all experts are pinned.
+    fn read_ahead(&self, (parts, plan, layers): (&PassParts<'_>, &RingPlan, usize)) -> Result<()> {
+        if parts.store.is_pinned() {
+            return Ok(());
+        }
+
+        let mut stager = self.stager.lock().unwrap_or_else(PoisonError::into_inner);
+        if stager.is_none() {
+            *stager = parts.store.stager(&self.context)?;
+        }
+
+        if let Some(stager) = stager.as_mut() {
+            let ids: Vec<ExpertId> = plan
+                .layers
+                .iter()
+                .take(layers)
+                .flatten()
+                .map(|copy| copy.expert)
+                .collect();
+            parts.store.read_ahead((stager, &ids));
+        }
+
+        Ok(())
+    }
+
+    /// Ends the reads ahead of the pass.
+    fn end_reads(&self) {
+        if let Some(stager) = self
+            .stager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            stager.end_reads();
+        }
     }
 
     /// Starts the peer's part of a pass of `tokens` tokens and `exchanges` exchanges, if it takes part, and returns what
@@ -723,8 +783,8 @@ impl PromptPath {
                 }
             }
 
-            // Experts that are not pinned go through the stager, and those not in RAM are read from the SSD here, past
-            // the cache: a pass reads every expert that the card lacks, which would only push the hot ones out.
+            // Experts that are not pinned go through the stager. Those not in RAM were read ahead by the cache's readers,
+            // past the cache: a pass reads every expert that the card lacks, which would only push the hot ones out.
             let offset = copy.slot as usize * SLOT_STRIDE;
             let target = (&self.copies, parts.experts.slots(), offset);
             parts
@@ -1044,6 +1104,73 @@ mod tests {
             ] {
                 assert!(bad.check().is_err(), "{bad:?}");
             }
+        }
+    }
+
+    mod expert_rows {
+        use super::super::{EXPERT_ROWS, PromptSize};
+
+        /// A size of this chunk and pass.
+        fn size((chunk, pass): (usize, usize)) -> PromptSize {
+            PromptSize {
+                chunk,
+                pass,
+                ring: 256,
+                shortest: 1,
+                fp4: false,
+            }
+        }
+
+        #[test]
+        fn takes_the_pass_up_to_the_limit_in_whole_chunks_and_at_least_one_chunk() {
+            assert_eq!(size((512, 1024)).expert_rows(), 1024);
+            assert_eq!(size((512, 8192)).expert_rows(), EXPERT_ROWS);
+            // 2,048 is not a multiple of 768: two chunks fit.
+            assert_eq!(size((768, 7680)).expert_rows(), 1536);
+            assert_eq!(size((1024, 8192)).expert_rows(), 2048);
+            // A chunk above the limit is one group of its own.
+            assert_eq!(size((3072, 6144)).expert_rows(), 3072);
+        }
+    }
+
+    mod holds {
+        use super::super::{Chunk, Group};
+
+        /// A chunk that begins at `first`.
+        fn chunk(first: usize) -> Chunk {
+            Chunk {
+                index: 0,
+                first,
+                rows: 512,
+                end: first + 512,
+                all: 8192,
+            }
+        }
+
+        #[test]
+        fn holds_the_chunks_that_begin_in_it() {
+            let group = Group {
+                first: 2048,
+                rows: 2048,
+            };
+            assert!(!group.holds(chunk(1536)));
+            assert!(group.holds(chunk(2048)));
+            assert!(group.holds(chunk(3584)));
+            assert!(!group.holds(chunk(4096)));
+        }
+    }
+
+    mod groups {
+        use super::super::groups;
+
+        #[test]
+        fn covers_every_row_once_with_a_shorter_last_group() {
+            let found: Vec<(usize, usize)> = groups((5888, 2048))
+                .map(|group| (group.first, group.rows))
+                .collect();
+            assert_eq!(found, [(0, 2048), (2048, 2048), (4096, 1792)]);
+            assert_eq!(groups((2048, 2048)).count(), 1);
+            assert_eq!(groups((0, 2048)).count(), 0);
         }
     }
 }

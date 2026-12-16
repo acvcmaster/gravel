@@ -7,13 +7,10 @@
 //! **A result does not depend on how many tokens run together:** each output is one chain of 8-lane fused multiply-adds
 //! over its columns, in column order, and then the same horizontal sum, whatever block of rows and tokens it is
 //! computed in. A test checks this, because prefix reuse relies on it.
+//!
+//! The kernels are per architecture, `x86_64.rs` with AVX2 and FMA and `aarch64.rs` with NEON: eight lanes of fused
+//! multiply-adds and the same horizontal sum on both, so they give the same bits (`docs/spec/macos.md`).
 
-#![allow(
-    clippy::wildcard_imports,
-    reason = "this module uses a dozen intrinsics"
-)]
-
-use std::arch::x86_64::*;
 use std::iter::zip;
 
 use crate::error::{ExpertError, check_len};
@@ -34,6 +31,8 @@ const TOKEN_STEP: usize = 4;
 const MAX_ITEM_ROWS: usize = 512;
 /// Pool items per thread that a matrix is split into, at least, so that threads that start late still get work.
 const ITEMS_PER_THREAD: usize = 4;
+/// Bytes of BF16 values in one piece of [`DenseMatrix::read`], at most, unless one row is larger.
+pub const PIECE_BYTES: usize = 2 << 20;
 
 /// How a dense weight is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,16 +102,31 @@ fn round_row((values, codes): (&[u16], &mut [i8])) -> f32 {
     scale
 }
 
+/// Refuses a shape that the kernels cannot take: no rows or columns, or columns that are not a multiple of 8.
+fn check_shape((rows, cols): (usize, usize)) -> Result<(), ExpertError> {
+    check_len(("dense columns", cols), cols.next_multiple_of(LANES))?;
+    if rows == 0 || cols == 0 {
+        return Err(ExpertError::BadLength {
+            what: "dense shape",
+            actual: rows * cols,
+            expected: 1,
+        });
+    }
+
+    Ok(())
+}
+
 impl DenseMatrix {
     /// Takes a matrix of BF16 bit patterns, row-major, and stores it in a format.
     ///
     /// # Errors
     ///
-    /// [`ExpertError::BadLength`] if the values are not `rows * cols`, or `cols` is not a multiple of 8.
+    /// [`ExpertError::BadLength`] if the values are not `rows * cols`, there are no rows or columns, or `cols` is not a
+    /// multiple of 8.
     pub fn new(
         (values, rows, cols, format): (Vec<u16>, usize, usize, DenseFormat),
     ) -> Result<Self, ExpertError> {
-        check_len(("dense columns", cols), cols.next_multiple_of(LANES))?;
+        check_shape((rows, cols))?;
         check_len(("dense weights", values.len()), rows * cols)?;
         let storage = match format {
             DenseFormat::Bf16 => Storage::Bf16(values),
@@ -121,6 +135,63 @@ impl DenseMatrix {
                 let scales = zip(values.chunks_exact(cols), codes.chunks_exact_mut(cols))
                     .map(round_row)
                     .collect();
+                Storage::Int8 { codes, scales }
+            }
+        };
+        Ok(Self {
+            rows,
+            cols,
+            storage,
+        })
+    }
+
+    /// Rows of one piece of [`DenseMatrix::read`]: as many as fit in [`PIECE_BYTES`], and at least one.
+    #[must_use]
+    pub const fn piece_rows(cols: usize) -> usize {
+        match PIECE_BYTES.checked_div(cols * 2) {
+            None | Some(0) => 1,
+            Some(rows) => rows,
+        }
+    }
+
+    /// Makes a matrix from BF16 bit patterns that `fill` writes, row-major, a piece of whole rows at a time:
+    /// `fill((first_row, values))`. BF16 values go straight to their place; int8 rows are rounded from one reused piece.
+    /// Beyond the matrix itself, this takes at most one piece, [`PIECE_BYTES`] or one row, of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ExpertError::BadLength`] for a shape that [`DenseMatrix::new`] refuses, and what `fill` returns.
+    pub fn read<E: From<ExpertError>>(
+        (rows, cols, format): (usize, usize, DenseFormat),
+        mut fill: impl FnMut((usize, &mut [u16])) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        check_shape((rows, cols))?;
+        let piece_rows = Self::piece_rows(cols);
+        let storage = match format {
+            DenseFormat::Bf16 => {
+                let mut values = vec![0u16; rows * cols];
+                values
+                    .chunks_mut(piece_rows * cols)
+                    .enumerate()
+                    .try_for_each(|(index, piece)| fill((index * piece_rows, piece)))?;
+                Storage::Bf16(values)
+            }
+            DenseFormat::Int8Rows => {
+                let mut codes = vec![0i8; rows * cols];
+                let mut scales = Vec::with_capacity(rows);
+                let mut piece = vec![0u16; piece_rows.min(rows) * cols];
+                codes
+                    .chunks_mut(piece_rows * cols)
+                    .enumerate()
+                    .try_for_each(|(index, codes)| {
+                        let piece = &mut piece[..codes.len()];
+                        fill((index * piece_rows, &mut *piece))?;
+                        scales.extend(
+                            zip(piece.chunks_exact(cols), codes.chunks_exact_mut(cols))
+                                .map(round_row),
+                        );
+                        Ok::<(), E>(())
+                    })?;
                 Storage::Int8 { codes, scales }
             }
         };
@@ -175,10 +246,10 @@ impl DenseMatrix {
     /// # Errors
     ///
     /// [`ExpertError::BadLength`] if the buffers do not fit the matrix, and [`ExpertError::Unsupported`] without AVX2,
-    /// FMA and F16C.
+    /// FMA and F16C on x86-64, or NEON on arm64.
     pub fn product(&self, (pool, job): (&mut WorkerPool, Product<'_>)) -> Result<(), ExpertError> {
-        if !KernelVariant::Avx2.is_supported() {
-            return Err(ExpertError::Unsupported(KernelVariant::Avx2));
+        if !KernelVariant::BASELINE.is_supported() {
+            return Err(ExpertError::Unsupported(KernelVariant::BASELINE));
         }
 
         let tokens = job.input.len() / self.cols;
@@ -211,7 +282,7 @@ impl DenseMatrix {
                 output: &output,
             };
             match &self.storage {
-                // SAFETY: AVX2, FMA and F16C were checked above.
+                // SAFETY: the baseline variant (AVX2, FMA and F16C, or NEON) was checked above.
                 Storage::Bf16(values) => unsafe { run_part((self.view(values), part)) },
                 Storage::Int8 { codes, scales } => {
                     let view = self.view(codes).with_scales(scales);
@@ -279,166 +350,22 @@ struct Part<'a> {
     output: &'a Shared<f32>,
 }
 
-/// A kind of weight code that widens to `f32`.
-trait Code: Copy + Sync {
-    /// Widens eight codes.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must have AVX2.
-    unsafe fn widen(chunk: &[Self; LANES]) -> __m256;
-}
+/// A kind of weight code: BF16 bit patterns or `i8`. Each architecture's kernel widens it to `f32`.
+trait Code: Copy + Sync {}
 
-impl Code for u16 {
-    #[inline]
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn widen(chunk: &[Self; LANES]) -> __m256 {
-        // SAFETY: the array holds the eight values read.
-        let loaded = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
-        _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(loaded)))
-    }
-}
+impl Code for u16 {}
 
-impl Code for i8 {
-    #[inline]
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn widen(chunk: &[Self; LANES]) -> __m256 {
-        // SAFETY: the array holds the eight values read.
-        let loaded = unsafe { _mm_loadl_epi64(chunk.as_ptr().cast()) };
-        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(loaded))
-    }
-}
+impl Code for i8 {}
 
-/// The sum of the lanes, always in the same order.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-fn horizontal(values: __m256) -> f32 {
-    let low = _mm256_castps256_ps128(values);
-    let high = _mm256_extractf128_ps::<1>(values);
-    let quad = _mm_add_ps(low, high);
-    let pair = _mm_add_ps(quad, _mm_movehl_ps(quad, quad));
-    _mm_cvtss_f32(_mm_add_ss(pair, _mm_movehdup_ps(pair)))
-}
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+#[cfg(target_arch = "x86_64")]
+use x86_64::run_part;
 
-/// Loads eight inputs.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-fn load(values: &[f32; LANES]) -> __m256 {
-    // SAFETY: the array holds the eight values read.
-    unsafe { _mm256_loadu_ps(values.as_ptr()) }
-}
-
-/// A row or an input in loads of 8.
-type Loads<'a, C> = &'a [[C; LANES]];
-
-/// The sums of `R` rows with `T` tokens, all of the same length in loads of 8.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-fn block<C: Code, const R: usize, const T: usize>(
-    (rows, inputs): ([Loads<'_, C>; R], [Loads<'_, f32>; T]),
-) -> [[f32; T]; R] {
-    let mut sums = [[_mm256_setzero_ps(); T]; R];
-    let steps = rows[0].len();
-    let mut weights = [_mm256_setzero_ps(); R];
-    for step in 0..steps {
-        // With one token the weights stream from RAM, and a row is often one page, where the hardware's prefetch starts
-        // over: ask for each row's line some steps ahead, which runs into the next rows at the end.
-        if T == 1 && step.is_multiple_of(PREFETCH_EVERY) {
-            for row in &rows {
-                let ahead = row.as_ptr().wrapping_add(step + PREFETCH_STEPS);
-                _mm_prefetch::<_MM_HINT_T0>(ahead.cast());
-            }
-        }
-
-        for (weight, row) in zip(&mut weights, &rows) {
-            // SAFETY: every row has `steps` loads, which `run_part` made sure of.
-            let chunk = unsafe { row.get_unchecked(step) };
-            // SAFETY: AVX2 is enabled here.
-            *weight = unsafe { C::widen(chunk) };
-        }
-
-        for (token, input) in inputs.iter().enumerate() {
-            // SAFETY: every input has `steps` loads, as above.
-            let value = load(unsafe { input.get_unchecked(step) });
-            for (sum, weight) in zip(&mut sums, &weights) {
-                sum[token] = _mm256_fmadd_ps(*weight, value, sum[token]);
-            }
-        }
-    }
-
-    let mut out = [[0.0; T]; R];
-    for (out, sum) in zip(&mut out, &sums) {
-        for (value, lanes) in zip(out, sum) {
-            *value = horizontal(*lanes);
-        }
-    }
-
-    out
-}
-
-/// Runs `R` rows from `first` with `T` tokens from `token` and stores the results.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-fn store_block<C: Code, const R: usize, const T: usize>(
-    (view, part): (&View<'_, C>, &Part<'_>),
-    (first, token): (usize, usize),
-) {
-    let rows: [&[[C; LANES]]; R] = std::array::from_fn(|index| view.row(first + index));
-    let inputs: [&[[f32; LANES]]; T] = std::array::from_fn(|index| {
-        part.input[(token + index) * view.cols..][..view.cols]
-            .as_chunks()
-            .0
-    });
-    let sums = block::<C, R, T>((rows, inputs));
-    for index in 0..T {
-        // SAFETY: the rows and tokens of a part belong to it alone, so the range is written by this item only, and the
-        // output stays borrowed until the pool is done.
-        let out = unsafe { part.output.range(((token + index) * view.rows + first, R)) };
-        for (row, (value, sums)) in zip(out, &sums).enumerate() {
-            *value = sums[index] * view.scale(first + row);
-        }
-    }
-}
-
-/// Runs the rows of one pool item for every token.
-#[target_feature(enable = "avx2,fma,f16c")]
-fn run_part<C: Code>((view, part): (View<'_, C>, Part<'_>)) {
-    let mut first = part.rows.start;
-    while first < part.rows.end {
-        let end = (first + SUB_ROWS).min(part.rows.end);
-        let mut token = part.tokens.start;
-        while token + TOKEN_STEP <= part.tokens.end {
-            let mut row = first;
-            while row + 2 <= end {
-                store_block::<C, 2, 4>((&view, &part), (row, token));
-                row += 2;
-            }
-
-            if row < end {
-                store_block::<C, 1, 4>((&view, &part), (row, token));
-            }
-
-            token += TOKEN_STEP;
-        }
-
-        while token < part.tokens.end {
-            let mut row = first;
-            while row + 4 <= end {
-                store_block::<C, 4, 1>((&view, &part), (row, token));
-                row += 4;
-            }
-
-            while row < end {
-                store_block::<C, 1, 1>((&view, &part), (row, token));
-                row += 1;
-            }
-
-            token += 1;
-        }
-
-        first = end;
-    }
-}
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+use aarch64::run_part;
 
 #[cfg(test)]
 mod tests {
@@ -595,6 +522,72 @@ mod tests {
             };
             assert!(matrix.product((&mut pool(1), product)).is_err());
             assert!(DenseMatrix::new((vec![0; 12], 2, 6, DenseFormat::Bf16)).is_err());
+        }
+    }
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn refuses_zero_rows_or_columns() {
+            for format in [DenseFormat::Bf16, DenseFormat::Int8Rows] {
+                assert!(DenseMatrix::new((Vec::new(), 0, 8, format)).is_err());
+                assert!(DenseMatrix::new((Vec::new(), 3, 0, format)).is_err());
+                assert!(DenseMatrix::new((vec![0; 8], 1, 8, format)).is_ok());
+            }
+        }
+    }
+
+    mod read {
+        use super::*;
+        use crate::ExpertError;
+
+        #[test]
+        fn makes_the_same_matrix_as_new_in_pieces_of_whole_rows() {
+            // Rows of 8,192 values take 16 KiB, so a piece holds 128 of them and 300 rows take three pieces.
+            let (rows, cols) = (300, 8192);
+            assert_eq!(DenseMatrix::piece_rows(cols), 128);
+            let bits: Vec<u16> = values(rows * cols, 2).into_iter().map(bf16).collect();
+            let input = values(2 * cols, 6);
+            for format in [DenseFormat::Bf16, DenseFormat::Int8Rows] {
+                let mut pieces = Vec::new();
+                let read = DenseMatrix::read((rows, cols, format), |(first, piece)| {
+                    pieces.push((first, piece.len()));
+                    piece.copy_from_slice(&bits[first * cols..][..piece.len()]);
+                    Ok::<(), ExpertError>(())
+                })
+                .unwrap();
+                assert_eq!(
+                    pieces,
+                    [(0, 128 * cols), (128, 128 * cols), (256, 44 * cols)]
+                );
+                let new = DenseMatrix::new((bits.clone(), rows, cols, format)).unwrap();
+                assert_eq!(read.bytes(), new.bytes());
+                let bits_of = |found: Vec<f32>| -> Vec<u32> {
+                    found.iter().map(|value| value.to_bits()).collect()
+                };
+                assert_eq!(
+                    bits_of(run((&read, &input, 2))),
+                    bits_of(run((&new, &input, 2))),
+                    "{format:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_zero_rows_and_passes_on_the_error_of_a_piece() {
+            let never = |_: (usize, &mut [u16])| -> Result<(), ExpertError> {
+                unreachable!("nothing to read")
+            };
+            assert!(DenseMatrix::read((0, 8, DenseFormat::Bf16), never).is_err());
+            let failed = DenseMatrix::read((4, 8, DenseFormat::Int8Rows), |_| {
+                Err(ExpertError::BadLength {
+                    what: "test",
+                    actual: 0,
+                    expected: 1,
+                })
+            });
+            assert!(failed.is_err());
         }
     }
 

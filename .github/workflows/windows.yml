@@ -26,6 +26,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
+      # The variants that CUDA 13 compiles. sm_60 and sm_70 need CUDA 12.9's nvcc, which the release job installs.
+      GRAVEL_CUDA_ARCHS: sm_75,sm_80,sm_89,sm_90,sm_100,sm_120a,sm_120,sm_120_fp32
       CARGO_TERM_COLOR: always
       # Nobody reads the incremental data of a build here.
       CARGO_INCREMENTAL: "0"

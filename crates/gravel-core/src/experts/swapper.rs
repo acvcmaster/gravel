@@ -83,6 +83,8 @@ pub struct AheadPrediction {
     pub layers: usize,
     /// Slots kept free for these copies on top of those for the swaps. The caller checks that experts keep some.
     pub spares: usize,
+    /// See [`crate::experts::predict::RouterAhead::cold_prefetch`].
+    pub cold_prefetch: bool,
 }
 
 /// What the window thread tells the swap thread.
@@ -650,17 +652,18 @@ impl Worker {
                 let Some(id) = ExpertId::new((layer + 1, usize::from(*expert))) else {
                     continue;
                 };
-                if residency.is_resident(id)
-                    || heat.is_above(id)
-                    || !store.holds(id)
-                    || heat.score(id) <= ahead.floor
-                {
+                if residency.is_resident(id) || heat.is_above(id) || !store.holds(id) {
                     continue;
                 }
 
+                let is_hot = heat.score(id) > ahead.floor;
                 // A read from the SSD does not land within a layer: such an expert is read into RAM for the CPU instead.
-                if !store.in_ram(id) {
+                if !store.in_ram(id) && (is_hot || ahead.prediction.cold_prefetch) {
                     store.prefetch(&[id]);
+                    continue;
+                }
+
+                if !is_hot {
                     continue;
                 }
 

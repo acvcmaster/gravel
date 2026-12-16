@@ -25,11 +25,12 @@ use std::time::Duration;
 
 const TOLERANCE: f64 = 1.0 / 65536.0;
 
-/// The kernels that this CPU has. AVX2 is always tried, because the engine needs it, and AVX-VNNI is optional.
+/// The kernels that this CPU has. The architecture's baseline (AVX2 or NEON) is always tried, because the engine needs
+/// it, and AVX-VNNI is optional.
 fn variants() -> impl Iterator<Item = KernelVariant> + Clone {
-    [KernelVariant::Avx2, KernelVariant::AvxVnni]
+    [KernelVariant::BASELINE, KernelVariant::AvxVnni]
         .into_iter()
-        .filter(|variant| *variant == KernelVariant::Avx2 || variant.is_supported())
+        .filter(|variant| *variant == KernelVariant::BASELINE || variant.is_supported())
 }
 /// Columns of gate, up and down.
 const COLUMNS: [usize; 3] = [2048, 2048, 512];
@@ -267,7 +268,7 @@ fn a_row_has_the_same_bits_alone_in_a_window_and_on_any_threads() {
     let all: Vec<u32> = (0..count as u32).collect();
     let weights: Vec<f32> = (0..count).map(|_| rng.float()).collect();
     let routes: Routes = vec![(all.clone(), weights.clone()), (all, weights.clone())];
-    let mut reference = executor((KernelVariant::Avx2, 1, count));
+    let mut reference = executor((KernelVariant::BASELINE, 1, count));
     let window = run(
         &mut reference,
         (&experts, &routes, TokenInputs::F32(&inputs)),
@@ -332,7 +333,7 @@ fn bf16_inputs_equal_their_f32_values() {
         .map(|bits| f32::from_bits(u32::from(*bits) << 16))
         .collect();
     let routes: Routes = vec![(vec![0, 1], vec![0.5, 0.25])];
-    let mut executor = executor((KernelVariant::Avx2, 2, 2));
+    let mut executor = executor((KernelVariant::BASELINE, 2, 2));
     let from_bits = run(&mut executor, (&experts, &routes, TokenInputs::Bf16(&bits)));
     let from_floats = run(
         &mut executor,
@@ -345,7 +346,7 @@ fn bf16_inputs_equal_their_f32_values() {
 fn refuses_bad_shapes_rows_and_values() {
     let mut rng = Rng(0x9999_8888_7777_6667);
     let expert = Expert::random(&mut rng, (40, 71));
-    let mut executor = executor((KernelVariant::Avx2, 2, 2));
+    let mut executor = executor((KernelVariant::BASELINE, 2, 2));
     let mut inputs = random_inputs(&mut rng, 2);
     let mut partial = vec![0.0; 2 * 2048];
     let mut attempt = |(rows, weights, inputs, partial): (&[u32], &[f32], &[f32], &mut [f32])| {

@@ -271,8 +271,15 @@ impl Server {
     /// Serves on the current thread until the handle of [`Self::spawn`] shuts it down, which for a
     /// server started with this method means forever.
     pub fn run(self) {
-        keep_history(&self.shared);
+        let history = keep_history(&self.shared);
         accept_loop(&self.listener, &self.shared);
+        // The history thread holds the shared state, and so the engine: it ends before this does.
+        if let Some(history) = history {
+            history.thread().unpark();
+            if history.join().is_err() {
+                tracing::warn!("the thread of the metrics history panicked");
+            }
+        }
     }
 
     /// Serves on a new thread.
@@ -287,8 +294,7 @@ impl Server {
             .spawn(move || self.run())?;
         Ok(ServerHandle {
             addr,
-            shared,
-            thread: Some(thread),
+            running: Some((thread, shared)),
         })
     }
 }
@@ -297,10 +303,8 @@ impl Server {
 pub struct ServerHandle {
     /// The bound address.
     addr: SocketAddr,
-    /// The shared state.
-    shared: Arc<Shared>,
-    /// The accept thread.
-    thread: Option<JoinHandle<()>>,
+    /// The accept thread and the shared state, until shutdown.
+    running: Option<(JoinHandle<()>, Arc<Shared>)>,
 }
 
 impl ServerHandle {
@@ -311,12 +315,13 @@ impl ServerHandle {
     }
 
     /// Stops accepting, cancels what is generating and waits for connections to end, for a bounded
-    /// time.
+    /// time. The accept and history threads have ended when it returns, so the engine is dropped then
+    /// unless a connection outlives the wait.
     pub fn shutdown(&mut self) {
-        let Some(thread) = self.thread.take() else {
+        let Some((thread, shared)) = self.running.take() else {
             return;
         };
-        self.shared.shutdown.store(true, Ordering::Relaxed);
+        shared.shutdown.store(true, Ordering::Relaxed);
         // The accept call only returns for a connection, so make one.
         let wake = if self.addr.ip().is_unspecified() {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.addr.port())
@@ -326,8 +331,8 @@ impl ServerHandle {
         let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
         let _ = thread.join();
         let start = Instant::now();
-        let limit = self.shared.config.shutdown_timeout;
-        while self.shared.active.load(Ordering::Relaxed) > 0 && start.elapsed() < limit {
+        let limit = shared.config.shutdown_timeout;
+        while shared.active.load(Ordering::Relaxed) > 0 && start.elapsed() < limit {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -341,8 +346,8 @@ impl Drop for ServerHandle {
 
 /// Starts the thread that samples the metrics for the web page every [`HISTORY_STEP`], whether a page is open or not.
 /// A sample takes well under a millisecond (about 180 µs with two cards, measured 2026-12-14), and the thread sleeps
-/// between them. It ends at the next step after shutdown.
-fn keep_history(shared: &Arc<Shared>) {
+/// between them, parked, so that shutdown can wake it: it ends when it is unparked after shutdown.
+fn keep_history(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
     let shared = Arc::clone(shared);
     let spawned = std::thread::Builder::new()
         .name("gravel-history".to_owned())
@@ -358,12 +363,17 @@ fn keep_history(shared: &Arc<Shared>) {
                     due = now + HISTORY_STEP;
                 }
 
-                std::thread::sleep(due - now);
+                // Parking may end early, so it waits again until the step is due or shutdown.
+                std::iter::repeat_with(Instant::now)
+                    .take_while(|now| *now < due && !shared.shutdown.load(Ordering::Relaxed))
+                    .for_each(|now| std::thread::park_timeout(due - now));
             }
         });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "cannot start the thread of the metrics history");
-    }
+    spawned
+        .inspect_err(|error| {
+            tracing::warn!(%error, "cannot start the thread of the metrics history");
+        })
+        .ok()
 }
 
 /// Accepts connections until shutdown.
@@ -489,6 +499,33 @@ mod tests {
         #[test]
         fn binds_loopback_only() {
             assert!(ServerConfig::default().addr.ip().is_loopback());
+        }
+    }
+
+    mod shutdown {
+        use super::*;
+        use crate::mock::MockBackend;
+
+        #[test]
+        fn has_dropped_the_backend_when_it_returns() {
+            let backend = Arc::new(MockBackend::new());
+            let weak = Arc::downgrade(&backend);
+            let server = Server::bind(ServerParts {
+                config: ServerConfig {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    ..ServerConfig::default()
+                },
+                backend,
+                metrics: Arc::new(Registry::new()),
+            })
+            .unwrap();
+            let mut handle = server.spawn().unwrap();
+            // The history thread has taken its first sample and waits for the next, a second away.
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            handle.shutdown();
+            assert!(weak.upgrade().is_none(), "the backend outlived shutdown");
+            assert!(start.elapsed() < HISTORY_STEP / 2, "{:?}", start.elapsed());
         }
     }
 }

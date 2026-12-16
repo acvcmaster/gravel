@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gravel_metrics::{GpuSnapshot, Registry};
-use gravel_sys::cuda::{Device, init};
+use gravel_sys::cuda::{Device, Vendor, init};
 use gravel_sys::nvml::{Nvml, Telemetry};
 
 use crate::decode::DecodeError;
@@ -11,8 +11,8 @@ use crate::decode::DecodeError;
 /// A card's sensors.
 #[derive(Debug)]
 pub struct GpuProbe {
-    /// The library.
-    nvml: Nvml,
+    /// The library; `None` for an AMD card, which has no NVML and so no readings here yet (`docs/spec/amd.md`).
+    nvml: Option<Nvml>,
     /// The card's address, which both libraries agree on.
     bus_id: String,
     /// The CUDA ordinal, which the metrics use.
@@ -27,9 +27,14 @@ impl GpuProbe {
     /// Fails if the card does not exist or the driver refuses.
     pub fn open(card: u32) -> Result<Self, DecodeError> {
         init()?;
+        let device = Device::get(card)?;
+        let nvml = match device.vendor() {
+            Vendor::Nvidia => Some(Nvml::init()?),
+            Vendor::Amd => None,
+        };
         Ok(Self {
-            nvml: Nvml::init()?,
-            bus_id: Device::get(card)?.pci_bus_id()?,
+            nvml,
+            bus_id: device.pci_bus_id()?,
             card,
         })
     }
@@ -40,7 +45,10 @@ impl GpuProbe {
     ///
     /// Fails if the driver refuses.
     pub fn sample(&self) -> Result<Telemetry, DecodeError> {
-        Ok(self.nvml.gpu(&self.bus_id)?.sample()?)
+        let nvml = self.nvml.as_ref().ok_or(DecodeError::Misuse(
+            "an AMD card has no sensor readings here yet",
+        ))?;
+        Ok(nvml.gpu(&self.bus_id)?.sample()?)
     }
 
     /// Records one reading, without the `PCIe` traffic. It takes some tens of microseconds.
@@ -49,6 +57,10 @@ impl GpuProbe {
     ///
     /// Fails if the driver refuses.
     pub fn record(&self, metrics: &Registry) -> Result<(), DecodeError> {
+        if self.nvml.is_none() {
+            return Ok(());
+        }
+
         let sample = self.sample()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -76,7 +88,10 @@ impl GpuProbe {
     ///
     /// Fails if the driver refuses.
     pub fn record_traffic(&self, metrics: &Registry) -> Result<(), DecodeError> {
-        let traffic = self.nvml.gpu(&self.bus_id)?.pcie_throughput()?;
+        let Some(nvml) = &self.nvml else {
+            return Ok(());
+        };
+        let traffic = nvml.gpu(&self.bus_id)?.pcie_throughput()?;
         let rate = |kib_s: u32| f64::from(kib_s) * 1024.0;
         metrics.record_pcie((self.gpu(), [rate(traffic.rx_kib_s), rate(traffic.tx_kib_s)]));
         Ok(())

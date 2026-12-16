@@ -77,6 +77,30 @@ pub enum KernelError {
         /// The variants of this build, in words.
         supported: String,
     },
+    /// The driver is older than the toolkit that compiled the card's variant can rely on.
+    #[error(
+        "the kernel variant {variant} needs a driver for CUDA {} or later, and this one supports CUDA {}",
+        gravel_sys::cuda::version_text(*needed),
+        gravel_sys::cuda::version_text(*found)
+    )]
+    DriverTooOld {
+        /// The variant picked for the card.
+        variant: &'static str,
+        /// The driver's CUDA version, as `cuDriverGetVersion` reports it.
+        found: u32,
+        /// The oldest that the variant runs on.
+        needed: u32,
+    },
+    /// No AMD kernel variant of this build runs on the card.
+    #[error("no kernel variant{} runs on {gfx}; this build has: {supported}", forced_note(forced.as_deref()))]
+    UnsupportedAmd {
+        /// The card's gfx name, such as `gfx906`.
+        gfx: String,
+        /// The variant that `GRAVEL_KERNELS` asked for, if it is set.
+        forced: Option<String>,
+        /// The variants of this build, in words.
+        supported: String,
+    },
     /// The variant picked for the card does not have a unit, such as a measurement kernel built for one variant.
     #[error("the kernel variant {variant} has no {unit}.cu")]
     MissingUnit {

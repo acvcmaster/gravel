@@ -2,7 +2,8 @@
 
 The owner decided on 2026-12-15 that Gravel supports every NVIDIA GPU architecture, not only Blackwell sm_120. The model
 shape and the quantization stay fixed. This document says which architectures, how the kernels are laid out and built,
-how a card gets its kernels, and what was verified. Milestone `g1/gpu-archs`.
+how a card gets its kernels, and what was verified. Milestones `g1/gpu-archs` (8.0 on) and `g2/older-archs` (6.0 to
+7.5, the owner's decision of 2026-12-15).
 
 ## What was run and what was only compiled
 
@@ -16,6 +17,10 @@ This machine has only compute capability 12.0 cards (an RTX 5070 and an RTX 5060
 | `sm_90` | 9.0 | Compiled only, never run |
 | `sm_89` | 8.9 | Compiled only, never run |
 | `sm_80` | 8.0, 8.6, 8.7, 8.8 | Compiled only; its sources ran as the `sm_120` variant, its cubin never ran |
+| `sm_120_fp32` (the `sm_60` sources built for sm_120) | 12.0 to 12.x, only when forced | **Run** on 12.0 with `GRAVEL_KERNELS=sm_120_fp32`: parity tests, `gpu-replay` and `gpu-positions` ("Below compute capability 8.0") |
+| `sm_75` | 7.5 | Compiled only (CUDA 13.5); its sources ran as `sm_120_fp32` |
+| `sm_70` | 7.0, 7.2 | Compiled only (CUDA 12.9); its sources ran as `sm_120_fp32` |
+| `sm_60` | 6.0, 6.1, 6.2 | Compiled only (CUDA 12.9); its sources ran as `sm_120_fp32` |
 
 Results on 2026-12-15 (RTX 5070 unless said; evidence in the milestone's artifacts):
 
@@ -35,14 +40,13 @@ Results on 2026-12-15 (RTX 5070 unless said; evidence in the milestone's artifac
 Every number about another architecture below that is not a hardware limit from NVIDIA's documentation is marked
 **unmeasured**.
 
-## The floor: compute capability 8.0
+## The bit-exact floor: compute capability 8.0
 
 Every kernel's matrix products are `mma.sync.m16n8k16` with BF16 or FP16 operands and FP32 accumulation
-(`tensor_core.cuh`). The BF16 form needs sm_80. The prompt path's `dense_wide.cu` also uses `cp.async`, sm_80. The
-FP16 form exists from sm_75, but the dense weights, the hidden values and the reference's rounding are BF16 throughout
-(`moe.cuh`'s `hidden_value`, `dense_tile.cuh`), so a Turing card (7.5) would need every BF16 product emulated through
-FP16 or FP32: a second implementation of each kernel, not a header. CUDA 13 no longer compiles for anything below 7.5
-in any case. So the floor is **8.0**. Older cards would need BF16 emulation and are refused.
+(`tensor_core.cuh`). The BF16 form needs sm_80. The prompt path's `dense_wide.cu` also uses `cp.async`, sm_80. From
+8.0 on, every variant gives the bits of sm_120a. Below it, the owner's decision of 2026-12-15 (GPU support down to
+Pascal) adds a second, portable path whose bits differ: see "Below compute capability 8.0". Kepler (3.x) and Maxwell
+(5.x) are refused.
 
 What each instruction needs, from compiling every unit for sm_80, sm_90 and sm_120 with nvcc 13.5:
 
@@ -132,6 +136,117 @@ these helpers trap, the SASS of every other kernel has no trap instruction (chec
 W4A4 needs the block-scaled `mma.sync`, which exists only on 12.0; the data-centre Blackwell parts have `tcgen05`
 instead, which Gravel does not use. So `Variant::fp4_mma` is true only for `sm_120a`.
 
+## Below compute capability 8.0
+
+The owner's decision of 2026-12-15: support down to Pascal. Milestone `g2/older-archs`.
+
+| Variant | Sources | nvcc | Cubin runs on | Driver |
+|---|---|---|---|---|
+| `sm_60` | `sm_60` | CUDA 12.9, `-arch=sm_60` | 6.0, 6.1, 6.2 (Pascal) | CUDA 12.8 or later (570) |
+| `sm_70` | `sm_60` | CUDA 12.9, `-arch=sm_70` | 7.0, 7.2 (Volta) | CUDA 12.8 or later (570) |
+| `sm_75` | `sm_60` | CUDA 13.5, `-arch=sm_75` | 7.5 (Turing) | CUDA 13.0 or later (580) |
+| `sm_120_fp32` | `sm_60` | CUDA 13.5, `-arch=sm_120` | 12.0 to 12.x, **only when `GRAVEL_KERNELS` names it** | CUDA 13.0 or later |
+
+Kepler (3.x) and Maxwell (5.x) have no variant and are refused like any card without one. Pascal has no tensor core,
+Volta's takes only FP16, and Turing's FP16 form (`mma.sync.m16n8k8`) would still need every BF16 operand converted,
+which is not exact. None of them has BF16 arithmetic, `cp.async` or mbarriers. So below 8.0 there is one portable
+path, the `sm_60` sources, written in sm_60 instructions only and built for all three:
+
+- **Matrix products** (`mma_bf16`, `mma_f16`, `portable_base.cuh`): the same `m16n8k16` register layout as the
+  instruction, so no kernel changes, but each lane gathers its rows and columns with 32 shuffles and sums the 16
+  products of each output in k order with FP32 fused multiply-adds. Every BF16, FP16, E2M1 and E4M3 operand widens to
+  FP32 exactly, so the only difference from the tensor core is the order of summation and its rounding. **The bits
+  differ from the variants from 8.0 on**, which all give the bits of sm_120a.
+- **Rounding to BF16** (`f32_to_bf16`, `f32x2_to_bf16x2`): integer arithmetic, the same bits as `cvt.rn.bf16.f32`,
+  checked over all 2^32 inputs by the emulation check.
+- **BF16 pair add and multiply** (`portable_bf16x2.cuh`): widen, operate in FP32, round once. The product of two BF16
+  values is exact in FP32, so multiply gives the instruction's bits; the add rounds twice, which FP32's 24 bits make
+  harmless for BF16's 8 (24 >= 2 x 8 + 2). The emulation check compares both with the instructions over every pair.
+- **E2M1 and E4M3 decode**: the same software helpers as sm_80 (`emulated_fp4.cuh`, `emulated_fp8.cuh`).
+- **Copies** (`copy_async`, the copy ring of `moe_wide.cu`, `portable_bulk.cuh`): plain 16-byte loads and stores,
+  finished when they return; the ring's barrier is a shared word that each lane of the issuing warp increments, so a
+  phase is complete at 32 arrivals. The data in shared memory is the same.
+- **Warp sums and system-scope ordering**: five shuffles instead of `__reduce_add_sync`; volatile accesses with
+  `__threadfence_system` instead of `ld.acquire.sys` and `st.release.sys` (the peer doorbells and the router record).
+
+The native forms of these primitives moved from `tensor_core.cuh`, `dense_tile.cuh` and the kernels into
+`native_base.cuh`, which the `arch.cuh` of every variant from sm_80 on includes. The cubins of those variants did not
+change (see "Verified").
+
+### How the portable path is judged
+
+Its bits differ, so `answer_bits` cannot judge it. Instead, `sm_120_fp32` builds the same sources for the cards here,
+and the variant is never picked unless `GRAVEL_KERNELS=sm_120_fp32` names it (`Variant::forced_only`):
+
+- every parity test against the CPU reference (`cargo test --release -p gravel-kernels -- --ignored` with the
+  variant forced), with the tolerances the native kernels have;
+- `cpu_accuracy gpu-record --frozen` with the native kernels, then `gpu-replay --frozen` of the same tokens, each
+  forced: natively it must give KL 0 and the same top token everywhere, and with `sm_120_fp32` it measures the
+  portable path's mean `KL(native || portable)` and top-1 agreement over whole answers;
+- `cpu_accuracy gpu-positions` against the CPU reference's stored logits, natively and forced, as a yardstick.
+
+The cubins for 6.x, 7.0 and 7.5 are the same source compiled for another target, so what this checks is the
+arithmetic, not those cubins: they are **compiled only**.
+
+### Smaller cards
+
+- **Shared memory.** A block may opt into 48 KiB on Pascal, 96 KiB on Volta and 64 KiB on Turing. Only
+  `dense_wide`'s measured best shape (128 x 64) needs more; `WideKernels::load` leaves out every shape over the card's
+  limit (`Device::shared_per_block_optin`), and a launch that would pick one takes 64 x 64 (32 KiB with BF16
+  weights). Every shape gives the same bits.
+- **Memory.** Nothing in the memory plan depends on the architecture. With the defaults a 6 GB card is refused
+  (6,638 MiB needed with 5,500 MiB assumed free); with `--dense int8` it plans 674 expert slots
+  (`decode::plan` tests `six_gigabyte_card`). The free memory of such a card is **unmeasured**.
+- **Driver.** CUDA 12.9's cubins load on any driver for CUDA 12.x, but Gravel loads `cuEventElapsedTime_v2`, which
+  arrived with 12.8, so the floor is 12.8 (driver 570), and Pascal's and Volta's last driver branch (580) has it.
+  CUDA 13's cubins need a driver for 13.0. An older driver is refused at startup with both versions
+  (`CudaError::DriverTooOld`, `KernelError::DriverTooOld`), also by `gravel doctor`.
+
+### The second compiler
+
+CUDA 13 compiles nothing below `sm_75`. `build.rs` compiles `sm_60` and `sm_70` with the nvcc of CUDA 12: the one
+`GRAVEL_NVCC_LEGACY` names, which must report release 12.x, or else the first of `/usr/local/cuda-12.9`,
+`/opt/cuda-12.9`, `/usr/local/cuda-12`, `/opt/cuda-12` and `%CUDA_PATH_V12_9%` (the Windows installer) that does.
+Without one, the build stops and says so; `GRAVEL_CUDA_ARCHS` without `sm_60,sm_70` leaves them out on purpose, and the
+binary then refuses those cards. CUDA 12 refuses host compilers newer than it knows, so it gets
+`-allow-unsupported-compiler`; it compiles device code only (`--cubin`), so the host compiler's version does not
+reach the cubins. The release workflow installs CUDA 12.9's compiler beside 13.5.
+
+Every number about Pascal, Volta and Turing here that is not from NVIDIA's documentation is **unmeasured**, speed above
+all: the FP32 path does 64 fused multiply-adds and 32 shuffles per lane where one instruction did the work.
+
+### Verified
+
+On 2026-12-16, RTX 5070 unless said, memory at 17,001 MHz, driver 620.85.02 (evidence in the milestone's artifacts):
+
+- **Cubins.** Built from bf66b0e (before this change) and from the branch: of the 140 cubins of the six earlier
+  variants, 139 are byte for byte the same; the one that differs is `sm_120a/emulation_check`, the test unit that
+  gained the three checks below. So every engine kernel from sm_80 on computes exactly what it did.
+- **The emulation check** (sm_120a): the six earlier checks and the three new ones (FP32 to BF16 in integer
+  arithmetic, BF16 add and multiply through FP32), every input: 0 differ in all nine.
+- **Parity with the portable path forced** (`GRAVEL_KERNELS=sm_120_fp32`, both cards, so that the tests that open two
+  cards run): 57 passed, 45 failed. Every failure is a test opening the source checkpoint or the version 1 pack, both
+  removed on 2026-12-14 (as for `g1`); none fails a comparison. The passing tests include the synthetic expert parity
+  (`parity.rs`, 12 of 12), `batch.rs`, `parity_dense_wide.rs` and `parity_moe_wide.rs` on the real pack, with the
+  tolerances of the native kernels. The five W4A4 tests say "skipped".
+- **The 6 GB memory plan**: the two `six_gigabyte_card` tests pass (above).
+- **`answer_bits`** natively and with `GRAVEL_KERNELS=sm_120`: the four hashes 2dd0db231aabee8d a8ceb242c59a7c3d
+  067632fa8f7bed1b 7e59e7b9418ac93f both times, so the `sm_80` sources still compute the bits of sm_120a after the
+  primitives moved into `native_base.cuh`.
+- **The portable path against the native kernels**, `cpu_accuracy gpu-record --frozen` (six texts, 200 tokens of prompt
+  and 128 greedy tokens each, BF16 dense weights), then `gpu-replay --frozen` of the same tokens, each forced.
+  Natively: top-1 768 of 768, mean KL 0, largest 0, as it must be. With `GRAVEL_KERNELS=sm_120_fp32`: **top-1 722 of
+  768 (94.0%), mean `KL(native || portable)` 0.0169 nats, largest 0.42** (per text 88.3% to 100%, mean KL 0.0015 to
+  0.041; the first different top token as early as the third answer token). `--frozen` keeps the experts where the
+  engine placed them at the start, as `answer_bits` does: without it the swaps follow the timing, the CPU runs other
+  experts from run to run, and even a native replay gave top-1 99.1% and mean KL 0.0006.
+- **Against the CPU reference's stored logits** (`gpu-positions`, 128 positions of two texts, each token forced):
+  natively top-1 90.6% and 92.2%, mean KL 0.033 and 0.020; with `sm_120_fp32` 90.6% and 93.0%, mean KL 0.037 and
+  0.024. The portable path is about as far from the reference as the native kernels are, and about as far from them
+  as they are from the reference: its differences are those of another order of summation, amplified by the BF16
+  rounding between layers, not an error that grows. Whether that is close enough for Pascal, Volta and Turing is the
+  owner's call; no limit was set before the measurement.
+
 ## The build
 
 `crates/gravel-kernels/build.rs` holds the one table of variants: name (the nvcc target), source directory, lowest
@@ -139,18 +254,23 @@ compute capability, whether it is an `a` target, and whether it has the FP4 tens
 
 | Variant | Sources | nvcc | Cubin runs on |
 |---|---|---|---|
+| `sm_60` | `sm_60` | CUDA 12.9, `-arch=sm_60` | 6.0 to 6.x |
+| `sm_70` | `sm_60` | CUDA 12.9, `-arch=sm_70` | 7.0 to 7.x |
+| `sm_75` | `sm_60` | `-arch=sm_75` | 7.5 |
 | `sm_80` | `sm_80` | `-arch=sm_80` | 8.0 to 8.x |
 | `sm_89` | `sm_89` | `-arch=sm_89` | 8.9 |
 | `sm_90` | `sm_90` | `-arch=sm_90` | 9.0 |
 | `sm_100` | `sm_100` | `-arch=sm_100` | 10.0 to 10.x |
 | `sm_120a` | `sm_120` | `-arch=sm_120a` | 12.0 only |
 | `sm_120` | `sm_80` | `-arch=sm_120` | 12.0 to 12.x |
+| `sm_120_fp32` | `sm_60` | `-arch=sm_120` | 12.0 to 12.x, only when `GRAVEL_KERNELS` names it |
 
 Each unit of each variant is one `nvcc --cubin` run (SASS only, no PTX: a card no variant runs on is refused rather
 than JIT-compiled from PTX nobody tested). The runs share `NUM_JOBS` threads. `images.rs` is generated next to the
 cubins: the table as `arch::VARIANTS`, and per unit a `KernelImage` with one cubin per variant, `None` where a variant
 lacks the unit. Measured on this machine's E-cores: about 11 s of wall time per variant, 6 variants; the cubins are
-36 MB in all (4.9 to 7.2 MB a variant), all embedded in the binary.
+36 MB in all (4.9 to 7.2 MB a variant), all embedded in the binary. With the four variants of `g2/older-archs` they are 85 MB (the FP32 path
+unrolls into more code: 7.8 MB for `sm_60`, 12 to 16 MB for `sm_70`, `sm_75` and `sm_120_fp32`).
 
 `GRAVEL_CUDA_ARCHS=sm_120a,sm_120` (a comma-separated list of names) builds only those variants, for faster local builds.
 The binary then supports only those, and says so when it refuses a card. Release builds leave it unset.
@@ -169,8 +289,8 @@ when someone can run it.
 planned, with its compute capability and the list:
 
 ```
-no kernel variant runs on compute capability 7.5; this build has: sm_80 (compute capability 8.0 to 8.x); sm_89
-(compute capability 8.9 to 8.x); ...
+no kernel variant runs on compute capability 5.2; this build has: sm_60 (compute capability 6.0 to 6.x); sm_70
+(compute capability 7.0 to 7.x), from the sm_60 sources; ...
 ```
 
 `gravel doctor` uses the same test. The choice: among the variants whose cubins run on the card, an `a` variant first,
