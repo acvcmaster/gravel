@@ -157,26 +157,36 @@ section says which and why.
 `KernelVariant` gains `Neon`; the CPU mode's requirement ("AVX2, FMA and F16C") becomes "AVX2, FMA and F16C on x86-64;
 NEON on arm64". The doctor and the error messages name the right one.
 
-## 7. Validating results on a Mac
+## 7. Validating results on a Mac (M-b, 2026-12-16)
 
-A Mac is judged by **KL divergence and top-1 agreement**, never by `answer_bits`. Its weights are a different quantization
-of the same model, so two yardsticks are used, and a report says which:
+The MLX engine of milestone M-b (`gravel-core/src/apple/`, feature `mlx`) runs one token at a time at short context:
+all 40 layers in `float32` on the GPU, MLX's affine 4-bit products for every projection, GDN's recurrence with MLX
+operations, QSA over every cell (the indexer's selection only matters past 2,048 cells, which this engine refuses), the
+n-gram rows and the embedding read and dequantized on the CPU, and the router read back each layer so that the 8 experts
+are chosen as the reference chooses them (BF16 logits, exact softmax, lowest index on ties) and read from the pack. The
+tool is the example `mlx_logits` (`cargo run --release -p gravel-core --features mlx --example mlx_logits -- PACK DIR`).
 
-- **The NVFP4 engine on card 0** (the 5070): `cpu_accuracy gpu-record` writes the tokens and logits of the KLD baseline's
-  six texts (prompt 200, 128 greedy tokens); the Mac's engine is fed the same tokens, each forced, and compared. This
-  measures how far the Mac's model is from what the cards give.
-- **The BF16 reference's stored logits** (`models/reference-logits/kld-baseline/base-*.bf16`, prose and code, 128 to 2,560
-  positions), as `cpu_accuracy reference` does for the CPU mode. This measures both packs against the unquantized model, so
-  the Mac's 4-bit can be compared with NVFP4's own distance (`cpu-mode.md`: top-1 91.8% prose, 94.5% code, mean KL 0.042 and
-  0.016).
-- The tool is `cpu_accuracy` with an engine choice (`--engine mlx`), run on the Mac with the pack, `tests/golden/kld-baseline/
-  tokens.json` and the recorded `.bf16` files copied there (64 MB per 128 positions); and an `#[ignore]`d test
-  `gravel-core/tests/apple_accuracy.rs` with a short version. Both come with the MLX engine. Pass marks are not set by
-  this milestone.
+All figures from the owner's M4 (16 GB), pack `qwen4-35b-a3b.mlx-affine4` (sha256 `c09c41dd…`), KL in nats with the
+softmax in `f64`:
 
-**Not run yet:** no engine runs the `mlx-affine4` pack (MLX engine and the CPU mode's affine kernels are unwritten), so
-there is no KL or top-1 figure for the Mac. The NVFP4 recording on card 0 can be made now; it was not, to keep the card
-for gated work until an engine exists to compare.
+| Yardstick | Prompts | Top-1 | Mean KL |
+|---|---|---|---|
+| NVFP4 engine on card 0 (`prompt_logits --bf16`, card 0, cea95c7) | 7 texts × lengths 16, 64, 200 = 21 last tokens | 15 of 21 (71.4%) | 0.600 (median 0.17; 5 above 1.0) |
+| BF16 reference's stored logits | every position of the first 128 tokens of prose and of code | 173 of 256 (67.6%) | 0.504 (prose 0.426, code 0.582) |
+| mlx-lm (PR 2141 at 9e1accb, mlx 0.32.5 on Linux's CPU) on the same checkpoint, against the same reference | the same 256 positions | 175 of 256 (68.4%) | 0.483 (prose 0.442, code 0.523) |
+| Gravel's MLX engine against mlx-lm | the same 256 positions | 231 of 256 (90.2%) | 0.067 (prose 0.060, code 0.074) |
+
+**What this says.** mlx-lm's own forward pass of the checkpoint is as far from the reference as Gravel's (0.48 against
+0.50), so the distance is the checkpoint's, not an engine bug: `mlx-community/Qwen4-35B-A3B-4bit` quantizes every
+projection, the hyper-connections, the embedding, the head and the n-gram table to 4 bits with groups of 64. NVFP4 with
+BF16 dense weights is about 15 times closer to the reference (CPU mode: top-1 92 to 95%, KL 0.02 to 0.04). Gravel against
+mlx-lm (KL 0.067) is the difference between two implementations of the same weights, mostly `float32` against mlx-lm's
+BF16 activations; it was not traced further. **Recommendation for the owner:** a checkpoint that keeps the dense part in
+8 bits (such as `unsloth/Qwen4-35B-A3B-MLX-4bit`: dense 8-bit, experts 4-bit with `down_proj` 5-bit) should be measured
+before the Mac pack is published; the converter's manifest would need its names (closer to the original) and mixed bits.
+
+Run times (single runs, labelled, not claims): about 0.17 s per token with every expert read from the pack, 7 texts of
+200 tokens in 31 to 43 s each; the pack's dense part loads in under a second.
 
 ## 8. What can only be checked on a real Mac
 
