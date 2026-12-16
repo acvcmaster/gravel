@@ -497,3 +497,226 @@ impl Quantized<'_> {
         })
     }
 }
+
+/// Defines element-wise operations of two arrays (broadcasting as `NumPy` does).
+macro_rules! binary {
+    ($($(#[$doc:meta])* $name:ident => $call:ident;)*) => {
+        impl Array {
+            $(
+                $(#[$doc])*
+                ///
+                /// # Errors
+                ///
+                /// MLX's error, such as shapes that do not broadcast.
+                pub fn $name(&self, (other, stream): (&Array, &Stream)) -> Result<Array> {
+                    // SAFETY: every handle is valid for the call.
+                    produce(|out| unsafe { ffi::$call(out, self.0, other.0, stream.0) })
+                }
+            )*
+        }
+    };
+}
+
+binary! {
+    /// `self + other`.
+    add => mlx_add;
+    /// `self - other`.
+    subtract => mlx_subtract;
+    /// `self * other`.
+    multiply => mlx_multiply;
+    /// `self / other`.
+    divide => mlx_divide;
+    /// The larger of the two.
+    maximum => mlx_maximum;
+    /// The matrix product over the last two axes, batched over the others.
+    matmul => mlx_matmul;
+    /// `log(e^self + e^other)`, computed without overflow.
+    logaddexp => mlx_logaddexp;
+}
+
+/// Defines element-wise operations of one array.
+macro_rules! unary {
+    ($($(#[$doc:meta])* $name:ident => $call:ident;)*) => {
+        impl Array {
+            $(
+                $(#[$doc])*
+                ///
+                /// # Errors
+                ///
+                /// MLX's error.
+                pub fn $name(&self, stream: &Stream) -> Result<Array> {
+                    // SAFETY: both handles are valid for the call.
+                    produce(|out| unsafe { ffi::$call(out, self.0, stream.0) })
+                }
+            )*
+        }
+    };
+}
+
+unary! {
+    /// `1 / (1 + e^-x)`.
+    sigmoid => mlx_sigmoid;
+    /// `e^x`.
+    exp => mlx_exp;
+    /// The square root.
+    sqrt => mlx_sqrt;
+    /// `1 / sqrt(x)`.
+    rsqrt => mlx_rsqrt;
+    /// `|x|`.
+    abs => mlx_abs;
+    /// -1, 0 or 1.
+    sign => mlx_sign;
+    /// `-x`.
+    negative => mlx_negative;
+    /// `x²`.
+    square => mlx_square;
+}
+
+/// Dimensions as mlx-c takes them.
+fn dims(values: &[i64]) -> Result<Vec<c_int>> {
+    values
+        .iter()
+        .map(|value| c_int::try_from(*value))
+        .collect::<std::result::Result<Vec<c_int>, _>>()
+        .map_err(|_| MlxError::Shape(format!("{values:?} does not fit 32 bits")))
+}
+
+impl Array {
+    /// A `float32` scalar.
+    ///
+    /// # Errors
+    ///
+    /// As [`Array::from_bytes`].
+    pub fn scalar(value: f32) -> Result<Self> {
+        Self::from_f32((&[value], &[]))
+    }
+
+    /// The same values in another shape; one dimension may be -1.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn reshape(&self, (shape, stream): (&[i64], &Stream)) -> Result<Self> {
+        let shape = dims(shape)?;
+        // SAFETY: the handles are valid and the shape holds `len` dimensions.
+        produce(|out| unsafe {
+            ffi::mlx_reshape(out, self.0, shape.as_ptr(), shape.len(), stream.0)
+        })
+    }
+
+    /// The axes in another order.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn transpose(&self, (axes, stream): (&[i64], &Stream)) -> Result<Self> {
+        let axes = dims(axes)?;
+        // SAFETY: the handles are valid and the axes hold `len` values.
+        produce(|out| unsafe {
+            ffi::mlx_transpose_axes(out, self.0, axes.as_ptr(), axes.len(), stream.0)
+        })
+    }
+
+    /// The part `start..stop` of every axis.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn slice(&self, (start, stop, stream): (&[i64], &[i64], &Stream)) -> Result<Self> {
+        let (start, stop) = (dims(start)?, dims(stop)?);
+        let strides = vec![1; start.len()];
+        // SAFETY: the handles are valid and the three lists hold `len` values each.
+        produce(|out| unsafe {
+            ffi::mlx_slice(
+                out,
+                self.0,
+                start.as_ptr(),
+                start.len(),
+                stop.as_ptr(),
+                stop.len(),
+                strides.as_ptr(),
+                strides.len(),
+                stream.0,
+            )
+        })
+    }
+
+    /// The part `start..stop` of one axis.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn take_range(
+        &self,
+        ((axis, start, stop), stream): ((usize, i64, i64), &Stream),
+    ) -> Result<Self> {
+        let shape = self.shape();
+        let mut first = vec![0i64; shape.len()];
+        let mut last: Vec<i64> = shape
+            .iter()
+            .map(|dim| i64::try_from(*dim).unwrap_or(i64::MAX))
+            .collect();
+        if axis >= shape.len() {
+            return Err(MlxError::Shape(format!("no axis {axis} in {shape:?}")));
+        }
+
+        first[axis] = start;
+        last[axis] = stop;
+        self.slice((&first, &last, stream))
+    }
+
+    /// The sum over one axis.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn sum(&self, ((axis, keep), stream): ((i32, bool), &Stream)) -> Result<Self> {
+        // SAFETY: the handles are valid for the call.
+        produce(|out| unsafe { ffi::mlx_sum_axis(out, self.0, axis, keep, stream.0) })
+    }
+
+    /// The mean over one axis.
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn mean(&self, ((axis, keep), stream): ((i32, bool), &Stream)) -> Result<Self> {
+        // SAFETY: the handles are valid for the call.
+        produce(|out| unsafe { ffi::mlx_mean_axis(out, self.0, axis, keep, stream.0) })
+    }
+
+    /// The softmax over one axis, computed in `float32` (`precise`).
+    ///
+    /// # Errors
+    ///
+    /// MLX's error.
+    pub fn softmax(&self, (axis, stream): (i32, &Stream)) -> Result<Self> {
+        // SAFETY: the handles are valid for the call.
+        produce(|out| unsafe { ffi::mlx_softmax_axis(out, self.0, axis, true, stream.0) })
+    }
+}
+
+/// Joins arrays along an axis.
+///
+/// # Errors
+///
+/// MLX's error.
+pub fn concatenate((arrays, axis, stream): (&[&Array], i32, &Stream)) -> Result<Array> {
+    init();
+    // SAFETY: a new vector, freed below.
+    let vector = unsafe { ffi::mlx_vector_array_new() };
+    let mut status = 0;
+    for array in arrays {
+        // SAFETY: both handles are valid; the vector keeps its own reference.
+        status |= unsafe { ffi::mlx_vector_array_append_value(vector, array.0) };
+    }
+
+    let result = match status {
+        // SAFETY: the vector and stream are valid for the call.
+        0 => produce(|out| unsafe { ffi::mlx_concatenate_axis(out, vector, axis, stream.0) }),
+        _ => check(status).map(|()| Array(NONE)),
+    };
+    // SAFETY: the vector was made here and is freed once.
+    unsafe { ffi::mlx_vector_array_free(vector) };
+    result
+}

@@ -148,4 +148,94 @@ unsafe extern "C" {
         dtype: mlx_optional_dtype,
         stream: mlx_stream,
     ) -> c_int;
+
+    pub(super) fn mlx_add(r: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_subtract(
+        r: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_multiply(
+        r: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_divide(r: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream)
+    -> c_int;
+    pub(super) fn mlx_maximum(
+        r: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_matmul(r: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream)
+    -> c_int;
+    pub(super) fn mlx_logaddexp(
+        r: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_sigmoid(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_exp(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_sqrt(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_rsqrt(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_abs(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_sign(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_negative(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_square(r: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    pub(super) fn mlx_reshape(
+        r: *mut mlx_array,
+        a: mlx_array,
+        shape: *const c_int,
+        shape_num: usize,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_transpose_axes(
+        r: *mut mlx_array,
+        a: mlx_array,
+        axes: *const c_int,
+        axes_num: usize,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_slice(
+        r: *mut mlx_array,
+        a: mlx_array,
+        start: *const c_int,
+        start_num: usize,
+        stop: *const c_int,
+        stop_num: usize,
+        strides: *const c_int,
+        strides_num: usize,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_concatenate_axis(
+        r: *mut mlx_array,
+        arrays: mlx_vector_array,
+        axis: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_sum_axis(
+        r: *mut mlx_array,
+        a: mlx_array,
+        axis: c_int,
+        keep: bool,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_mean_axis(
+        r: *mut mlx_array,
+        a: mlx_array,
+        axis: c_int,
+        keep: bool,
+        s: mlx_stream,
+    ) -> c_int;
+    pub(super) fn mlx_softmax_axis(
+        r: *mut mlx_array,
+        a: mlx_array,
+        axis: c_int,
+        precise: bool,
+        s: mlx_stream,
+    ) -> c_int;
 }
