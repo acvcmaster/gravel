@@ -6,9 +6,14 @@ second decision of the same day ("a pack per platform, with no emulation", `AGEN
 experts are **int4 with group scales**, converted unchanged from a community AWQ checkpoint, so nothing on AMD decodes E2M1.
 Milestone M11, branch `a1/amd-hip`.
 
-**Status: design, toolchain and kernels compiled; never run on an AMD card.** No AMD card is on this machine or on GitHub's
-runners. Everything below that says "measured" was measured on the compiled code objects, not on a card. Every statement about
-speed is unmeasured.
+**Status (2026-12-16): never run on an AMD card.** No AMD card is on this machine or on GitHub's runners. Done on `a1/amd-hip`:
+the design; ROCm 7.2.4 extracted here; the AMD primitives and arch headers (`kernels/amd/`); every shared unit compiled for every
+AMD family against `g2/older-archs`' tree (the `#if GRAVEL_AMD` blocks in `kernels/nvidia/common/` follow when g2 lands);
+`gravel-sys` loading `libamdhip64` and routing every driver call by the card's vendor; the AMD variants in the build and the
+variant choice at run time; peer mode refused and free memory from HIP on AMD cards; `gravel doctor` naming gfx cards; `amd.yml`
+(compile only); the int4 checkpoint chosen, downloaded and checked. Not done: the recipe 3 converter, the int4 expert kernels and
+their host wiring, the AMD build of the shared units on `main` (waits for g2). Everything that says "measured" below was measured
+on compiled code objects or checkpoint headers, not on a card. Every statement about speed is unmeasured.
 
 ## Owner's decisions (2026-12-16)
 
