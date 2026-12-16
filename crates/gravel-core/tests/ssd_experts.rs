@@ -234,3 +234,69 @@ fn every_hold_ends_while_others_hold_and_prefetch_at_once() {
     let counters = cache.counters();
     assert!(counters.reads > 1000, "{counters:?}");
 }
+
+#[test]
+#[ignore = "needs the pack on an SSD and 0.5 GB of RAM"]
+fn reads_a_passs_experts_ahead_in_order_past_the_cache() {
+    let pack = pack();
+    let order = ExpertId::interleaved();
+    let cache = ExpertCache::new(&CacheRequest {
+        pack: &pack,
+        places: MIN_PLACES,
+        order: &order,
+        threads: 4,
+        experts: order.len(),
+    })
+    .unwrap();
+    // Far more than the buffers hold, a few of them in RAM, which are not read ahead.
+    let mut state = 0x9a55_0000_1111_2222;
+    let mut ids = random_experts((&mut state, 150));
+    ids[10] = order[0];
+    ids[90] = order[1];
+    let away = ids.iter().filter(|id| !cache.contains(**id)).count();
+    assert!(away > 140, "{away}");
+    let reads = cache.read_ahead(&ids);
+    let mut out = vec![0u8; PLACE_BYTES];
+    // An expert that is not the next one is not taken.
+    assert!(!reads.take((ids[1], &mut out)).unwrap());
+    for id in &ids {
+        if cache.contains(*id) {
+            assert!(!reads.take((*id, &mut out)).unwrap(), "{id:?} is in RAM");
+            continue;
+        }
+
+        assert!(reads.take((*id, &mut out)).unwrap(), "{id:?}");
+        assert_eq!(out, expected((&pack, *id)), "{id:?}");
+    }
+
+    let counters = cache.counters();
+    assert_eq!(counters.direct_reads, away as u64, "{counters:?}");
+    assert_eq!(counters.misses, away as u64, "{counters:?}");
+    assert_eq!(
+        counters.reads, 0,
+        "nothing went into the cache: {counters:?}"
+    );
+    assert_eq!(
+        ids.iter().filter(|id| !cache.contains(**id)).count(),
+        away,
+        "the cache holds what it held"
+    );
+
+    // A pass that ends early leaves nothing behind: the next one starts and reads its own experts.
+    let first = random_experts((&mut state, 80));
+    let ended = cache.read_ahead(&first);
+    let mut away_first = first.iter().filter(|id| !cache.contains(**id));
+    let (next, after) = (away_first.next().unwrap(), away_first.next().unwrap());
+    assert!(ended.take((*next, &mut out)).unwrap());
+    let second = random_experts((&mut state, 40));
+    let reads = cache.read_ahead(&second);
+    assert!(
+        !ended.take((*after, &mut out)).unwrap(),
+        "the earlier pass has ended"
+    );
+    drop(ended);
+    for id in second.iter().filter(|id| !cache.contains(**id)) {
+        assert!(reads.take((*id, &mut out)).unwrap(), "{id:?}");
+        assert_eq!(out, expected((&pack, *id)), "{id:?}");
+    }
+}
