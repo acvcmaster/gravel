@@ -28,9 +28,45 @@ const FALLBACK_NVCC: &str = "/opt/cuda/bin/nvcc";
 /// The build variable that limits the variants to build, as a comma-separated list of their names.
 const ARCHS_VARIABLE: &str = "GRAVEL_CUDA_ARCHS";
 
+/// The build variable that names the nvcc of CUDA 12, for the variants that CUDA 13 no longer compiles.
+const LEGACY_VARIABLE: &str = "GRAVEL_NVCC_LEGACY";
+
+/// Where CUDA 12 installs nvcc, tried in order when [`LEGACY_VARIABLE`] is not set.
+const LEGACY_LOCATIONS: [&str; 4] = [
+    "/usr/local/cuda-12.9/bin/nvcc",
+    "/opt/cuda-12.9/bin/nvcc",
+    "/usr/local/cuda-12/bin/nvcc",
+    "/opt/cuda-12/bin/nvcc",
+];
+
+/// The variable that NVIDIA's Windows installer of CUDA 12.9 sets to its directory, tried after the locations.
+const LEGACY_WINDOWS_VARIABLE: &str = "CUDA_PATH_V12_9";
+
+/// The toolkit that compiles a variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Toolkit {
+    /// The pinned toolkit, CUDA 13, found by [`nvcc`].
+    Current,
+    /// CUDA 12, the last that compiles for compute capability 6.x and 7.0, found by [`legacy_nvcc`].
+    Legacy,
+}
+
+impl Toolkit {
+    /// The oldest driver its cubins load on, as `cuDriverGetVersion` reports it: one of the same CUDA major version,
+    /// and for CUDA 12 not older than 12.8, whose `cuEventElapsedTime_v2` Gravel loads (`gravel_sys::cuda::MIN_DRIVER_API`).
+    fn driver(self) -> u32 {
+        match self {
+            Self::Current => 13_000,
+            Self::Legacy => 12_080,
+        }
+    }
+}
+
 /// One kernel variant: a set of sources compiled for one nvcc target.
 struct VariantSpec {
-    /// The nvcc target, which is also the variant's name.
+    /// The variant's name, which `GRAVEL_CUDA_ARCHS` and `GRAVEL_KERNELS` take.
+    name: &'static str,
+    /// The nvcc target.
     target: &'static str,
     /// The directory under `kernels/nvidia/` whose `arch.cuh` and units join `common/`.
     sources: &'static str,
@@ -40,52 +76,115 @@ struct VariantSpec {
     specific: bool,
     /// Whether the sources use the FP4 tensor core (`GRAVEL_FP4_MMA`).
     fp4_mma: bool,
+    /// Whether the variant runs only when `GRAVEL_KERNELS` names it: a build of older sources for a newer card.
+    forced_only: bool,
+    /// The toolkit that compiles it.
+    toolkit: Toolkit,
 }
 
 /// Every variant, the one table that the runtime's list comes from. A cubin runs on its compute capability and,
-/// unless it is `specific`, on later minor versions of the same major one.
-const VARIANTS: [VariantSpec; 6] = [
+/// unless it is `specific`, on later minor versions of the same major one. The `sm_60` sources are the portable path
+/// below sm_80 (`docs/spec/gpu-archs.md`, "Below compute capability 8.0"); CUDA 13 compiles only `sm_75` of them.
+const VARIANTS: [VariantSpec; 10] = [
     VariantSpec {
+        name: "sm_60",
+        target: "sm_60",
+        sources: "sm_60",
+        capability: (6, 0),
+        specific: false,
+        fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Legacy,
+    },
+    VariantSpec {
+        name: "sm_70",
+        target: "sm_70",
+        sources: "sm_60",
+        capability: (7, 0),
+        specific: false,
+        fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Legacy,
+    },
+    VariantSpec {
+        name: "sm_75",
+        target: "sm_75",
+        sources: "sm_60",
+        capability: (7, 5),
+        specific: false,
+        fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
+    },
+    VariantSpec {
+        name: "sm_80",
         target: "sm_80",
         sources: "sm_80",
         capability: (8, 0),
         specific: false,
         fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
     },
     VariantSpec {
+        name: "sm_89",
         target: "sm_89",
         sources: "sm_89",
         capability: (8, 9),
         specific: false,
         fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
     },
     VariantSpec {
+        name: "sm_90",
         target: "sm_90",
         sources: "sm_90",
         capability: (9, 0),
         specific: false,
         fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
     },
     VariantSpec {
+        name: "sm_100",
         target: "sm_100",
         sources: "sm_100",
         capability: (10, 0),
         specific: false,
         fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
     },
     VariantSpec {
+        name: "sm_120a",
         target: "sm_120a",
         sources: "sm_120",
         capability: (12, 0),
         specific: true,
         fp4_mma: true,
+        forced_only: false,
+        toolkit: Toolkit::Current,
     },
     VariantSpec {
+        name: "sm_120",
         target: "sm_120",
         sources: "sm_80",
         capability: (12, 0),
         specific: false,
         fp4_mma: false,
+        forced_only: false,
+        toolkit: Toolkit::Current,
+    },
+    VariantSpec {
+        name: "sm_120_fp32",
+        target: "sm_120",
+        sources: "sm_60",
+        capability: (12, 0),
+        specific: false,
+        fp4_mma: false,
+        forced_only: true,
+        toolkit: Toolkit::Current,
     },
 ];
 
@@ -96,6 +195,61 @@ fn nvcc() -> PathBuf {
         Ok(output) if output.status.success() => PathBuf::from("nvcc"),
         _ => PathBuf::from(FALLBACK_NVCC),
     }
+}
+
+/// Returns whether `compiler` runs and is CUDA 12.
+fn is_cuda_12(compiler: &Path) -> bool {
+    Command::new(compiler)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("release 12.")
+        })
+}
+
+/// Finds the nvcc of CUDA 12: [`LEGACY_VARIABLE`], which must then be one, or else the first of
+/// [`LEGACY_LOCATIONS`] and the Windows installer's directory that is.
+fn legacy_nvcc(needed: &[&str]) -> Result<PathBuf, String> {
+    println!("cargo:rerun-if-env-changed={LEGACY_VARIABLE}");
+    println!("cargo:rerun-if-env-changed={LEGACY_WINDOWS_VARIABLE}");
+    let names = needed.join(", ");
+    if let Some(named) = env::var_os(LEGACY_VARIABLE) {
+        let compiler = PathBuf::from(named);
+        if is_cuda_12(&compiler) {
+            return Ok(compiler);
+        }
+
+        return Err(format!(
+            "{LEGACY_VARIABLE} is {}, which is not the nvcc of CUDA 12; the variants {names} need one",
+            compiler.display()
+        ));
+    }
+
+    let windows = env::var_os(LEGACY_WINDOWS_VARIABLE)
+        .map(|directory| PathBuf::from(directory).join("bin").join("nvcc.exe"));
+    let mut tried: Vec<PathBuf> = LEGACY_LOCATIONS.iter().map(PathBuf::from).collect();
+    tried.extend(windows);
+    if let Some(found) = tried.iter().find(|compiler| is_cuda_12(compiler)) {
+        return Ok(found.clone());
+    }
+
+    let others: Vec<&str> = VARIANTS
+        .iter()
+        .filter(|variant| variant.toolkit == Toolkit::Current)
+        .map(|variant| variant.name)
+        .collect();
+    let places: Vec<String> = tried
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Err(format!(
+        "the kernel variants {names} need the nvcc of CUDA 12 (CUDA 13 no longer compiles for compute capability \
+         6.x and 7.0), and none was found: set {LEGACY_VARIABLE} to it (tried {}), or leave those variants out on \
+         purpose with {ARCHS_VARIABLE}={} (the binary then refuses those cards)",
+        places.join(", "),
+        others.join(",")
+    ))
 }
 
 /// Lists the `.cu` files of a directory by file name, so adding one needs no edit here.
@@ -119,6 +273,10 @@ fn units(directory: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
 
 /// One nvcc run: a unit of one variant.
 struct Job {
+    /// The nvcc to run.
+    compiler: PathBuf,
+    /// The toolkit `compiler` belongs to.
+    toolkit: Toolkit,
     /// The variant's nvcc target.
     target: &'static str,
     /// The source file.
@@ -130,9 +288,18 @@ struct Job {
 }
 
 /// Compiles one unit to a cubin.
-fn compile((compiler, job, include): (&Path, &Job, &Path)) -> Result<(), String> {
+///
+/// CUDA 12 refuses host compilers newer than it knows (GCC 15 and later, for one) unless told to go on. A `--cubin`
+/// run compiles device code only and uses the host compiler just to preprocess, so the check is lifted for it, and its
+/// deprecation warning for the targets below 7.5 is silenced.
+fn compile((job, include): (&Job, &Path)) -> Result<(), String> {
     let common = job.arch.with_file_name("common");
-    let result = Command::new(compiler)
+    let mut command = Command::new(&job.compiler);
+    if job.toolkit == Toolkit::Legacy {
+        command.args(["-allow-unsupported-compiler", "-Wno-deprecated-gpu-targets"]);
+    }
+
+    let result = command
         .args([
             "--cubin",
             &format!("-arch={}", job.target),
@@ -146,13 +313,14 @@ fn compile((compiler, job, include): (&Path, &Job, &Path)) -> Result<(), String>
         .arg(&job.output)
         .arg(&job.source)
         .output()
-        .map_err(|error| format!("cannot run {}: {error}", compiler.display()))?;
+        .map_err(|error| format!("cannot run {}: {error}", job.compiler.display()))?;
     if result.status.success() {
         return Ok(());
     }
 
     Err(format!(
-        "nvcc failed on {} for {}:\n{}\n{}",
+        "{} failed on {} for {}:\n{}\n{}",
+        job.compiler.display(),
         job.source.display(),
         job.target,
         String::from_utf8_lossy(&result.stdout),
@@ -167,7 +335,7 @@ fn chosen() -> Result<Vec<&'static VariantSpec>, String> {
         return Ok(VARIANTS.iter().collect());
     };
 
-    let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.target).collect();
+    let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.name).collect();
     let wanted: Vec<&str> = list
         .split(',')
         .map(str::trim)
@@ -182,7 +350,7 @@ fn chosen() -> Result<Vec<&'static VariantSpec>, String> {
 
     let picked: Vec<_> = VARIANTS
         .iter()
-        .filter(|variant| wanted.contains(&variant.target))
+        .filter(|variant| wanted.contains(&variant.name))
         .collect();
     if picked.is_empty() {
         return Err(format!(
@@ -205,7 +373,7 @@ fn variant_units(
 }
 
 /// Runs every job on as many threads as cargo allows.
-fn run_jobs((compiler, jobs, include): (&Path, Vec<Job>, &Path)) -> Result<(), String> {
+fn run_jobs((jobs, include): (Vec<Job>, &Path)) -> Result<(), String> {
     let threads = env::var("NUM_JOBS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -218,7 +386,7 @@ fn run_jobs((compiler, jobs, include): (&Path, Vec<Job>, &Path)) -> Result<(), S
             .map(|_| {
                 scope.spawn(|| {
                     while let Some(job) = next() {
-                        compile((compiler, &job, include))?;
+                        compile((&job, include))?;
                     }
 
                     Ok::<(), String>(())
@@ -250,13 +418,15 @@ fn images_source(
     for variant in variants {
         let _ = writeln!(
             text,
-            "    Variant {{ name: {:?}, sources: {:?}, capability: ({}, {}), specific: {}, fp4_mma: {} }},",
-            variant.target,
+            "    Variant {{ name: {:?}, sources: {:?}, capability: ({}, {}), specific: {}, fp4_mma: {}, forced_only: {}, driver: {} }},",
+            variant.name,
             variant.sources,
             variant.capability.0,
             variant.capability.1,
             variant.specific,
-            variant.fp4_mma
+            variant.fp4_mma,
+            variant.forced_only,
+            variant.toolkit.driver()
         );
     }
 
@@ -274,7 +444,7 @@ fn images_source(
                 let _ = writeln!(
                     text,
                     "        Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}/{unit}.cubin\"))),",
-                    variant.target
+                    variant.name
                 );
             } else {
                 text.push_str("        None,\n");
@@ -300,14 +470,31 @@ fn build() -> Result<(), String> {
     fs::write(out_dir.join("gravel_params.h"), params::generate_header())
         .map_err(|error| error.to_string())?;
     let variants = chosen()?;
+    let legacy: Vec<&str> = variants
+        .iter()
+        .filter(|variant| variant.toolkit == Toolkit::Legacy)
+        .map(|variant| variant.name)
+        .collect();
+    let current = nvcc();
+    let older = if legacy.is_empty() {
+        None
+    } else {
+        Some(legacy_nvcc(&legacy)?)
+    };
     let mut per_variant = Vec::new();
     let mut jobs = Vec::new();
     for variant in &variants {
         let units = variant_units((&nvidia, variant))?;
-        let directory = out_dir.join(variant.target);
+        let directory = out_dir.join(variant.name);
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let compiler = match (variant.toolkit, &older) {
+            (Toolkit::Legacy, Some(older)) => older.clone(),
+            _ => current.clone(),
+        };
         for (unit, source) in &units {
             jobs.push(Job {
+                compiler: compiler.clone(),
+                toolkit: variant.toolkit,
                 target: variant.target,
                 source: source.clone(),
                 arch: nvidia.join(variant.sources),
@@ -318,7 +505,7 @@ fn build() -> Result<(), String> {
         per_variant.push(units);
     }
 
-    run_jobs((&nvcc(), jobs, &out_dir))?;
+    run_jobs((jobs, &out_dir))?;
     fs::write(
         out_dir.join("images.rs"),
         images_source((&variants, &per_variant)),

@@ -319,7 +319,11 @@ fn card(ordinal: u32) -> Result<CardFacts, String> {
         Ok((device, device.name()?, device.compute_capability()?))
     };
     let (device, name, found) = read(ordinal).map_err(text)?;
-    Variant::pick(found).map_err(|error| format!("{name}: {error}"))?;
+    let variant = Variant::pick(found).map_err(|error| format!("{name}: {error}"))?;
+    let version = driver_version().map_err(|error| format!("{name}: {error}"))?;
+    variant
+        .check_driver(version)
+        .map_err(|error| format!("{name}: {error}"))?;
 
     let rest = || -> Result<_, DecodeError> {
         Ok((

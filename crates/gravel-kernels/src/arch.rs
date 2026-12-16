@@ -21,7 +21,7 @@ pub const FORCE_VARIABLE: &str = "GRAVEL_KERNELS";
 /// One set of sources compiled for one nvcc target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
-    /// The nvcc target, such as `sm_120a`, which is also the variant's name.
+    /// The variant's name, such as `sm_120a`, usually also its nvcc target.
     pub name: &'static str,
     /// The directory under `kernels/nvidia/` that joins `common/`.
     pub sources: &'static str,
@@ -31,6 +31,13 @@ pub struct Variant {
     pub specific: bool,
     /// Whether the sources have the FP4 tensor core, which the W4A4 paths need.
     pub fp4_mma: bool,
+    /// Whether the variant runs only when [`FORCE_VARIABLE`] names it: `sm_120_fp32`, the portable sources below
+    /// sm_80 built for the cards here, which is never the best choice for a card.
+    pub forced_only: bool,
+    /// The oldest driver the cubins load on, as `cuDriverGetVersion` reports it: a driver of the CUDA major version
+    /// that compiled them (13.0 for CUDA 13, NVIDIA's minor version compatibility), and never older than the entry
+    /// points Gravel loads ([`gravel_sys::cuda::MIN_DRIVER_API`]).
+    pub driver: u32,
 }
 
 /// The cubins of one unit, one per variant of [`VARIANTS`], absent where the variant does not have the unit.
@@ -56,8 +63,8 @@ impl Variant {
         capability.0 == self.capability.0 && capability.1 >= self.capability.1
     }
 
-    /// Picks the variant for a compute capability: the one [`FORCE_VARIABLE`] names if it is set, otherwise a
-    /// `specific` variant before the others, then the highest minor version.
+    /// Picks the variant for a compute capability: the one [`FORCE_VARIABLE`] names if it is set, otherwise, among
+    /// those not [`Variant::forced_only`], a `specific` variant before the others, then the highest minor version.
     ///
     /// # Errors
     ///
@@ -79,7 +86,9 @@ impl Variant {
             Some(name) => candidates
                 .filter(|variant| variant.name == name)
                 .max_by_key(|variant| variant.capability),
-            None => candidates.max_by_key(|variant| (variant.specific, variant.capability)),
+            None => candidates
+                .filter(|variant| !variant.forced_only)
+                .max_by_key(|variant| (variant.specific, variant.capability)),
         }
     }
 
@@ -87,9 +96,28 @@ impl Variant {
     ///
     /// # Errors
     ///
-    /// As [`Variant::pick`].
+    /// As [`Variant::pick`], or if the driver is older than [`Variant::driver`].
     pub fn for_context(context: &Context) -> Result<&'static Self> {
-        Self::pick(context.compute_capability())
+        let variant = Self::pick(context.compute_capability())?;
+        variant.check_driver(gravel_sys::cuda::driver_version()?)?;
+        Ok(variant)
+    }
+
+    /// Refuses a driver older than [`Variant::driver`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if `found`, the driver's CUDA version, is older.
+    pub fn check_driver(&self, found: u32) -> Result<()> {
+        if found >= self.driver {
+            return Ok(());
+        }
+
+        Err(KernelError::DriverTooOld {
+            variant: self.name,
+            found,
+            needed: self.driver,
+        })
     }
 
     /// The position of this variant in [`VARIANTS`].
@@ -111,11 +139,15 @@ impl fmt::Display for Variant {
             "{} (compute capability {major}.{minor}{upper})",
             self.name
         )?;
-        if self.sources == self.name.trim_end_matches('a') {
-            return Ok(());
+        if self.sources != self.name.trim_end_matches('a') {
+            write!(formatter, ", from the {} sources", self.sources)?;
         }
 
-        write!(formatter, ", from the {} sources", self.sources)
+        if self.forced_only {
+            write!(formatter, ", only with {FORCE_VARIABLE}")?;
+        }
+
+        Ok(())
     }
 }
 
@@ -246,7 +278,7 @@ pub struct EmulationCheck {
 
 impl EmulationCheck {
     /// Every check, in the order of `agrees` in `emulation_check.cu`.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self {
             name: "E2M1 pair to FP16",
             inputs: 1 << 8,
@@ -269,6 +301,18 @@ impl EmulationCheck {
         },
         Self {
             name: "BF16 pair multiply",
+            inputs: 1 << 32,
+        },
+        Self {
+            name: "FP32 to BF16 in integer arithmetic (below sm_80)",
+            inputs: 1 << 32,
+        },
+        Self {
+            name: "BF16 pair add through FP32 (below sm_80)",
+            inputs: 1 << 32,
+        },
+        Self {
+            name: "BF16 pair multiply through FP32 (below sm_80)",
             inputs: 1 << 32,
         },
     ];
@@ -354,6 +398,8 @@ mod tests {
                 capability: (12, 0),
                 specific: true,
                 fp4_mma: true,
+                forced_only: false,
+                driver: 13_000,
             };
             assert!(variant.runs_on((12, 0)));
             assert!(!variant.runs_on((12, 1)));
@@ -368,6 +414,8 @@ mod tests {
                 capability: (8, 0),
                 specific: false,
                 fp4_mma: false,
+                forced_only: false,
+                driver: 13_000,
             };
             assert!(variant.runs_on((8, 0)));
             assert!(variant.runs_on((8, 6)));
@@ -402,10 +450,71 @@ mod tests {
         }
 
         #[test]
+        fn pascal_volta_and_turing_take_the_portable_variants() {
+            if let (Some(pascal), Some(volta)) = (built("sm_60"), built("sm_70")) {
+                assert_eq!(Variant::choose(((6, 0), None)), Some(pascal));
+                assert_eq!(Variant::choose(((6, 1), None)), Some(pascal));
+                assert_eq!(Variant::choose(((7, 0), None)), Some(volta));
+                assert_eq!(Variant::choose(((7, 2), None)), Some(volta));
+            }
+
+            if let Some(turing) = built("sm_75") {
+                assert_eq!(Variant::choose(((7, 5), None)), Some(turing));
+            }
+        }
+
+        #[test]
+        fn the_coverage_variant_runs_only_when_forced() {
+            if let Some(coverage) = built("sm_120_fp32") {
+                assert!(coverage.forced_only);
+                assert_ne!(Variant::choose(((12, 0), None)), Some(coverage));
+                assert_ne!(Variant::choose(((12, 1), None)), Some(coverage));
+                assert_eq!(
+                    Variant::choose(((12, 0), Some("sm_120_fp32"))),
+                    Some(coverage)
+                );
+                assert_eq!(Variant::choose(((7, 5), Some("sm_120_fp32"))), None);
+            }
+
+            assert_eq!(
+                VARIANTS
+                    .iter()
+                    .filter(|variant| variant.forced_only)
+                    .map(|variant| variant.name)
+                    .collect::<Vec<_>>(),
+                built("sm_120_fp32")
+                    .map(|variant| variant.name)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
         fn cards_without_a_variant_get_none() {
-            assert_eq!(Variant::choose(((7, 5), None)), None);
+            assert_eq!(Variant::choose(((5, 2), None)), None);
+            assert_eq!(Variant::choose(((3, 7), None)), None);
             assert_eq!(Variant::choose(((11, 0), None)), None);
             assert_eq!(Variant::choose(((12, 0), Some("sm_90"))), None);
+        }
+    }
+
+    mod check_driver {
+        use super::*;
+
+        #[test]
+        fn cuda_12_variants_need_12_8_and_cuda_13_ones_13_0() {
+            for variant in VARIANTS {
+                let needed = match variant.name {
+                    "sm_60" | "sm_70" => 12_080,
+                    _ => 13_000,
+                };
+                assert_eq!(variant.driver, needed, "{}", variant.name);
+                assert!(variant.driver >= gravel_sys::cuda::MIN_DRIVER_API);
+                assert!(variant.check_driver(needed).is_ok());
+                let error = variant.check_driver(needed - 10).unwrap_err();
+                assert!(matches!(error, KernelError::DriverTooOld { .. }));
+                assert!(error.to_string().contains(variant.name), "{error}");
+            }
         }
     }
 
@@ -427,6 +536,13 @@ mod tests {
                     "{text}"
                 );
             }
+
+            if built("sm_70").is_some() {
+                assert!(
+                    text.contains("sm_70 (compute capability 7.0 to 7.x), from the sm_60 sources"),
+                    "{text}"
+                );
+            }
         }
     }
 
@@ -442,7 +558,18 @@ mod tests {
             let names: Vec<&str> = VARIANTS.iter().map(|variant| variant.name).collect();
             assert_eq!(
                 names,
-                ["sm_80", "sm_89", "sm_90", "sm_100", "sm_120a", "sm_120"]
+                [
+                    "sm_60",
+                    "sm_70",
+                    "sm_75",
+                    "sm_80",
+                    "sm_89",
+                    "sm_90",
+                    "sm_100",
+                    "sm_120a",
+                    "sm_120",
+                    "sm_120_fp32"
+                ]
             );
             let fp4: Vec<&str> = VARIANTS
                 .iter()
