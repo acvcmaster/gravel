@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "gravel"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-cpu",
  "gravel-kernels",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-cpu"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-model",
  "libc",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-kernels"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-model",
  "gravel-sys",
@@ -454,11 +454,11 @@ dependencies = [
 
 [[package]]
 name = "gravel-metrics"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "gravel-model"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-metrics",
  "gravel-sys",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-server"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-metrics",
  "gravel-sys",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-settings"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "clap",
  "gravel-core",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-sys"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gravel-metrics",
  "libc",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "gravel-tokenizer"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "thiserror",
 ]
