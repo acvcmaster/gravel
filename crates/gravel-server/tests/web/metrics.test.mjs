@@ -9,6 +9,7 @@ import {
 } from "../../web/src/metrics.ts";
 import {PREDICTED, PREDICTED_USED, grewOver, leftMargin, predictionOver, runs} from "../../web/src/metrics.ts";
 import {JOIN_GAP, MOST_HISTORY_TEXT, energyOver, readHistory} from "../../web/src/metrics.ts";
+import {EXPERTS_TOTAL, PREFETCHES, PREFETCH_HITS, RAM_EXPERTS, RAM_LOOKUPS, SSD_BYTES, SSD_READS, prefetchOver, ssdInUse} from "../../web/src/metrics.ts";
 
 const ANY = "# TYPE gravel_requests_in_flight gauge\ngravel_requests_in_flight 0\n";
 const counter = (name, ...lines) => `# TYPE ${name} counter\n${lines.map((line) => `${name}${line}\n`).join("")}`;
@@ -402,6 +403,65 @@ describe("predicted experts", () => {
     assert.equal(grewOver(points, "total"), 2);
     assert.equal(grewOver(points.slice(0, 1), "total"), null);
     assert.equal(grewOver(points, "other"), null);
+  });
+});
+
+describe("the experts on the SSD", () => {
+  const MIB = 1024 * 1024;
+  // A server with 2,421 experts in RAM. `n` seconds of its work: 800 experts on the main card and 200 on the CPU, 400 lookups of the
+  // cache of which 100 missed, 100 reads of 1.69 MiB, 20 prefetched of which 15 were asked for.
+  const at = (n) => parse(`gravel_tier_allocation_experts{tier="main"} 4\ngravel_tier_allocation_experts{tier="ram"} 6\n${RAM_EXPERTS} 2421\n${
+    counter("gravel_expert_hits_total", `{tier="main"} ${800 * n}`, `{tier="ram"} ${200 * n}`)}${
+    counter(RAM_LOOKUPS, `{result="hit"} ${300 * n}`, `{result="miss"} ${100 * n}`)}${counter(SSD_READS, ` ${100 * n}`)}${
+    counter(SSD_BYTES, ` ${Math.round(169 * MIB * n)}`)}${counter(PREFETCHES, ` ${20 * n}`)}${counter(PREFETCH_HITS, ` ${15 * n}`)}`);
+  // What a server with all experts in RAM exports.
+  const allInRam = (n) => parse(`${RAM_EXPERTS} ${EXPERTS_TOTAL}\n${counter("gravel_expert_hits_total", `{tier="main"} ${n}`, `{tier="ram"} ${n}`)}${
+    counter(RAM_LOOKUPS, '{result="hit"} 0', '{result="miss"} 0')}${counter(SSD_READS, " 0")}${counter(SSD_BYTES, " 0")}${
+    counter(PREFETCHES, " 0")}${counter(PREFETCH_HITS, " 0")}`);
+  it("are in use with fewer than all experts in RAM, or lookups of the cache", () => {
+    assert.equal(ssdInUse(at(0)), true);
+    assert.equal(ssdInUse(parse(`${RAM_EXPERTS} 2421\n`)), true);
+    assert.equal(ssdInUse(parse(counter(RAM_LOOKUPS, '{result="hit"} 3'))), true);
+  });
+  it("are not in use with all experts in RAM, or a server that does not say", () => {
+    assert.equal(ssdInUse(allInRam(5)), false);
+    assert.equal(ssdInUse(parse(counter(RAM_LOOKUPS, '{result="hit"} 0'))), false);
+    // The gauge is 0 before the engine has loaded, and in the CPU mode.
+    assert.equal(ssdInUse(parse(`${RAM_EXPERTS} 0\n`)), false);
+    assert.equal(ssdInUse(parse("")), false);
+  });
+  it("have the reads per second and where the experts came from over 10 s", () => {
+    const values = derive({now: at(12), before: at(11), seconds: 1, wide: at(2), wideSeconds: 10});
+    assert.equal(values.ssdReads, 100);
+    assert.equal(Math.round(values.ssdBytes), Math.round(169 * MIB));
+    assert.equal(values.prefetchUsed, 75);
+    assert.deepEqual([values.prefetches, values.prefetchHits], [240, 180]);
+    // The CPU's 20% split by the cache's misses, a quarter.
+    assert.deepEqual([values["from/vram"], values["from/ram"], values["from/ssd"]], [80, 15, 5]);
+  });
+  it("have nothing from the SSD when the cache missed nothing, and nothing of nothing", () => {
+    const still = derive({now: at(3), before: at(3), seconds: 1, wide: at(3), wideSeconds: 10});
+    for (const key of ["from/vram", "from/ram", "from/ssd", "prefetchUsed"]) assert.equal(still[key], null, key);
+    assert.equal(still.ssdReads, 0);
+    const hits = (n, ram) => parse(`${RAM_EXPERTS} 2421\n${counter("gravel_expert_hits_total", `{tier="main"} ${n}`, `{tier="ram"} ${ram}`)}${
+      counter(RAM_LOOKUPS, `{result="hit"} ${ram}`, '{result="miss"} 0')}`);
+    const values = derive({now: hits(100, 50), before: null, seconds: 0, wide: hits(50, 0), wideSeconds: 10});
+    assert.deepEqual([values["from/vram"], values["from/ram"], values["from/ssd"]], [50, 50, 0]);
+  });
+  it("have no shares from a server without the series, or with all experts in RAM", () => {
+    const all = (n) => parse(counter("gravel_expert_hits_total", `{tier="main"} ${n}`, `{tier="ram"} ${n}`));
+    const values = derive({now: all(20), before: all(10), seconds: 1, wide: all(0), wideSeconds: 10});
+    for (const key of ["from/vram", "from/ram", "from/ssd", "ssdReads", "ssdBytes", "prefetchUsed", "prefetches"]) assert.equal(values[key], null, key);
+    const inRam = derive({now: allInRam(20), before: allInRam(10), seconds: 1, wide: allInRam(0), wideSeconds: 10});
+    for (const key of ["from/vram", "from/ram", "from/ssd", "prefetchUsed"]) assert.equal(inRam[key], null, key);
+  });
+  it("have the prefetched experts used over the time shown, and say when nothing was read ahead", () => {
+    const history = createHistory();
+    for (const n of [10, 11, 12, 13]) history.add(at(n), 2 * n);
+    assert.deepEqual(prefetchOver(history.since(0), history.sample()), {counted: true, off: false, predicted: 60, used: 45, share: 75});
+    const none = createHistory();
+    for (const time of [0, 2]) none.add(parse(counter(PREFETCHES, " 0") + counter(PREFETCH_HITS, " 0")), time);
+    assert.deepEqual(prefetchOver(none.since(0), none.sample()), {counted: true, off: true, predicted: 0, used: 0, share: null});
   });
 });
 

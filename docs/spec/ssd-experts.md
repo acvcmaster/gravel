@@ -187,7 +187,7 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
 | `gravel_expert_prefetches_total`, `gravel_expert_prefetch_hits_total` | Experts read in advance, and those asked for while still in RAM |
 
 `gravel_expert_hits_total{tier="ram"}` keeps its meaning: evaluations that the CPU ran, whether their expert was in RAM or came from the SSD. The
-dashboard of the web page does not show the new series yet.
+metrics view of the web page shows them while some experts are on the SSD (`web-ui.md`), and `/metrics/history` keeps them.
 
 ## Correctness
 
@@ -215,5 +215,5 @@ other jobs on the machine; the passes' reads one at a time (below) are a large p
 - **Prompt passes read the experts that the card lacks one by one** on the window thread, past the cache: on the 5070 alone about 7,000 experts
   per pass, about 5 s at one read at a time (calculated). They should go through the readers, 4 at a time, and the experts in RAM first; or the
   shortest prompt for a pass (`--prompt-min-tokens`) should depend on the share in RAM.
-- The CPU mode's experts (above), the dashboard, and a measurement of the n-gram latency beside expert reads.
+- The CPU mode's experts (above), and a measurement of the n-gram latency beside expert reads.
 - A pinned cache (zero-copy swaps) for machines where most experts fit; and a tiled pack (above).
