@@ -350,7 +350,10 @@ fn card(ordinal: u32) -> Result<CardFacts, String> {
     let gfx = device.gfx_name().map_err(|error| text(error.into()))?;
     match &gfx {
         Some(gfx) => Variant::pick_amd((gfx, found)).map(|_| ()),
-        None => Variant::pick(found).map(|_| ()),
+        None => Variant::pick(found).and_then(|variant| {
+            let version = driver_version()?;
+            variant.check_driver(version)
+        }),
     }
     .map_err(|error| format!("{name}: {error}"))?;
 

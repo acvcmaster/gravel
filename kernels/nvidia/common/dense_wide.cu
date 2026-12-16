@@ -42,20 +42,6 @@ __device__ __forceinline__ unsigned shared_address(const void *pointer) {
   return static_cast<unsigned>(__cvta_generic_to_shared(pointer));
 }
 
-/// Starts copying 16 bytes into shared memory, or writing 16 zeros there if `valid` is false.
-__device__ __forceinline__ void copy_async(unsigned to, const void *from, bool valid) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(to), "l"(from), "r"(valid ? 16u : 0u)
-               : "memory");
-}
-
-/// Closes the group of copies started since the last one.
-__device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-
-/// Waits until at most `N` groups of copies are still running.
-template <unsigned N> __device__ __forceinline__ void wait_copies() {
-  asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
-}
-
 /// Where 16-byte unit `unit` (0 to 3) of a token's activations lies in a stage. A token has 64 bytes, and the units
 /// are swizzled by pairs of tokens, so that the 8 tokens of a fragment load fall on different banks.
 __device__ __forceinline__ unsigned token_offset(unsigned token, unsigned unit) {

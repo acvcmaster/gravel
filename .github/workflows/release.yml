@@ -37,6 +37,12 @@ jobs:
       # The compiler that the kernels are tested with on real cards. Change it only together with such a test.
       CUDA_SERIES: "13.5"
       CUDA_PACKAGE: 13.5.37-1
+      # CUDA 13 no longer compiles for Pascal and Volta, so the sm_60 and sm_70 kernels come from CUDA 12.9, the last series
+      # that does (docs/spec/gpu-archs.md). Its parts have versions of their own. Change them only together with the test above.
+      CUDA_LEGACY_SERIES: "12.9"
+      CUDA_LEGACY_PACKAGES: >-
+        cuda-nvcc-12-9=12.9.86-1 cuda-crt-12-9=12.9.86-1 cuda-nvvm-12-9=12.9.86-1
+        cuda-cudart-12-9=12.9.79-1 cuda-cudart-dev-12-9=12.9.79-1 cuda-cccl-12-9=12.9.27-1
       CARGO_TERM_COLOR: always
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -55,6 +61,8 @@ jobs:
             packages+=("$name-${CUDA_SERIES/./-}=$CUDA_PACKAGE")
           done
           apt-get install -qy --no-install-recommends "${packages[@]}"
+          read -ra legacy <<< "$CUDA_LEGACY_PACKAGES"
+          apt-get install -qy --no-install-recommends "${legacy[@]}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +92,7 @@ jobs:
             cp "$cuda/targets/x86_64-linux/lib/stubs/lib$library.so" "/opt/stubs/lib$library.so"
             ln -s "lib$library.so" "/opt/stubs/lib$library.so.1"
           done
+          echo "GRAVEL_NVCC_LEGACY=/usr/local/cuda-$CUDA_LEGACY_SERIES/bin/nvcc" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
 
@@ -185,6 +194,33 @@ jobs:
           grep -qF "$CUDA_VERSION" <<< "$found" || { echo "::error::nvcc is not \"$CUDA_VERSION\""; exit 1; }
           echo "CUDA_PATH=$(cygpath -w "$temp/cuda")" >> "$GITHUB_ENV"
           cygpath -w "$temp/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Install the nvcc of CUDA 12 for Pascal and Volta
+        env:
+          # CUDA 13 no longer compiles sm_60 and sm_70. NVIDIA's redistributable archives of CUDA 12.9.1
+          # (redist/redistrib_12.9.1.json): the parts of the Linux job's CUDA_LEGACY_PACKAGES, each with the sha256 of that
+          # file. In 12.9 the compiler's crt and nvvm are inside cuda_nvcc.
+          CUDA_ARCHIVES: |
+            cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip 227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85
+            cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip 179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8
+            cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip 17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5
+          CUDA_VERSION: release 12.9, V12.9.86
+        run: |
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          mkdir -p "$temp/cuda-12-archives" "$temp/cuda-12"
+          cd "$temp/cuda-12-archives"
+          while read -r path sum; do
+            [ -n "$path" ] || continue
+            file=${path##*/}
+            curl -fsSL --retry 5 -o "$file" "https://developer.download.nvidia.com/compute/cuda/redist/$path"
+            echo "$sum  $file" | sha256sum -c -
+            7z x -y "$file" > /dev/null
+            cp -r "${file%.zip}/." "$temp/cuda-12/"
+          done <<< "$CUDA_ARCHIVES"
+          found=$("$temp/cuda-12/bin/nvcc.exe" --version | tr -d '\r')
+          echo "$found"
+          grep -qF "$CUDA_VERSION" <<< "$found" || { echo "::error::nvcc is not \"$CUDA_VERSION\""; exit 1; }
+          echo "GRAVEL_NVCC_LEGACY=$(cygpath -w "$temp/cuda-12/bin/nvcc.exe")" >> "$GITHUB_ENV"
 
       - name: Put the MSVC compiler on PATH for nvcc
         shell: pwsh

@@ -162,7 +162,8 @@ Differences that Gate C found, for a real machine to confirm:
 2. Visual Studio Build Tools 2022 or later with "Desktop development with C++" (MSVC and the Windows SDK; Microsoft's
    licence applies).
 3. The CUDA toolkit 13.5, the version the kernels are tested with (it sets `CUDA_PATH`). Only `nvcc` and its headers are
-   needed to build.
+   needed to build. For Pascal and Volta also the nvcc of CUDA 12.9 (its installer sets `CUDA_PATH_V12_9`, which the build finds);
+   without it, build with `GRAVEL_CUDA_ARCHS` naming the other variants (`gpu-archs.md`).
 4. [rustup](https://rustup.rs), default host `x86_64-pc-windows-msvc`; the repository's `rust-toolchain.toml` picks the
    toolchain.
 5. Open "x64 Native Tools Command Prompt for VS", so that `nvcc` finds `cl.exe`, and in the repository:
@@ -208,7 +209,8 @@ Not checked: a Windows build of the kernels with these archives and
 Each release tag also builds a Windows archive: the job `windows` in `.github/workflows/release.yml`, on `windows-latest`.
 It repeats the Linux job's check that the tag is the version in `Cargo.toml` and is on `main`, installs `nvcc` and the CUDA
 runtime headers of the pinned CUDA 13.5.37 from NVIDIA's archives (above; nothing else of the toolkit), puts MSVC on `PATH` through `vcvars64.bat`, installs
-the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel` (all six kernel variants, as on Linux;
+the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel` (all ten kernel variants, as on Linux,
+`sm_60` and `sm_70` with the nvcc of CUDA 12.9.86 that it also takes from NVIDIA's archives, `gpu-archs.md`;
 `nvcc` calls `cl.exe` for each), and
 packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits for both archives and uploads both.
 

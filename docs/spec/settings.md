@@ -208,6 +208,7 @@ They are in a section of their own at the end of the help. They need knowledge o
 | Anthropic's thinking budgets that count as low and medium (4,096 and 16,384) | A translation between two APIs. `--default-effort` sets what happens without one |
 | The waits of `gravel chat` and `complete` (`STALL`, `RESUME_PATIENCE`, `CONNECT_TIMEOUT` and so on) | Not the engine's. They could become options of those two commands if somebody needs it |
 | The kernel variants per compute capability (`gravel_kernels::arch`), checks of the pack, refusing a rotational disk with `--ngram-table ssd` or with experts on the SSD | Correctness, or the owner's rules |
+| `GRAVEL_KERNELS`, which forces a kernel variant, such as `sm_120` (the `sm_80` sources) or `sm_120_fp32` (the FP32 path below sm_80) on a 12.0 card, and the build variables `GRAVEL_CUDA_ARCHS` and `GRAVEL_NVCC_LEGACY` | For tests and builds (`gpu-archs.md`). `sm_120_fp32` changes the results slightly, so it is never chosen without being named |
 | The cache of experts: `READERS` (4), `HALF_LIFE` (256 requests), `MIN_PLACES` (256), `STAGING_PIECES` (8), `PREFETCH_QUEUE` (512), `PASS_BUFFERS` (32) | Measured or replayed where `ssd-experts.md` says so, the rest guessed. `--expert-ram` sets what matters |
 
 ## The n-gram table in RAM
