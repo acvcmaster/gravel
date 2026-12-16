@@ -111,3 +111,12 @@ pub(crate) fn read_unbuffered_at(
 ) -> io::Result<()> {
     file.read_exact_at(buffer, offset)
 }
+
+/// Nothing to do: APFS leaves the holes of a file unallocated by itself, as Linux file systems do.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on Windows, where marking a file sparse can fail"
+)]
+pub(crate) fn make_sparse(_file: &File) -> io::Result<()> {
+    Ok(())
+}
