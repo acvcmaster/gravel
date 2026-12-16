@@ -1,4 +1,5 @@
-# Builds and tests every push to main, and publishes a release for every tag v<version>, with a Linux archive and a Windows one.
+# Checks and tests every push to main (no release build, no archive), and for every tag v<version> also builds and publishes a release,
+# with a Linux archive and a Windows one.
 #
 # The tag has to be the version in Cargo.toml and its commit has to be on main, or nothing is built. No machine here has a GPU: the tests that
 # need one are ignored, and the rest links against NVIDIA's stubs of the driver libraries.
@@ -24,7 +25,7 @@ defaults:
 
 jobs:
   build:
-    name: Check, test and build
+    name: Check and test (and build for a tag)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
@@ -117,13 +118,17 @@ jobs:
             exit 1
           fi
 
+      # Only a tag makes a release: a push to main stops after the tests.
       - name: Build
+        if: github.ref_type == 'tag'
         run: cargo build --locked --release -p gravel
 
       - name: Pack
+        if: github.ref_type == 'tag'
         run: tools/release/package.sh
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
