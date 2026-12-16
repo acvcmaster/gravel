@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod direct_io;
 mod dynamic;
 pub mod host_memory;
+pub mod machine;
 pub mod nvml;
 pub mod pinned;
 pub mod staging;

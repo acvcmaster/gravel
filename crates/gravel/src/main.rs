@@ -30,6 +30,11 @@ use failure::Failure;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     log::init();
+    if let Some(reason) = gravel_sys::machine::refusal() {
+        tracing::error!("{reason}");
+        return ExitCode::FAILURE;
+    }
+
     let result = match cli.command {
         Command::Chat(args) => chat::run(&args),
         Command::Complete(args) => complete::run(&args),

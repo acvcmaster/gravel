@@ -31,18 +31,30 @@ const DOWN_TOKENS: usize = 8;
 
 const _: () = assert!(TILED_MATRIX_BYTES == DOWN_TILES * DOWN_BLOCKS * STEP_BYTES);
 
-/// The instruction sets of the byte dot product. Both give the same bits.
+/// The instruction sets of the byte dot product. All give the same bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelVariant {
-    /// `vpmaddubsw` and `vpmaddwd`.
+    /// `vpmaddubsw` and `vpmaddwd`, with FMA and F16C, on x86-64.
     Avx2,
-    /// `vpdpbusd` of AVX-VNNI.
+    /// `vpdpbusd` of AVX-VNNI, on x86-64.
     AvxVnni,
+    /// NEON, on arm64, where every CPU has it.
+    Neon,
 }
 
 impl KernelVariant {
+    /// The variant that the CPU mode and the dense kernels need on this architecture: AVX2 with FMA and F16C on
+    /// x86-64, NEON on arm64.
+    #[cfg(target_arch = "x86_64")]
+    pub const BASELINE: Self = Self::Avx2;
+    /// The variant that the CPU mode and the dense kernels need on this architecture: AVX2 with FMA and F16C on
+    /// x86-64, NEON on arm64.
+    #[cfg(target_arch = "aarch64")]
+    pub const BASELINE: Self = Self::Neon;
+
     /// Whether this CPU can run it.
     #[must_use]
+    #[cfg(target_arch = "x86_64")]
     pub fn is_supported(self) -> bool {
         let avx2 = std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
@@ -50,6 +62,27 @@ impl KernelVariant {
         match self {
             Self::Avx2 => avx2,
             Self::AvxVnni => avx2 && std::arch::is_x86_feature_detected!("avxvnni"),
+            Self::Neon => false,
+        }
+    }
+
+    /// Whether this CPU can run it.
+    #[must_use]
+    #[cfg(target_arch = "aarch64")]
+    pub fn is_supported(self) -> bool {
+        match self {
+            Self::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            Self::Avx2 | Self::AvxVnni => false,
+        }
+    }
+
+    /// What the variant needs, for messages.
+    #[must_use]
+    pub fn features(self) -> &'static str {
+        match self {
+            Self::Avx2 => "AVX2, FMA and F16C",
+            Self::AvxVnni => "AVX2, FMA, F16C and AVX-VNNI",
+            Self::Neon => "NEON on arm64",
         }
     }
 }
@@ -261,7 +294,7 @@ impl PartialExecutor {
         let variant = if KernelVariant::AvxVnni.is_supported() {
             KernelVariant::AvxVnni
         } else {
-            KernelVariant::Avx2
+            KernelVariant::BASELINE
         };
         Self::new((pool, variant, max_rows))
     }
@@ -495,14 +528,17 @@ impl PartialExecutor {
 
 /// Runs one tile on the chosen instruction set.
 fn run_tile((vnni, job): (bool, TileJob<'_>)) {
+    #[cfg(target_arch = "x86_64")]
     if vnni {
         // SAFETY: `PartialExecutor::new` checked for AVX-VNNI before it set this flag.
         unsafe { tiled::tile_vnni(job) };
         return;
     }
 
-    // SAFETY: `PartialExecutor::new` checked for AVX2 and FMA.
-    unsafe { tiled::tile_avx2(job) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vnni;
+    // SAFETY: `PartialExecutor::new` checked for the architecture's baseline variant (AVX2 and FMA, or NEON).
+    unsafe { tiled::tile_base(job) };
 }
 
 /// The shape of a checkpoint matrix, for [`tile_matrix`].

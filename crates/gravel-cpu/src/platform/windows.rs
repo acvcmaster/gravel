@@ -15,6 +15,9 @@ use windows_sys::Win32::System::Threading::{
 use super::records::{census_of, cpus_of_mask, mask_of_cpus, parse_cores};
 use crate::topology::{Census, TopologyError};
 
+/// False: this system pins threads to the CPUs chosen.
+pub(crate) const NO_AFFINITY: bool = false;
+
 /// The error of a query that Windows answered with something this cannot read.
 fn unreadable(what: &str) -> TopologyError {
     TopologyError::Read {

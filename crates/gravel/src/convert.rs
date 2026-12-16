@@ -5,21 +5,29 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use gravel_model::convert::{
-    CheckpointDirs, ConvertParams, Progress, Stage, convert, scan_checkpoint, validate,
+    CheckpointDirs, ConvertParams, MlxConvertParams, Progress, Stage, convert, convert_mlx,
+    scan_checkpoint, validate, validate_mlx,
 };
 use gravel_model::identity::ModelName;
 use gravel_model::pack::ValueScan;
 
-use crate::cli::ConvertArgs;
+use crate::cli::{ConvertArgs, ConvertRecipe};
 
 /// How often to report progress within a stage.
 const REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Runs the command.
 pub fn run(args: &ConvertArgs) -> anyhow::Result<()> {
+    if args.recipe == ConvertRecipe::MlxAffine4 {
+        return run_mlx(args);
+    }
+
+    let Some(dflash) = &args.dflash else {
+        anyhow::bail!("--recipe nvfp4 needs --dflash");
+    };
     let dirs = CheckpointDirs {
         checkpoint: &args.checkpoint,
-        dflash: &args.dflash,
+        dflash,
     };
     let Some(output) = &args.output else {
         return check((dirs, args.full));
@@ -40,6 +48,39 @@ pub fn run(args: &ConvertArgs) -> anyhow::Result<()> {
     .context("the conversion failed")?;
     print(&format!(
         "wrote {}: {} bytes in {:.1} s, the model {} of {}",
+        output.display(),
+        report.file_bytes,
+        report.elapsed.as_secs_f64(),
+        model.id(),
+        model.owned_by()
+    ))
+}
+
+/// Runs the command for a pack of MLX's affine 4-bit (`--recipe mlx-affine4`).
+fn run_mlx(args: &ConvertArgs) -> anyhow::Result<()> {
+    let Some(output) = &args.output else {
+        let record = validate_mlx(&args.checkpoint).context("the checkpoint does not match")?;
+        return print(&format!(
+            "configuration and headers are valid: {} checkpoint tensors",
+            record.checkpoint_tensors
+        ));
+    };
+    let model =
+        ModelName::new((&args.model_id, &args.owned_by)).context("cannot name the model")?;
+    let mut reporter = Reporter::default();
+    let report = convert_mlx(MlxConvertParams {
+        checkpoint: &args.checkpoint,
+        output,
+        model: &model,
+        progress: &mut |progress| {
+            if let Some(line) = reporter.line((progress, Instant::now())) {
+                tracing::info!("{line}");
+            }
+        },
+    })
+    .context("the conversion failed")?;
+    print(&format!(
+        "wrote {}: {} bytes in {:.1} s, the model {} of {}, weights mlx-affine4",
         output.display(),
         report.file_bytes,
         report.elapsed.as_secs_f64(),

@@ -16,6 +16,11 @@ libc.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true
 
+# macOS on Apple Silicon (docs/spec/macos.md).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+signal-hook.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

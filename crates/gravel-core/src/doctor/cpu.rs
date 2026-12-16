@@ -105,15 +105,20 @@ pub fn examine_cpu(request: &CpuCheck<'_>, report: Report<'_>) -> CpuSuggestion 
 
         report(finding);
     };
-    let kernels = if KernelVariant::Avx2.is_supported() {
-        let vnni = if KernelVariant::AvxVnni.is_supported() {
-            ", and AVX-VNNI for the experts"
-        } else {
-            ""
-        };
-        Ok(format!("AVX2, FMA and F16C{vnni}"))
-    } else {
-        Err("this CPU lacks AVX2, FMA or F16C, which the CPU mode needs")
+    let kernels = match (
+        KernelVariant::BASELINE.is_supported(),
+        cfg!(target_arch = "x86_64"),
+    ) {
+        (true, _) => {
+            let vnni = if KernelVariant::AvxVnni.is_supported() {
+                ", and AVX-VNNI for the experts"
+            } else {
+                ""
+            };
+            Ok(format!("{}{vnni}", KernelVariant::BASELINE.features()))
+        }
+        (false, true) => Err("this CPU lacks AVX2, FMA or F16C, which the CPU mode needs"),
+        (false, false) => Err("this CPU lacks NEON, which the CPU mode needs"),
     };
     needed(judge(("cpu mode kernels", kernels)));
     let options = request.options;

@@ -9,6 +9,7 @@ use gravel_metrics::{
 };
 use gravel_model::geometry::{EXPERTS_TOTAL, VOCAB};
 use gravel_model::pack::Pack;
+use gravel_model::recipe::{Recipe, Runtime};
 use gravel_sys::direct_io::ensure_not_rotational;
 
 use super::model::{CpuModel, CpuTimes, Parts};
@@ -114,6 +115,18 @@ impl CpuRunner {
     /// Fails if the CPU lacks AVX2, FMA or F16C, if the CPUs cannot be had, if the RAM does not suffice, with the
     /// numbers, and if the pack or the drive fails.
     pub fn load((options, pack): (&CardOptions, &Pack)) -> Result<Self, DecodeError> {
+        if let Some(reason) = pack.recipe().refusal(Runtime::Cpu) {
+            return Err(DecodeError::WrongRecipe(reason));
+        }
+
+        if pack.recipe() == Recipe::MlxAffine4 {
+            return Err(DecodeError::WrongRecipe(
+                "the CPU mode cannot run a pack of mlx-affine4 yet: its kernels for MLX's affine 4-bit are not written \
+                 (docs/spec/macos.md)"
+                    .to_owned(),
+            ));
+        }
+
         gravel_cpu::Simd::require()?;
         let cpus = options.engine.cpus.resolve()?;
         let plan = CpuPlan::resolve(&request(options))?;
