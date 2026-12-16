@@ -165,3 +165,59 @@ fn keeps_the_experts_in_use_over_those_used_once() {
         "the hot experts stay"
     );
 }
+
+#[test]
+#[ignore = "needs the pack on an SSD and 0.5 GB of RAM"]
+fn every_hold_ends_while_others_hold_and_prefetch_at_once() {
+    // Four threads hold up to 32 experts at a time, 128 of the 256 places at most, while a fifth prefetches: experts that
+    // a holder waits for arrive and may be pushed out again before it looks. Each hold must still end (2026-12-15: a hold
+    // waited forever for an expert that had come and gone, because it asked for it only once).
+    let pack = pack();
+    let order = ExpertId::interleaved();
+    let cache = ExpertCache::new(&CacheRequest {
+        pack: &pack,
+        places: MIN_PLACES,
+        order: &order,
+        threads: 4,
+        experts: order.len(),
+    })
+    .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for thread in 0..4u64 {
+            let (cache, done) = (&cache, done.clone());
+            scope.spawn(move || {
+                let mut state = 0x0dd_ba11_0000_0001 + thread;
+                for _ in 0..300 {
+                    let count = 8 + usize::try_from(next(&mut state) % 25).unwrap();
+                    drop(cache.hold(&random_experts((&mut state, count))).unwrap());
+                }
+
+                done.send(thread).unwrap();
+            });
+        }
+
+        let (cache, stop) = (&cache, &stop);
+        scope.spawn(move || {
+            let mut state = 0xfe7c_4000_0000_0001;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                cache.prefetch(&random_experts((&mut state, 16)));
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for _ in 0..4 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if finished.recv_timeout(left).is_err() {
+                // The stuck holders never return, so end the process rather than wait for the scope.
+                eprintln!("a hold never ended: {:?}", cache.counters());
+                std::process::exit(1);
+            }
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let counters = cache.counters();
+    assert!(counters.reads > 1000, "{counters:?}");
+}
