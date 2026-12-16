@@ -33,6 +33,8 @@ pub(crate) mod ffi {
     pub const ATTRIBUTE_CAPABILITY_MAJOR: c_int = 75;
     /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
     pub const ATTRIBUTE_CAPABILITY_MINOR: c_int = 76;
+    /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`.
+    pub const ATTRIBUTE_SHARED_PER_BLOCK_OPTIN: c_int = 97;
     /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
     pub const FUNC_MAX_DYNAMIC_SHARED: c_int = 8;
     /// `CU_MEMHOSTALLOC_PORTABLE` and `CU_MEMHOSTREGISTER_PORTABLE`.
@@ -185,6 +187,36 @@ pub(crate) mod ffi {
     }
 }
 
+/// `cuDriverGetVersion` alone, from its own lookup: a driver too old for [`ffi`]'s newest entry point still answers
+/// it, so the refusal can say which CUDA version the driver has.
+#[allow(
+    dead_code,
+    reason = "the macro also writes `load_error`, which only the full table needs"
+)]
+mod version_ffi {
+    use std::ffi::c_int;
+
+    /// What the call returns if the library cannot be loaded, as in [`super::ffi`].
+    const NOT_LOADED: super::ffi::CuResult = super::ffi::NOT_LOADED;
+    crate::dynamic::dynamic_api! {
+        library &["libcuda.so.1", "libcuda.so"];
+        /// `cuDriverGetVersion`.
+        pub fn cuDriverGetVersion(version: *mut c_int) -> super::ffi::CuResult = NOT_LOADED;
+    }
+}
+
+/// The oldest driver that has every entry point Gravel loads, as `cuDriverGetVersion` reports it
+/// (`1000 * major + 10 * minor`): `cuEventElapsedTime_v2` arrived with CUDA 12.8, in driver release 570, which
+/// also covers Pascal and Volta (their last driver branch is 580). From NVIDIA's API documentation; no driver this
+/// old was run here.
+pub const MIN_DRIVER_API: u32 = 12_080;
+
+/// A CUDA version as `cuDriverGetVersion` reports it, in words: `12080` is `12.8`.
+#[must_use]
+pub fn version_text(version: u32) -> String {
+    format!("{}.{}", version / 1000, version % 1000 / 10)
+}
+
 /// An error from the driver or from a check these wrappers make before calling it.
 #[derive(Debug, thiserror::Error)]
 pub enum CudaError {
@@ -230,6 +262,18 @@ pub enum CudaError {
     /// A dimension does not fit the driver's parameter type.
     #[error("value {0} does not fit the driver's parameter type")]
     TooLarge(usize),
+    /// The driver is older than the entry points Gravel loads.
+    #[error(
+        "the NVIDIA driver supports CUDA {}, and Gravel needs CUDA {} or later (driver release 570 or later): {missing}",
+        version_text(*found),
+        version_text(MIN_DRIVER_API)
+    )]
+    DriverTooOld {
+        /// The version the driver reports.
+        found: u32,
+        /// Why the full set of entry points did not load.
+        missing: String,
+    },
 }
 
 /// The result of a CUDA operation.
@@ -281,6 +325,19 @@ pub(crate) fn check((call, code): (&'static str, ffi::CuResult)) -> Result<()> {
 pub fn init() -> Result<()> {
     /// The status of the first `cuInit`.
     static STATUS: OnceLock<ffi::CuResult> = OnceLock::new();
+    if let Some(missing) = ffi::load_error() {
+        let mut version: std::ffi::c_int = 0;
+        // SAFETY: `version` is a valid out-pointer for the duration of the call.
+        let code = unsafe { version_ffi::cuDriverGetVersion(&raw mut version) };
+        let found = u32::try_from(version).unwrap_or(0);
+        if code == 0 && found < MIN_DRIVER_API {
+            return Err(CudaError::DriverTooOld {
+                found,
+                missing: missing.to_owned(),
+            });
+        }
+    }
+
     // SAFETY: `cuInit` takes no pointers, and flags must be 0.
     let code = *STATUS.get_or_init(|| unsafe { ffi::cuInit(0) });
     check(("cuInit", code))
@@ -393,6 +450,16 @@ impl Device {
             self.attribute(ffi::ATTRIBUTE_CAPABILITY_MAJOR)?,
             self.attribute(ffi::ATTRIBUTE_CAPABILITY_MINOR)?,
         ))
+    }
+
+    /// Returns the most shared memory one block may use when its kernel asks for it, in bytes: 48 KiB on Pascal,
+    /// 96 KiB on Volta, 64 KiB on Turing, 99 KiB on the cards here.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the driver query fails.
+    pub fn shared_per_block_optin(&self) -> Result<u32> {
+        self.attribute(ffi::ATTRIBUTE_SHARED_PER_BLOCK_OPTIN)
     }
 
     /// Returns the width of the memory bus, in bits.
@@ -1553,6 +1620,29 @@ mod tests {
     use super::{
         Context, CudaError, Device, HostRange, Module, check, device_count, is_complete_elf,
     };
+
+    mod version_text {
+        use super::super::{CudaError, MIN_DRIVER_API, version_text};
+
+        #[test]
+        fn writes_major_and_minor() {
+            assert_eq!(version_text(12_080), "12.8");
+            assert_eq!(version_text(13_000), "13.0");
+            assert_eq!(version_text(MIN_DRIVER_API), "12.8");
+        }
+
+        #[test]
+        fn a_driver_too_old_is_refused_with_both_versions() {
+            let error = CudaError::DriverTooOld {
+                found: 12_060,
+                missing: String::from("no symbol cuEventElapsedTime_v2"),
+            };
+            let text = error.to_string();
+            assert!(text.contains("CUDA 12.6"), "{text}");
+            assert!(text.contains("CUDA 12.8 or later"), "{text}");
+            assert!(text.contains("cuEventElapsedTime_v2"), "{text}");
+        }
+    }
 
     mod check_result {
         use super::{CudaError, check};
