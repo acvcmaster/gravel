@@ -371,13 +371,15 @@ mod tests {
     mod run {
         use super::{AtomicU32, AtomicUsize, Duration, Instant, Item, MAX_ITEMS, Ordering, pool};
 
-        /// Waits for all threads to arrive at the batch, proving each was awake for it.
+        /// Waits for all threads to arrive at the batch, proving each was awake for it. It yields while it waits: with
+        /// more threads than cores, as on a 4-core CI machine, a thread that only spins keeps the one it waits for off
+        /// its core until the scheduler's time slice ends, about 16 ms on Windows, and every round then takes that long.
         fn rendezvous(arrived: &AtomicUsize, expected: usize) {
             arrived.fetch_add(1, Ordering::AcqRel);
             let deadline = Instant::now() + Duration::from_secs(20);
             while arrived.load(Ordering::Acquire) < expected {
                 assert!(Instant::now() < deadline, "a worker was not woken");
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         }
 

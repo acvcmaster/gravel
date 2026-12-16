@@ -253,6 +253,27 @@ read from it (`direct_io::`, `ngram::`) ran too. Causes and fixes (branch `w3/wi
   entries) and the locked-memory limit; overlapped reads on Windows have neither and really can keep that many in flight.
   The test is Linux-only, with that reason; the setting's own cap (32,768) applies on both.
 
+## The second run on real Windows (2026-12-16)
+
+`windows.yml` on main dc3447b: 14 of the 15 failures were gone. One test failed and eight were slow (branch
+`w4/windows-ngram`):
+
+- **`ngram::ssd::tests::collect_rows::works_when_the_queue_and_the_cache_are_far_smaller_than_the_window`, timeout of
+  60 s, and seven slow n-gram tests.** Not the overlapped reads. The slow and failing tests are exactly the seven that write
+  rows into the 20.5 GB test table (`Table::fill`, and `reaches_the_last_row`, ignored on Windows); those that only create
+  it (`set_len`) passed at once. NTFS keeps a valid data length: a write past it first fills everything below it with zeros
+  on disk, gigabytes per test, and the reads of the tests beside it wait behind those writes. The same tests, run under
+  Wine with the disk check bypassed for the experiment (uncommitted), passed in 1.84 s, all 21 `ngram::` tests, including
+  the one with a queue of 16. The test table is now made sparse first (new `gravel_sys::file::make_sparse`:
+  `FSCTL_SET_SPARSE` on Windows, nothing on Linux, whose files are sparse already), with a test that a 4 GiB sparse file
+  with 3 bytes written takes under 16 MiB. The engine's own files are not affected: the converter writes the pack in
+  order and only rewrites its header at 0.
+- **`pool::tests::run::wakes_every_parked_worker_every_time`, over 60 s (gravel-cpu took 240 s).** Not the wakeups. The
+  test's rendezvous waited by spinning, 6 threads on the runner's 4 cores, so a spinning thread kept the one it waited for
+  off its core for a time slice per round. Measured here, 6 threads on 2 cores: 52.98 s spinning, 1.31 s yielding; 0.50 s
+  either way on 8 cores. The rendezvous now yields (`std::thread::yield_now`). The pool's own code already yields after
+  its spin.
+
 ## Only compiled, never run on Windows
 
 - Everything with a card: the CUDA driver through `nvcuda.dll`, NVML through `nvml.dll`, pinned memory registered with
