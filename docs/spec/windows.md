@@ -5,7 +5,8 @@ toolchain. Everything else stays the same: one model shape, one quantization, th
 Linux (`docs/spec/gpu-archs.md`). The operating system is a platform layer, not a new target in the sense of
 `AGENTS.md`. Linux behaves exactly as before.
 
-**Status: compiled for Windows, and the platform code run under Wine. Never run on a real Windows machine, never with a
+**Status: compiled for Windows, the platform code run under Wine, and the tests that need no card run once on GitHub's
+`windows-latest` (2026-12-16, below). Never run on a Windows machine of ours, never with a
 card on Windows.** The list of what has only been compiled is at the end.
 
 ## Design
@@ -255,11 +256,12 @@ read from it (`direct_io::`, `ngram::`) ran too. Causes and fixes (branch `w3/wi
 ## Only compiled, never run on Windows
 
 - Everything with a card: the CUDA driver through `nvcuda.dll`, NVML through `nvml.dll`, pinned memory registered with
-  `cuMemHostRegister` on `VirtualAlloc` memory, the kernels built by `nvcc` with `cl.exe`.
-- The seek-penalty query, the disk extents of a volume and the `\\.\PhysicalDriveN` handles on a real disk; the
-  `SectorSize` refusal; `FileStorageInfo`.
+  `cuMemHostRegister` on `VirtualAlloc` memory. (The kernels were built by `nvcc` with `cl.exe` in `windows.yml`, but
+  never loaded.)
+- The `SectorSize` refusal; `FileStorageInfo`. (The seek-penalty query, the disk extents and the `\\.\PhysicalDriveN` handles, and the
+  direct reads, ran on the runner's virtual disk in the test run of 2026-12-16.)
 - `GetLogicalProcessorInformationEx` on a real hybrid CPU, and affinity on a machine with more than one processor group.
 - Console events from a real console (Ctrl+C, closing the window, log-off): only the handler function was called directly.
-- The `gravel` binary itself on Windows (chat, serve, convert, doctor, bench); the MSVC link; `ring` compiled by MSVC.
-- The GitHub Actions jobs: `windows.yml` and the `windows` release job.
+- The `gravel` binary itself on Windows (chat, serve, convert, doctor, bench). The MSVC link and `ring` compiled by MSVC
+  ran only as part of the tests of `windows.yml` (2026-12-16, above), which ran once; the `windows` release job has not.
 - Speed of any of it.
