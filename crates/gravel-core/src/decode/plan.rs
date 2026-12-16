@@ -455,6 +455,47 @@ mod tests {
         }
     }
 
+    mod six_gigabyte_card {
+        use super::super::super::prompt::PromptSize;
+        use super::{MemoryPlan, PlanRequest, REQUEST, WeightFormat};
+
+        /// A card of 6 GB (6,144 MiB), such as a GTX 1060 or an RTX 2060, with the default settings: 32,768 tokens,
+        /// BF16 dense weights, the prompt path with passes of 4,096 tokens, 512 MiB of reserve and the 64 spare slots
+        /// of 32 copies a window. Free memory is assumed to be 5,500 MiB once the driver's context and the kernels are
+        /// loaded (unmeasured: no such card here; the 5070 had 11,121 MiB of 12,227 free).
+        const DEFAULTS: PlanRequest = PlanRequest {
+            free: 5_500 << 20,
+            context: 32_768,
+            prompt: Some(PromptSize {
+                chunk: 512,
+                pass: 4096,
+                ring: 288,
+                shortest: 1,
+                fp4: false,
+            }),
+            ..REQUEST
+        };
+
+        #[test]
+        fn the_defaults_are_refused_with_the_numbers() {
+            let error = MemoryPlan::new(&DEFAULTS).unwrap_err();
+            println!("{error}");
+            assert!(error.needed > error.free);
+            assert!(error.to_string().contains("of dense weights"), "{error}");
+        }
+
+        #[test]
+        fn int8_dense_weights_fit_with_hundreds_of_expert_slots() {
+            let plan = MemoryPlan::new(&PlanRequest {
+                format: WeightFormat::Int8Rows,
+                ..DEFAULTS
+            })
+            .unwrap();
+            println!("{plan}");
+            assert!((300..1500).contains(&plan.slots), "{}", plan.slots);
+        }
+    }
+
     /// A plan of a 5070 with a drafter, from the bytes of a real start.
     fn drafting_5070() -> MemoryPlan {
         let mib = |tenths: usize| tenths * (1 << 20) / 10;
