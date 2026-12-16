@@ -598,11 +598,16 @@ pub fn open_card(ordinal: u32) -> Result<Context> {
     init()?;
     let context = Context::new(&Device::get(ordinal)?)?;
     Variant::for_context(&context)?;
+    gravel_kernels::arch::check_card(&context)?;
     Ok(context)
 }
 
-/// Bytes free on a card.
+/// Bytes free on a card: from NVML on NVIDIA's, from HIP on AMD's, which have no NVML.
 fn free_bytes(context: &Context) -> Result<usize> {
+    if context.vendor() == gravel_sys::cuda::Vendor::Amd {
+        return Ok(context.memory_info()?.0);
+    }
+
     let nvml = Nvml::init()?;
     let sample = nvml.gpu(&context.device().pci_bus_id()?)?.sample()?;
     let free = sample.memory_total.saturating_sub(sample.memory_used);

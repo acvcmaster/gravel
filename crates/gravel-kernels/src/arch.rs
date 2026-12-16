@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Module};
+use gravel_sys::cuda::{Context, DeviceBuffer, Dims, Module, Vendor};
 
 use crate::params::arch::{ArchFeaturesParams, EmulationCheckParams};
 use crate::{KernelError, Result};
@@ -31,6 +31,12 @@ pub struct Variant {
     pub specific: bool,
     /// Whether the sources have the FP4 tensor core, which the W4A4 paths need.
     pub fp4_mma: bool,
+    /// Whether the variant runs only when [`FORCE_VARIABLE`] names it, such as AMD's `gfx11_fma`, which builds the
+    /// FMA products of gfx10.3 for a gfx11 card to tell a WMMA layout error from any other.
+    pub forced_only: bool,
+    /// Whose cards it runs on. An AMD variant's capability is the one HIP reports for its gfx family: 10.3 for gfx1030
+    /// to gfx1036, 11.0 and 11.5 for gfx11, 12.0 for gfx12 (`docs/spec/amd.md`).
+    pub vendor: Vendor,
 }
 
 /// The cubins of one unit, one per variant of [`VARIANTS`], absent where the variant does not have the unit.
@@ -70,11 +76,35 @@ impl Variant {
         })
     }
 
+    /// Picks the variant for an AMD card, as [`Variant::pick`] does for NVIDIA's.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no AMD variant of this build runs on the card, naming its gfx name.
+    pub fn pick_amd((gfx, capability): (&str, (u32, u32))) -> Result<&'static Self> {
+        Self::choose_for((Vendor::Amd, capability, forced())).ok_or_else(|| {
+            KernelError::UnsupportedAmd {
+                gfx: gfx.to_owned(),
+                forced: forced().map(str::to_owned),
+                supported: supported(),
+            }
+        })
+    }
+
     /// The choice of [`Variant::pick`], with the forced name passed in.
     fn choose((capability, forced): ((u32, u32), Option<&str>)) -> Option<&'static Self> {
+        Self::choose_for((Vendor::Nvidia, capability, forced))
+    }
+
+    /// The choice among one vendor's variants: the forced one if it runs, else, leaving out the forced-only ones, a
+    /// `specific` variant before the others, then the highest minor version.
+    fn choose_for(
+        (vendor, capability, forced): (Vendor, (u32, u32), Option<&str>),
+    ) -> Option<&'static Self> {
         let candidates = VARIANTS
             .iter()
-            .filter(|variant| variant.runs_on(capability));
+            .filter(|variant| variant.vendor == vendor && variant.runs_on(capability))
+            .filter(|variant| !variant.forced_only || forced == Some(variant.name));
         match forced {
             Some(name) => candidates
                 .filter(|variant| variant.name == name)
@@ -89,7 +119,13 @@ impl Variant {
     ///
     /// As [`Variant::pick`].
     pub fn for_context(context: &Context) -> Result<&'static Self> {
-        Self::pick(context.compute_capability())
+        match context.vendor() {
+            Vendor::Nvidia => Self::pick(context.compute_capability()),
+            Vendor::Amd => {
+                let gfx = context.device().gfx_name()?.unwrap_or_default();
+                Self::pick_amd((&gfx, context.compute_capability()))
+            }
+        }
     }
 
     /// The position of this variant in [`VARIANTS`].
@@ -101,6 +137,25 @@ impl Variant {
 impl fmt::Display for Variant {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (major, minor) = self.capability;
+        if self.vendor == Vendor::Amd {
+            let family = match self.capability {
+                (10, 3) => "gfx1030 to gfx1036",
+                (11, _) => "gfx1100 to gfx1103, gfx1150 to gfx1153",
+                (12, _) => "gfx1200, gfx1201",
+                _ => "",
+            };
+            write!(formatter, "{} (AMD {family}", self.name)?;
+            if self.forced_only {
+                write!(formatter, ", only when {FORCE_VARIABLE} names it")?;
+            }
+
+            if self.sources != self.name {
+                write!(formatter, ", from the {} sources", self.sources)?;
+            }
+
+            return formatter.write_str(")");
+        }
+
         let upper = if self.specific {
             String::new()
         } else {
@@ -206,6 +261,27 @@ impl KernelImage {
     /// As [`KernelImage::cubin`], or if the driver rejects the cubin.
     pub fn load(&self, context: &Context) -> Result<Module> {
         Ok(Module::load(context, self.cubin(context)?)?)
+    }
+}
+
+/// The rate of the wall clock that AMD kernels time their waits with (`amd_memory.cuh`), in kHz.
+pub const AMD_WALL_CLOCK_KHZ: u32 = 100_000;
+
+/// Checks what an AMD card must have beyond a variant: the 100 MHz wall clock that the kernels' time limits assume. Does
+/// nothing on an NVIDIA card.
+///
+/// # Errors
+///
+/// Fails if the card's wall clock runs at another rate, with the rate.
+pub fn check_card(context: &Context) -> Result<()> {
+    match context.device().wall_clock_khz()? {
+        Some(rate) if rate != AMD_WALL_CLOCK_KHZ => Err(KernelError::Invalid {
+            kernel: "wall clock",
+            reason: format!(
+                "this AMD card's wall clock runs at {rate} kHz, and the kernels' time limits assume {AMD_WALL_CLOCK_KHZ} kHz"
+            ),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -354,6 +430,8 @@ mod tests {
                 capability: (12, 0),
                 specific: true,
                 fp4_mma: true,
+                forced_only: false,
+                vendor: Vendor::Nvidia,
             };
             assert!(variant.runs_on((12, 0)));
             assert!(!variant.runs_on((12, 1)));
@@ -368,6 +446,8 @@ mod tests {
                 capability: (8, 0),
                 specific: false,
                 fp4_mma: false,
+                forced_only: false,
+                vendor: Vendor::Nvidia,
             };
             assert!(variant.runs_on((8, 0)));
             assert!(variant.runs_on((8, 6)));
@@ -402,10 +482,94 @@ mod tests {
         }
 
         #[test]
+        fn amd_families_take_their_variant_and_never_an_nvidia_one() {
+            if let Some(rdna2) = built("gfx10_3") {
+                assert_eq!(
+                    Variant::choose_for((Vendor::Amd, (10, 3), None)),
+                    Some(rdna2)
+                );
+            }
+
+            if let Some(rdna3) = built("gfx11") {
+                assert_eq!(
+                    Variant::choose_for((Vendor::Amd, (11, 0), None)),
+                    Some(rdna3)
+                );
+                assert_eq!(
+                    Variant::choose_for((Vendor::Amd, (11, 5), None)),
+                    Some(rdna3)
+                );
+            }
+
+            if let Some(fma) = built("gfx11_fma") {
+                assert_eq!(
+                    Variant::choose_for((Vendor::Amd, (11, 0), Some("gfx11_fma"))),
+                    Some(fma)
+                );
+            }
+
+            if let Some(rdna4) = built("gfx12") {
+                assert_eq!(
+                    Variant::choose_for((Vendor::Amd, (12, 0), None)),
+                    Some(rdna4)
+                );
+            }
+
+            assert_eq!(Variant::choose_for((Vendor::Amd, (10, 1), None)), None);
+            assert_eq!(Variant::choose_for((Vendor::Amd, (9, 0), None)), None);
+            assert!(
+                Variant::choose(((12, 0), None))
+                    .is_none_or(|variant| variant.vendor == Vendor::Nvidia)
+            );
+        }
+
+        #[test]
         fn cards_without_a_variant_get_none() {
             assert_eq!(Variant::choose(((7, 5), None)), None);
             assert_eq!(Variant::choose(((11, 0), None)), None);
             assert_eq!(Variant::choose(((12, 0), Some("sm_90"))), None);
+        }
+    }
+
+    mod amd_code_objects {
+        use super::*;
+
+        /// Every unit, as `images.rs` lists them.
+        fn units() -> Vec<&'static KernelImage> {
+            vec![&ARCH, &DENSE, &GDN, &HEAD, &QSA_SELECT]
+        }
+
+        #[test]
+        fn every_amd_code_object_names_its_kernels_parameter_sizes() {
+            for image in units() {
+                for (variant, object) in VARIANTS.iter().zip(image.cubins) {
+                    let Some(object) = object.filter(|_| variant.vendor == Vendor::Amd) else {
+                        continue;
+                    };
+                    let sizes =
+                        gravel_sys::code_object::parameter_sizes(object).unwrap_or_else(|| {
+                            panic!(
+                                "{} of {} has no readable metadata",
+                                image.unit, variant.name
+                            )
+                        });
+                    assert!(!sizes.is_empty(), "{} of {}", image.unit, variant.name);
+                    assert!(sizes.values().all(|&bytes| bytes > 0), "{sizes:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_arch_unit_takes_the_size_of_its_parameter_struct() {
+            for (variant, object) in VARIANTS.iter().zip(ARCH.cubins) {
+                if let Some(object) = object.filter(|_| variant.vendor == Vendor::Amd) {
+                    let sizes = gravel_sys::code_object::parameter_sizes(object).unwrap();
+                    assert_eq!(
+                        sizes.get("arch_features"),
+                        Some(&size_of::<ArchFeaturesParams>())
+                    );
+                }
+            }
         }
     }
 
