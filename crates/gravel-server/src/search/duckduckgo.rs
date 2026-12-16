@@ -125,12 +125,14 @@ mod tests {
             let (head, body) = asked.split_once("\r\n\r\n").unwrap();
             assert_eq!(body, "q=a+b%26c%3D%C3%A9");
             let lines: Vec<&str> = head.lines().collect();
+            // The version follows Cargo.toml, so a release does not break this test.
+            let agent = format!("User-Agent: Gravel/{}", env!("CARGO_PKG_VERSION"));
             assert_eq!(
                 lines,
                 [
                     "POST /html/ HTTP/1.1",
                     "Host: html.duckduckgo.com",
-                    "User-Agent: Gravel/0.1.0",
+                    agent.as_str(),
                     "Accept: text/html",
                     "Accept-Encoding: identity",
                     "Content-Type: application/x-www-form-urlencoded",
