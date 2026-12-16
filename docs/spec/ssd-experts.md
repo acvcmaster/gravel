@@ -155,8 +155,8 @@ embedding and layer 0; with experts on the SSD that margin may not suffice, whic
   So with prediction on, a predicted expert that misses the card at least finds the CPU's copy in RAM.
 - **The router ahead** (`--expert-prediction router`, landed from `p7/router-ahead`): its swap thread reads a record per layer
   (`Worker::read_records`); a listed expert that is not `in_ram` is prefetched and not copied, the others are copied as before. Agreed on the
-  board with p7 (2026-12-15). Whether it pays as an SSD prefetcher is not measured: its lead is one layer, 0.2 to 0.35 ms, against 0.7 ms for a
-  read at once.
+  board with p7 (2026-12-15). As an SSD prefetcher it does not pay (measured, `ssd-prefetch.md`): its lead is one layer, 0.2 to 0.35 ms, against about
+  1 ms for a read.
 
 ## Configuration
 
