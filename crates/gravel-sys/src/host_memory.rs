@@ -4,8 +4,9 @@ use std::slice;
 
 use crate::platform::memory::Mapping;
 
-/// The RAM available, in bytes: `MemAvailable` of `/proc/meminfo` on Linux, `ullAvailPhys` of `GlobalMemoryStatusEx`
-/// on Windows. `None` if it cannot be read.
+/// The RAM available, in bytes: `MemAvailable` of `/proc/meminfo` on Linux; on Windows, which has no overcommit, the
+/// smaller of the free RAM and what can still be committed (`ullAvailPhys` and `ullAvailPageFile` of
+/// `GlobalMemoryStatusEx`). `None` if it cannot be read.
 #[must_use]
 pub fn available_bytes() -> Option<u64> {
     crate::platform::memory::available_bytes()

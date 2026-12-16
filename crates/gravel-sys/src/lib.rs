@@ -15,5 +15,6 @@ pub mod staging;
 
 pub mod file;
 mod platform;
+pub mod random;
 pub mod signals;
 pub mod stdout;

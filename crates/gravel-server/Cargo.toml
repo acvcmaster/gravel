@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 gravel-metrics.workspace = true
+gravel-sys.workspace = true
 httparse.workspace = true
 rustls.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

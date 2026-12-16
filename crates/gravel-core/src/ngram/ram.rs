@@ -234,6 +234,10 @@ mod tests {
         use super::*;
 
         #[test]
+        #[cfg_attr(
+            windows,
+            ignore = "maps the whole 20.5 GB table to fill one piece: Windows has no overcommit and commits all of it"
+        )]
         fn reaches_the_last_row() {
             let table = Table::new("ram-last");
             let last = (TABLE_BYTES / NGRAM_ROW_BYTES - 1) as u64;
