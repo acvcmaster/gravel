@@ -471,6 +471,7 @@ name = "gravel-server"
 version = "0.1.0"
 dependencies = [
  "gravel-metrics",
+ "gravel-sys",
  "httparse",
  "rustls",
  "serde_json",

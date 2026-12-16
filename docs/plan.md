@@ -1,8 +1,8 @@
-# Gravel: a Qwen4-35B-A3B inference engine for Blackwell
+# Gravel: a Qwen4-35B-A3B inference engine
 
 ## Context
 
-Build `gravel`, a from-scratch Rust inference engine for one model only: **Qwen4-35B-A3B** with the NVFP4 quant `RadixArk/Qwen4-35B-A3B-NVFP4`, on **Blackwell (sm_120)**. Supporting only one model and one architecture lets us drop the generality that makes Basalt complicated. Basalt is the reference for ideas, not code to fork.
+Build `gravel`, a from-scratch Rust inference engine for one model only: **Qwen4-35B-A3B** with the NVFP4 quant `RadixArk/Qwen4-35B-A3B-NVFP4`, on **Blackwell (sm_120)**. Supporting only one model and one architecture lets us drop the generality that makes Basalt complicated. (The owner later widened the hardware: every NVIDIA architecture from sm_80 on, Windows, and Apple Silicon; see the decisions below. The model and quantization stay one.) Basalt is the reference for ideas, not code to fork.
 
 The repository starts empty. AGENTS.md comes first.
 
@@ -11,6 +11,9 @@ The repository starts empty. AGENTS.md comes first.
 | Topic | Decision |
 |---|---|
 | Inference modes | Single GPU with expert offload, and peer mode, in v1. Full-fit single GPU is **deferred**. |
+| GPU architectures | **Widened by the owner on 2026-12-15**: every NVIDIA architecture from compute capability 8.0 on, one kernel variant each (`docs/spec/gpu-archs.md`). Only sm_120 runs here |
+| Operating systems | Linux; **native Windows** (the owner, 2026-12-15, `docs/spec/windows.md`); **macOS on Apple Silicon through MLX**, with the CPU mode on arm64 (the owner, 2026-12-16, `docs/spec/macos.md`, in progress). Mac results are validated by KL and top-1 against the reference, and built on GitHub's macOS runner |
+| AMD GPUs | **Added by the owner on 2026-12-16**: RDNA 2 and later through HIP/ROCm, Linux first (`docs/spec/amd.md`, in progress). OpenCL was rejected because it cannot reach the matrix cores. Validated by KL and top-1 against the reference by a card owner |
 | CPU-only mode | **Added by the owner on 2026-12-14** ("It only makes sense to implement CPU mode"): `--gpu none` runs the same model from the same pack on the CPU alone, behind the same backend. Same single model shape, experimental, far slower than a card: `docs/spec/cpu-mode.md` |
 | Quantization | **NVFP4 only.** Expert codes and scales come from the checkpoint unchanged, with no MXFP8, EXL3 or re-rounded experts. |
 | Peer allocation | User-set percentage of experts per card, via `--peer-alloc MAIN,PEER` (see below) |
@@ -213,6 +216,8 @@ Each one has a gate that must pass before the next begins.
 | **M7** | Continuous batching | Greedy batch output equals solo output when placement is frozen; temperature above 0 clean across slots; load test up to the slot limit |
 | **M8** | Peer mode, in both card orders, `--peer-alloc`, RAM spillover, allocation sweep | Each peer expert's rows match the main card's bitwise; greedy output identical with placement frozen; compared with offload mode on the same main card; **all four performance targets measured and reported** |
 | **M9** | Images: vision tower and preprocessor, loaded on demand | Golden embeddings match; OpenAI and Anthropic image requests work |
+| **M10** | macOS on Apple Silicon: MLX backend, macOS platform layer, CPU mode on arm64 (NEON) (the owner, 2026-12-16) | `macos.yml` passes on GitHub's macOS runner; KL and top-1 against the reference on a real Mac |
+| **M11** | AMD GPUs through HIP: gfx10.3, gfx11, gfx12 variants, kernels shared with `kernels/nvidia/common/` where possible (the owner, 2026-12-16) | `amd.yml` builds every AMD variant; KL and top-1 against the reference on a real AMD card |
 
 If peer mode doesn't beat offload mode, we report that plainly and don't make it the default.
 

@@ -679,6 +679,9 @@ pub(super) mod tests {
         }
 
         #[test]
+        // The refusal comes from `io_uring`, which takes at most 32,768 entries, and from the limit on locked memory.
+        // Overlapped reads on Windows have neither, and really can keep 65,536 reads in flight.
+        #[cfg(target_os = "linux")]
         fn names_the_option_if_the_reads_cannot_be_set_up() {
             let table = Table::new("probe-depth");
             // More than `io_uring` takes, whatever the limit on locked memory.

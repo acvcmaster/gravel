@@ -4,7 +4,6 @@
 //! connections read from there, each from the event after the last one it has.
 
 use std::collections::HashMap;
-use std::io::Read as _;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -203,7 +202,7 @@ impl Replays {
     /// Adds a stream and returns its id. Whoever knows the id can read the answer, so it is random.
     pub fn add(&self, replay: &Arc<Replay>) -> std::io::Result<String> {
         let mut random = [0u8; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        gravel_sys::random::fill(&mut random)?;
         let id = format!("{:032x}", u128::from_ne_bytes(random));
         locked(&self.0).insert(id.clone(), Arc::clone(replay));
         Ok(id)
