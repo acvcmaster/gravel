@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 gravel-metrics.workspace = true
-rustix.workspace = true
+gravel-sys.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

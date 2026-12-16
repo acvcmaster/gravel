@@ -1,7 +1,5 @@
 //! The n-gram table in ordinary memory: loaded once, then only copied from.
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -9,6 +7,7 @@ use gravel_cpu::Topology;
 use gravel_cpu::topology::confine_current_thread;
 use gravel_model::pack::NGRAM_ROW_BYTES;
 use gravel_sys::direct_io::PAGE_SIZE;
+use gravel_sys::file::UnbufferedFile;
 use gravel_sys::host_memory::HostMemory;
 
 use super::cache::GRAM_BYTES;
@@ -25,17 +24,13 @@ const PIECE: usize = 2 << 20;
 
 /// Opens the file for direct reads: a copy of the table in the page cache would compete with the one that is loaded. The
 /// disk may be a rotational one, because it is only read here.
-fn open(location: TableLocation<'_>) -> Result<File, NgramError> {
+fn open(location: TableLocation<'_>) -> Result<UnbufferedFile, NgramError> {
     let failed = |source| NgramError::Load {
         path: location.path.to_owned(),
         source,
     };
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(location.path)
-        .map_err(failed)?;
-    let bytes = file.metadata().map_err(failed)?.len();
+    let file = UnbufferedFile::open(location.path).map_err(failed)?;
+    let bytes = file.length().map_err(failed)?;
     location.check(bytes / PAGE_SIZE as u64)?;
     Ok(file)
 }
@@ -100,7 +95,7 @@ impl RamStore {
                 }
 
                 while let Some((index, piece)) = next() {
-                    file.read_exact_at(piece, first + (index * PIECE) as u64)?;
+                    file.read_exact_at((piece, first + (index * PIECE) as u64))?;
                 }
 
                 Ok(())
@@ -165,8 +160,8 @@ impl RamStore {
 
 #[cfg(test)]
 mod tests {
+    use gravel_sys::file::write_all_at;
     use std::collections::HashSet;
-    use std::os::unix::fs::FileExt;
 
     use super::super::hash::NgramContext;
     use super::super::ssd::tests::{FIRST_PAGE, QUEUE, Table, collect, content, window};
@@ -243,7 +238,7 @@ mod tests {
             let table = Table::new("ram-last");
             let last = (TABLE_BYTES / NGRAM_ROW_BYTES - 1) as u64;
             let offset = FIRST_PAGE * PAGE_SIZE as u64 + last * NGRAM_ROW_BYTES as u64;
-            table.file.write_all_at(&content(last), offset).unwrap();
+            write_all_at(&table.file, (&content(last), offset)).unwrap();
             table.file.sync_all().unwrap();
             let piece = (TABLE_BYTES - 1) / PIECE;
             let loaded =

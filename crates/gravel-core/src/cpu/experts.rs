@@ -2,8 +2,6 @@
 //!
 //! The same as [`crate::experts::store::HostStore`], without a card: nothing is pinned.
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Mutex, PoisonError};
 
 use gravel_cpu::topology::confine_current_thread;
@@ -11,6 +9,7 @@ use gravel_cpu::{TiledExpert, Topology};
 use gravel_kernels::moe::{SLOT_SCALARS, SLOT_STRIDE};
 use gravel_model::geometry::EXPERTS_TOTAL;
 use gravel_model::pack::Pack;
+use gravel_sys::file::UnbufferedFile;
 use gravel_sys::host_memory::HostMemory;
 
 use crate::decode::DecodeError;
@@ -44,11 +43,7 @@ impl CpuExperts {
             source,
         };
         let mut memory = HostMemory::new(EXPERTS_TOTAL * SLOT_STRIDE).map_err(failed)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(pack.path())
-            .map_err(failed)?;
+        let file = UnbufferedFile::open(pack.path()).map_err(failed)?;
         let mut globals = vec![[0.0f32; 3]; EXPERTS_TOTAL];
         {
             let (slots, _) = memory.as_mut_slice().as_chunks_mut::<SLOT_STRIDE>();
