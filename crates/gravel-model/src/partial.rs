@@ -198,6 +198,9 @@ mod tests {
             let first = PartialFile::claim(&output).unwrap();
             let error = PartialFile::claim(&output).unwrap_err();
             assert!(matches!(error, Error::ConversionRunning(held) if held == path));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 5);
+            // Windows locks are mandatory: nobody but the holder may read the held file, so only Linux reads it.
+            #[cfg(target_os = "linux")]
             assert_eq!(std::fs::read(&path).unwrap(), b"first");
             drop(first);
             assert!(!path.exists());
