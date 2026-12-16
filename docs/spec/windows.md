@@ -47,7 +47,7 @@ through `raw-dylib`, so it needs no import libraries.
 | `pread`/`pwrite` | `seek_read`/`seek_write` in a loop | Moves the handle's cursor, which nothing uses |
 | Rotational disk from sysfs (`queue/rotational`, partitions, `slaves`) | Volume of the path (`GetVolumePathNameW`, `GetVolumeNameForVolumeMountPointW`, or `\\.\X:` for a drive letter without one), `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, then `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceSeekPenaltyProperty` on each `\\.\PhysicalDriveN` | Same rule: any disk with a seek penalty refuses (`Rotational`, names `PhysicalDriveN`); a disk that does not answer, a network drive, a RAM disk or an optical drive refuses as `UnknownDevice` |
 | `mmap` + `MAP_NORESERVE`, `MADV_HUGEPAGE` | `VirtualAlloc(MEM_RESERVE)` of the size plus 2 MiB, then `MEM_COMMIT` of the aligned range | Windows has no overcommit: committed bytes count against RAM plus page file (RAM only where touched), so a table larger than both is refused. No large pages (they need `SeLockMemoryPrivilege`) |
-| `MemAvailable` | `GlobalMemoryStatusEx().ullAvailPhys` | Both include droppable cache |
+| `MemAvailable` | The smaller of `ullAvailPhys` and `ullAvailPageFile` of `GlobalMemoryStatusEx` | Both include droppable cache. Every allocation is committed in full on Windows, so the RAM plans (`RamPlan`, `--ngram-table ram`, `--expert-ram`) also need that much commit charge left, and refuse with the numbers otherwise instead of failing with error 1455 |
 | `RLIMIT_MEMLOCK` | `u64::MAX` (no limit) | The CUDA driver's pinning and overlapped reads are not counted against a per-process limit on Windows, so the memlock check of `gravel doctor` always passes |
 | sysfs topology: `cpu_core`, `thread_siblings_list`, `cpuinfo_max_freq` | `GetLogicalProcessorInformationEx(RelationProcessorCore)`; CPU number = `64 * group + bit`; P-cores = cores of the highest `EfficiencyClass` when classes differ | Same rule, same code after the census (`Topology::from_census`): never core 0, never E-cores, swap threads on second threads. No per-core maximum frequency, so all P-cores count as equally fast and go by number. Only the calling thread's processor group counts (all of a machine with up to 64 logical CPUs) |
 | `sched_setaffinity` | `SetThreadGroupAffinity` | A thread started later does not inherit it (only `confine_current_thread` relied on that, for itself). A list that spans two groups is refused |
@@ -226,6 +226,31 @@ packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits 
   The first release run (v0.1.0) stopped at the CUDA network installer, which no longer exists for 13.5 (404); the
   archives replaced it. Past that step the job has never run, so `vcvars64`, the MSVC build, the static CRT and the
   upload are all untested.
+
+## The first run on real Windows (2026-12-16)
+
+`windows.yml`, started by hand on `windows-latest` (main f56eb4f): nvcc from the archives, MSVC, format, check and clippy
+passed; 15 tests in 5 programs failed. Wine had hidden all of them. The disk reported itself as an SSD, so the tests that
+read from it (`direct_io::`, `ngram::`) ran too. Causes and fixes (branch `w3/windows-tests`):
+
+- **Resumable streams** (10 tests in `gravel-server` and `gravel`, and `--resume` for users): the stream id was read from
+  `/dev/urandom`, which Wine maps to the Linux file and Windows does not have. Now `gravel_sys::random::fill`:
+  `/dev/urandom` on Linux as before, `ProcessPrng` on Windows (as the standard library uses).
+- **Web assets** (`web::tests::assets`): Git on Windows checks text out with CRLF (`core.autocrlf`), so the sources hashed
+  differently. `.gitattributes` now checks out every text file with LF on every system; `notices/Qwen4-Apache-2.0.txt` keeps
+  its CRLF byte for byte, and images and safetensors are binary. Checked with a clone made with `core.autocrlf=true`: 14
+  CRLF web sources before, none after.
+- **Held partial file** (`partial::tests::claim`): the code is right; the test read the file that another handle had
+  locked, and Windows locks are mandatory (error 33). It now checks the length everywhere and the bytes on Linux only.
+- **Table in RAM** (`ngram::ram::tests::load_table::reaches_the_last_row`, error 1455): `HostMemory` commits the whole
+  20.5 GB table on Windows, which has no overcommit, and this test maps all of it to fill one piece. The real path
+  (`--ngram-table ram`) touches all of it anyway, but was checked against free RAM only, so with too little commit charge
+  left it would also have failed with 1455 instead of a refusal. `host_memory::available_bytes` on Windows is now the
+  smaller of `ullAvailPhys` and `ullAvailPageFile`, so every RAM plan refuses with the numbers. The test needs overcommit
+  and is ignored on Windows with that reason.
+- **Queue depth probe** (`ngram::ssd::tests::probe`): the refusal of 65,536 reads comes from `io_uring` (at most 32,768
+  entries) and the locked-memory limit; overlapped reads on Windows have neither and really can keep that many in flight.
+  The test is Linux-only, with that reason; the setting's own cap (32,768) applies on both.
 
 ## Only compiled, never run on Windows
 
