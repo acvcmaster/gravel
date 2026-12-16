@@ -77,7 +77,7 @@ kernels/nvidia/
   sm_120/     arch.cuh: all native; limit_probe.cu and emulation_check.cu, which exist only here
 ```
 
-`nvidia/` leaves room for other vendors; nothing is built for them.
+`nvidia/` leaves room for other vendors. Apple Silicon through MLX (`docs/spec/macos.md`) and AMD through HIP (`docs/spec/amd.md`, `kernels/amd/`) were added by the owner on 2026-12-16 and are in progress.
 
 `tensor_core.cuh` includes `arch.cuh`, and nvcc searches the variant's directory before `common/`, so every kernel
 compiles unchanged against each architecture's primitives. The four groups of primitives are:

@@ -9,6 +9,7 @@ pub mod identity;
 pub mod nvfp4;
 pub mod pack;
 mod partial;
+pub mod recipe;
 pub mod reference;
 pub mod safetensors;
 pub mod vision;

@@ -143,15 +143,24 @@ fn cpu_layout(cpus: &CpuChoice) -> Result<String, ChoiceError> {
 
 /// Whether the CPU can run experts.
 fn cpu_kernels() -> Result<String, &'static str> {
-    if !KernelVariant::Avx2.is_supported() {
-        return Err("this CPU lacks AVX2, FMA or F16C, which missed experts need");
+    if !KernelVariant::BASELINE.is_supported() {
+        return Err(if cfg!(target_arch = "x86_64") {
+            "this CPU lacks AVX2, FMA or F16C, which missed experts need"
+        } else {
+            "this CPU lacks NEON, which missed experts need"
+        });
     }
 
     if KernelVariant::AvxVnni.is_supported() {
         return Ok("AVX2 with AVX-VNNI".to_owned());
     }
 
-    Ok("AVX2".to_owned())
+    Ok(if cfg!(target_arch = "x86_64") {
+        "AVX2"
+    } else {
+        "NEON"
+    }
+    .to_owned())
 }
 
 /// Whether the RAM holds what the engine takes, and leaves something, and how many experts `--expert-ram` puts in it.
@@ -424,6 +433,18 @@ fn pack((path, checksums, table, cached): (&Path, bool, TablePlace, bool), repor
             pack.model_name().owned_by()
         )),
     )));
+    if pack.recipe() != gravel_model::recipe::Recipe::Nvfp4 {
+        report(Finding {
+            subject: "pack weights".to_owned(),
+            verdict: Verdict::Note,
+            detail: format!(
+                "{}, which runs on {}",
+                pack.recipe().name(),
+                pack.recipe().platforms()
+            ),
+        });
+    }
+
     if !checksums {
         report(Finding {
             subject: "pack contents".to_owned(),

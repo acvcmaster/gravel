@@ -1,0 +1,53 @@
+# Checks, lints and tests the macOS build (Apple Silicon) when started by hand (Actions, "Run workflow"); it never runs by
+# itself. See docs/spec/macos.md.
+#
+# The runner has no NVIDIA card and no model: the tests that need either are ignored. No NVIDIA kernels are compiled for
+# macOS (crates/gravel-kernels/build.rs writes an empty variant table there), so no CUDA toolkit is installed.
+name: macos
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Check, lint and test on macOS (arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Show the machine
+        run: |
+          uname -a
+          sw_vers
+          sysctl hw.model hw.memsize hw.nperflevels hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu || true
+          test "$(uname -m)" = arm64 || { echo "::error::not an Apple Silicon runner"; exit 1; }
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --no-fail-fast

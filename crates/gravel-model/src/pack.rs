@@ -14,12 +14,15 @@ use std::path::{Path, PathBuf};
 use crate::geometry::{EXPERTS_PER_LAYER, LAYERS, NGRAM_ROW_VALUES, NGRAM_ROWS};
 use crate::identity::{MODEL_BLOB, ModelName};
 use crate::nvfp4::{is_e4m3_nan, is_valid_block_scale};
+pub use crate::recipe::Recipe;
 use crate::safetensors::{Dtype, Error, io_error};
 
 /// The first eight bytes of every pack.
 pub const PACK_MAGIC: [u8; 8] = *b"GRAVELPK";
 /// The format version this code writes. Version 2 added the model's name, [`MODEL_BLOB`].
 pub const PACK_VERSION: u32 = 2;
+/// The newest format version this code reads. Version 3 adds the [`Recipe`] field; the NVFP4 converter still writes 2.
+pub const NEWEST_PACK_VERSION: u32 = 3;
 /// The oldest format version this code reads. Its packs have no name and are [`ModelName::default`].
 pub const OLDEST_PACK_VERSION: u32 = 1;
 /// The alignment of every section and tensor, and the size of the header.
@@ -67,6 +70,8 @@ pub(crate) const EXPERT_VALUES_BYTES: usize = 3 * EXPERT_SCALES_BYTES + EXPERT_S
 const MAX_PROBLEMS_PER_KIND: usize = MAX_REPORTED_PROBLEMS / 3;
 /// Offset of the section entries in the header.
 const HEADER_ENTRIES_OFFSET: usize = 64;
+/// Offset of the recipe's code in a header of version 3.
+const HEADER_RECIPE_OFFSET: usize = 48;
 /// Offset of the header's own checksum.
 const HEADER_CHECKSUM_OFFSET: usize = 16;
 /// Bytes per section entry in the header.
@@ -290,6 +295,8 @@ impl ExpertLocation {
 /// The n-gram table's place in the file and its scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NgramTable {
+    /// How rows are encoded and laid out.
+    pub recipe: Recipe,
     /// The absolute offset of row 0, a multiple of [`PAGE_BYTES`].
     pub offset: u64,
     /// The number of rows.
@@ -301,10 +308,11 @@ pub struct NgramTable {
 impl NgramTable {
     /// The absolute offset of a row, or `None` past the end of the table.
     ///
-    /// The table starts on a page boundary and 128 divides 4096, so a row never straddles a page.
+    /// The table starts on a page boundary and its rows are laid out so that none straddles a page (128 divides 4096
+    /// for NVFP4; 56 rows of 72 bytes fill each page for MLX).
     #[must_use]
     pub fn row_offset(self, row: u64) -> Option<u64> {
-        (row < self.rows).then(|| self.offset + row * NGRAM_ROW_BYTES as u64)
+        (row < self.rows).then(|| self.offset + self.recipe.ngram_row_offset(row))
     }
 }
 
@@ -312,6 +320,8 @@ impl NgramTable {
 /// shape exists so tests can run the whole format without writing 38 GiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PackShape {
+    /// How the weights are encoded.
+    pub(crate) recipe: Recipe,
     /// Decoder layers holding routed experts.
     pub(crate) layers: usize,
     /// Routed experts per layer.
@@ -325,6 +335,7 @@ pub(crate) struct PackShape {
 impl PackShape {
     /// The one model Gravel runs.
     pub(crate) const QWEN4: Self = Self {
+        recipe: Recipe::Nvfp4,
         layers: LAYERS,
         experts_per_layer: EXPERTS_PER_LAYER,
         ngram_rows: NGRAM_ROWS,
@@ -335,14 +346,31 @@ impl PackShape {
         },
     };
 
+    /// The model as `mlx-community/Qwen4-35B-A3B-4bit` holds it ([`Recipe::MlxAffine4`]).
+    pub(crate) const QWEN4_MLX: Self = Self {
+        recipe: Recipe::MlxAffine4,
+        layers: LAYERS,
+        experts_per_layer: EXPERTS_PER_LAYER,
+        ngram_rows: NGRAM_ROWS,
+        validated: crate::convert::MLX_RECORD,
+    };
+
+    /// The shape of the one model in a recipe.
+    pub(crate) const fn for_recipe(recipe: Recipe) -> Self {
+        match recipe {
+            Recipe::Nvfp4 => Self::QWEN4,
+            Recipe::MlxAffine4 => Self::QWEN4_MLX,
+        }
+    }
+
     /// The expected size of the experts section.
     fn experts_bytes(self) -> u64 {
-        (self.layers * self.experts_per_layer * EXPERT_STRIDE) as u64
+        (self.layers * self.experts_per_layer * self.recipe.expert_stride()) as u64
     }
 
     /// The expected size of the n-gram table section.
     fn ngram_bytes(self) -> u64 {
-        (self.ngram_rows * NGRAM_ROW_BYTES) as u64
+        self.recipe.ngram_table_bytes(self.ngram_rows) as u64
     }
 }
 
@@ -967,6 +995,8 @@ pub struct PackWriter {
     directory: Vec<DirectoryEntry>,
     /// The section being written.
     open: Option<OpenSection>,
+    /// How the weights are encoded, which the header records.
+    recipe: Recipe,
     /// Whether writes belong to a named tensor, and so are bounded by `tensor_remaining`.
     in_tensor: bool,
     /// Bytes owed to the tensor being written.
@@ -991,9 +1021,15 @@ impl PackWriter {
             sections: Vec::new(),
             directory: Vec::new(),
             open: None,
+            recipe: Recipe::Nvfp4,
             in_tensor: false,
             tensor_remaining: 0,
         })
+    }
+
+    /// Sets how the weights are encoded, which the header records. [`Recipe::Nvfp4`] unless set.
+    pub fn set_recipe(&mut self, recipe: Recipe) {
+        self.recipe = recipe;
     }
 
     /// Starts a section on the next page boundary.
@@ -1142,7 +1178,7 @@ impl PackWriter {
         }
 
         self.pad_file()?;
-        let header = encode_header((&self.sections, validated));
+        let header = encode_header((&self.sections, validated), self.recipe);
         write_all_at(&self.file, (&header, 0)).map_err(io_error(&self.path))?;
         self.file.sync_all().map_err(io_error(&self.path))?;
         Ok(FinishedPack {
@@ -1152,11 +1188,19 @@ impl PackWriter {
     }
 }
 
-/// Encodes the header page.
-fn encode_header((sections, validated): (&[Section], ValidationRecord)) -> [u8; PAGE_USIZE] {
+/// Encodes the header page: version 2 for NVFP4, as before, and version 3 with the recipe's code for the others.
+fn encode_header(
+    (sections, validated): (&[Section], ValidationRecord),
+    recipe: Recipe,
+) -> [u8; PAGE_USIZE] {
     let mut page = [0u8; PAGE_USIZE];
     page[..8].copy_from_slice(&PACK_MAGIC);
-    page[8..12].copy_from_slice(&PACK_VERSION.to_le_bytes());
+    page[8..12].copy_from_slice(&recipe.pack_version().to_le_bytes());
+    if recipe.pack_version() >= 3 {
+        page[HEADER_RECIPE_OFFSET..HEADER_RECIPE_OFFSET + 4]
+            .copy_from_slice(&recipe.code().to_le_bytes());
+    }
+
     let count = u32::try_from(sections.len()).unwrap_or(u32::MAX);
     page[12..16].copy_from_slice(&count.to_le_bytes());
     page[24..32].copy_from_slice(&validated.manifest_digest.to_le_bytes());
@@ -1311,7 +1355,24 @@ impl Pack {
 
         let mut page = [0u8; PAGE_USIZE];
         read_exact_at(&file, (&mut page, 0)).map_err(io_error(path))?;
-        let (version, sections) = decode_header(path, &page)?;
+        let (version, recipe, sections) = decode_header(path, &page)?;
+        // The production shape follows the recipe; a test's own shape must have it.
+        let shape = if shape == PackShape::QWEN4 {
+            PackShape::for_recipe(recipe)
+        } else {
+            shape
+        };
+        if shape.recipe != recipe {
+            return Err(pack_error(
+                path,
+                format!(
+                    "weights of recipe {}, expected {}",
+                    recipe.name(),
+                    shape.recipe.name()
+                ),
+            ));
+        }
+
         let validated = decode_record(&page);
         if validated != shape.validated {
             return Err(pack_error(
@@ -1333,8 +1394,9 @@ impl Pack {
         let mut scale = [0u8; 4];
         read_exact_at(&file, (&mut scale, scale_section.offset)).map_err(io_error(path))?;
         let ngram = NgramTable {
+            recipe,
             offset: table.offset,
-            rows: table.length / NGRAM_ROW_BYTES as u64,
+            rows: shape.ngram_rows as u64,
             scale: f32::from_le_bytes(scale),
         };
         Ok(Self {
@@ -1354,6 +1416,12 @@ impl Pack {
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// How the pack's weights are encoded.
+    #[must_use]
+    pub fn recipe(&self) -> Recipe {
+        self.shape.recipe
     }
 
     /// The model's name: the one the converter stored, or [`ModelName::default`] in a pack of version 1.
@@ -1412,7 +1480,7 @@ impl Pack {
         let index = layer * self.shape.experts_per_layer + expert;
         let section = self.section(SectionKind::Experts);
         Some(ExpertLocation {
-            offset: section.offset + (index * EXPERT_STRIDE) as u64,
+            offset: section.offset + (index * self.shape.recipe.expert_stride()) as u64,
         })
     }
 
@@ -1553,18 +1621,21 @@ fn read_name(
 }
 
 /// Validates a header page and decodes its format version and section entries.
-fn decode_header(path: &Path, page: &[u8; PAGE_USIZE]) -> Result<(u32, Vec<Section>), Error> {
+fn decode_header(
+    path: &Path,
+    page: &[u8; PAGE_USIZE],
+) -> Result<(u32, Recipe, Vec<Section>), Error> {
     if page[..8] != PACK_MAGIC {
         return Err(pack_error(path, "not a Gravel pack (bad magic)".to_owned()));
     }
 
     let (words, _) = page.as_chunks::<4>();
     let version = u32::from_le_bytes(words[2]);
-    if !(OLDEST_PACK_VERSION..=PACK_VERSION).contains(&version) {
+    if !(OLDEST_PACK_VERSION..=NEWEST_PACK_VERSION).contains(&version) {
         return Err(pack_error(
             path,
             format!(
-                "format version {version}, this build reads {OLDEST_PACK_VERSION} to {PACK_VERSION}"
+                "format version {version}, this build reads {OLDEST_PACK_VERSION} to {NEWEST_PACK_VERSION}"
             ),
         ));
     }
@@ -1588,7 +1659,18 @@ fn decode_header(path: &Path, page: &[u8; PAGE_USIZE]) -> Result<(u32, Vec<Secti
         .iter()
         .map(|entry| decode_section(path, entry))
         .collect::<Result<_, _>>()?;
-    Ok((version, sections))
+    let recipe = if version < 3 {
+        Recipe::Nvfp4
+    } else {
+        let code = u32::from_le_bytes(words[HEADER_RECIPE_OFFSET / 4]);
+        Recipe::from_code(code).ok_or_else(|| {
+            pack_error(
+                path,
+                format!("weights of recipe {code}, which this build does not know"),
+            )
+        })?
+    };
+    Ok((version, recipe, sections))
 }
 
 /// Decodes the validation record from a header page.
@@ -1788,6 +1870,7 @@ mod tests {
 
     /// A small pack shape: one layer of two experts and 64 rows.
     const SMALL: PackShape = PackShape {
+        recipe: Recipe::Nvfp4,
         layers: 1,
         experts_per_layer: 2,
         ngram_rows: 64,
@@ -1986,9 +2069,31 @@ mod tests {
         fn refuses_another_version() {
             let dir = TestDir::new("pack-version");
             let path = write_small_pack(&dir);
-            flip_bit(&path, 8);
+            // The version's second byte: version 2 becomes 258.
+            flip_bit(&path, 9);
             let error = Pack::open_shaped((&path, SMALL)).unwrap_err().to_string();
-            assert!(error.contains("format version 3"), "{error}");
+            assert!(error.contains("format version 258"), "{error}");
+        }
+
+        #[test]
+        fn reads_the_recipe_of_version_3_and_nvfp4_of_version_2() {
+            let record = SMALL.validated;
+            for recipe in Recipe::ALL {
+                let page = encode_header((&[], record), recipe);
+                let (version, found, _) = decode_header(Path::new("p"), &page).unwrap();
+                assert_eq!((version, found), (recipe.pack_version(), recipe));
+            }
+
+            let mut page = encode_header((&[], record), Recipe::MlxAffine4);
+            page[HEADER_RECIPE_OFFSET] = 9;
+            page[HEADER_CHECKSUM_OFFSET..HEADER_CHECKSUM_OFFSET + 8].fill(0);
+            let checksum = header_checksum(&page);
+            page[HEADER_CHECKSUM_OFFSET..HEADER_CHECKSUM_OFFSET + 8]
+                .copy_from_slice(&checksum.to_le_bytes());
+            let error = decode_header(Path::new("p"), &page)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("recipe 9"), "{error}");
         }
 
         #[test]
@@ -2288,6 +2393,7 @@ mod tests {
         #[test]
         fn never_lets_a_row_straddle_a_page() {
             let table = NgramTable {
+                recipe: Recipe::Nvfp4,
                 offset: 4096 * 3,
                 rows: NGRAM_ROWS as u64,
                 scale: 1.0,
@@ -2302,6 +2408,7 @@ mod tests {
         #[test]
         fn returns_none_past_the_end() {
             let table = NgramTable {
+                recipe: Recipe::Nvfp4,
                 offset: 4096,
                 rows: 4,
                 scale: 1.0,

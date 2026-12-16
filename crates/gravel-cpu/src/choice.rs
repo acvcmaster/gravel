@@ -40,6 +40,12 @@ pub enum ChoiceError {
         "CPUs {0:?} are too few: the engine needs 2, one to run windows and one to swap experts"
     )]
     TooFew(Vec<usize>),
+    /// A list of CPUs on a system that cannot pin threads to chosen CPUs (macOS on Apple Silicon).
+    #[error(
+        "this system cannot pin threads to chosen CPUs, so --cpus cannot be honoured; leave it out, and the engine runs \
+         one thread on each performance core but one"
+    )]
+    NoAffinity,
     /// More threads than cores, or none.
     #[error(
         "{asked} threads for windows and missed experts, but there are 1 to {most} with one on each core"
@@ -59,6 +65,10 @@ impl CpuChoice {
     ///
     /// [`ChoiceError`] if the layout is unknown or the choice cannot be honoured.
     pub fn resolve(&self) -> Result<EngineCpus, ChoiceError> {
+        if crate::platform::NO_AFFINITY && self.cpus.is_some() {
+            return Err(ChoiceError::NoAffinity);
+        }
+
         self.resolve_with((&Census::detect()?, allowed_cpus()?))
     }
 
