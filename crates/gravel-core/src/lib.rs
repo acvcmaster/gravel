@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "macos", feature = "mlx"))]
+pub mod apple;
 pub mod backend;
 pub mod cpu;
 pub mod decode;

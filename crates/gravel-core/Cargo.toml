@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The MLX engine on the Mac's GPU (docs/spec/macos.md).
+mlx = ["gravel-sys/mlx"]
+
 [dependencies]
 gravel-cpu.workspace = true
 gravel-kernels.workspace = true
@@ -24,3 +28,7 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "mlx_logits"
+required-features = ["mlx"]
