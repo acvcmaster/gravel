@@ -1,16 +1,19 @@
 # AGENTS.md
 
 Guidance for coding agents working on **Gravel** (binary `gravel`, crates `gravel-*`, variable prefix `GRAVEL_`), a
-highly specialized inference engine in Rust. It runs one model shape, **Qwen4-35B-A3B**, in one quantization recipe,
-that of `RadixArk/Qwen4-35B-A3B-NVFP4`, on **every NVIDIA GPU architecture from compute capability 8.0 on** (the owner,
-2026-12-15; tested on Blackwell sm_120, the others compiled only) on **Apple Silicon Macs through MLX** and on **AMD
-GPUs from RDNA 2 on through HIP** (the owner, 2026-12-16; both in progress, neither run here). This file covers what is not
+highly specialized inference engine in Rust. It runs one model shape, **Qwen4-35B-A3B**, in one quantization recipe per
+platform: that of `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA cards and in the CPU mode on x86-64, and the formats each other
+platform runs natively on Apple Silicon and AMD (below; the owner, 2026-12-16). It runs on **every NVIDIA GPU architecture
+from compute capability 8.0 on** (the owner, 2026-12-15; tested on Blackwell sm_120, the others compiled only), on **Apple
+Silicon Macs through MLX** and on **AMD GPUs from RDNA 2 on through HIP** (the owner, 2026-12-16; both in progress, neither
+run here). This file covers what is not
 obvious from reading the code. The roadmap is in `docs/plan.md`; the model and reference notes are in `docs/spec/`.
 
 ## Non-negotiable rules
 
-- **One model shape, one quantization, on the platforms below.** No other model shape and no other quantization of the
-  routed experts. Dimensions are compile-time constants (`gravel_model::geometry`). Do not add generic paths, dispatch or
+- **One model shape, one quantization per platform, on the platforms below.** No other model shape and no other quantization of the
+  routed experts than its platform's one (NVFP4 on NVIDIA and x86-64, MLX 4-bit on Apple Silicon, int4 on AMD). Dimensions
+  are compile-time constants (`gravel_model::geometry`). Do not add generic paths, dispatch or
   configuration for other shapes. The only exception is `gravel_model::reference`, a verification tool that also runs
   small random models from tests.
 - **GPU architectures** (the owner, 2026-12-15): every NVIDIA architecture from compute capability 8.0 (BF16 tensor cores)
@@ -22,6 +25,15 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   the variants that have it, never switched off silently, and there is no W4A4 fallback. Other NVIDIA architectures replace
   only the E2M1 and E4M3 decode instructions with software that gives the same bits. Apple GPUs have no FP4 tensor cores either,
   so `--prompt-fp4` is refused on a Mac in the same way, and so do AMD's RDNA cards.
+- **A pack per platform, with no emulation** (the owner, 2026-12-16). Apple Silicon and AMD do not run NVFP4: each has its own
+  pack, whose experts are in a format that platform's hardware and libraries run natively, so nothing there decodes E2M1 in
+  software. The Mac pack holds MLX's affine 4-bit (group 64, scale and bias), run by MLX's own quantized products; the AMD pack
+  holds int4 with group scales (AWQ/GPTQ style), turned into FP16/BF16 for WMMA on gfx11/12 and plain FP16 arithmetic on gfx10.3.
+  Both are converted from **community checkpoints** of the same model (an MLX 4-bit and an AWQ/GPTQ int4 repository), never
+  re-encoded from NVFP4, which would round the weights twice. The converter's manifest for each format decides what it
+  accepts, as for fine-tunes. A pack records its expert format, and the engine refuses a pack whose format its platform does not
+  run, naming the right one. On a Mac the CPU mode reads the Mac pack. Each pack is checked by KL divergence and top-1 agreement
+  against the reference before it is published.
 - **AMD GPUs through HIP/ROCm** (the owner, 2026-12-16; `docs/spec/amd.md`, in progress). RDNA 2 and later (gfx10.3 without
   matrix cores, gfx11 and gfx12 with WMMA), one code-object variant per architecture, Linux first; a card without a variant is
   refused at startup with its gfx name and the list. Instinct (CDNA) is not built. `libamdhip64` is loaded at run time behind a
@@ -29,7 +41,7 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   validated by KL divergence and top-1 agreement against the reference, not by the `answer_bits` hashes. No AMD card is here or on
   GitHub's runners (`amd.yml` only compiles): say plainly that a change never ran on one. Linux without ROCm still builds.
 - **Apple Silicon through MLX** (the owner, 2026-12-16; `docs/spec/macos.md`, in progress). macOS on M1 and later (arm64) runs
-  the same model shape from the same pack on the Mac's GPU through MLX; MLX's C API (`mlx-c`) sits behind a safe API in
+  the same model shape from the Mac pack (below) on the Mac's GPU through MLX; MLX's C API (`mlx-c`) sits behind a safe API in
   `gravel-sys`, so there is no third `unsafe` crate. An Intel Mac is refused at startup with the reason. The GPU and the
   experts share one unified memory, and the memory plan counts it once. Its arithmetic need not give the NVIDIA cards' bits:
   it is validated by KL divergence and top-1 agreement against the reference, not by the `answer_bits` hashes. It is built and
@@ -128,8 +140,8 @@ CUDA C++ is outside Clippy, so these rules are enforced by review:
 
 ### The `.gravel` pack
 
-The expert codes and scales are preserved byte for byte from the checkpoint. Any format change bumps the pack version and
-is recorded in `docs/pack-format.md`.
+The expert codes and scales are preserved byte for byte from the checkpoint the pack was converted from, whatever its format
+(NVFP4, MLX 4-bit or int4). Any format change bumps the pack version and is recorded in `docs/pack-format.md`.
 
 ## How to verify before saying you are done
 
