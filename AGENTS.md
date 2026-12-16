@@ -4,7 +4,7 @@ Guidance for coding agents working on **Gravel** (binary `gravel`, crates `grave
 highly specialized inference engine in Rust. It runs one model shape, **Qwen4-35B-A3B**, in one quantization recipe per
 platform: that of `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA cards and in the CPU mode on x86-64, and the formats each other
 platform runs natively on Apple Silicon and AMD (below; the owner, 2026-12-16). It runs on **every NVIDIA GPU architecture
-from compute capability 8.0 on** (the owner, 2026-12-15; tested on Blackwell sm_120, the others compiled only), on **Apple
+from compute capability 6.0 (Pascal) on** (the owner, 2026-12-15; tested on Blackwell sm_120, the others compiled only), on **Apple
 Silicon Macs through MLX** and on **AMD GPUs from RDNA 2 on through HIP** (the owner, 2026-12-16; both in progress, neither
 run here). This file covers what is not
 obvious from reading the code. The roadmap is in `docs/plan.md`; the model and reference notes are in `docs/spec/`.
@@ -16,8 +16,12 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   are compile-time constants (`gravel_model::geometry`). Do not add generic paths, dispatch or
   configuration for other shapes. The only exception is `gravel_model::reference`, a verification tool that also runs
   small random models from tests.
-- **GPU architectures** (the owner, 2026-12-15): every NVIDIA architecture from compute capability 8.0 (BF16 tensor cores)
-  on, through one kernel variant per architecture (`docs/spec/gpu-archs.md`). A card without a variant is refused at
+- **GPU architectures** (the owner, 2026-12-15): every NVIDIA architecture from compute capability 6.0 (Pascal) on,
+  through one kernel variant per architecture (`docs/spec/gpu-archs.md`). From 8.0 the matrix products use the BF16 tensor
+  core and every variant gives the bits of sm_120; below 8.0 (Pascal, Volta, Turing) they are FP32 fused multiply-adds whose
+  bits differ, judged by KL and top-1 against the native kernels with the forced-only variant `sm_120_fp32` on the cards
+  here. These older cards run the NVFP4 pack with the software E2M1/E4M3 decode the FP4 rule allows (the owner, 2026-12-16):
+  the "pack per platform" rule concerns Apple Silicon and AMD only. Kepler and Maxwell are refused. A card without a variant is refused at
   startup with its compute capability and the list. Apple Silicon and AMD (below) are the only other vendors; no other is built.
   Only sm_120 cards are here: say plainly which architectures a change was compiled for and which it ran on.
 - **No FP4 arithmetic without FP4 tensor cores** (the owner, 2026-12-15). The W4A4 paths (`--prompt-fp4`) need the
@@ -121,7 +125,8 @@ Talk to the owner in English.
   frequent.
 - **The version is in one place,** `[workspace.package]` of `Cargo.toml`, and a release has the tag `v<version>`. They are always the same: change the
   version only with `tools/release/version.sh set X.Y.Z`, and GitHub refuses a tag that differs (`.github/workflows/release.yml`). The kernels of a release are
-  compiled with the CUDA version pinned there, which has to be the one that the GPU tests ran with. Making a release is the owner's decision.
+  compiled with the CUDA versions pinned there (13.x, and 12.9 for sm_60 and sm_70), which have to be the ones that the GPU
+  tests ran with. Making a release is the owner's decision.
 - Dependencies are few and permissively licensed. Declare them in `[workspace.dependencies]`. Do not add an async runtime.
 
 ### Kernels (`kernels/nvidia/`)
@@ -130,18 +135,24 @@ CUDA C++ is outside Clippy, so these rules are enforced by review:
 
 - Each kernel takes **one parameter struct**, defined as `#[repr(C)]` in Rust. The C++ header is generated from Rust, and a
   test catches any drift. Never hand-edit the generated header.
-- **Layout:** `kernels/nvidia/common/` holds every unit and the shared headers; `kernels/nvidia/<arch>/arch.cuh` (`sm_80`,
+- **Layout:** `kernels/nvidia/common/` holds every unit and the shared headers; `kernels/nvidia/<arch>/arch.cuh` (`sm_60`, `sm_80`,
   `sm_89`, `sm_90`, `sm_100`, `sm_120`) picks native or emulated forms of the few primitives that differ by architecture.
   An arch directory may add units of its own. Write new kernels in `common/` against those primitives; an instruction
   newer than sm_80 goes behind a primitive with an emulated form that gives the same bits, checked by
-  `emulation_check.cu`.
+  `emulation_check.cu`. The `sm_60` sources (variants `sm_60`, `sm_70`, `sm_75`, `sm_120_fp32`) are the portable FP32 path
+  below sm_80; they use no instruction newer than sm_60.
 - Built by `crates/gravel-kernels/build.rs` with nvcc, one cubin per variant and unit (the variant table is there), embedded
   in the binary and loaded through the CUDA driver API for the variant the card's compute capability picks.
-  `GRAVEL_CUDA_ARCHS` limits a local build to some variants.
+  `GRAVEL_CUDA_ARCHS` limits a local build to some variants. CUDA 13 compiles nothing below sm_75, so `sm_60` and `sm_70`
+  need CUDA 12.9's nvcc (`GRAVEL_NVCC_LEGACY`, or a standard CUDA 12 location). **A default local build leaves them out with
+  a warning when no CUDA 12 nvcc is found** (the owner, 2026-12-16); naming them in `GRAVEL_CUDA_ARCHS` without that nvcc is
+  an error, and CI and releases always build them. Their cubins need a driver for CUDA 12.8 or later, the others CUDA 13.
 - The `sm_120a` cubins of the engine's kernels must not change by accident: `answer_bits` gives the same hashes.
 - Each kernel has a parity test against the CPU reference on the local cards, run natively and with
   `GRAVEL_KERNELS=sm_120`, which runs the portable `sm_80` sources on them. Never assume a minimum number of blocks or
-  SMs: the 5060 Ti has only 36, and other architectures differ again. Tuning measured here is unmeasured elsewhere.
+  SMs: the 5060 Ti has only 36, and other architectures differ again. Tuning measured here is unmeasured elsewhere. The
+  portable path below sm_80 runs on the cards here with `GRAVEL_KERNELS=sm_120_fp32`: the parity tests, and
+  `cpu_accuracy gpu-replay --frozen` against a native `gpu-record --frozen` for KL and top-1.
 
 ### The `.gravel` pack
 
