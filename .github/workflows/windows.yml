@@ -94,6 +94,8 @@ jobs:
             ${{ steps.tools.outputs.registry }}/index
             ${{ steps.tools.outputs.registry }}/cache
           key: registry-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+          # An older lock file's entry still has most crates; the save at the end of a run on main brings it up to date.
+          restore-keys: registry-${{ steps.tools.outputs.key }}-
 
       - name: Restore the compiled dependencies
         id: target
@@ -101,6 +103,8 @@ jobs:
         with:
           path: target
           key: target-check-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+          # Cargo compiles again what an older lock file's entry lacks, and the save prunes what this build did not use.
+          restore-keys: target-check-${{ steps.tools.outputs.key }}-
 
       - name: Restore the cubins
         id: cubins
@@ -188,6 +192,11 @@ jobs:
           path: ~/.cache/gravel-cubins
           key: ${{ steps.cubins.outputs.cache-primary-key }}
 
+      - name: Prune what this build did not use
+        if: github.ref == 'refs/heads/main' && (steps.registry.outputs.cache-hit != 'true' || steps.target.outputs.cache-hit != 'true')
+        # Replays the job's cargo commands, all fresh by now, to learn which compiled units and crates they used.
+        run: python tools/ci/prune-target.py "${{ steps.tools.outputs.registry }}" "check --locked --workspace --all-targets" "clippy --locked --workspace --all-targets -- -D warnings" "test --locked --no-run"
+
       - name: Save the crates' sources
         if: github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -196,10 +205,6 @@ jobs:
             ${{ steps.tools.outputs.registry }}/index
             ${{ steps.tools.outputs.registry }}/cache
           key: ${{ steps.registry.outputs.cache-primary-key }}
-
-      - name: Leave the workspace's own crates out of the compiled dependencies
-        if: github.ref == 'refs/heads/main' && steps.target.outputs.cache-hit != 'true'
-        run: tools/ci/prune-target.sh
 
       - name: Save the compiled dependencies
         if: github.ref == 'refs/heads/main' && steps.target.outputs.cache-hit != 'true'
