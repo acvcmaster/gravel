@@ -743,6 +743,10 @@ mod tests {
         use super::super::{allowed_cpus, confine_current_thread, current_affinity};
 
         #[test]
+        #[cfg_attr(
+            target_os = "macos",
+            ignore = "macOS has no thread affinity; a thread asks for a class of cores instead"
+        )]
         fn does_not_change_what_the_process_may_use() {
             std::thread::spawn(|| {
                 let before = current_affinity().unwrap();
