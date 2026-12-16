@@ -7,10 +7,10 @@
 //! This module also holds the crate's [`Error`].
 
 use gravel_metrics::units;
+use gravel_sys::file::read_exact_at;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -395,13 +395,12 @@ impl SafetensorsIndex {
         }
 
         let shard = &self.shards[info.shard];
-        shard
-            .file
-            .read_exact_at(out, info.file_offset + offset as u64)
-            .map_err(|source| Error::Io {
+        read_exact_at(&shard.file, (out, info.file_offset + offset as u64)).map_err(|source| {
+            Error::Io {
                 path: shard.path.clone(),
                 source,
-            })
+            }
+        })
     }
 
     /// Looks up a tensor that must exist.

@@ -257,6 +257,13 @@ export function derive({now, before, seconds, wide, wideSeconds}: Step): Values 
     predictedCopies: now.sum(PREDICTED),
     predictedCopiesUsed: now.sum(PREDICTED_USED),
     predictedUsed: share(grewWide(PREDICTED_USED), grewWide(PREDICTED)),
+    // The experts on the SSD: the same for the prefetches, and reads over 10 s.
+    prefetches: now.get(PREFETCHES),
+    prefetchHits: now.get(PREFETCH_HITS),
+    prefetchUsed: share(grewWide(PREFETCH_HITS), grewWide(PREFETCHES)),
+    ssdReads: per(grewWide(SSD_READS), wideSeconds),
+    ssdBytes: per(grewWide(SSD_BYTES), wideSeconds),
+    ...cameFrom(now, grewWide),
   };
   for (const {gpu} of cardsOf(now)) {
     out[`power/${gpu}`] = now.get("gravel_gpu_power_watts", {gpu});
@@ -276,6 +283,31 @@ export function derive({now, before, seconds, wide, wideSeconds}: Step): Values 
       grewWide("gravel_draft_proposed_tokens_total", {drafter}));
   }
   return out;
+}
+
+// The tier of experts on the SSD (docs/spec/ssd-experts.md): the RAM holds a cache of so many experts, and the others are read from the
+// SSD when they are needed. All experts are 10,240, 256 in each of 40 layers (`gravel_model::geometry::EXPERTS_TOTAL`).
+export const EXPERTS_TOTAL = 10240;
+export const RAM_EXPERTS = "gravel_expert_ram_experts", RAM_LOOKUPS = "gravel_expert_ram_lookups_total";
+export const SSD_READS = "gravel_expert_ssd_reads_total", SSD_BYTES = "gravel_expert_ssd_read_bytes_total";
+export const PREFETCHES = "gravel_expert_prefetches_total", PREFETCH_HITS = "gravel_expert_prefetch_hits_total";
+
+// Whether some experts are on the SSD: the RAM holds fewer than all of them, or its cache was asked for any. A server with all experts
+// in RAM (`--expert-ram all`, or all fit) holds 10,240, and exports the lookups of the cache, the reads and the prefetches at 0. The
+// gauge is 0 before the engine has loaded, and in the CPU mode.
+export function ssdInUse(now: Sample): boolean {
+  const held = now.get(RAM_EXPERTS);
+  return (isPositive(held) && held < EXPERTS_TOTAL) || isPositive(now.sum(RAM_LOOKUPS));
+}
+
+// Where the experts that were needed came from, in percent: the memory of a card, RAM or the SSD. An estimate: those that the CPU ran
+// are split by how often the RAM cache had what it was asked for, and the cache is also asked for the copies to the cards. Null
+// while all experts are in RAM, and without experts that ran.
+function cameFrom(now: Sample, grew: (name: string, labels?: Labels) => Value): Values {
+  const all = grew("gravel_expert_hits_total"), lookups = grew(RAM_LOOKUPS), missed = grew(RAM_LOOKUPS, {result: "miss"});
+  if (!ssdInUse(now) || !all || lookups === null || missed === null) return {"from/vram": null, "from/ram": null, "from/ssd": null};
+  const cpu = grew("gravel_expert_hits_total", {tier: "ram"}) ?? 0, fromSsd = lookups ? cpu * (missed / lookups) : 0;
+  return {"from/vram": share(all - cpu, all), "from/ram": share(cpu - fromSsd, all), "from/ssd": share(fromSsd, all)};
 }
 
 // Copies of experts that the main card started because a window was predicted to use them, and those of them that the window used.
@@ -302,8 +334,18 @@ export interface Prediction {
   share: Value;
 }
 export function predictionOver(points: Point[], now: Sample): Prediction {
-  const since = now.sum(PREDICTED), predicted = grewOver(points, "predictedCopies"), used = grewOver(points, "predictedCopiesUsed");
-  return {counted: since !== null, off: since === 0, predicted, used, share: share(used, predicted)};
+  return usedOver(points, {since: now.sum(PREDICTED), total: "predictedCopies", used: "predictedCopiesUsed"});
+}
+
+// The same for the experts that were read from the SSD in advance, and asked for while they were still in RAM.
+export function prefetchOver(points: Point[], now: Sample): Prediction {
+  return usedOver(points, {since: now.sum(PREFETCHES), total: "prefetches", used: "prefetchHits"});
+}
+
+// What grew of two totals that the points kept, and the share of the second in the first. `since` is the first since the server's start.
+function usedOver(points: Point[], {since, total, used}: {since: Value; total: string; used: string}): Prediction {
+  const predicted = grewOver(points, total), grown = grewOver(points, used);
+  return {counted: since !== null, off: since === 0, predicted, used: grown, share: share(grown, predicted)};
 }
 
 // The drafters that have proposed anything.
@@ -510,6 +552,7 @@ const scaled = (value: number, base: number, units: string[]) => {
 const formats = {
   count: (value: number) => number(value, value < 10 && value % 1 ? 1 : 0),
   speed: (value: number) => `${number(value, value < 100 ? 1 : 0)} tok/s`,
+  perSecond: (value: number) => `${number(value, value < 10 ? 1 : 0)}/s`,
   percent: (value: number) => `${number(value, value < 10 || value > 99 ? 1 : 0)}%`,
   watts: (value: number) => `${number(value, digits(value))} W`,
   celsius: (value: number) => `${number(value, 0)} °C`,

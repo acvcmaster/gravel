@@ -403,11 +403,10 @@ dependencies = [
  "gravel-model",
  "gravel-server",
  "gravel-settings",
+ "gravel-sys",
  "httparse",
  "ratatui",
- "rustix",
  "serde_json",
- "signal-hook",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -427,7 +426,6 @@ dependencies = [
  "gravel-sys",
  "gravel-tokenizer",
  "image",
- "libc",
  "serde_json",
  "thiserror",
  "tracing",
@@ -440,6 +438,7 @@ dependencies = [
  "gravel-model",
  "libc",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -462,7 +461,7 @@ name = "gravel-model"
 version = "0.1.0"
 dependencies = [
  "gravel-metrics",
- "rustix",
+ "gravel-sys",
  "serde_json",
  "thiserror",
 ]
@@ -503,7 +502,10 @@ version = "0.1.0"
 dependencies = [
  "gravel-metrics",
  "libc",
+ "rustix",
+ "signal-hook",
  "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

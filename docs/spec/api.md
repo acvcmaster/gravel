@@ -93,8 +93,9 @@ The Anthropic API has no place for this and stays as it is. `gravel chat` shows 
   `gravel_gpu_sampled_timestamp_seconds`, when the card was read. The server reads the cards every 250 ms (`SENSOR_TICK`), and the PCIe
   traffic, which takes 20 ms in each direction, every 5 s (`SUMMARY_TICK`). All values stay as they were if that fails. Only the time shows it. Their only label is `gpu`.
 - **`GET /metrics/history`** holds what the page's charts need of the last hour, so that a page that opens late or again keeps its
-  charts. A thread of the server samples about 30 series of `/metrics` every second (`HISTORY_STEP`), whether a page is open or not
-  (about 180 µs per sample with two cards, measured once on 2026-12-14). It keeps every sample of the last 5 minutes, and before them the
+  charts. A thread of the server samples about 40 series of `/metrics` every second (`HISTORY_STEP`), whether a page is open or not
+  (about 180 µs per sample with two cards, measured once on 2026-12-14, before the six series of the experts on the SSD were added:
+  `gravel_expert_ram_experts`, `_ram_lookups_total`, `_ssd_reads_total`, `_ssd_read_bytes_total`, `_prefetches_total` and `_prefetch_hits_total`). It keeps every sample of the last 5 minutes, and before them the
   last sample of every 2 s, up to an hour: about 1 MB with two cards. Samples are dropped and never averaged, so that counters stay counters.
   The answer is JSON, `{"start": S, "now": N, "step": 1, "series": [KEY, ...], "counters": [NAME, ...], "samples": [[AT, V, ...], ...]}`:
   `start` is when the process was bound, in seconds since 1970, which tells one process from the next; `now` and each `AT` are seconds since
