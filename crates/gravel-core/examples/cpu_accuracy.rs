@@ -8,6 +8,8 @@
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-compare OUT [--pack PATH] [--int8]
 //! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-positions REFERENCE_DIR [--pack PATH] [--int8]
 //!     [--card N] [--positions TEXT:COUNT,...]
+//! cargo run --release -p gravel-core --example cpu_accuracy -- gpu-replay OUT [--pack PATH] [--int8] [--card N]
+//!     [--texts TEXT,...]
 //! ```
 //!
 //! `reference`: `REFERENCE_DIR` holds the reference's logits of every position of the texts of
@@ -19,7 +21,9 @@
 //! `gpu-record` runs on a card: for each text, its first `--prompt` tokens as a prompt and `--tokens` greedy tokens after
 //! it, and writes the tokens and the logits that chose each of them to `OUT`. `gpu-compare` feeds the same prompts and
 //! tokens to the CPU mode, each token forced, and compares the logits that choose each one. `gpu-positions` does what
-//! `reference --positions` does, on a card, as the yardstick for the CPU mode's figures.
+//! `reference --positions` does, on a card, as the yardstick for the CPU mode's figures. `gpu-replay` does what
+//! `gpu-compare` does with the engine on a card instead of the CPU mode: run with `GRAVEL_KERNELS=sm_120_fp32`, it
+//! measures the portable kernels below sm_80 against the native ones that recorded (`docs/spec/gpu-archs.md`).
 //!
 //! Figures: agreement of the top token, and the mean Kullback-Leibler divergence `KL(reference || CPU)` or
 //! `KL(card || CPU)` in nats, with softmax in `f64`.
@@ -354,8 +358,9 @@ fn card_engine((arguments, pack_path, format): (&[String], &Path, WeightFormat))
     };
     let engine = Engine::load((&context, &pack, &host, &config)).unwrap();
     say!(
-        "{}, {format:?} dense weights",
-        context.device().name().unwrap()
+        "{}, kernels {}, {format:?} dense weights",
+        context.device().name().unwrap(),
+        gravel_kernels::arch::Variant::for_context(&context).unwrap()
     );
     engine
 }
@@ -429,6 +434,59 @@ fn gpu_record((arguments, pack_path, format): (&[String], &Path, WeightFormat)) 
     }
 }
 
+/// Feeds a card what a card recorded, each token forced, and compares the logits that choose each token: the kernels
+/// of this process's variant against those that recorded.
+fn gpu_replay((arguments, pack_path, format): (&[String], &Path, WeightFormat)) {
+    let out = PathBuf::from(&arguments[1]);
+    let (texts, _, _) = recorded(arguments);
+    let mut engine = card_engine((arguments, pack_path, format));
+    let mut all = Tally::default();
+    for text in &texts {
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join(format!("{text}.tokens.json"))).unwrap(),
+        )
+        .unwrap();
+        let ids = |name: &str| -> Vec<u32> {
+            json[name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| u32::try_from(id.as_u64().unwrap()).unwrap())
+                .collect()
+        };
+        let (prompt, tokens) = (ids("prompt"), ids("tokens"));
+        let logits = std::fs::read(out.join(format!("{text}.logits.bf16"))).unwrap();
+        let mut tally = Tally::default();
+        let mut first_different = None;
+        let start = std::time::Instant::now();
+        let mut generation =
+            Generation::start((&mut engine, &prompt, greedy(tokens.len()))).unwrap();
+        for (index, &forced) in tokens.iter().enumerate() {
+            generation.force(forced);
+            let token = generation.next_token(&mut engine).unwrap().unwrap();
+            assert_eq!(token, forced);
+            let expected = widen(&logits[index * VOCAB * 2..][..VOCAB * 2]);
+            let found = card_logits(&engine);
+            let (agrees, _) = tally.add((&expected, &found));
+            all.add((&expected, &found));
+            if !agrees && first_different.is_none() {
+                first_different = Some(index);
+            }
+        }
+
+        say!(
+            "{text}: {} prompt tokens, {} answer tokens ({:.1} s): {}; first different top token at {}",
+            prompt.len(),
+            tokens.len(),
+            start.elapsed().as_secs_f64(),
+            tally.line(),
+            first_different.map_or("none".to_owned(), |index| index.to_string())
+        );
+    }
+
+    say!("all: {}", all.line());
+}
+
 /// Compares the CPU mode with what a card recorded.
 fn gpu_compare((arguments, pack, format): (&[String], &Path, WeightFormat)) {
     let out = PathBuf::from(&arguments[1]);
@@ -491,6 +549,7 @@ fn main() {
         "gpu-record" => gpu_record((&arguments, &pack, format)),
         "gpu-compare" => gpu_compare((&arguments, &pack, format)),
         "gpu-positions" => gpu_positions((&arguments, &pack, format)),
+        "gpu-replay" => gpu_replay((&arguments, &pack, format)),
         other => panic!("unknown mode {other}"),
     }
 }
