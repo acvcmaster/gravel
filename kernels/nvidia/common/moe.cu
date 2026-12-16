@@ -323,10 +323,7 @@ __device__ __forceinline__ void plan_window(const MoeParams &p) {
     p.peer.times[0] = now_ns();
     const unsigned long long bell =
         window | (static_cast<unsigned long long>(total.peer_runs | total.peer_jobs << 16) << 32);
-    asm volatile("st.global.release.sys.b64 [%0], %1;"
-                 :
-                 : "l"(p.peer.doorbell), "l"(bell)
-                 : "memory");
+    STORE_RELEASE_SYS_64(p.peer.doorbell, bell);
   }
 
   if (total.misses == 0) {
@@ -336,10 +333,7 @@ __device__ __forceinline__ void plan_window(const MoeParams &p) {
   p.mailbox.request[1] = p.rows;
   p.mailbox.request[2] = total.misses;
   p.mailbox.request[3] = p.layer;
-  asm volatile("st.global.release.sys.b32 [%0], %1;"
-               :
-               : "l"(p.mailbox.request), "r"(window)
-               : "memory");
+  STORE_RELEASE_SYS_32(p.mailbox.request, window);
 }
 
 /// The plan of a card without a peer.
@@ -792,9 +786,7 @@ __device__ __forceinline__ bool wait_for_window(const unsigned *word, unsigned w
                                                 unsigned long long limit) {
   const unsigned long long start = now_ns();
   do {
-    unsigned seen;
-    asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(seen) : "l"(word) : "memory");
-    if (seen == window) {
+    if (load_acquire_sys(word) == window) {
       return true;
     }
   } while (now_ns() - start < limit);
@@ -804,7 +796,7 @@ __device__ __forceinline__ bool wait_for_window(const unsigned *word, unsigned w
 
 /// Writes the window to a word of mapped memory, after everything written before it.
 __device__ __forceinline__ void post_window(unsigned *word, unsigned window) {
-  asm volatile("st.global.release.sys.b32 [%0], %1;" : : "l"(word), "r"(window) : "memory");
+  STORE_RELEASE_SYS_32(word, window);
 }
 
 /// Waits for the host's reply. Returns whether its partial sums can be used, and records a fault if

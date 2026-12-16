@@ -138,6 +138,6 @@ extern "C" __global__ void moe_ahead(MoeAheadParams p) {
   BARRIER();
   if (expert == 0) {
     const unsigned window = *p.window;
-    asm volatile("st.global.release.sys.b32 [%0], %1;" : : "l"(p.record), "r"(window) : "memory");
+    STORE_RELEASE_SYS_32(p.record, window);
   }
 }

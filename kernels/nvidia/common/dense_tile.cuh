@@ -23,20 +23,6 @@ __device__ __forceinline__ unsigned add_f16x2(unsigned a, unsigned b) {
   return lanes;
 }
 
-/// Rounds to BF16, to nearest with ties to even.
-__device__ __forceinline__ unsigned short f32_to_bf16(float value) {
-  unsigned short half;
-  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(half) : "f"(value));
-  return half;
-}
-
-/// Rounds two values to BF16, `low` to the low lane.
-__device__ __forceinline__ unsigned f32x2_to_bf16x2(float low, float high) {
-  unsigned lanes;
-  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lanes) : "f"(high), "f"(low));
-  return lanes;
-}
-
 /// Widens BF16 to FP32, exactly.
 __device__ __forceinline__ float bf16_to_f32(unsigned short half) {
   return acc_to_f32(static_cast<unsigned>(half) << 16);
