@@ -1,5 +1,6 @@
 # Checks and tests every push to main (no release build, no archive), and for every tag v<version> also builds and publishes a release,
-# with a Linux archive and a Windows one.
+# with a Linux archive and a Windows one. Every run restores the caches that runs on main saved, a release too, by the
+# owner's choice (docs/spec/ci-cache.md).
 #
 # The tag has to be the version in Cargo.toml and its commit has to be on main, or nothing is built. No machine here has a GPU: the tests that
 # need one are ignored, and the rest links against NVIDIA's stubs of the driver libraries.
@@ -45,11 +46,13 @@ jobs:
         cuda-cudart-12-9=12.9.79-1 cuda-cudart-dev-12-9=12.9.79-1 cuda-cccl-12-9=12.9.27-1
       CARGO_TERM_COLOR: always
       DEBIAN_FRONTEND: noninteractive
+      # Nobody reads the incremental data of a build here.
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Install the tools
         run: |
           apt-get update -q
-          apt-get install -qy --no-install-recommends ca-certificates curl g++ git python3 xz-utils
+          apt-get install -qy --no-install-recommends ca-certificates curl g++ git python3 xz-utils zstd
           repository=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
           curl -fsSL --retry 5 -o /tmp/keyring.deb "$repository/cuda-keyring_1.1-1_all.deb"
           echo "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  /tmp/keyring.deb" | sha256sum -c -
@@ -95,6 +98,62 @@ jobs:
           echo "GRAVEL_NVCC_LEGACY=/usr/local/cuda-$CUDA_LEGACY_SERIES/bin/nvcc" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/opt/stubs" >> "$GITHUB_ENV"
+
+      - name: Name the caches by the tools
+        id: tools
+        run: |
+          echo "key=$(tools/ci/tools-key.sh)" >> "$GITHUB_OUTPUT"
+          home=${CARGO_HOME:-$HOME/.cargo}
+          if command -v cygpath > /dev/null; then home=$(cygpath -m "$home"); fi
+          echo "registry=$home/registry" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the crates' sources
+        id: registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.registry }}/index
+            ${{ steps.tools.outputs.registry }}/cache
+          key: registry-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+          # An older lock file's entry still has most crates; the save at the end of a run on main brings it up to date.
+          restore-keys: registry-${{ steps.tools.outputs.key }}-
+
+      - name: Restore the compiled dependencies
+        id: target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-linux-dev-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+          # Cargo compiles again what an older lock file's entry lacks, and the save prunes what this build did not use.
+          restore-keys: target-linux-dev-${{ steps.tools.outputs.key }}-
+
+      - name: Restore the cubins
+        id: cubins
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gravel-cubins
+          key: cubins-${{ steps.tools.outputs.key }}-${{ hashFiles('kernels/nvidia/**', 'crates/gravel-kernels/build.rs', 'crates/gravel-kernels/src/params.rs', 'crates/gravel-kernels/src/params/**', 'tools/ci/nvcc-cache.sh') }}
+          # The cubins are found by a hash of what decides their bytes, so an older entry is safe: what no longer matches
+          # is never hit.
+          restore-keys: cubins-${{ steps.tools.outputs.key }}-
+
+      - name: Put the cache of cubins in front of nvcc
+        run: |
+          cache=$HOME/.cache/gravel-cubins
+          mkdir -p "$cache"
+          # The entries that this run does not touch are left out of the cache that it saves.
+          touch "$cache.start"
+          echo "GRAVEL_NVCC_CACHE=$cache" >> "$GITHUB_ENV"
+          # build.rs takes the nvcc on PATH and the one GRAVEL_NVCC_LEGACY names.
+          shims=$HOME/.local/nvcc-cache
+          mkdir -p "$shims/current" "$shims/legacy"
+          for shim in "current /usr/local/cuda-$CUDA_SERIES/bin/nvcc" "legacy $GRAVEL_NVCC_LEGACY"; do
+            read -r name compiler <<< "$shim"
+            printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$GITHUB_WORKSPACE/tools/ci/nvcc-cache.sh" "$compiler" > "$shims/$name/nvcc"
+            chmod +x "$shims/$name/nvcc"
+          done
+          echo "$shims/current" >> "$GITHUB_PATH"
+          echo "GRAVEL_NVCC_LEGACY=$shims/legacy/nvcc" >> "$GITHUB_ENV"
 
       - name: Format
         run: cargo fmt --check
@@ -143,6 +202,58 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Count the cubins taken from the cache
+        if: ${{ !cancelled() }}
+        run: |
+          log=$GRAVEL_NVCC_CACHE.log
+          hits=0
+          misses=0
+          if [ -f "$log" ]; then
+            hits=$(grep -c '^hit ' "$log" || true)
+            misses=$(grep -cv '^hit ' "$log" || true)
+          fi
+          {
+            echo "Cubins from the cache: $hits; compiled by nvcc: $misses (the entry restored: ${{ steps.cubins.outputs.cache-matched-key || 'none' }})"
+            echo
+            echo "Compiled dependencies: ${{ steps.target.outputs.cache-hit == 'true' && 'restored' || 'not restored' }}"
+            echo
+            echo "Crates' sources: ${{ steps.registry.outputs.cache-hit == 'true' && 'restored' || 'not restored' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Cubin cache::$hits cubins from the cache, $misses compiled by nvcc"
+
+      # Only main saves: a cache saved by a tag or another branch can be restored by nothing else.
+      - name: Keep only the cubins of this run
+        if: github.ref == 'refs/heads/main' && steps.cubins.outputs.cache-hit != 'true'
+        run: find "$GRAVEL_NVCC_CACHE" -type f ! -newer "$GRAVEL_NVCC_CACHE.start" -delete
+
+      - name: Save the cubins
+        if: github.ref == 'refs/heads/main' && steps.cubins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gravel-cubins
+          key: ${{ steps.cubins.outputs.cache-primary-key }}
+
+      - name: Prune what this build did not use
+        if: github.ref == 'refs/heads/main' && (steps.registry.outputs.cache-hit != 'true' || steps.target.outputs.cache-hit != 'true')
+        # Replays the job's cargo commands, all fresh by now, to learn which compiled units and crates they used.
+        run: python3 tools/ci/prune-target.py "${{ steps.tools.outputs.registry }}" "clippy --locked --all-targets -- -D warnings" "test --locked --no-run"
+
+      - name: Save the crates' sources
+        if: github.ref == 'refs/heads/main' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.registry }}/index
+            ${{ steps.tools.outputs.registry }}/cache
+          key: ${{ steps.registry.outputs.cache-primary-key }}
+
+      - name: Save the compiled dependencies
+        if: github.ref == 'refs/heads/main' && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: ${{ steps.target.outputs.cache-primary-key }}
 
   windows:
     name: Build the Windows archive
@@ -233,6 +344,58 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
 
+      - name: Name the caches by the tools
+        id: tools
+        run: |
+          echo "key=$(tools/ci/tools-key.sh)" >> "$GITHUB_OUTPUT"
+          home=${CARGO_HOME:-$HOME/.cargo}
+          if command -v cygpath > /dev/null; then home=$(cygpath -m "$home"); fi
+          echo "registry=$home/registry" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the crates' sources
+        id: registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.tools.outputs.registry }}/index
+            ${{ steps.tools.outputs.registry }}/cache
+          key: registry-${{ steps.tools.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+          # An older lock file's entry still has most crates; the save at the end of a run on main brings it up to date.
+          restore-keys: registry-${{ steps.tools.outputs.key }}-
+
+      - name: Restore the cubins
+        id: cubins
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gravel-cubins
+          key: cubins-${{ steps.tools.outputs.key }}-${{ hashFiles('kernels/nvidia/**', 'crates/gravel-kernels/build.rs', 'crates/gravel-kernels/src/params.rs', 'crates/gravel-kernels/src/params/**', 'tools/ci/nvcc-cache.sh') }}
+          # The cubins are found by a hash of what decides their bytes, so an older entry is safe: what no longer matches
+          # is never hit.
+          restore-keys: cubins-${{ steps.tools.outputs.key }}-
+
+      - name: Put the cache of cubins in front of nvcc
+        run: |
+          cache=$(cygpath -m "$HOME/.cache/gravel-cubins")
+          mkdir -p "$cache"
+          # The entries that this run does not touch are left out of the cache that it saves.
+          touch "$cache.start"
+          shims=$(cygpath -u "$RUNNER_TEMP")/nvcc-cache
+          mkdir -p "$shims/current" "$shims/legacy"
+          # build.rs starts only an .exe, so a small program runs tools/ci/nvcc-cache.sh through this bash.
+          (cd "$shims" && MSYS_NO_PATHCONV=1 cl -nologo -W4 -WX -O2 "-Fe$(cygpath -w "$shims/current/nvcc.exe")" "$(cygpath -w "$GITHUB_WORKSPACE/tools/ci/nvcc-shim.c")")
+          cygpath -w "$CUDA_PATH/bin/nvcc.exe" > "$shims/current/nvcc.target"
+          if [ -n "${GRAVEL_NVCC_LEGACY-}" ]; then
+            cp "$shims/current/nvcc.exe" "$shims/legacy/nvcc.exe"
+            cygpath -w "$GRAVEL_NVCC_LEGACY" > "$shims/legacy/nvcc.target"
+            echo "GRAVEL_NVCC_LEGACY=$(cygpath -w "$shims/legacy/nvcc.exe")" >> "$GITHUB_ENV"
+          fi
+          {
+            echo "GRAVEL_NVCC_CACHE=$cache"
+            echo "GRAVEL_NVCC_CACHE_BASH=$(cygpath -w "$(command -v bash)")"
+            echo "GRAVEL_NVCC_CACHE_SCRIPT=$(cygpath -w "$GITHUB_WORKSPACE/tools/ci/nvcc-cache.sh")"
+          } >> "$GITHUB_ENV"
+          cygpath -w "$shims/current" >> "$GITHUB_PATH"
+
       - name: Build
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel
 
@@ -245,6 +408,23 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Count the cubins taken from the cache
+        if: ${{ !cancelled() }}
+        run: |
+          log=$GRAVEL_NVCC_CACHE.log
+          hits=0
+          misses=0
+          if [ -f "$log" ]; then
+            hits=$(grep -c '^hit ' "$log" || true)
+            misses=$(grep -cv '^hit ' "$log" || true)
+          fi
+          {
+            echo "Cubins from the cache: $hits; compiled by nvcc: $misses (the entry restored: ${{ steps.cubins.outputs.cache-matched-key || 'none' }})"
+            echo
+            echo "Crates' sources: ${{ steps.registry.outputs.cache-hit == 'true' && 'restored' || 'not restored' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Cubin cache::$hits cubins from the cache, $misses compiled by nvcc"
 
   publish:
     name: Publish the release
