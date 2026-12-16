@@ -149,6 +149,8 @@ jobs:
       # The compiler of the Linux job (CUDA_SERIES there), which the kernels are tested with on real cards. The network
       # installer is named by the toolkit's release.
       CUDA_RELEASE: "13.5.0"
+      # The compiler of the sm_60 and sm_70 kernels (CUDA_LEGACY_SERIES in the Linux job), which CUDA 13 no longer compiles.
+      CUDA_LEGACY_RELEASE: "12.9.1"
       CARGO_TERM_COLOR: always
       # The C runtime goes into gravel.exe, so the archive needs no vcruntime140.dll of Microsoft's.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
@@ -174,6 +176,16 @@ jobs:
           "$cuda/bin/nvcc.exe" --version
           echo "CUDA_PATH=$cuda" >> "$GITHUB_ENV"
           echo "$cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Install the nvcc of CUDA 12 for Pascal and Volta
+        run: |
+          url="https://developer.download.nvidia.com/compute/cuda/$CUDA_LEGACY_RELEASE/network_installers/cuda_${CUDA_LEGACY_RELEASE}_windows_network.exe"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/cuda-legacy.exe" "$url"
+          series=${CUDA_LEGACY_RELEASE%.*}
+          "$RUNNER_TEMP/cuda-legacy.exe" -s "nvcc_$series" "cudart_$series"
+          legacy="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v$series/bin/nvcc.exe"
+          "$legacy" --version
+          echo "GRAVEL_NVCC_LEGACY=$legacy" >> "$GITHUB_ENV"
 
       - name: Put the MSVC compiler on PATH for nvcc
         shell: pwsh
