@@ -84,7 +84,7 @@ struct VariantSpec {
 
 /// Every variant, the one table that the runtime's list comes from. A cubin runs on its compute capability and,
 /// unless it is `specific`, on later minor versions of the same major one. The `sm_60` sources are the portable path
-/// below sm_80 (`docs/spec/gpu-archs.md`, "Below compute capability 8.0"); CUDA 13 compiles only `sm_75` of them.
+/// below `sm_80` (`docs/spec/gpu-archs.md`, "Below compute capability 8.0"); CUDA 13 compiles only `sm_75` of them.
 const VARIANTS: [VariantSpec; 10] = [
     VariantSpec {
         name: "sm_60",

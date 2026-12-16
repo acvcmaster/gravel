@@ -32,7 +32,7 @@ pub struct Variant {
     /// Whether the sources have the FP4 tensor core, which the W4A4 paths need.
     pub fp4_mma: bool,
     /// Whether the variant runs only when [`FORCE_VARIABLE`] names it: `sm_120_fp32`, the portable sources below
-    /// sm_80 built for the cards here, which is never the best choice for a card.
+    /// `sm_80` built for the cards here, which is never the best choice for a card.
     pub forced_only: bool,
     /// The oldest driver the cubins load on, as `cuDriverGetVersion` reports it: a driver of the CUDA major version
     /// that compiled them (13.0 for CUDA 13, NVIDIA's minor version compatibility), and never older than the entry

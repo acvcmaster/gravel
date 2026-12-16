@@ -23,7 +23,7 @@
 //! tokens to the CPU mode, each token forced, and compares the logits that choose each one. `gpu-positions` does what
 //! `reference --positions` does, on a card, as the yardstick for the CPU mode's figures. `gpu-replay` does what
 //! `gpu-compare` does with the engine on a card instead of the CPU mode: run with `GRAVEL_KERNELS=sm_120_fp32`, it
-//! measures the portable kernels below sm_80 against the native ones that recorded (`docs/spec/gpu-archs.md`).
+//! measures the portable kernels below `sm_80` against the native ones that recorded (`docs/spec/gpu-archs.md`).
 //!
 //! Figures: agreement of the top token, and the mean Kullback-Leibler divergence `KL(reference || CPU)` or
 //! `KL(card || CPU)` in nats, with softmax in `f64`.
