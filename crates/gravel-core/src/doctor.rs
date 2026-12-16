@@ -429,6 +429,18 @@ fn pack((path, checksums, table, cached): (&Path, bool, TablePlace, bool), repor
             pack.model_name().owned_by()
         )),
     )));
+    if pack.recipe() != gravel_model::recipe::Recipe::Nvfp4 {
+        report(Finding {
+            subject: "pack weights".to_owned(),
+            verdict: Verdict::Note,
+            detail: format!(
+                "{}, which runs on {}",
+                pack.recipe().name(),
+                pack.recipe().platforms()
+            ),
+        });
+    }
+
     if !checksums {
         report(Finding {
             subject: "pack contents".to_owned(),
