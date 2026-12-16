@@ -84,26 +84,24 @@ The plan: one budget from `hw.memsize` and `host_statistics64`, minus `--ram-fre
 KV cells, recurrent state and snapshots, MLX's working memory and the table if `--ngram-table ram`. The GPU's share must
 also fit Metal's `recommendedMaxWorkingSetSize`; Gravel never raises `iogpu.wired_limit_mb`, it refuses with the numbers.
 
-## 4. Building and linking mlx-c
+## 4. Building and linking mlx-c (as built, M-a)
 
-- **Pinned sources, built once per checkout, no network in the Rust build.** `tools/macos/build-mlx.sh` downloads the
-  tarballs of mlx-c v0.8.0 and MLX v0.32.4 and MLX's own CMake downloads (`metal-cpp` 26, `nlohmann/json`, `fmt`; listed
-  with their URLs in the script), checks every sha256 written in the script, and builds with CMake into
-  `target/mlx/<sha>/` (static `libmlxc.a` and `libmlx.a`). It passes `FETCHCONTENT_SOURCE_DIR_*` so that CMake uses the
-  checked downloads instead of fetching, `MLX_METAL_JIT=ON` so that the binary embeds the Metal sources and needs no
-  `mlx.metallib` beside it (kernels compile at first use and are cached by Metal), `MLX_BUILD_GGUF=OFF`,
-  `MLX_BUILD_SAFETENSORS=OFF`, `BUILD_SHARED_LIBS=OFF`.
-- `gravel-sys/build.rs` (new, macOS only) links that prefix (`GRAVEL_MLX_PREFIX`, or the script's default path) and the
-  frameworks `Metal`, `Foundation`, `QuartzCore`, `Accelerate` and `libc++`. Without it the macOS build stops with the
-  command to run. On Linux and Windows the build script does nothing, so their builds are byte for byte as before.
-- A system install (Homebrew's `mlx-c`) is accepted through `GRAVEL_MLX_PREFIX` for development, but the release and CI
-  use the pinned build: Homebrew moves its versions.
-- The bindings are written by hand for the few dozen functions used (`extern "C"` in `gravel-sys/src/platform/macos/mlx/`,
-  no `bindgen`), behind a safe API `gravel_sys::mlx` (`Array`, `Stream`, `Device`, the ops above, `eval`, `synchronize`,
-  `device_info`, `fast_metal_kernel`). Every handle is freed in `Drop`; errors from mlx-c's error handler become a
-  `thiserror` error. **`unsafe` stays in `gravel-sys`**; no third unsafe crate.
-- Licences: MLX and mlx-c are MIT (checked at the pinned tags), `metal-cpp` Apache-2.0, `nlohmann/json` and `fmt` MIT. Their
-  texts go into `notices/` with the first commit that links them.
+- `tools/macos/build-mlx.sh [PREFIX]` downloads mlx-c v0.8.0, MLX v0.32.4, `metal-cpp` 26, `nlohmann/json` 3.11.3 and `fmt`
+  12.1.0, checks each against the sha256 in the script, points CMake's `FETCHCONTENT_SOURCE_DIR_*` at the unpacked copies
+  (`FETCHCONTENT_FULLY_DISCONNECTED`), and builds static `libmlxc.a`, `libmlx.a` and the ahead-of-time `mlx.metallib` with
+  Xcode's Metal toolchain (`xcrun metal`), deployment target 14.4. Xcode's `make` re-runs itself by its path, which breaks
+  under a path with a space (`/Volumes/NVMe 2TB/...`), so CMake is given `make` through a link without one. On the M4: 2 min.
+  MLX's NAX kernels (Metal 4, M5) are left out at that deployment target; they do not apply to an M4.
+- `gravel-sys` feature `mlx` (macOS only; `gravel-core` feature `mlx` turns it on): `build.rs` links the prefix in
+  `GRAVEL_MLX_PREFIX`, the frameworks `Metal`, `Foundation`, `QuartzCore`, `Accelerate`, `libc++`, and clang's runtime
+  (`libclang_rt.osx.a`, for MLX's `@available` checks, which rustc does not link). Without the feature nothing changes on
+  any system. Set `MACOSX_DEPLOYMENT_TARGET=14.4` when building with it, or the linker warns that MLX's objects are newer
+  than the binary.
+- The bindings are hand-written (`gravel-sys/src/mlx/ffi.rs`, from mlx-c's headers) behind `gravel_sys::mlx`: `Array`
+  (owns its handle; `from_bytes`, `from_f32`, element-wise and shape operations, `matmul`, `softmax`, `to_f32`), `Stream`,
+  `Quantized::{matmul, gather_matmul, dequantize}`, `concatenate`, `eval`. MLX's default error handler ends the process,
+  so one installed before the first call turns errors into `MlxError`. `unsafe` stays in `gravel-sys`.
+- Licences in `notices/gravel-mlx.md`: MLX and mlx-c MIT, `metal-cpp` Apache-2.0, `nlohmann/json` and `fmt` MIT.
 
 ## 5. The macOS platform layer
 

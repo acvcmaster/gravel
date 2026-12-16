@@ -6,6 +6,9 @@
 //!     [--texts chat,mathematics,...]
 //! ```
 //!
+//! With `--reference DIR [--dump DIR]` instead, the BF16 reference's stored logits `DIR/base-{prose,code}-128.bf16` of every position
+//! of the first 128 tokens of `tokens.json` are the yardstick, position by position.
+//!
 //! For each text of `tests/golden/kld-baseline/`, its tokens (from the pack's tokenizer) are fed one at a time, and the
 //! logits after each length are compared with `RECORDED_DIR/nvfp4-TEXT.bf16` (BF16 `[lengths, 248320]`): the top token
 //! of each, and `KL(recorded || MLX)` in nats with the softmax in `f64`.
@@ -102,6 +105,16 @@ fn main() {
     let started = Instant::now();
     let mut model = MlxModel::open(&pack_path).unwrap();
     say!("loaded in {:.1} s", started.elapsed().as_secs_f64());
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/kld-baseline");
+    if let Some(reference) = get("--reference") {
+        let dump = get("--dump").map(PathBuf::from);
+        compare_reference(
+            (&mut model, &golden),
+            (Path::new(reference), dump.as_deref()),
+        );
+        return;
+    }
+
     if recorded.as_os_str() == "-" {
         // A quick look: greedy tokens after a prompt.
         let mut tokens =
@@ -121,7 +134,6 @@ fn main() {
         return;
     }
 
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/kld-baseline");
     let (mut agree, mut count, mut total_kl) = (0usize, 0usize, 0.0f64);
     say!("text          length  top MLX  top rec  KL");
     for text in &texts {
@@ -162,6 +174,71 @@ fn main() {
 
     say!(
         "top-1 agreement {agree} of {count} ({:.1}%), mean KL {:.4} nats",
+        100.0 * agree as f64 / count.max(1) as f64,
+        total_kl / count.max(1) as f64
+    );
+}
+
+/// BF16 bytes as `f32`.
+fn widen(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
+        .collect()
+}
+
+/// Every position of the first 128 tokens of prose and code against the BF16 reference's stored logits.
+fn compare_reference(
+    (model, golden): (&mut MlxModel, &Path),
+    (reference, dump): (&Path, Option<&Path>),
+) {
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(golden.join("tokens.json")).unwrap())
+            .unwrap();
+    let (mut agree, mut count, mut total_kl) = (0usize, 0usize, 0.0f64);
+    for text in ["prose", "code"] {
+        let tokens: Vec<u32> = json[text]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(128)
+            .map(|id| u32::try_from(id.as_u64().unwrap()).unwrap())
+            .collect();
+        let bytes = std::fs::read(reference.join(format!("base-{text}-128.bf16"))).unwrap();
+        model.reset().unwrap();
+        let (mut text_agree, mut text_kl) = (0usize, 0.0f64);
+        let mut raw: Vec<u8> = Vec::new();
+        for (position, token) in tokens.iter().enumerate() {
+            let logits = model.step(*token).unwrap();
+            if dump.is_some() {
+                raw.extend(logits.iter().flat_map(|value| value.to_le_bytes()));
+            }
+
+            let expected = widen(&bytes[position * VOCAB * 2..][..VOCAB * 2]);
+            let kl = divergence((&expected, &logits));
+            text_agree += usize::from(top(&logits) == top(&expected));
+            text_kl += kl;
+        }
+
+        if let Some(dump) = dump {
+            std::fs::write(dump.join(format!("mlx-{text}-128.f32")), &raw).unwrap();
+        }
+
+        say!(
+            "{text}: top-1 {text_agree} of {} ({:.1}%), mean KL {:.4}",
+            tokens.len(),
+            100.0 * text_agree as f64 / tokens.len() as f64,
+            text_kl / tokens.len() as f64
+        );
+        agree += text_agree;
+        count += tokens.len();
+        total_kl += text_kl;
+    }
+
+    say!(
+        "against the BF16 reference: top-1 {agree} of {count} ({:.1}%), mean KL {:.4} nats",
         100.0 * agree as f64 / count.max(1) as f64,
         total_kl / count.max(1) as f64
     );
