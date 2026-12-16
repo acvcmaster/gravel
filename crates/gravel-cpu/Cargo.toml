@@ -1,6 +1,6 @@
 [package]
 name = "gravel-cpu"
-description = "AVX2 and AVX-VNNI kernels for routed experts held in system RAM, and their worker pool."
+description = "AVX2, AVX-VNNI and NEON kernels for routed experts held in system RAM, and their worker pool."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,10 @@ gravel-model.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+# macOS on Apple Silicon (docs/spec/macos.md).
+[target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]

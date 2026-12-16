@@ -1,5 +1,5 @@
-//! The CPU tier of the routed experts: AVX2 and AVX-VNNI kernels on tile-major NVFP4 weights, and their
-//! worker pool.
+//! The CPU tier of the routed experts: AVX2 and AVX-VNNI kernels on x86-64, NEON kernels on arm64, on tile-major NVFP4
+//! weights, and their worker pool.
 //!
 //! - [`partial`]: the safe, checked API. One call runs a layer's missed experts and returns the weighted
 //!   partial sum of each row.

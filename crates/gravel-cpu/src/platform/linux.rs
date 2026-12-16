@@ -5,6 +5,9 @@ use std::sync::atomic::AtomicU32;
 
 use crate::topology::{Census, TopologyError};
 
+/// False: this system pins threads to the CPUs chosen.
+pub(crate) const NO_AFFINITY: bool = false;
+
 /// The layout of this machine, from sysfs.
 pub(crate) fn census() -> Result<Census, TopologyError> {
     Census::from_sysfs(Path::new("/sys/devices"))
