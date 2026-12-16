@@ -72,7 +72,7 @@ compile takes 0.8 to 2 s.
 Because the key is the content, this cache helps even within one run: the lint compiles the cubins, and the test build
 (and on a tag the release build) takes them from the cache. The actions cache entry is keyed by the tools (below) and a hash of
 `kernels/nvidia/**`, `build.rs`, `src/params*` and the script, and restores the newest entry of the same tools when that
-misses: an entry that no longer matches is simply never hit. Before a new entry is saved, the cubins that this run did
+misses: a cubin that no longer matches is simply never hit. Before a new entry is saved, the cubins that this run did
 not use are deleted, so it holds only the current ones, some tens of MB.
 
 ### On Windows
@@ -85,13 +85,20 @@ works out the compilers' versions once per job and compiler. The Windows release
 key, so the release job finds the cubins that `windows.yml` compiled on main; `windows.yml` leaves out the `sm_60` and
 `sm_70` variants (`GRAVEL_CUDA_ARCHS`), so those are compiled in the release job.
 
-### The dependencies: `target/`
+### The dependencies and the crates' sources
 
 `target/` is restored by a key of the kind of build (`linux-dev` for the lint and tests in the container, `check` for
-`windows.yml`), the tools and `Cargo.lock`, without a fallback to other keys, so an entry never
-gathers the dependencies of older lock files. Before it is saved, `tools/ci/prune-target.sh` deletes everything of the workspace's own
-crates (`build/gravel*`, the uplifted `gravel*` and `libgravel_*` files, `examples/`, `incremental/`): they are
-rebuilt in every run anyway, and the test programs are most of the size. `CARGO_INCREMENTAL=0` keeps cargo from writing
+`windows.yml`), the tools and a hash of `Cargo.lock`; the crates' downloads (`$CARGO_HOME/registry/index` and `cache`)
+by the tools and the same hash. When `Cargo.lock` changes, the exact key misses and the newest entry of the same tools is
+restored instead (`restore-keys`): cargo compiles only what that entry lacks, and the run on main saves a new entry.
+
+Before saving, `tools/ci/prune-target.py` keeps those entries from growing. It runs the job's cargo commands again with
+`--message-format=json`, which compiles nothing because everything is fresh by then and still names every unit that each
+command uses, and deletes every unit directory (`build/<crate>/<hash>/`) that no command used, such as the dependencies
+of an older lock file. It also deletes everything of the workspace's own crates (`build/gravel*`, the copied-up
+`gravel*` and `libgravel_*` files, `examples/`, `incremental/`): they are compiled in every run anyway, and their test
+programs are most of the size. From the downloads it deletes every `.crate` file that `Cargo.lock` does not name. If a
+replayed command fails, it deletes only the workspace's crates. `CARGO_INCREMENTAL=0` keeps cargo from writing
 incremental data that nobody reads.
 
 ### The key of the tools
@@ -103,16 +110,44 @@ Windows the banner of `cl` and the `INCLUDE` and `LIB` paths (which name the MSV
 keys, so nothing built by an older tool is reused. CUDA 12's nvcc is left out because every cubin's own key has its
 compiler's version; a new runner image (about weekly) starts new caches.
 
+### When keys change
+
+A key changes only when what it stands for changes: the tools key with the image, CUDA, the compilers or Rust (each
+starts new, cold caches, since nothing built by another tool may be reused), the `Cargo.lock` part with the lock file,
+the kernel part of the cubins' key with the kernels, `build.rs`, the parameter structs or the script. No key has the
+commit. Every key but the tools key falls back to the newest entry of the same tools, so only a change of tools starts
+cold.
+
 ### Saving
 
 The entries are saved at the end of the job, only when every step passed, only when the exact key missed, and only by
 runs on main. GitHub lets a run restore the caches of its own ref and of the default branch, so an entry that a tag or
-another branch saved could be restored by nothing else. One consequence: since pushes to main no longer build the
-release, no run on main compiles the release profile's dependencies, and a tag compiles them from nothing (its cubins
-and its lint and test dependencies still come from the caches). In the
-container, `actions/cache` needs `tar`, which the image has, and uses `zstd`, which the workflow installs (otherwise it
-falls back to gzip). GitHub keeps 10 GB of caches per repository and evicts entries unused for a week; one target entry
-and a few cubin entries stay far below that.
+another branch saved could be restored by nothing else. In the container, `actions/cache` needs `tar`, which the image
+has, and uses `zstd`, which the workflow installs (otherwise it falls back to gzip); the Windows runner has both.
+
+### How long the caches last, and how large they are
+
+GitHub evicts an entry that no run has restored for 7 days, and keeps at most 10 GB per repository, evicting the oldest
+first. Every push to main restores the Linux entries, which keeps them alive; the Windows entries live only as long as
+someone runs `windows.yml` on main at least once a week. A release more than 7 days after the last push to main (or,
+for the Windows job, the last run of `windows.yml` on main) finds nothing and starts cold. The owner declined a
+workflow that only warms the caches (2026-12-16).
+
+The release profile's dependencies are never cached: pushes to main no longer build the release, so no run on main
+compiles them, and a tag cannot save for the next tag. A tag compiles them from nothing; its cubins and its lint and test
+dependencies come from the caches.
+
+Expected size per entry, compressed (measured locally with zstd where it says so, otherwise estimated):
+
+| Entry | Size |
+|---|---|
+| `target-linux-dev-*` | about 250 MB (the dry run's pruned `target/` with dev and release dependencies, LTO off, was 253 MB; dev alone is less) |
+| `target-check-*` (Windows) | estimated 300 to 500 MB |
+| `registry-*` | about 25 MB (17 MB of `.crate` files and 11 MB of index here, before compression); Windows somewhat more |
+| `cubins-*` | about 4 MB (measured: 140 cubins, 36 MB, 4.2 MB as zstd); with the sm_60 and sm_70 variants somewhat more |
+
+One set per operating system is under 1 GB. A change of lock file, kernels or tools adds a set while the old one waits
+for eviction, so even a busy week stays well under 10 GB.
 
 ## Release tags use the caches: the risk the owner accepted
 
