@@ -35,7 +35,12 @@ fn the_pack_holds_the_checkpoint_s_bytes() {
 
     let mut blob = vec![0u8; MlxExpert::BYTES];
     let mut expected = vec![0u8; MlxExpert::GATE_UP_CODES];
-    let experts = [(0, 0), (0, 255), (17, 101), (LAYERS - 1, EXPERTS_PER_LAYER - 1)];
+    let experts = [
+        (0, 0),
+        (0, 255),
+        (17, 101),
+        (LAYERS - 1, EXPERTS_PER_LAYER - 1),
+    ];
     for (layer, expert) in experts {
         pack.read((pack.expert((layer, expert)).unwrap().offset, &mut blob))
             .unwrap();
