@@ -54,11 +54,19 @@ the manifest has, `g_idx` and the like), AutoRound and MLX variants (other forma
 ### The expert bytes
 
 An int4 matrix with its scales is `512 x 2048 / 2 + 512 x 64 x 2 = 589,824` bytes, exactly an NVFP4 matrix with its E4M3 scales.
-So an expert slot, `MOE_SLOT_STRIDE`, the expert cache, the SSD tier and the memory plan are unchanged; only the bytes inside a
-slot and the kernels that read them differ. The codes and the scales are kept byte for byte from the checkpoint and only reordered
-into tiles, as the NVFP4 pack's are. The pack's expert-format field (m1's change to `docs/pack-format.md`, shared by the Mac and
-AMD packs) names it `int4-g32-sym`; NVIDIA cards refuse such a pack and AMD cards refuse an NVFP4 pack, each naming the other.
-There is no per-tensor `weight_scale_2`.
+The pack's header carries a recipe (m1's field, header offset 48, pack version 3; `docs/pack-format.md`), and the AMD pack is
+**recipe 3, `int4-g32-sym`**. Its expert blob, agreed with m1 on the board:
+
+| Part | Bytes | Content |
+|---|---|---|
+| gate, up, down codes | 3 x 524,288 | the checkpoint's `weight_packed` (`I32`, row-major `[512, 256]`, `[512, 256]`, `[2048, 64]`), byte for byte |
+| gate, up, down scales | 3 x 65,536 | the checkpoint's `weight_scale` (`BF16`, `[512, 64]`, `[512, 64]`, `[2048, 16]`), byte for byte |
+| zero page | 4,096 | so that a slot is 433 pages, `MOE_SLOT_STRIDE` = 1,773,568 bytes, as in the NVFP4 pack |
+
+So the expert cache, the SSD tier, the slot stride and the memory plan are unchanged; only the kernels that read a slot differ.
+Nothing is reordered: the bytes are the checkpoint's, in its order. There is no `weight_scale_2`. The dense tensors (BF16) and
+the n-gram table (the official FP8) are encoded exactly as in recipe 1, so recipe 3 differs from it only in the expert blob and
+the manifest. NVIDIA cards refuse a recipe 3 pack and AMD cards a recipe 1 pack, each naming the platform of the other.
 
 ### The int4 expert kernels
 
@@ -73,11 +81,12 @@ traps.
   multiplied by the group's scale, widened from BF16 exactly. So the weights enter the matrix core exactly and the scale is applied
   once per group in FP32, instead of rounding `(code - 8) * scale` to BF16 first, as vLLM does. Both are faithful to the
   checkpoint; the difference is rounding.
-- **gfx11/12**: the tiles are laid out for WMMA's registers directly (phase 2 below starts here, for the experts): a lane's 16 (or
-  8) k values of a row are one 32-bit word of codes (or half of one), so the loader is one load per WMMA operand, not a shuffle.
+- **gfx11/12**: in the checkpoint's row-major order a WMMA lane's 16 k values of one row are two adjacent 32-bit words of codes
+  (gfx12: one word for its 8), so the A operand is one 8-byte load and four `int4x2` decodes per lane, with no shuffle; the
+  activations are the B operand, shared by the 16 rows.
 - **gfx10.3**: the same tiles, FP32 fused multiply-adds.
 
-Not written yet; they wait for the pack's tile order, which waits for m1's format field.
+Not written yet: they come after the converter writes recipe 3 packs, so that their parity tests can run against real slots.
 
 ## Kernels: what is shared, what is new
 
