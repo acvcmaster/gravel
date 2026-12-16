@@ -2,8 +2,8 @@
 
 <h1 align="center">Gravel</h1>
 
-<p align="center"><b>One model. One GPU architecture. Nothing else.</b></p>
-<p align="center">A from-scratch Rust and CUDA inference engine that runs Qwen4-35B-A3B on NVIDIA cards from Pascal on (tested on Blackwell),<br>including cards that are too small to hold it.</p>
+<p align="center"><b>One model. Nothing else.</b></p>
+<p align="center">A from-scratch Rust inference engine that runs Qwen4-35B-A3B on NVIDIA cards from Pascal on (tested on Blackwell),<br>including cards that are too small to hold it. Apple Silicon and AMD cards are in progress.</p>
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/github/v/release/acvcmaster/gravel?include_prereleases&label=version&color=orange">
@@ -13,8 +13,9 @@
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey">
 </p>
 
-Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), and fine-tunes of exactly its shape and quantization such as
-[Swift](#models). Every
+On NVIDIA cards and on the CPU, Gravel runs [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), and fine-tunes of exactly its shape and quantization such as
+[Swift](#models). Macs and AMD cards will each get a pack of the same model in a format their hardware runs natively, converted from
+community checkpoints (in progress). Every
 dimension is a compile-time constant and every kernel is written for its exact shape. The most used experts stay in VRAM, the rest go
 to a second card or to system RAM, and the 20 GB n-gram table is read from the SSD as it is needed.
 
@@ -41,7 +42,7 @@ risk.
   honoured is refused at startup with the numbers, and never adjusted behind your back.
 - **No Python, no async runtime.** One binary, with the kernels and the web page inside.
 
-It is not a general inference engine. For any other model, quantization or GPU, use something else.
+It is not a general inference engine. For any other model, use something else.
 
 ## Requirements
 
@@ -49,9 +50,10 @@ It is not a general inference engine. For any other model, quantization or GPU, 
 |---|---|
 | GPU | NVIDIA, compute capability 6.0 or later (Pascal, Volta, Turing, Ampere, Ada, Hopper, Blackwell), 12 GB or more; a 6 GB card fits only with `--dense int8` (by the memory plan, never run). Tested only on Blackwell `sm_120` (an RTX 5070 and an RTX 5060 Ti 16 GB); the other architectures are compiled but untested. Below 8.0 (Pascal, Volta, Turing) there is no BF16 tensor core, so the matrix products are FP32 multiply-adds: slower, and the results differ slightly from those of newer cards (measured on `sm_120` with that code forced). `--prompt-fp4` needs `sm_120`. Kepler and Maxwell are not supported. See `docs/spec/gpu-archs.md` |
 | RAM | At least about 4.8 GB free: then most experts are read from the SSD when needed, which is much slower. Each GB more keeps about 560 more experts in RAM (`--expert-ram`); with about 22.5 GB free, so 32 GB in total, all of them stay in RAM, which is the fast case. `--vision off` needs about 0.8 GB less. Another 20.5 GB if you want the n-gram table in RAM |
-| CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there. arm64 with NEON is in progress (Apple Silicon first) |
+| CPU | x86-64 with AVX2, FMA and F16C. AVX-VNNI is used if it is there. The CPU kernels also exist for arm64 with NEON and give the same results as on x86-64 (checked under emulation and on an Apple M4); the whole model has not run on an arm64 machine yet |
 | Disk | An SSD with about 48 GB for the pack, and as much again for the checkpoints if you convert them yourself. Any disk will do for the pack with `--ngram-table ram`, if all experts fit in RAM |
-| System | Linux, with an NVIDIA driver for CUDA 13.0 or later (release 580); Pascal and Volta need one for CUDA 12.8 or later (release 570). Windows 10 or 11 (x86-64) builds natively but has not yet run on a real machine: see [docs/spec/windows.md](docs/spec/windows.md). macOS on Apple Silicon, with the model on the GPU through MLX, is in progress and not yet usable: see [docs/spec/macos.md](docs/spec/macos.md). AMD GPUs from RDNA 2 on, through HIP/ROCm, are in progress and not yet usable: see [docs/spec/amd.md](docs/spec/amd.md) |
+| System | Linux, with an NVIDIA driver for CUDA 13.0 or later (release 580); Pascal and Volta need one for CUDA 12.8 or later (release 570). Windows 10 or 11 (x86-64) is built, linted and tested on GitHub's Windows runners, and has not yet run with a card on a real machine: see [docs/spec/windows.md](docs/spec/windows.md) |
+| In progress, not yet usable | **macOS on Apple Silicon** (M1 or later), with the model on the GPU through MLX and its own pack: [docs/spec/macos.md](docs/spec/macos.md). **AMD GPUs** from RDNA 2 on, on Linux through HIP/ROCm and with their own pack: [docs/spec/amd.md](docs/spec/amd.md) |
 | Without a card | The experimental CPU mode, `--gpu none`: about 25 GB of RAM free with the defaults (about 23 GB with `--dense int8`) to keep all experts in RAM, or from about 7.2 GB (`--dense int8`, calculated) with most of them read from an SSD, the same CPU features, and much more patience. See below |
 | To build | [rustup](https://rustup.rs), which installs the pinned toolchain, and the CUDA toolkit with `nvcc`. Built with CUDA 13.5, and CUDA 12.9's `nvcc` for Pascal and Volta (`GRAVEL_NVCC_LEGACY`, or `GRAVEL_CUDA_ARCHS` to leave them out; `docs/spec/gpu-archs.md`). On Windows also the MSVC Build Tools, which `nvcc` and Rust both use |
 
@@ -88,9 +90,9 @@ hf download acvcmaster/Qwen4-35B-A3B-Gravel --local-dir models
 
 ### On Windows
 
-From the next release on, each [release](https://github.com/acvcmaster/gravel/releases) also has
+Each [release](https://github.com/acvcmaster/gravel/releases) from v0.1.2 on has
 `gravel-v<version>-x86_64-pc-windows-msvc.zip`, with `gravel.exe`, the licences and a quick start, and a `.sha256` file beside it.
-It needs Windows 10 or 11 (x86-64), a recent NVIDIA driver with Blackwell support (`gravel.exe` loads the driver's `nvcuda.dll`;
+It needs Windows 10 or 11 (x86-64), an NVIDIA driver for CUDA 13.0 or later (12.8 for Pascal and Volta; `gravel.exe` loads the driver's `nvcuda.dll`;
 nothing else needs installing), and the pack on an NVMe SSD formatted with NTFS. Then, in PowerShell:
 
 ```powershell
@@ -242,6 +244,8 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 |---|---|
 | ✅ Works | Offload to RAM, two cards, several requests at once, fast prompts, prefix reuse, both APIs, tool calls, images, metrics, terminal chat, web chat with images, a metrics view and tools for the time and web search, a config file, the n-gram table in RAM |
 | 🧪 Experimental | The CPU mode, `--gpu none`: the whole model without a card, one request at a time, [far slower](docs/spec/cpu-mode.md) |
+| ❔ Untested | Every NVIDIA architecture other than Blackwell (compiled, never run; below Ampere the results differ slightly, [measured with that code forced](docs/spec/gpu-archs.md)), and Windows with a card |
+| 🚧 In progress | macOS on Apple Silicon through MLX, and AMD cards through HIP, each with its own pack |
 | 🧪 Experimental | Speculative decoding with `--drafter`. The drafts are as good as published for DFlash 2, but one test run gave a different answer for a reason that is [not known yet](docs/spec/drafting.md) |
 | 🧪 Experimental | Compacting a chat in the web page: a click on the context pie replaces the earlier turns with a summary that the model writes. Tested in parts, not yet with a real model in a browser ([how it works](docs/spec/web-ui.md#compaction)) |
 | 🔭 Later | Speed and accuracy tuning, a comparison with other engines |
@@ -250,9 +254,9 @@ Two cards hold all experts, so none has to run on the CPU. The targets in [`docs
 
 ```
 crates/
-  gravel-sys        CUDA driver API, NVML, pinned memory, direct reads, the Linux and Windows layer
-  gravel-cpu        AVX2 and AVX-VNNI kernels for experts that are not on a card
-  gravel-kernels    builds kernels/nvidia/ with nvcc, one variant per architecture, and embeds them
+  gravel-sys        CUDA driver and HIP runtime, MLX on macOS, NVML, pinned memory, direct reads, the Linux, Windows and macOS layer
+  gravel-cpu        AVX2 and AVX-VNNI (x86-64) and NEON (arm64) kernels for experts that are not on a card
+  gravel-kernels    builds kernels/nvidia/ with nvcc (and kernels/amd/ with ROCm's clang), one variant per architecture, and embeds them
   gravel-model      dimensions, the .gravel pack, the converter, the CPU reference
   gravel-tokenizer  tokenizer, chat format, reasoning and tool-call parsing
   gravel-core       the engine: windows, prompts, expert tiers, n-gram reads, slots
@@ -260,14 +264,15 @@ crates/
   gravel-server     HTTP, both APIs, the web page
   gravel-settings   every setting: options, config file, defaults, checks
   gravel            the command line
-kernels/nvidia/common/  CUDA C++
+kernels/nvidia/common/  CUDA C++, shared by every NVIDIA variant and, through kernels/amd/, by the AMD ones
 ```
 
 - **Experts** live in pinned RAM, with copies of the most used ones in VRAM. If one is missing, the CPU or the second card runs it, while
   the placement adapts in the background. With less RAM, only the most used experts stay in it and the others are read from the pack on the
   SSD when needed.
 - **Prompts** run layer by layer, so that each missing expert is copied once for thousands of tokens and not once for each chunk.
-- **The n-gram table** is read with `O_DIRECT` and `io_uring`, as soon as a token is known, through a small cache.
+- **The n-gram table** is read past the page cache as soon as a token is known, through a small cache: with `O_DIRECT` and `io_uring` on
+  Linux, unbuffered overlapped reads on Windows, and a pool of readers with `F_NOCACHE` on macOS.
 - **`unsafe`** is allowed in two crates only, `gravel-sys` and `gravel-cpu`, behind safe interfaces.
 
 The design documents are in [`docs/spec/`](docs/spec), and the roadmap is in [`docs/plan.md`](docs/plan.md).
@@ -281,7 +286,9 @@ cargo fmt --check
 cargo test --release -- --ignored           # needs the cards and the pack
 ```
 
-GitHub runs the first three for every push, and publishes a release for every version tag. Building needs `nvcc`, also for the tests that need no GPU. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
+GitHub runs the first three for every push to `main`, and builds and publishes a release for every version tag (Linux and Windows).
+The Windows, macOS and AMD checks (`windows.yml`, `macos.yml`, `amd.yml`) are started by hand. Building on Linux or Windows needs `nvcc`, also
+for the tests that need no GPU; the AMD variants are built only where ROCm is installed. [`AGENTS.md`](AGENTS.md) has the rules and conventions, for people and for coding agents.
 
 ## Credits
 
