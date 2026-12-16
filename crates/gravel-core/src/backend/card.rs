@@ -258,8 +258,8 @@ impl CardRunner {
         // Everything that can be refused is refused before 18 GB are read. The engine finds out again when it loads.
         options.engine.check()?;
         let cpus = options.engine.cpus.resolve()?;
-        if !KernelVariant::Avx2.is_supported() {
-            return Err(ExpertError::Unsupported(KernelVariant::Avx2).into());
+        if !KernelVariant::BASELINE.is_supported() {
+            return Err(ExpertError::Unsupported(KernelVariant::BASELINE).into());
         }
 
         let request = options.ram();
