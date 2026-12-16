@@ -33,7 +33,8 @@ obvious from reading the code. The roadmap is in `docs/plan.md`; the model and r
   re-encoded from NVFP4, which would round the weights twice. The converter's manifest for each format decides what it
   accepts, as for fine-tunes. A pack records its expert format, and the engine refuses a pack whose format its platform does not
   run, naming the right one. On a Mac the CPU mode reads the Mac pack. Each pack is checked by KL divergence and top-1 agreement
-  against the reference before it is published.
+  against the NVFP4 engine's logits on the same prompts before it is published; the limits are **top-1 agreement at least 85%
+  and mean KL at most 0.15** (the owner, 2026-12-16, provisional until real figures exist).
 - **AMD GPUs through HIP/ROCm** (the owner, 2026-12-16; `docs/spec/amd.md`, in progress). RDNA 2 and later (gfx10.3 without
   matrix cores, gfx11 and gfx12 with WMMA), one code-object variant per architecture, Linux first; a card without a variant is
   refused at startup with its gfx name and the list. Instinct (CDNA) is not built. `libamdhip64` is loaded at run time behind a
