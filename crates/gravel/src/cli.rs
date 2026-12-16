@@ -357,13 +357,20 @@ pub struct CompleteArgs {
 /// The arguments of `gravel convert`.
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
-    /// The directory of the `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint.
+    /// How the pack's weights are encoded, which decides the checkpoint it is made from and the platforms that run it:
+    /// nvfp4 (`RadixArk/Qwen4-35B-A3B-NVFP4`, NVIDIA cards and the CPU mode on Linux and Windows) or mlx-affine4
+    /// (`mlx-community/Qwen4-35B-A3B-4bit`, Apple Silicon).
+    #[arg(long, value_name = "RECIPE", default_value = "nvfp4")]
+    pub recipe: ConvertRecipe,
+
+    /// The directory of the checkpoint: `RadixArk/Qwen4-35B-A3B-NVFP4`, or `mlx-community/Qwen4-35B-A3B-4bit` with
+    /// --recipe mlx-affine4.
     #[arg(long, value_name = "DIR")]
     pub checkpoint: PathBuf,
 
-    /// The directory of the `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoint.
-    #[arg(long, value_name = "DIR")]
-    pub dflash: PathBuf,
+    /// The directory of the `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoint, for --recipe nvfp4.
+    #[arg(long, value_name = "DIR", required_if_eq("recipe", "nvfp4"))]
+    pub dflash: Option<PathBuf>,
 
     /// The pack to create. It must not exist.
     #[arg(
@@ -391,6 +398,16 @@ pub struct ConvertArgs {
     /// Who owns the model, as `/v1/models` reports it.
     #[arg(long, value_name = "NAME", default_value = gravel_model::identity::DEFAULT_OWNER, conflicts_with = "check")]
     pub owned_by: String,
+}
+
+/// The recipes that `gravel convert` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ConvertRecipe {
+    /// NVFP4 experts, BF16 dense tensors, the FP8 n-gram table.
+    Nvfp4,
+    /// MLX's affine 4-bit with groups of 64.
+    #[value(name = "mlx-affine4")]
+    MlxAffine4,
 }
 
 /// The reasoning levels of the API.
