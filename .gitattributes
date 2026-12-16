@@ -1,0 +1,12 @@
+# Every text file is checked out with LF line endings, also on Windows (core.autocrlf), so that the files that are
+# hashed or compared byte for byte (web sources and assets, test fixtures, kernels) are the same on every system.
+* text=auto eol=lf
+
+# Kept byte for byte as received, CRLF and all.
+notices/Qwen4-Apache-2.0.txt -text
+
+*.safetensors binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.webp binary

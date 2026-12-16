@@ -10,6 +10,7 @@
 //! batch word; the caller publishes the batch word and then reads `sleepers`. One of them must see
 //! the other. The generation word closes the remaining gap between the recheck and the wait.
 
+use crate::platform::{futex_wait, futex_wake};
 use crate::topology::{TopologyError, pin_current_thread};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
@@ -339,34 +340,6 @@ fn spin_for_work(shared: &Shared) -> bool {
     }
 }
 
-/// Sleeps while the futex word still holds the expected value.
-fn futex_wait((word, expected): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call, and the kernel only reads it. A null timeout waits until
-    // a wake, a signal or a value mismatch, all of which the caller's loop handles.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            std::ptr::null::<libc::timespec>(),
-        )
-    };
-}
-
-/// Wakes up to `count` threads waiting on the futex word.
-fn futex_wake((word, count): (&AtomicU32, u32)) {
-    // SAFETY: the word outlives the call. Wake only uses its address as a key.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-        )
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Item, MAX_ITEMS, PoolConfig, WorkerPool, has_items};
@@ -398,13 +371,15 @@ mod tests {
     mod run {
         use super::{AtomicU32, AtomicUsize, Duration, Instant, Item, MAX_ITEMS, Ordering, pool};
 
-        /// Waits for all threads to arrive at the batch, proving each was awake for it.
+        /// Waits for all threads to arrive at the batch, proving each was awake for it. It yields while it waits: with
+        /// more threads than cores, as on a 4-core CI machine, a thread that only spins keeps the one it waits for off
+        /// its core until the scheduler's time slice ends, about 16 ms on Windows, and every round then takes that long.
         fn rendezvous(arrived: &AtomicUsize, expected: usize) {
             arrived.fetch_add(1, Ordering::AcqRel);
             let deadline = Instant::now() + Duration::from_secs(20);
             while arrived.load(Ordering::Acquire) < expected {
                 assert!(Instant::now() < deadline, "a worker was not woken");
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         }
 

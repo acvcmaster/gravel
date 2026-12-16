@@ -1,0 +1,98 @@
+# Checks, lints and tests the Windows build when started by hand (Actions, "Run workflow"); it never runs by itself. The
+# Windows release archive is built by release.yml, for a tag only.
+#
+# No machine here has a GPU: the tests that need one are ignored. The kernels are still compiled, because the crates embed
+# them, so nvcc and the MSVC compiler it calls are installed.
+name: windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Check, lint and test on Windows
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install nvcc
+        env:
+          # NVIDIA's redistributable archives of CUDA 13.5.0 (redist/redistrib_13.5.0.json): the parts at 13.5.37 that make the
+          # Linux job's compiler (CUDA_PACKAGE in release.yml), each with the sha256 of that file. cuda_cudart brings
+          # cuda_runtime.h, which nvcc includes in every unit. Nothing of it goes into the Windows archive.
+          CUDA_ARCHIVES: |
+            cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip daf9ea2304917ea6426be5fbe0e86c34cccc07c4f593cbc9070da54a8f7f4b27
+            cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip acf9730a9731f08fab5719684ed3e64f16cb592571c700bfa342fe32d3ca2047
+            libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip 0cb16fa041acd156b3654b66f182f65373a4ebfd4c2353ce7303f4d1b1eb88b2
+            cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip ef9747b13bd2c2c199a5f2756b56c94d0b5acf04556ce95ef4649122ee9b752a
+          CUDA_VERSION: release 13.5, V13.5.37
+        run: |
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          mkdir -p "$temp/cuda-archives" "$temp/cuda"
+          cd "$temp/cuda-archives"
+          while read -r path sum; do
+            [ -n "$path" ] || continue
+            file=${path##*/}
+            curl -fsSL --retry 5 -o "$file" "https://developer.download.nvidia.com/compute/cuda/redist/$path"
+            echo "$sum  $file" | sha256sum -c -
+            7z x -y "$file" > /dev/null
+            # Each archive holds one folder with bin/, include/, nvvm/ and so on; together they make one toolkit.
+            cp -r "${file%.zip}/." "$temp/cuda/"
+          done <<< "$CUDA_ARCHIVES"
+          found=$("$temp/cuda/bin/nvcc.exe" --version | tr -d '\r')
+          echo "$found"
+          grep -qF "$CUDA_VERSION" <<< "$found" || { echo "::error::nvcc is not \"$CUDA_VERSION\""; exit 1; }
+          echo "CUDA_PATH=$(cygpath -w "$temp/cuda")" >> "$GITHUB_ENV"
+          cygpath -w "$temp/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Put the MSVC compiler on PATH for nvcc
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object {
+            if ($_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=(.*)$') { "$($matches[1])=$($matches[2])" >> $env:GITHUB_ENV }
+          }
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        shell: pwsh
+        run: |
+          # The tests that read as the engine does refuse a disk with a seek penalty, and some virtual disks report one.
+          $disk = Get-Partition -DriveLetter ((Get-Location).Drive.Name) | Get-Disk | Get-PhysicalDisk
+          $skip = @()
+          if ($disk.MediaType -ne 'SSD') {
+            Write-Output "::notice::The disk is $($disk.MediaType), so the tests that read from it are left out"
+            $skip = @('--', '--skip', 'direct_io::', '--skip', 'ngram::')
+          }
+          cargo test --locked --no-fail-fast @skip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
@@ -37,6 +37,21 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["a
 unicode-segmentation = "1"
 unicode-width = "0.2"
 webpki-roots = "1.0.12"
+# The Windows platform layer of gravel-sys and gravel-cpu. Only those two crates use it, and only on Windows.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [workspace.lints.rust]
 # Deny, not forbid: gravel-sys and gravel-cpu opt out with an attribute, every other crate

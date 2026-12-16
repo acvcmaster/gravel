@@ -494,6 +494,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            ignore = "the paths of the test are Unix paths, which Windows makes absolute with a drive"
+        )]
         fn keeps_the_other_options_where_they_exist() {
             let config = TestFile::new(("a b.toml", "context = 9000\n"));
             let line = [
@@ -530,6 +534,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            ignore = "the paths of the test are Unix paths, which Windows makes absolute with a drive"
+        )]
         fn quotes_only_what_needs_it() {
             let text = |pack: &str| {
                 section(

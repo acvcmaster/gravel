@@ -1202,8 +1202,7 @@ fn sync_parent(path: &Path) -> Result<(), Error> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let parent = parent.unwrap_or_else(|| Path::new("."));
-    let directory = File::open(parent).map_err(io_error(parent))?;
-    directory.sync_all().map_err(io_error(parent))
+    gravel_sys::file::sync_directory(parent).map_err(io_error(parent))
 }
 
 /// Streams tensors from the checkpoints to the pack through one buffer.
@@ -1909,6 +1908,10 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(
+            windows,
+            ignore = "needs a sparse file from set_len, which NTFS allocates, and the removal of a file still open"
+        )]
         fn counts_only_the_blocks_a_stale_partial_file_has() {
             let fixture = Fixture::new("space-sparse");
             fixture.write();

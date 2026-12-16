@@ -49,7 +49,7 @@ pub(crate) mod ffi {
     pub const NOT_LOADED: CuResult = -1;
 
     crate::dynamic::dynamic_api! {
-        library &["libcuda.so.1", "libcuda.so"];
+        library crate::dynamic::CUDA;
         /// `cuInit`.
         pub fn cuInit(flags: c_uint) -> CuResult = NOT_LOADED;
         /// `cuDriverGetVersion`.
