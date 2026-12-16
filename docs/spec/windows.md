@@ -181,6 +181,7 @@ Differences that Gate C found, for a real machine to confirm:
    the Linux hashes of the same card, and Ctrl+C in `gravel chat` and `gravel serve`.
 
 The CI job `.github/workflows/windows.yml` runs format, check, clippy and the tests that need no card on `windows-latest`.
+It runs only when started by hand (`workflow_dispatch`), never on a push, so nothing Windows runs on GitHub before a tag.
 It has not run yet (nothing was pushed); the CUDA installer's component names in it (`nvcc_13.5`, `cudart_13.5`) are
 unverified.
 
@@ -194,8 +195,8 @@ the toolchain of `rust-toolchain.toml`, runs `cargo build --locked --release --t
 packs with `tools/release/package-windows.sh` (Git Bash). The publish job waits for both archives and uploads both.
 
 - Archive: `gravel-v<version>-x86_64-pc-windows-msvc.zip` (the `v` as in the Linux name) with `gravel.exe`, `README.md`,
-  `LICENSE`, `QUICK-START.txt` (`tools/release/windows-quick-start.txt`), `notices/` and `gravel.example.toml` if it exists,
-  and `gravel-v<version>-x86_64-pc-windows-msvc.zip.sha256` beside it, in `sha256sum` form like the Linux one. Entries are
+  `LICENSE`, `QUICK-START.txt` (`tools/release/windows-quick-start.txt`), `notices/`, `gravel.example.toml` if it exists
+  and `SHA256SUMS` (every other file of the archive, for `sha256sum -c` after unpacking), and `gravel-v<version>-x86_64-pc-windows-msvc.zip.sha256` beside it, in `sha256sum` form like the Linux one. Entries are
   sorted and dated at the commit, so the same files give the same zip.
 - Licences: `notices/` as in the Linux archive, and `notices/crates.txt` made by `tools/release/licenses.py` for the Windows
   target (new optional argument), which lists `windows-sys` and `windows-link` (MIT or Apache-2.0) with their texts instead

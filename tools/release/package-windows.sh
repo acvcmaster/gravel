@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Packs the Windows binary with its licences into dist/, as a zip with a checksum beside it in the form of the Linux
-# archive's. Build first: cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel.
+# Packs the Windows binary with its licences and a SHA256SUMS of its files into dist/, as a zip with a checksum beside it
+# in the form of the Linux archive's. Build first: cargo build --locked --release --target x86_64-pc-windows-msvc -p gravel.
 # Runs in Git Bash on the Windows runner. GRAVEL_EXE points at another binary, to check the layout without Windows.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -21,6 +21,8 @@ cp tools/release/windows-quick-start.txt "dist/$name/QUICK-START.txt"
 cp -r notices "dist/$name/"
 "$python" tools/release/licenses.py "dist/$name/notices/crates.txt" "$target"
 if [ -f docs/gravel.example.toml ]; then cp docs/gravel.example.toml "dist/$name/"; fi
+# SHA256SUMS inside the archive lists every other file in it, so an unpacked copy can be checked with sha256sum -c.
+(cd "dist/$name" && find . -type f ! -name SHA256SUMS | sed 's#^\./##' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
 
 # The same files give the same archive: sorted names and the time of the commit.
 "$python" - "dist" "$name" "$(git log -1 --format=%ct)" <<'PY'

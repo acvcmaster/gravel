@@ -132,7 +132,7 @@ jobs:
 
   windows:
     name: Build the Windows archive
-    # Only for a release: the job windows.yml checks and tests every push to main.
+    # Only for a release. windows.yml checks and tests the Windows build when started by hand.
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     timeout-minutes: 120

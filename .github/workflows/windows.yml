@@ -1,12 +1,11 @@
-# Checks, lints and tests the Windows build on every push to main. The Windows release archive is built by release.yml.
+# Checks, lints and tests the Windows build when started by hand (Actions, "Run workflow"); it never runs by itself. The
+# Windows release archive is built by release.yml, for a tag only.
 #
 # No machine here has a GPU: the tests that need one are ignored. The kernels are still compiled, because the crates embed
 # them, so nvcc and the MSVC compiler it calls are installed.
 name: windows
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
