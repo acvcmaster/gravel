@@ -171,7 +171,7 @@ softmax in `f64`:
 
 | Yardstick | Prompts | Top-1 | Mean KL |
 |---|---|---|---|
-| NVFP4 engine on card 0 (`prompt_logits --bf16`, card 0, cea95c7) | 7 texts × lengths 16, 64, 200 = 21 last tokens | 15 of 21 (71.4%) | 0.600 (median 0.17; 5 above 1.0) |
+| NVFP4 engine on card 0 (`prompt_logits --bf16`, card 0, cea95c7) | 7 texts × lengths 16, 64, 200 = 21 last tokens | 15 of 21 (71.4%) | 0.600 (median 0.160; 5 above 1.0) |
 | BF16 reference's stored logits | every position of the first 128 tokens of prose and of code | 173 of 256 (67.6%) | 0.504 (prose 0.426, code 0.582) |
 | mlx-lm (PR 2141 at 9e1accb, mlx 0.32.5 on Linux's CPU) on the same checkpoint, against the same reference | the same 256 positions | 175 of 256 (68.4%) | 0.483 (prose 0.442, code 0.523) |
 | Gravel's MLX engine against mlx-lm | the same 256 positions | 231 of 256 (90.2%) | 0.067 (prose 0.060, code 0.074) |
